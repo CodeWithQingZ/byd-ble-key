@@ -1,0 +1,1024 @@
+/* ══════════════════════════════════════════════════════════════
+   BYD 控车 · 车载 HMI 界面样式（3.14.17）
+   设计语言：深色高对比 + 大触控区 + 防误触间距 + 驾驶可读性
+   所有原有功能逻辑、交互行为、数据流程完全不变
+   ══════════════════════════════════════════════════════════════ */
+
+:root{
+  /* ── HMI 深色主题（默认）── */
+  --bg:#080C14; --bg2:#0D1320; --bg3:#121A2B;
+  --card:rgba(18,28,47,.85); --card2:rgba(24,36,58,.6); --line:rgba(255,255,255,.07);
+  --txt:#EEF0F4; --muted:#8E9BB5; --sub:#5A6B84;
+  /* HMI 功能色：高饱和度，驾驶场景一眼可辨 */
+  --accent:#3B9EFF; --accent-d:#2070D4;
+  --ok:#00E676; --ok-bg:rgba(0,230,118,.12); --ok-line:rgba(0,230,118,.28);
+  --warn:#FFB74D; --warn-bg:rgba(255,183,77,.10); --warn-line:rgba(255,183,77,.25);
+  --danger:#FF6B6B; --danger-bg:rgba(255,107,107,.12);
+  /* 操作按钮色板 */
+  --btn-unlock:#00C853; --btn-unlock-dark:#009624;
+  --btn-lock:#1565C0;  --btn-lock-dark:#0D47A1;
+  --btn-power:#EF6C00;--btn-power-dark:#E65100;
+  --btn-off:#7B1FA2;  --btn-off-dark:#6A1B9A;
+  --btn-trunk:#F57C00;--btn-flash:#FFA000;--btn-find:#29B6F6;--btn-windows:#78909C;
+  --radius:20px; --radius-s:16px; --radius-xs:12px;
+  --shadow:0 8px 32px rgba(0,0,0,.5), 0 2px 8px rgba(0,0,0,.3);
+  --glass:blur(12px);
+}
+html[data-theme="light"]{
+  --bg:#F0F3F8; --bg2:#E4E9F2; --bg3:#D8DFEA;
+  --card:#FFFFFF; --card2:#F4F7FC; --line:rgba(0,0,0,.08);
+  --txt:#1A1F2E; --muted:#5D6B82; --sub:#8E99AD;
+  --accent:#1976D2; --accent-d:#1560BD;
+  --ok:#00A055; --ok-bg:rgba(0,160,85,.08); --ok-line:rgba(0,160,85,.25);
+  --warn:#E65100; --warn-bg:rgba(230,81,0,.06); --warn-line:rgba(230,81,0,.2);
+  --danger:#D32F2F; --danger-bg:rgba(211,47,47,.08);
+  --btn-unlock:#2E7D32; --btn-unlock-dark:#1B5E20;
+  --btn-lock:#1565C0;  --btn-lock-dark:#0D47A1;
+  --btn-power:#EF6C00;--btn-power-dark:#E65100;
+  --btn-off:#7B1FA2;  --btn-off-dark:#6A1B9A;
+  --shadow:0 6px 24px rgba(26,45,76,.12);
+}
+
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{
+  margin:0;background:var(--bg);color:var(--txt);
+  font-family:-apple-system,"SF Pro Display","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  font-size:15px;line-height:1.55;overflow:hidden;
+  -webkit-user-select:none;user-select:none;
+  -webkit-font-smoothing:antialiased;
+}
+svg{width:22px;height:22px;fill:currentColor}
+b{font-weight:600}
+
+.app{display:flex;flex-direction:column;height:100vh;height:100dvh}
+
+/* ═══════════════════ 顶栏（精简，不抢焦点）═══════════════════ */
+.topbar{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:calc(env(safe-area-inset-top,0px) + 12px) 18px 10px;
+  background:linear-gradient(180deg,var(--bg2) 60%,transparent 100%);
+  border-bottom:1px solid var(--line);flex:none;
+}
+.tb-title{font-size:17px;font-weight:600;letter-spacing:.2px;color:var(--txt)}
+.tb-sub{font-size:11.5px;color:var(--sub);margin-top:2px}
+.tb-right{display:flex;gap:8px}
+.icon-btn{
+  width:40px;height:40px;border:1px solid var(--line);border-radius:12px;
+  background:var(--card);color:var(--muted);
+  display:flex;align-items:center;justify-content:center;padding:0;
+  transition:all .15s ease;
+}
+.icon-btn:active{transform:scale(.92);background:var(--card2);color:var(--accent)}
+.icon-btn svg{width:20px;height:20px}
+
+/* ═══════════════════ 内容区（流畅滚动）═════════════════════════ */
+.content{
+  flex:1;overflow-y:auto;overflow-x:hidden;padding:12px 14px 20px;
+  -webkit-overflow-scrolling:touch;
+  scroll-behavior:smooth;
+}
+.page{display:none;animation:pageIn .25s ease-out}
+.page.active{display:block}
+@keyframes pageIn{
+  from{opacity:0;transform:translateY(8px)}
+  to{opacity:1;transform:translateY(0)}
+}
+
+/* ═══════════════════ 卡片（毛玻璃效果）═══════════════════════════ */
+.card{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  padding:16px;margin-bottom:12px;
+  backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
+  box-shadow:var(--shadow);
+  transition:border-color .2s;
+}
+.card:hover{border-color:rgba(255,255,255,.1)}
+.sec-title{
+  font-size:13px;font-weight:600;color:var(--muted);
+  margin:18px 6px 10px;letter-spacing:.5px;
+  text-transform:uppercase;font-size:11.5px;
+}
+.sec-inline{
+  font-size:14px;font-weight:600;color:var(--muted);
+  margin-bottom:12px;display:flex;align-items:center;justify-content:space-between
+}
+
+/* ═══════════════════ Hero 车辆状态卡（HMI 核心视觉）═════════════ */
+.hero{
+  position:relative;overflow:hidden;padding:0;border:none;border-radius:var(--radius);
+  /* ★ 3.14.21：卡片背景现在是**照片**（默认图或用户上传图），
+     所以卡片内部固定按「深色主题」渲染、不跟随全局主题 ——
+     否则浅色主题下深色文字压在照片上会糊成一团。 */
+  --txt:#F2F5FA; --muted:#9CAEC6; --sub:#8093AC; --line:rgba(255,255,255,.10);
+  --ok:#3FD07F; --ok-bg:rgba(63,208,127,.14); --ok-line:rgba(63,208,127,.30);
+  --warn:#FFB454; --warn-bg:rgba(255,180,84,.14); --warn-line:rgba(255,180,84,.30);
+}
+.hero-bg{
+  position:absolute;inset:0;overflow:hidden;
+  background:linear-gradient(160deg,#101827,#080C14);   /* 图片尚未加载时的兜底底色 */
+}
+/* ★ 3.14.21：卡片背景图铺满整卡（默认图 / 用户上传图共用同一套样式） */
+.hero-bg-img{
+  position:absolute;inset:0;width:100%;height:100%;
+  object-fit:cover;object-position:center;display:block;
+}
+/* ★ 3.14.42（用户）：两张**内置**背景图加宽 30px、右边 30px 被裁掉 ——
+   img 盒子比容器宽 30px（左对齐，inset:0 的 right 被显式 width 覆盖），
+   .hero-bg 的 overflow:hidden 裁掉右侧溢出，object-fit:cover 下图随之轻微放大。
+   只作用于内置两张（.hero-bg-default），用户长按上传的图不受影响。 */
+.hero-bg-img.hero-bg-default{
+  width:calc(100% + 30px);max-width:none;
+}
+/* 可读性遮罩：左侧信息区压暗、右侧留亮露出车 —— 保证任何照片上文字都清晰 */
+.hero-bg::after{
+  content:'';position:absolute;inset:0;
+  background:linear-gradient(100deg,rgba(6,10,18,.94) 0%,rgba(6,10,18,.76) 40%,rgba(6,10,18,.24) 100%);
+}
+.hero-body{position:relative;padding:18px 16px}
+/* ★ 3.14.21：右侧小图框已取消（图改成整卡背景），左侧信息独占一行。
+   ★ 3.14.59：加 position/z-index —— 车名与车牌**永远压在状态胶囊之上**。
+   胶囊行（.pill-row）是绝对定位 z-index:3；万一窄屏上仍有一点点交叠，
+   也必须是"胶囊避让车牌"，而不是反过来把车牌盖住（用户报的就是这个）。 */
+.hero-info{
+  display:flex;flex-direction:column;align-items:flex-start;
+  position:relative;z-index:4;
+  padding-right:6px;              /* 与右侧胶囊留一道缝，别贴脸 */
+}
+.hero-name{font-size:24px;font-weight:600;letter-spacing:.3px}
+.hero-plate{
+  display:inline-block;margin-top:8px;padding:4px 12px;border-radius:10px;
+  font-size:12px;font-weight:600;letter-spacing:1.5px;
+  background:var(--ok-bg);color:var(--ok);border:1px solid var(--ok-line)
+}
+
+/* ── 长按换图（热区 = **整张 hero 卡片**，原先是右上角小图框）── */
+.hero.longpressing{
+  box-shadow:0 0 0 2px rgba(59,158,255,.55);
+  animation:longPulse .6s ease infinite alternate;
+}
+@keyframes longPulse{ from{transform:scale(1)} to{transform:scale(.985)} }
+/* 「长按换图」提示：3.14.41 已随提示文字一起删除（用户：这个字样没必要） */
+/* ★ 3.14.41 用户要求：三个状态胶囊（在线 / 已锁车 / 已熄火）做成一排，
+   浮在**整张卡片的右上角**（原先在车牌下方）。hero 卡片自带 position:relative，
+   绝对定位挂上去；pointer-events:none 不拦截长按换图的热区。
+   ★ 3.14.42（用户）：整体**缩小 20%**，并**与车辆型号一行水平对齐** ——
+   hero-body 顶 padding 18px + 24px 车名的行盒中线 ≈ 32px，
+   所以 top:32px + translateY(-50%) 让胶囊行中线正好压在车名行中线上。 */
+/* ★★★ 3.14.59（用户：「这个小字动态文字挡住我车牌号了，不行做成两排」）：
+   原来是 `flex-direction:row` + 不换行 —— 4 个胶囊（在线/已锁车/已熄火/空调）
+   一排总宽约 280px，**窄屏上排不下就向左无限溢出**，正好压到左侧的车名和车牌。
+   现在改成：
+     · `flex-wrap:wrap` + 右对齐 ⇒ 排不下自动**折成两排**（用户要的就是两排）；
+     · `max-width:62%` ⇒ 硬性保证左边界不越过卡片宽度的 62%，
+       左侧 38% 整条永远是车名 / 车牌的干净区域（窄到 360px 也不会压上）；
+     · 去掉 `translateY(-50%)` —— 那是「单排垂直居中于车名行」的补偿，
+       两排时继续用会把整块顶出卡片上沿。改成从卡片顶部往下排。
+   车名 / 车牌那一侧同时挂 z-index（见 .hero-info），双保险。 */
+.pill-row{
+  position:absolute;top:14px;right:14px;z-index:3;
+  display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;
+  gap:6px;max-width:62%;
+  pointer-events:none;
+}
+.pill{
+  display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:18px;
+  font-size:9.2px;font-weight:600;
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+  background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);color:var(--txt);
+  white-space:nowrap;min-height:22px;
+}
+.pill i{width:6.4px;height:6.4px;border-radius:50%;background:var(--sub);display:block;transition:.2s}
+.pill.on i{background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.pill.warn i{background:var(--warn);box-shadow:0 0 10px var(--warn)}
+.pill.off i{background:var(--danger);box-shadow:0 0 10px var(--danger)}
+
+/* ═══════════ 浅色主题下的 Hero 背景（★ 3.14.22 用户要求）═══════════
+   「暗色下这张背景图很好看，白底布局下就冲突了」——
+   ⇒ **两张独立的背景图**（用户明确：不是给暗色图加滤镜，要两张图）：
+     · 暗色：car-default.jpg       深蓝黑棚拍 + 深色反光地面（已确认好看，原样不动）
+     · 浅色：car-default-light.jpg 同款车 / 同角度 / 同构图，明亮白色影棚 + 浅色反光地面
+   切主题时自动跟着换 —— 换图、白纱、文字色**全部走 CSS**（html[data-theme="light"]），
+   点设置页或预览页的主题按钮即整体生效，JS 一行都不用改。
+   本段必须放在最后 —— 才能盖掉上面的深色默认值。 */
+html[data-theme="light"] .hero{
+  --txt:#0F1724; --muted:#596A80; --sub:#7A8CA3; --line:rgba(16,32,56,.12);
+  --ok:#0E9C52; --ok-bg:rgba(14,156,82,.10); --ok-line:rgba(14,156,82,.24);
+  --warn:#B26A00; --warn-bg:rgba(178,106,0,.10); --warn-line:rgba(178,106,0,.24);
+}
+/* 图片没加载出来时的兜底底色，也从深蓝黑换成浅蓝白 */
+html[data-theme="light"] .hero-bg{background:linear-gradient(160deg,#EFF4FB,#E2EAF5)}
+/* ── 换图（★ 3.14.22）：两张**独立**的默认背景图，纯 CSS 按主题切换，JS 不参与 ── */
+.hero-bg-light{display:none}                            /* 默认（暗色）只显示暗色图 */
+html[data-theme="light"] .hero-bg-dark{display:none}    /* 浅色主题：收起暗色图… */
+html[data-theme="light"] .hero-bg-light{display:block}  /* …换上浅色图 */
+/* ★ 3.14.22 续：用户**每个主题各能存一张**自定义图 → 只让**那个主题**的内置图让位，
+   另一个主题照常显示自己的内置图（用户：需要准备两张，一张黑色一张白色）。
+   has-user-dark / has-user-light 由 JS 挂在 .hero-bg 上。
+   权重 (0,3,0) 高过上面两条 (0,2,1)，所以任何主题下都压得住。 */
+.hero-bg.has-user-dark  .hero-bg-dark.hero-bg-default{display:none}
+.hero-bg.has-user-light .hero-bg-light.hero-bg-default{display:none}
+/* 白纱：比「给暗色图加滤镜」那版轻了整整一档 ——
+   浅色图本身已经是明亮白棚，不再需要重纱去救可读性；
+   轻纱只做一件事：让左侧深色文字有一块干净的底，右侧把车完整露出来。 */
+html[data-theme="light"] .hero-bg::after{
+  background:
+    /* ① 左侧竖带：给车名 / 车牌 / 状态胶囊让出干净的底 */
+    linear-gradient(100deg,rgba(255,255,255,.94) 0%,rgba(255,255,255,.66) 24%,rgba(255,255,255,0) 46%),
+    /* ② 底部横带：四个指标数字是**横跨整宽**的，右侧那两三个正好压在车漆 / 格栅上 ——
+         靠这条横带把它们托起来；越往上越淡，车顶和引擎盖的线条仍然完整露出来。 */
+    linear-gradient(0deg,rgba(255,255,255,.88) 0%,rgba(255,255,255,.74) 34%,
+                   rgba(255,255,255,.34) 58%,rgba(255,255,255,0) 76%);
+}
+/* ★ 2026-09-27 用户定稿：**不要给文字加描边**（原话「不然有点虚」）——
+   加了 text-shadow 的字边缘会发毛，看着不干净。
+   ⇒ 可读性不靠给字描白边，而是靠上面那条 ② 底部横带**把字下面的底压干净**。
+   ⇒ 以后指标数字要是又看不清，**调 ② 那层横带的浓度**，不要回头加 text-shadow。 */
+/* 状态胶囊：从「浅玻璃」换成「白玻璃 + 细描边」，压在浅色照片上才立得住 */
+html[data-theme="light"] .pill{
+  background:rgba(255,255,255,.72);border-color:rgba(16,32,56,.12);
+  box-shadow:0 1px 3px rgba(16,32,56,.06);
+}
+/* ★ 3.14.41：胶囊挪到右上角后压在照片亮部（车顶/影棚白底），
+   浅色主题下白玻璃在白底上会化掉 → 描边和投影各加浓半档。 */
+html[data-theme="light"] .pill-row .pill{
+  background:rgba(255,255,255,.86);border-color:rgba(16,32,56,.20);
+  box-shadow:0 1px 4px rgba(16,32,56,.14);
+}
+
+/* ── 车况指标（大字号，一眼可读）── */
+.hero-metric{
+  display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:20px;
+  padding-top:18px;border-top:1px solid rgba(255,255,255,.08)
+}
+html[data-theme="light"] .hero-metric{border-top-color:rgba(0,0,0,.07)}
+.hm-item{text-align:center}
+.hm-val{font-size:22px;font-weight:600;line-height:1.2}
+.hm-val em{font-size:12px;font-style:normal;font-weight:500;color:var(--muted);margin-left:2px}
+.hm-key{font-size:11.5px;color:var(--sub);margin-top:4px}
+
+/* ═══════════════════ 控制按钮网格（HMI 大触控）═══════════════════ */
+.grid4{
+  display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px
+}
+.grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+
+/* ── 控制按钮（3.14.19 车机风格重做）──
+   用户反馈：扁平浅色卡「不符合车机控制按钮风格」。
+   车机控制键的要点 = **大尺寸 + 实体感（凸起光影）+ 清晰图标语义**：
+     · 键高 64 → 86px，图标 26 → 33px，文字 12 → 13px/600
+     · 内高光 + 外投影做出"可按"的实体层次，按下有内凹反馈
+     · 功能色只落在图标上（不铺满整块，避免与背景打架） */
+.ctl{
+  border:1px solid rgba(255,255,255,.10);border-radius:18px;
+  padding:17px 6px 14px;display:flex;flex-direction:column;align-items:center;gap:9px;
+  color:var(--txt);font-family:inherit;cursor:pointer;
+  transition:transform .1s cubic-bezier(.4,0,.2,1),box-shadow .1s;
+  min-height:86px;position:relative;overflow:hidden;
+  background:linear-gradient(168deg,rgba(255,255,255,.07),rgba(255,255,255,.02));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.08), 0 2px 10px rgba(0,0,0,.22);
+}
+html[data-theme="light"] .ctl{
+  background:linear-gradient(168deg,#FFFFFF,#EFF3FA);
+  border-color:rgba(22,40,70,.10);
+  box-shadow:inset 0 1px 0 #FFFFFF, 0 2px 8px rgba(22,40,70,.10);
+}
+.ctl::before{
+  content:'';position:absolute;inset:0;
+  background:linear-gradient(180deg,rgba(255,255,255,.05) 0%,transparent 46%);
+  pointer-events:none;
+}
+html[data-theme="light"] .ctl::before{background:none}
+.ctl:active{
+  transform:scale(.955);
+  box-shadow:inset 0 2px 8px rgba(0,0,0,.18), 0 1px 3px rgba(0,0,0,.14);
+}
+.ctl.busy{opacity:.45;pointer-events:none}
+.ctl-svg{
+  width:33px;height:33px;stroke:currentColor;fill:none;flex-shrink:0;
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.16));
+}
+.ctl-t{font-size:13px;color:var(--txt);opacity:.90;white-space:nowrap;font-weight:600;letter-spacing:.2px}
+
+/* ── 控制按钮配色（3.14.19 重做）──
+   用户反馈：原来的高饱和**实心色块**「与背景背道而驰」，emoji 图标也难看。
+   新方案：所有按钮统一用卡片底色（与整体协调），
+   **功能色只体现在线性 SVG 图标上**，不再铺满整块 —— 保留语义辨识，又不刺眼。 */
+.ctl .ctl-svg{color:var(--muted)}
+.ctl[data-act="unlock"]     .ctl-svg{color:#3FD07F}
+.ctl[data-act="lock"]       .ctl-svg{color:#4C9DFF}
+.ctl[data-act="trunk_open"] .ctl-svg{color:#E3A857}
+.ctl[data-act="windows"]    .ctl-svg{color:#93A9C4}
+.ctl[data-act="flash"]      .ctl-svg{color:#FFC845}
+.ctl[data-act="find"]       .ctl-svg{color:#4DD0FF}
+.ctl[data-act="start"]      .ctl-svg{color:#FF9A4D}
+.ctl[data-act="off"]        .ctl-svg{color:#A78BFA}
+
+/* 浅色主题：同一套色相压深明度，保证浅底上也读得清 */
+html[data-theme="light"] .ctl[data-act="unlock"]     .ctl-svg{color:#178A4C}
+html[data-theme="light"] .ctl[data-act="lock"]       .ctl-svg{color:#1466C0}
+html[data-theme="light"] .ctl[data-act="trunk_open"] .ctl-svg{color:#A96E15}
+html[data-theme="light"] .ctl[data-act="windows"]    .ctl-svg{color:#4E6B85}
+html[data-theme="light"] .ctl[data-act="flash"]      .ctl-svg{color:#A87B00}
+html[data-theme="light"] .ctl[data-act="find"]       .ctl-svg{color:#0277BD}
+html[data-theme="light"] .ctl[data-act="start"]      .ctl-svg{color:#C25E00}
+html[data-theme="light"] .ctl[data-act="off"]        .ctl-svg{color:#6A46A8}
+
+/* ═══════════════════ 空调卡片 ════════════════════════════════════ */
+.ac-card{padding:18px 16px}
+.ac-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.ac-title{font-size:17px;font-weight:600}
+.ac-sub{font-size:12px;color:var(--muted);margin-top:3px}
+
+/* 空调状态：并入 Hero 卡底部的**一行动态文字**（无独立卡片、无圆点图标） */
+.ac-live{
+  margin-top:16px;padding-top:14px;
+  border-top:1px solid rgba(255,255,255,.08);
+  font-size:12.5px;color:var(--muted);line-height:1.55;text-align:left;
+}
+html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
+.ac-live.on{color:var(--ok)}
+.ac-live em{font-style:normal;color:var(--sub);font-size:11.5px}
+.ac-live b{font-weight:600;color:inherit}
+
+/* 温度显示（超大字号） */
+.ac-temp{text-align:center;margin-bottom:18px}
+/* ★ 3.14.21 用户报「3 档风量 大小不匹配」，两轮调整：
+   ① 字号：数字 48→42px、标签 16→22px（3:1 → 1.9:1），不再断层；
+   ② **对齐**：align-items 由 baseline 改 center。
+      baseline 对齐时中文字形整体沉在数字底部（中文无降部，字形底只略高于基线），
+      视觉上「档风量」贴着「3」的下缘、重心明显偏低；改 center 后两者**行盒中线对齐**，
+      「档风量」垂直居中于数字，视觉重心才真正齐平。 */
+.ac-temp-val{font-size:42px;font-weight:700;line-height:1;letter-spacing:-1.2px;
+  display:flex;align-items:center;justify-content:center;gap:8px}
+.ac-temp-val em{font-size:22px;font-style:normal;font-weight:500;color:var(--muted);letter-spacing:0;line-height:1.2}
+.ac-temp-min{display:flex;justify-content:space-between;font-size:11.5px;color:var(--sub);margin-top:6px}
+.ac-row{margin-bottom:14px}
+.ac-label{font-size:13px;color:var(--muted);margin-bottom:8px;font-weight:500}
+.ac-label b{color:var(--accent)}
+
+/* ═══════════════════ 滑轨组件（HMI 舒适版 · 低对比 · 大触控）═════════ */
+
+/* ── 通用滑轨基础（温度 / 风量 / 阈值 共用）── */
+.range{
+  -webkit-appearance:none;appearance:none;width:100%;
+  height:8px;border-radius:5px;
+  background:var(--card2);outline:none;margin:10px 0 6px;cursor:pointer;
+  border:1px solid var(--line);
+  transition:border-color .2s;
+}
+.range:focus{border-color:rgba(59,158,255,.25)}
+.range::-webkit-slider-thumb{
+  -webkit-appearance:none;width:28px;height:28px;border-radius:50%;
+  background:linear-gradient(145deg,var(--accent),var(--accent-d));
+  border:3px solid var(--card);
+  box-shadow:0 2px 8px rgba(0,0,0,.25),0 0 0 4px rgba(59,158,255,.08);
+  cursor:pointer;transition:all .15s cubic-bezier(.4,0,.2,1);
+  margin-top:-10px; /* 滑块28px vs 轨道8px：负偏移让原点垂直居中于轨道 */
+}
+.range::-webkit-slider-thumb:hover{
+  box-shadow:0 3px 12px rgba(0,0,0,.3),0 0 0 6px rgba(59,158,255,.12);
+  transform:scale(1.06);
+}
+.range::-webkit-slider-thumb:active{
+  transform:scale(1.12);
+  box-shadow:0 1px 6px rgba(0,0,0,.2),0 0 0 8px rgba(59,158,255,.18);
+}
+
+/* 温度滑轨特殊样式（带刻度标记感） */
+#acTemp{--track-ok:var(--ok);--track-mid:var(--warn)}
+#acTemp::-webkit-slider-runnable-track{
+  height:8px;border-radius:5px;
+  background:linear-gradient(90deg,
+    #64B5F6 0%, var(--ok) 30%, var(--ok) 55%,
+    var(--warn) 75%, var(--danger) 100%);
+}
+
+/* 风量滑轨（蓝色系，与温度区分） */
+#acWind{--track-hue:210}
+#acWind::-webkit-slider-runnable-track{
+  height:8px;border-radius:5px;
+  background:linear-gradient(90deg,
+    rgba(59,158,255,.25) 0%,
+    var(--accent) 50%,
+    rgba(59,158,255,.45) 100%);
+}
+
+/* 阈值滑轨（蓝牙页，更低调） */
+#rgEnter,#rgExit,#rgDeb{
+  height:6px;border-radius:4px;margin:8px 0 4px;
+  background:linear-gradient(90deg,
+    rgba(142,155,181,.15) 0%,
+    rgba(59,158,255,.2) 50%,
+    rgba(142,155,181,.15) 100%);
+  border-color:rgba(255,255,255,.05);
+}
+#rgEnter::-webkit-slider-thumb,
+#rgExit::-webkit-slider-thumb,
+#rgDeb::-webkit-slider-thumb{
+  width:24px;height:24px;border-radius:50%;
+  background:linear-gradient(145deg,rgba(59,158,255,.7),rgba(59,158,255,.9));
+  border:2px solid var(--card);
+  box-shadow:0 1px 6px rgba(0,0,0,.2);
+  margin-top:-9px; /* 滑块24px vs 轨道6px：垂直居中 */
+}
+#rgEnter::-webkit-slider-thumb:active,
+#rgExit::-webkit-slider-thumb:active,
+#rgDeb::-webkit-slider-thumb:active{transform:scale(1.1)}
+
+/* ═══ 预约时间滑条（青色粗轨 · 与风量明显区分）════ */
+.tl2{margin-top:6px}
+.tl2-val{
+  display:inline-block;min-width:88px;text-align:center;
+  padding:6px 16px;border-radius:12px;margin-bottom:10px;
+  background:rgba(0,200,140,.08);border:1px solid rgba(0,200,140,.22);
+  color:#26A69A;font-size:16px;font-weight:700;letter-spacing:.5px;
+  font-variant-numeric:tabular-nums;transition:all .2s;
+}
+.tl2-val.now{background:var(--card2);border-color:var(--line);color:var(--muted);font-size:13px}
+html[data-theme="light"] .tl2-val{background:rgba(0,130,110,.07);border-color:rgba(0,130,110,.2);color:#00897B}
+html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--muted)}
+
+.tl2-range{
+  -webkit-appearance:none;appearance:none;width:100%;height:14px;border-radius:8px;
+  outline:none;margin:6px 0 0;border:1px solid rgba(0,200,140,.15);
+  background:linear-gradient(90deg,
+    #26A69A 0%,#26A69A var(--tl-pct,0%),
+    rgba(30,40,58,.5) var(--tl-pct,0%),rgba(30,40,58,.5) 100%);
+  cursor:pointer;box-shadow:inset 0 1px 3px rgba(0,0,0,.15);
+}
+.tl2-range:focus{border-color:rgba(0,200,140,.35)}
+.tl2-range::-webkit-slider-thumb{
+  -webkit-appearance:none;width:16px;height:30px;border-radius:6px;
+  background:linear-gradient(180deg,#4DB6AC,#26A69A);
+  border:2px solid var(--card);
+  box-shadow:0 2px 10px rgba(0,0,0,.3),0 0 0 3px rgba(38,166,154,.1);
+  cursor:pointer;transition:all .12s cubic-bezier(.4,0,.2,1);
+  margin-top:-8px; /* 竖滑块30px vs 粗轨14px：垂直居中 */
+}
+.tl2-range::-webkit-slider-thumb:hover{
+  transform:scale(1.08);box-shadow:0 2px 14px rgba(0,0,0,.35),0 0 0 5px rgba(38,166,154,.15);
+}
+.tl2-range::-webkit-slider-thumb:active{
+  transform:scale(1.14);box-shadow:0 1px 8px rgba(0,0,0,.25),0 0 0 8px rgba(38,166,154,.2);
+}
+.tl2-scale{
+  display:flex;justify-content:space-between;font-size:11px;color:var(--sub);
+  margin-top:8px;font-variant-numeric:tabular-nums;font-weight:500;
+}
+.ac-hint{font-size:12px;color:var(--sub);margin:-4px 0 14px;line-height:1.55}
+.ac-hint-inline{font-size:11.5px;color:var(--sub);font-weight:400;margin-left:4px}
+.ac-btns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}
+/* ★ 3.14.61：3.14.60 加的「⚡ 纯蓝牙按钮行」已按用户要求整块删除 ——
+   空调开关回到与其余车控按钮**同一套语义**：蓝牙优先，连不上/失败自动走云端。 */
+
+/* 时长芯片 */
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{
+  padding:9px 16px;border-radius:12px;border:1px solid var(--line);
+  background:var(--card2);color:var(--muted);font-size:13px;
+  font-family:inherit;font-weight:500;cursor:pointer;transition:all .15s;
+  min-height:42px;display:inline-flex;align-items:center;justify-content:center;
+}
+.chip.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;
+  box-shadow:0 3px 12px rgba(59,158,255,.3)
+}
+.chip:active{transform:scale(.94)}
+
+/* 全局按钮 */
+.btn{
+  border:none;border-radius:14px;padding:15px;font-size:15px;font-weight:600;
+  font-family:inherit;cursor:pointer;transition:all .12s cubic-bezier(.4,0,.2,1);width:100%;
+  min-height:50px;display:flex;align-items:center;justify-content:center;
+}
+.btn:active{transform:scale(.96)}
+.btn-primary{
+  background:linear-gradient(135deg,var(--accent),var(--accent-d));color:#fff;
+  box-shadow:0 4px 16px rgba(59,158,255,.25);
+}
+.btn-primary:active{box-shadow:0 2px 8px rgba(59,158,255,.2)}
+.btn-ghost{background:var(--card2);color:var(--txt);border:1px solid var(--line)}
+.btn.busy{opacity:.5;pointer-events:none}
+.ble-actions{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+
+/* ═══════════════════ 键值行（车况详情）═════════════════════════════ */
+.kv{
+  display:flex;justify-content:space-between;align-items:center;
+  padding:12px 0;border-bottom:1px solid var(--line);
+  transition:background .15s;
+}
+.kv:last-child{border-bottom:none;padding-bottom:0}
+.kv:first-child{padding-top:0}
+.kv:active{background:rgba(255,255,255,.03);border-radius:8px}
+.kv-k{font-size:14px;color:var(--muted);font-weight:500}
+.kv-v{font-size:14px;font-weight:600;text-align:right;max-width:60%;word-break:break-all}
+.kv-v.ok{color:var(--ok)}.kv-v.warn{color:var(--warn)}.kv-v.danger{color:var(--danger)}
+.switch-row{padding:14px 0}
+
+/* ═══════════════════ 开关（大尺寸，易操作）═════════════════════════ */
+.switch{
+  width:54px;height:30px;border-radius:18px;background:var(--card2);
+  border:1px solid var(--line);position:relative;cursor:pointer;flex:none;
+  transition:all .25s cubic-bezier(.4,0,.2,1);
+}
+.switch i{
+  position:absolute;top:2px;left:2px;width:24px;height:24px;border-radius:50%;
+  background:var(--sub);transition:all .25s cubic-bezier(.4,0,.2,1);display:block;
+  box-shadow:0 1px 4px rgba(0,0,0,.3);
+}
+.switch.on{background:var(--ok-bg);border-color:var(--ok-line)}
+.switch.on i{left:26px;background:var(--ok);box-shadow:0 2px 8px rgba(0,230,118,.4)}
+
+/* ═══════════════════ 胎压网格 ══════════════════════════════════════ */
+.tire-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.tire{
+  background:var(--card2);border-radius:var(--radius-xs);padding:14px;text-align:center;
+  transition:transform .1s;
+}
+.tire:active{transform:scale(.97)}
+.tire-pos{font-size:12px;color:var(--muted);font-weight:500}
+.tire-val{font-size:19px;font-weight:700;margin-top:4px}
+.tire-val.bad{color:var(--warn)}
+/* ★ 3.14.59（用户）：胎温行 —— 比胎压小一档，做成"同一张卡的副信息"，
+   不做成两个并列大字（那会让人以为是两个独立指标）。 */
+.tire-temp{font-size:11.5px;color:var(--sub);margin-top:3px;letter-spacing:.2px}
+.tire-temp.hot{color:var(--warn)}      /* ≥ 60℃ 提醒（长时间高速后的正常偏高也算，故只提示不报警） */
+
+/* ═══════════════════ 蓝牙页面（环形指示器）═════════════════════════ */
+.ble-hero{text-align:center;padding:24px 16px}
+/* ★ 3.14.21 用户要求：圆环内要放进「立即连接 / 断开」两个按钮，
+   原 140px（内圈仅 112px）根本装不下 → 放大到 200px（内圈 168px）。 */
+/* ★ 3.14.21：把 --ble-sweep 注册成 <angle>，这样它才受 .ble-ring 上的
+   transition 管辖 —— 信号跳变时亮弧是「绕着长出去」而不是硬切。
+   不支持 @property 的旧 WebView 会忽略这行，最多退化成无过渡，不影响功能。 */
+@property --ble-sweep{syntax:'<angle>';inherits:true;initial-value:0deg}
+.ble-ring{
+  /* ★ 3.14.21 用户要求：环色**随信号强度变化**，由 JS 按 RSSI 注入这三个变量：
+       -100(最弱/红) → -30(最强/绿)，色相 0→145 线性映射。
+     这里给一组「满格绿」默认值兜底，避免变量未定义时渲染色块；
+     未连上时不给 .on，仍是灰环。 */
+  --ble-c:hsl(145,82%,60%);
+  --ble-c2:hsl(145,82%,46%);
+  --ble-glow:hsla(145,85%,55%,.33);
+  /* ★ 3.14.21 用户要求：圆环要「动起来，类似液体充满」。
+     --ble-sweep = 环上亮弧绕了多少度（= 信号强度，越强绕得越满）
+     --ble-lvl   = 内圈液面高度（同样跟着信号走）
+     两个都由 JS 在 renderBle() 里写。 */
+  --ble-sweep:0deg;
+  --ble-lvl:0%;
+  width:200px;height:200px;margin:0 auto 18px;border-radius:50%;
+  background:conic-gradient(var(--line) 0deg,var(--line) 360deg);
+  display:flex;align-items:center;justify-content:center;transition:.4s cubic-bezier(.4,0,.2,1);
+  border:1px solid var(--line);box-shadow:0 4px 24px rgba(0,0,0,.3);
+}
+/* 亮弧从 12 点方向起、顺时针绕 --ble-sweep 度，剩下的是底线色 ⇒ 一眼看出「充满了几成」
+   ★★ 3.14.26（用户：「一直没有颜色也没有填充，动画和信号没关联」）：
+   原来所有着色/填充都挂在 .on（仅「已连接」）下面 —— 没连上就整圈全灰、无液面，
+   偏偏 BLE 信号又抖，于是动画跟着连接状态一闪一灭。
+   现在把 .sig 加进来：**只要扫到有效信号就着色/起液面**，与是否已连接解耦。
+   .on 仍单独负责「图标切开锁/闭锁」的语义。 */
+.ble-ring.on,.ble-ring.sig{background:conic-gradient(var(--ble-c) 0deg,var(--ble-c2) var(--ble-sweep),var(--line) var(--ble-sweep),var(--line) 360deg)}
+.ble-ring.on .ble-ring-in,.ble-ring.sig .ble-ring-in{box-shadow:0 0 28px var(--ble-glow), inset 0 0 20px var(--ble-glow)}
+.ble-ring-in{
+  position:relative;overflow:hidden;
+  width:168px;height:168px;border-radius:50%;background:var(--card);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;
+  backdrop-filter:var(--glass);
+}
+/* ══════ 内圈液体（水位 = 信号强度，液面持续涌动）══════
+   原理：两层**不是正圆**的巨形色块（336×336，border-radius 38% / 42%），
+   各自绕自身圆心反向旋转。形状的「边」和「角」交替转到液面处，
+   于是露在液面以上的轮廓就上下起伏 ⇒ 看起来就是水在涌。
+   水位只改 top，不用动画布，纯 transform 动画，GPU 友好。 */
+.ble-liquid{
+  position:absolute;inset:0;border-radius:50%;overflow:hidden;z-index:0;pointer-events:none;
+  opacity:0;transition:opacity .5s ease;
+  box-shadow:inset 0 0 26px var(--ble-glow);
+}
+.ble-ring.on .ble-liquid,.ble-ring.sig .ble-liquid{opacity:.34}
+.ble-liquid i{
+  position:absolute;left:-50%;width:200%;height:200%;
+  top:calc(100% - var(--ble-lvl,0%));
+  background:var(--ble-c);filter:blur(.4px);
+  transition:top .9s cubic-bezier(.4,0,.2,1);
+  will-change:transform;
+}
+.ble-liquid i.w1{border-radius:38%;animation:bleWave 8s linear infinite}
+.ble-liquid i.w2{border-radius:42%;background:var(--ble-c2);opacity:.8;
+  animation:bleWave 13s linear infinite reverse}
+@keyframes bleWave{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+/* ★ 3.14.21：原来的 28px emoji（🔑/🔓）改成**小线性图标**，
+   开锁/闭锁两个 SVG 叠放，由 JS 切 .on 控制显隐。 */
+.ble-ring-ico{line-height:0;position:relative;z-index:1}
+.ble-ring-ico svg{
+  width:26px;height:26px;display:none;
+  fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;
+  color:var(--muted);transition:color .3s;
+}
+.ble-ring-ico .ble-ico-shut{display:block}
+.ble-ring-ico.on .ble-ico-shut{display:none}
+.ble-ring-ico.on .ble-ico-open{display:block}
+.ble-ring.on .ble-ring-ico svg,.ble-ring.sig .ble-ring-ico svg{color:var(--ble-c)}
+.ble-ring-txt{font-size:13px;color:var(--muted);font-weight:600;position:relative;z-index:1}
+.ble-ring.on .ble-ring-txt,.ble-ring.sig .ble-ring-txt{color:var(--ble-c)}
+/* ★ 3.14.21：页尾移植上来的两个按钮（放在动态文字正下方） */
+.ble-ring-btns{display:flex;gap:7px;margin-top:9px;position:relative;z-index:1}
+.ble-rb{
+  border:1px solid var(--line);background:rgba(255,255,255,.06);color:var(--txt);
+  font-family:inherit;font-size:10.5px;font-weight:600;letter-spacing:.2px;
+  padding:5px 10px;border-radius:9px;cursor:pointer;white-space:nowrap;
+  transition:transform .1s,opacity .15s;
+}
+.ble-rb:active{transform:scale(.95)}
+.ble-rb.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.ble-rb.busy{opacity:.45;pointer-events:none}
+/* ★ 3.14.27：连接成功态 —— 「立即连接」变成绿色的「已连接」（用户要的明确反馈） */
+.ble-rb.done{background:rgba(48,196,120,.14);border-color:rgba(48,196,120,.55);color:#37d07f}
+.ble-rb.done::before{content:"✓ ";font-weight:700}
+html[data-theme="light"] .ble-rb{background:rgba(22,40,70,.05)}
+html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.ble-name{font-size:18px;font-weight:600;letter-spacing:.3px}
+.ble-mac{font-size:12px;color:var(--sub);font-family:ui-monospace,monospace;margin-top:5px;letter-spacing:.8px}
+.ble-rssi{font-size:14px;color:var(--accent);font-weight:600;margin-top:8px}
+
+/* 信号尺（低对比 · 舒适阅读） */
+.ruler{margin:8px 0 16px}
+.ruler-bar{
+  height:18px;border-radius:10px;position:relative;overflow:visible;
+  background:linear-gradient(90deg,
+    rgba(0,200,140,.35) 0%,
+    rgba(255,180,70,.4) 50%,
+    rgba(255,110,100,.38) 100%);
+  box-shadow:inset 0 1px 3px rgba(0,0,0,.12);
+}
+.ruler-fill{
+  position:absolute;top:-5px;width:6px;height:28px;border-radius:4px;
+  background:var(--txt);opacity:.85;
+  box-shadow:0 2px 8px rgba(0,0,0,.25),0 0 0 1px rgba(255,255,255,.15);
+  left:50%;transition:left .35s cubic-bezier(.4,0,.2,1);transform:translateX(-50%)
+}
+.ruler-mark{position:absolute;top:-28px;transform:translateX(-50%);font-size:11px;color:var(--sub);white-space:nowrap;font-weight:500}
+.ruler-mark::after{
+  content:'';position:absolute;left:50%;top:20px;width:2px;height:14px;
+  background:var(--txt);opacity:.3;transform:translateX(-50%)
+}
+.ruler-scale{display:flex;justify-content:space-between;font-size:11.5px;color:var(--sub);margin-top:10px;font-weight:500;letter-spacing:.3px}
+
+/* ═══════════════════ 日志 & 辅助组件 ════════════════════════════════ */
+.log{
+  background:var(--bg2);border:1px solid var(--line);border-radius:var(--radius-s);
+  padding:12px;font-size:12px;line-height:1.7;color:var(--muted);
+  max-height:240px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;
+  font-family:ui-monospace,Menlo,"Cascadia Code",monospace;margin:0;
+  -webkit-user-select:text;user-select:text;
+}
+.mini-btn{
+  background:var(--card2);border:1px solid var(--line);color:var(--muted);
+  border-radius:8px;padding:5px 12px;font-size:12px;font-family:inherit;cursor:pointer;
+  transition:all .12s;min-height:32px;display:inline-flex;align-items:center;
+}
+.mini-btn:active{color:var(--accent);transform:scale(.95)}
+
+/* 行程统计 */
+.stat{text-align:center;padding:18px 12px;transition:transform .1s}
+.stat:active{transform:scale(.98)}
+.stat-v{font-size:24px;font-weight:700;color:var(--accent)}
+.stat-k{font-size:12px;color:var(--muted);margin-top:6px}
+.trip-list{max-height:300px;overflow-y:auto}
+.trip-item{
+  display:flex;justify-content:space-between;padding:11px 0;
+  border-bottom:1px solid var(--line);font-size:13px;
+  transition:background .1s;
+}
+.trip-item:active{background:rgba(255,255,255,.02)}
+.trip-item:last-child{border-bottom:none}
+.trip-item .tm{color:var(--muted);font-family:ui-monospace,monospace}
+.trip-item .mi{font-weight:600}
+.empty{text-align:center;color:var(--sub);font-size:13px;padding:22px 0}
+
+/* 表单输入框 */
+.fld{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line)}
+.fld:last-of-type{border-bottom:none}
+.fld span{font-size:13.5px;color:var(--muted);flex:none;width:80px;font-weight:500}
+.fld input{
+  flex:1;background:var(--bg2);border:1px solid var(--line);border-radius:12px;
+  padding:12px 14px;color:var(--txt);font-size:14px;font-family:inherit;outline:none;
+  -webkit-user-select:text;user-select:text;min-width:0;
+  transition:border-color .15s;
+}
+.fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+.hint{font-size:12.5px;color:var(--muted);margin-top:12px;min-height:18px;line-height:1.55}
+.hint.ok{color:var(--ok)}.hint.err{color:var(--danger)}
+
+/* ═══════════════════ 底部导航栏（保持原结构不动）═════════════════════ */
+.navbar{
+  display:grid;grid-template-columns:repeat(4,1fr);flex:none;
+  background:var(--bg2);border-top:1px solid var(--line);
+  padding:8px 8px calc(env(safe-area-inset-bottom,0px) + 8px);
+  backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
+  position:relative;z-index:10;
+}
+.nav-item{
+  background:none;border:none;color:var(--sub);font-family:inherit;
+  display:flex;flex-direction:column;align-items:center;gap:4px;
+  padding:6px 0;cursor:pointer;font-size:11.5px;transition:all .15s;
+  min-height:52px;justify-content:center;border-radius:12px;
+  position:relative;
+}
+.nav-item:active{background:rgba(255,255,255,.04)}
+.nav-item.active{color:var(--accent)}
+.nav-item.active::before{
+  content:'';position:absolute;top:0;left:50%;transform:translateX(-50%);
+  width:24px;height:3px;border-radius:2px;background:var(--accent);
+}
+.nav-item svg{width:24px;height:24px;transition:transform .15s}
+.nav-item:active svg{transform:scale(.9)}
+
+/* ═══════════════════ 弹层 / Toast ════════════════════════════════════ */
+.sheet{
+  position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:90;
+  display:flex;align-items:center;justify-content:center;padding:20px;
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  animation:sheetIn .2s ease-out;
+}
+@keyframes sheetIn{from{opacity:0}to{opacity:1}}
+.sheet[hidden]{display:none}
+.sheet-card{
+  background:var(--card);border:1px solid var(--line);border-radius:24px;
+  padding:24px;width:100%;max-width:360px;box-shadow:var(--shadow);text-align:center;
+  animation:cardUp .25s cubic-bezier(.34,1.56,.64,1);
+}
+@keyframes cardUp{from{opacity:0;transform:translateY(20px) scale(.96)}to{opacity:1;transform:none}}
+.sheet-title{font-size:17px;font-weight:600}
+.sheet-sub{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.6;min-height:38px}
+.qr-box{
+  margin:18px auto;width:220px;height:220px;background:#fff;border-radius:16px;
+  display:flex;align-items:center;justify-content:center;overflow:hidden;
+  box-shadow:0 4px 20px rgba(0,0,0,.3);
+}
+.qr-box img{width:100%;height:100%;object-fit:contain}
+.qr-box .qr-ph{color:#888;font-size:13px;padding:18px;text-align:center}
+.sheet-actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
+
+/* 扫码授权弹层 */
+.wq-qrbox{
+  background:#fff;border-radius:14px;padding:12px;margin:14px auto 8px;
+  width:min(76vw,320px);box-shadow:0 6px 24px rgba(0,0,0,.4);
+}
+.wq-qrbox img{display:block;width:100%;height:auto;image-rendering:pixelated}
+.wq-steps{margin:14px 0 6px;display:flex;flex-direction:column;gap:10px}
+.wq-step{display:flex;align-items:flex-start;gap:10px;font-size:13.5px;line-height:1.6;color:var(--txt)}
+.wq-step i{
+  flex:0 0 22px;height:22px;border-radius:50%;background:var(--accent);color:#fff;
+  font-style:normal;font-size:12px;font-weight:700;display:flex;align-items:center;
+  justify-content:center;margin-top:2px;
+}
+.wq-step b{color:var(--accent)}
+
+/* Toast 提示（底部居中，带动画） */
+.toast{
+  position:fixed;left:50%;bottom:100px;transform:translate(-50%,16px);
+  background:rgba(12,18,30,.96);border:1px solid var(--line);color:var(--txt);
+  padding:14px 24px;border-radius:14px;font-size:14px;max-width:86vw;text-align:center;
+  opacity:0;pointer-events:none;transition:all .25s cubic-bezier(.4,0,.2,1);
+  z-index:99;box-shadow:var(--shadow);
+  backdrop-filter:blur(8px);
+}
+html[data-theme="light"] .toast{background:rgba(255,255,255,.97)}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.ok{border-color:var(--ok-line);color:var(--ok);background:rgba(0,230,118,.08)}
+.toast.err{border-color:rgba(255,107,107,.3);color:var(--danger);background:rgba(255,107,107,.08)}
+
+/* 使用教程 */
+.tutorial { text-align: left; font-size:13.5px; line-height:1.7; color: var(--muted); }
+.t-step { display: flex; gap:12px; padding:12px 0; border-bottom:1px dashed var(--line); }
+.t-step:last-of-type { border-bottom: 0; }
+.t-num { flex:0 0 28px;height:28px;border-radius:50%;background:var(--accent);color:#fff;
+         font-weight:700;display:flex;align-items:center;justify-content:center;font-size:13px; }
+.t-step b { display:block;margin-bottom:3px;font-size:14px }
+.t-step p { margin:3px 0 8px; }
+.t-pic { background:var(--card2);border-radius:10px;padding:10px 12px;
+         font-size:12.5px;color:var(--accent);letter-spacing:.4px;font-weight:500; }
+
+/* 关于作者 */
+.about-author { margin-top:12px;padding:12px 14px;border-radius:14px;
+  background:rgba(59,158,255,.06);font-size:13px;line-height:1.75; }
+.about-author p { margin:5px 0; }
+.about-author p:first-child { font-weight:600;margin-bottom:8px; }
+
+/* ═══════════════════ HMI 动画增强 ══════════════════════════════════ */
+
+/* 页面切换滑动效果 */
+.page.slide-left{animation:slideLeft .25s ease-out}
+.page.slide-right{animation:slideRight .25s ease-out}
+@keyframes slideLeft{from{opacity:0;transform:translateX(30px)}to{opacity:1;transform:none}}
+@keyframes slideRight{from{opacity:0;transform:translateX(-30px)}to{opacity:1;transform:none}}
+
+/* ★ 3.14.23 左右滑动切页（用户要的"跟手"体感）
+   dragging：手指还在拖 —— 必须关掉 pageIn 入场动画、并且不要过渡，
+             否则 transform 会被动画/transition 抢走，位移跟手就断了。
+   springback：松手但没到切页阈值 —— 用一条短过渡弹回原位。 */
+.page.dragging{animation:none!important;transition:none!important;will-change:transform}
+.page.springback{animation:none!important;
+  transition:transform .2s cubic-bezier(.22,.61,.36,1),opacity .2s ease-out}
+
+/* 按钮点击涟漪效果预留 */
+.ripple{position:absolute;border-radius:50%;background:rgba(255,255,255,.2);
+  transform:scale(0);animation:ripple .5s linear;pointer-events:none}
+@keyframes ripple{to{transform:scale(4);opacity:0}}
+
+/* 加载动画 */
+@keyframes spin{to{transform:rotate(360deg)}}
+.loading{animation:spin .8s linear infinite}
+
+/* 脉冲提示（用于在线/连接等状态） */
+@keyframes pulseGlow{
+  0%,100%{box-shadow:0 0 0 0 currentColor}
+  50%{box-shadow:0 0 0 6px transparent}
+}
+.pulse-glow{animation:pulseGlow 2s infinite}
+
+/* 安全区域适配 */
+@supports(padding:max(0px)){
+  .topbar{padding-top:max(12px,env(safe-area-inset-top))}
+  .navbar{padding-bottom:max(8px,env(safe-area-inset-bottom))}
+}
+
+/* 减少动效偏好 */
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}
+}
+
+/* ── 3.14.40 蓝牙角标（用户：蓝牙连接时每个控制卡片右上角显示蓝牙角标）──
+   节点由 app.js 启动时注入（.grid4 .ctl 8 个按钮 + .ac-card 空调卡片），
+   显隐由 <body> 上的 .ble-on 驱动（renderBle 按 st.connected 切换）。
+   · 平时 opacity:0 + 缩小到 0.6 —— 不占视觉，也不影响布局；
+   · 蓝牙连上 → 一齐浮现（蓝底蓝牙符），断开 → 一齐熄灭；
+   · .ctl 自带 overflow:hidden，角标内缩 4px 摆放不会被裁；
+   · pointer-events:none —— 纯装饰，不挡按钮点击。 */
+.ble-badge{
+  position:absolute;top:4px;right:4px;width:16px;height:16px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+  background:rgba(76,157,255,.18);color:#4C9DFF;
+  opacity:0;transform:scale(.6);
+  transition:opacity .28s ease,transform .28s cubic-bezier(.34,1.56,.64,1);
+  pointer-events:none;z-index:3;
+}
+.ble-badge svg{width:9px;height:9px;display:block}
+body.ble-on .ble-badge{opacity:1;transform:scale(1)}
+html[data-theme="light"] .ble-badge{
+  background:rgba(28,116,220,.12);color:#1C74DC;
+}
+/* 空调卡片是普通 .card（无定位上下文），补一个定位锚点；
+   顶部留出空间防止角标压住标题。 */
+.ac-card{position:relative}
+.ac-card .ble-badge{top:10px;right:12px}
+
+/* ══════════════════════════════════════════════════════════════
+   ★ 2026-09-29 新增（用户本轮 8 条需求里的界面部分）
+     ① 通道标签 .chan-tag（蓝牙 / 云端）
+     ② 空调预约台账 .ac-books
+     ③ 控制日志 .cmdlog
+     ④ 蓝牙角标补强（.ble-live 亮一档 + 空调按钮上的角标）
+     ⑤ 状态胶囊允许换行（第四个「空调」胶囊要放得下）
+   ══════════════════════════════════════════════════════════════ */
+
+/* ① 区块标题右侧的通道标签 —— 一眼看清"点下去走蓝牙还是云端" */
+.chan-tag{
+  display:inline-flex;align-items:center;gap:4px;
+  margin-left:8px;padding:2px 8px;border-radius:10px;
+  font-size:10px;font-weight:600;letter-spacing:.2px;
+  vertical-align:middle;white-space:nowrap;
+  background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.14);
+  color:var(--muted);
+}
+.chan-tag.ble{
+  background:rgba(76,157,255,.16);border-color:rgba(76,157,255,.42);color:#6FB2FF;
+}
+.chan-tag.ble::before{
+  content:'';width:5px;height:5px;border-radius:50%;background:#4C9DFF;
+  box-shadow:0 0 6px rgba(76,157,255,.9);
+}
+.chan-tag.ghost{background:transparent;border-color:transparent;color:var(--sub);font-weight:500}
+html[data-theme="light"] .chan-tag{
+  background:rgba(16,32,56,.05);border-color:rgba(16,32,56,.14);color:var(--muted);
+}
+html[data-theme="light"] .chan-tag.ble{
+  background:rgba(25,118,210,.10);border-color:rgba(25,118,210,.32);color:#1560BD;
+}
+
+/* ② 空调预约台账 */
+.ac-books{margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.07)}
+html[data-theme="light"] .ac-books{border-top-color:rgba(0,0,0,.07)}
+.ac-books-hd{
+  display:flex;align-items:baseline;justify-content:space-between;gap:8px;
+  font-size:12.5px;font-weight:600;color:var(--txt);margin-bottom:8px;
+}
+.ac-book-list{display:flex;flex-direction:column;gap:8px}
+.ac-book{
+  display:flex;align-items:center;gap:10px;
+  padding:9px 11px;border-radius:12px;
+  background:var(--card2);border:1px solid var(--line);
+}
+.ac-book.off{opacity:.5}
+.ac-book.off .ac-book-t{text-decoration:line-through}
+.ac-book-main{flex:1;min-width:0}
+.ac-book-t{font-size:13px;font-weight:600;color:var(--txt)}
+.ac-book-s{font-size:11px;color:var(--muted);margin-top:2px}
+.ac-book-s em{font-style:normal;color:var(--accent)}
+.ac-book-ops{display:flex;gap:6px;flex-shrink:0}
+.ab-op{
+  padding:5px 10px;border-radius:9px;font-size:11px;font-weight:600;
+  background:transparent;border:1px solid rgba(255,255,255,.18);color:var(--muted);
+  cursor:pointer;
+}
+.ab-op.rev{color:var(--warn);border-color:rgba(255,183,77,.42);background:var(--warn-bg)}
+.ab-op.del{color:var(--danger);border-color:rgba(255,107,107,.36);background:var(--danger-bg)}
+.ab-op:active{transform:scale(.94)}
+html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
+
+/* ③ 控制日志 */
+.cmdlog{
+  margin-top:10px;max-height:320px;overflow-y:auto;-webkit-overflow-scrolling:touch;
+  display:flex;flex-direction:column;gap:6px;
+}
+.cmdlog-empty{
+  padding:14px 4px;font-size:12px;color:var(--sub);text-align:center;
+}
+.cmdlog-row{
+  display:grid;grid-template-columns:1fr auto;gap:2px 8px;
+  padding:8px 10px;border-radius:10px;
+  background:var(--card2);border-left:2px solid var(--ok-line);
+}
+.cmdlog-row.bad{border-left-color:var(--danger)}
+.cl-l{min-width:0}
+.cl-t{font-size:10.5px;color:var(--sub)}
+.cl-m{font-size:13px;font-weight:500;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cl-r{display:flex;align-items:center;gap:6px;justify-self:end}
+.cl-via{
+  font-size:10px;font-weight:600;padding:1px 7px;border-radius:8px;
+  background:rgba(255,255,255,.08);color:var(--muted);
+}
+.cl-via.ble{background:rgba(76,157,255,.16);color:#6FB2FF}
+.cl-via.cloud{background:rgba(160,170,190,.14);color:var(--muted)}
+.cl-res{font-size:11px;font-weight:600;color:var(--ok)}
+.cmdlog-row.bad .cl-res{color:var(--danger)}
+/* ★ 3.14.113：触发类型标签（自动·走近 / 自动·离开 / 手动） */
+.cl-trig{
+  font-size:10px;font-weight:600;padding:1px 7px;border-radius:8px;
+  background:rgba(94,214,143,.14);color:#7FD8A0;
+}
+html[data-theme="light"] .cl-trig{background:rgba(24,140,80,.12);color:#1E8C50}
+.cl-d{
+  grid-column:1 / -1;font-size:11px;color:var(--muted);
+  white-space:normal;word-break:break-all;
+}
+/* ★ 3.14.113：信号值 / 手机状态 / 用时 这一小段 */
+.cl-meta{color:var(--sub)}
+
+/* ④ 蓝牙角标：真连上时"亮一档"（实心 + 更饱和）；空调按钮上的角标缩小 */
+body.ble-live .ble-badge{
+  background:#4C9DFF;color:#fff;box-shadow:0 0 8px rgba(76,157,255,.55);
+}
+#btnAcOn,#btnAcOff{position:relative}
+.btn .ble-badge{top:3px;right:4px;width:14px;height:14px}
+.btn .ble-badge svg{width:8px;height:8px}
+
+/* ⑤ 状态胶囊允许换行：加了第四个「空调」胶囊后右上角放不下就折到第二行。
+   ★★★ 3.14.59 修正：这条原先写的是 `max-width:calc(100% - 26px)` —— 几乎等于整卡宽度，
+   **四个胶囊（约 225px）永远塞得下 ⇒ flex-wrap 形同虚设，从来没真折过行**，
+   窄屏上就一路向左溢出压到车名 / 车牌（用户报的「小字动态文字挡住车牌」）。
+   现在按卡宽 46% 限死：
+     · 窄屏（卡片 ≈332px → 上限 152px）：4 个胶囊放不下 → **自动折成两排**（用户要的两排）；
+     · 宽屏车机（卡片 ≈1252px → 上限 576px）：一行放得下 → 保持一排，也不难看。
+   左侧 54% 永远是车名 / 车牌的干净区。 */
+.pill-row{flex-wrap:wrap;justify-content:flex-end;max-width:46%}
+
+/* ══════════════════════════════════════════════════════════════
+   ⑥ 2026-09-29 本地化：设置页「运行日志」只读文本框
+      日志不再上云，落在手机本机；这个框用来看 / 复制出去发作者排障。
+      等宽字体 + 可纵向滚动，长行不换行（方便整段复制）。
+   ══════════════════════════════════════════════════════════════ */
+.logbox{
+  width:100%;margin-top:10px;padding:10px 11px;border-radius:12px;
+  background:var(--card2);border:1px solid var(--line);
+  color:var(--txt);font-size:11px;line-height:1.55;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  resize:vertical;overflow:auto;white-space:pre;
+  -webkit-user-select:text;user-select:text;
+}
+.logbox::placeholder{color:var(--sub)}
+
+/* ═══ ★ 2026-10-04 媒体蓝牙闭环校验（隐藏式设置）═══ */
+/* 已配对设备列表：点一行即绑定 */
+.bt-list{margin-top:10px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.bt-list[hidden]{display:none}
+.bt-item{display:flex;justify-content:space-between;align-items:center;gap:10px;
+  padding:12px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.bt-item:last-child{border-bottom:none}
+.bt-item:active{background:rgba(255,255,255,.04)}
+.bt-item.bound{background:var(--ok-bg,rgba(0,230,118,.08))}
+.bt-name{font-size:14px;font-weight:600;color:var(--txt);word-break:break-all}
+.bt-name em{font-style:normal;font-size:12px;color:var(--ok);margin-left:6px}
+.bt-mac{font-size:12px;color:var(--muted);flex:none;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}

@@ -1,0 +1,757 @@
+package com.qinl.car.pub.byd
+
+import kotlinx.coroutines.delay
+import java.util.UUID
+
+/**
+ * 比亚迪云 **业务层**：控车 + 车况 + 空调状态。
+ *
+ * 照抄服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
+ * 不是 2026-09-13 的旧稿 —— 两者在 `off` / 唤醒 / timeSpan 默认值上**不一致**，
+ * 差异与取舍记录在 `byd_kotlin/移植蓝图.md` §4.2.1。
+ *
+ * ★ 本文件只做「拼报文 + 编排时序」，加密与传输全在 [BydCloud]。
+ * ★ 每个 inner 的字段顺序都是**逐字照抄**的：字节序一变签名就错。
+ */
+internal object BydCar {
+
+    // ── 动作表（`byd_service.py:94`，逐字照抄）─────────────────────────
+    private val CMDS: Map<String, Pair<String, String?>> = mapOf(
+        "lock" to ("LOCKDOOR" to "1005"),
+        "unlock" to ("OPENDOOR" to "1006"),
+        // ★ 开空调 = OPENAIR 直接开启（remoteMode=4）。带 functionNo 会被云回 code=2。
+        "ac_on" to ("OPENAIR" to null),
+        "ac_off" to ("CLOSEAIR" to "1001"),
+        "flash" to ("FLASHLIGHTNOWHISTLE" to "1008"),
+        "find" to ("FINDCAR" to "1007"),
+        "windows" to ("CLOSEWINDOW" to "1026"),
+        "start" to ("RUNENGINENODRIVE" to null),
+        // ⚠ 这个值**实际用不到**：name=="off" 走 [powerOff] 独立分支（REMOTEPOWER）。
+        //   保留是为了与 Python 的 CMDS 表一致，`cmdNames()` 里也仍然列出 off。
+        "off" to ("VPDREMOTEPOWER" to null),
+        "trunk_open" to ("OPENTRUNK" to null),
+        "booking_air" to ("BOOKINGAIR" to null),
+        "BOOKINGAIR" to ("BOOKINGAIR" to null),
+    )
+
+    /** 下发「开」类指令前必须先唤醒车辆（唤醒失败不阻塞）。 */
+    private val AWAKE_BEFORE = setOf("ac_on", "start")
+
+    /** 控制 inner 固定补的三项（林枢 de.java 同款）。 */
+    private val CONTROL_EXTRA = arrayOf(
+        "source" to "app",
+        "tboxVersion" to "3",
+        "asyncControl" to "1",
+    )
+
+    /**
+     * ★ 2026-10-01 删除「分钟 → timeSpan 档(1~5)」映射表。
+     *
+     * autokey 新版 APK（无壳 + 实车验证）证明 **timeSpan 的单位就是分钟数**
+     * （`BydAirParams.minutesToSpan` = clamp(分钟, 1, 60)）。
+     * 旧映射等于「设 20 分钟只开 3 分钟」—— 直接发分钟数即可，不再需要这张表。
+     */
+
+    const val DEFAULT_TEMP_C = 21.0
+    const val DEFAULT_MINUTES = 20
+
+    /** `OnlineState.OFFLINE`（models/realtime.py:23）。⚠ 是 2，不是 0。 */
+    private const val OFFLINE_VALUE = 2.0
+
+    // ── 车况轮询参数（`byd_service.py:317`）─────────────────────────────
+    private const val REALTIME_POLL_TIMES = 10
+
+    /**
+     * ★★★ 3.14.68：2000 → **1500**，**对齐现成库 `pybyd_china`**。
+     *
+     * 服务器端用的 `pybyd_china.client.get_vehicle_realtime()` 签名就是
+     * `poll_interval: float = 1.5` —— 这是比亚迪云「车机把数推上来」的实测经验值。
+     * 本地化时手写成 2 秒，凭空多等 0.5 秒/轮（`brief()` 一轮轮询 1~3 次 ⇒ 多等 0.5~1.5 秒）。
+     * 对齐库值不改变任何行为语义，纯粹是"别比原厂实现还慢"。
+     */
+    private const val REALTIME_POLL_MS = 1_500L
+    private const val TRUNK_PRE_UNLOCK_WAIT_MS = 2_000L
+    /**
+     * ★ 3.14.101：PIN 校验撞上 224（网络繁忙）时的退避重试间隔。
+     * 见 [verifyPinWithRetry] —— 只重试一次，1 秒足够让云端那口"忙"缓过去。
+     */
+    private const val VERIFY_224_RETRY_MS = 1_000L
+
+    // ── 控车「执行确认」轮询参数（官方 `poll_remote_control` 的本地对应物）───
+    /**
+     * 轮询次数。官方默认 `poll_attempts=10`；这里取 **8**，因为整条链总共只有
+     * `CloudCmdQueue.TIMEOUT_MS` = 30 秒（PIN 校验 + 唤醒已先吃掉几秒），
+     * 8 × 1.5 秒 ≈ 12 秒留给执行确认，超时由调用方如实报「未确认」，不硬等。
+     */
+    private const val CONTROL_POLL_TIMES = 8
+    /** 轮询间隔：对齐官方 `poll_interval=1.5` 秒。 */
+    private const val CONTROL_POLL_MS = 1_500L
+
+    /**
+     * ★ 2026-10-02：轮询**首轮**的等待（比正轮短得多）。
+     * 车端执行很快，首轮 400ms 就能覆盖"命令已生效"的常见情况，
+     * 让「已执行」反馈提前约 1.1 秒返回；没结果的再按 [CONTROL_POLL_MS] 正常退避。
+     */
+    private const val CONTROL_POLL_FIRST_MS = 400L
+
+    fun cmdNames(): Set<String> = CMDS.keys
+
+    // ── 仅供对拍测试读取内部常量（生产代码不要调）─────────────────────
+    internal fun controlExtraForTest(): Map<String, Any?> = mapOf(*CONTROL_EXTRA)
+    internal fun cmdPairForTest(name: String): List<Any?> =
+        listOf(CMDS[name]?.first, CMDS[name]?.second)
+    internal fun awakeBeforeForTest(): Set<String> = AWAKE_BEFORE
+
+    /** 32 位大写 hex —— 等价 Python `uuid.uuid4().hex.upper()`。 */
+    fun newSerial(): String = UUID.randomUUID().toString().replace("-", "").uppercase()
+
+    /** 控车密码 = `MD5(PIN).upper()`（`client.py:272`）。PIN 为空 → 抛。 */
+    fun commandPwd(pin: String?): String {
+        val p = pin?.trim().orEmpty()
+        if (p.isEmpty()) throw BydException("no_pin", "", "未配置控车 PIN，无法下发远控指令")
+        return BydCrypto.md5Hex(p)
+    }
+
+    // ── 空调参数（`byd_service.py:136`）────────────────────────────────
+
+    /**
+     * 开空调的参数集 —— ★ 2026-10-01 逐字对齐 autokey 新版 APK，**固定 5 个键**。
+     *
+     * - 温度档 `scale = clamp(17,33,℃) - 16`（档位 1~17），照 `BydAirParams.tempToScale`
+     * - `remoteMode` 4=直接开 / 1=预约（预约需 bookingTime）
+     * - `timeSpan` = **分钟数** clamp(1,60)，照 `BydAirParams.minutesToSpan`
+     * - `cycleMode` 1=内循环 2=外循环（默认 2）
+     * - ★ **没有风量字段** —— 整包 2272 个中文串里"风量"零命中，协议层不可写。
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun acParams(
+        tempC: Double? = null,
+        minutes: Int? = null,
+        remoteMode: Int = 4,
+        bookingTime: Long? = null,
+        wind: Any? = null,
+        cycle: Any? = null,
+    ): LinkedHashMap<String, Any?> {
+        val t = (tempC ?: DEFAULT_TEMP_C).coerceIn(17.0, 33.0)
+        val scale = (pyRound(t) - 16).coerceIn(1, 17)
+        val m = (minutes ?: DEFAULT_MINUTES).coerceIn(1, 60)   // ★ timeSpan = 分钟数
+        val p = BydJson.obj(
+            "mainSettingTemp" to scale,
+            "copilotSettingTemp" to scale,
+            "cycleMode" to 2,
+            "remoteMode" to remoteMode,
+            "timeSpan" to m,
+        )
+        // ★ 2026-10-01：`wind` 参数保留在签名里（老调用方仍会传），但**一律不下发** ——
+        //   比亚迪空调协议里没有风量字段，塞 firstWind 只会让云端判报文非法。
+        if (bookingTime != null) p["bookingTime"] = bookingTime
+        val c = cycle?.toString()?.trim()?.toIntOrNull()
+        if (c == 1 || c == 2) p["cycleMode"] = c
+        return p
+    }
+
+    /** Python 的 `round()` 是**银行家舍入**（.5 取偶），Kotlin 的 `Math.round` 不是。 */
+    private fun pyRound(d: Double): Int {
+        val floor = Math.floor(d)
+        val diff = d - floor
+        val f = floor.toInt()
+        return when {
+            diff < 0.5 -> f
+            diff > 0.5 -> f + 1
+            else -> if (f % 2 == 0) f else f + 1
+        }
+    }
+
+    // ── inner 构造（各端点逐字照抄，见蓝图 §4.9）───────────────────────
+
+    /** 校验控车 PIN：`base(vin)` + `commandPwd` + `functionType`。 */
+    fun buildVerifyPinInner(
+        config: BydConfig, vin: String, pwd: String,
+        nowMs: Long, randomHex: String,
+    ): LinkedHashMap<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, randomHex = randomHex)
+        inner["commandPwd"] = pwd
+        inner["functionType"] = "remoteControl"
+        return inner
+    }
+
+    /** 唤醒车辆：**只有** base(vin, serial) —— 无 commandPwd、无参数。 */
+    fun buildAwakeInner(
+        config: BydConfig, vin: String, serial: String,
+        nowMs: Long, randomHex: String,
+    ): LinkedHashMap<String, Any?> =
+        BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
+
+    /**
+     * 远控指令：`base` + `commandPwd` + `commandType` + (`functionNo`) + (`controlParamsMap`) + 固定三项。
+     *
+     * ⚠ `controlParamsMap` 的 JSON **必须 `sort_keys=True`**
+     *   （`json.dumps(params, separators=(",",":"), sort_keys=True)`）——
+     *   这是全项目唯一一处排序的 JSON，其它地方都保插入序。
+     */
+    fun buildControlInner(
+        config: BydConfig, vin: String, serial: String, pwd: String,
+        commandType: String, functionNo: String?, params: Map<String, Any?>?,
+        nowMs: Long, randomHex: String,
+    ): LinkedHashMap<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
+        inner["commandPwd"] = pwd
+        inner["commandType"] = commandType
+        if (!functionNo.isNullOrEmpty()) inner["functionNo"] = functionNo
+        if (params != null) {
+            inner["controlParamsMap"] = BydJson.compact(params.toSortedMap())
+        }
+        for ((k, v) in CONTROL_EXTRA) inner[k] = v
+        return inner
+    }
+
+    fun buildRealtimeInner(
+        config: BydConfig, vin: String, serial: String?,
+        nowMs: Long, randomHex: String,
+    ): LinkedHashMap<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
+        inner["energyType"] = "0"
+        inner["tboxVersion"] = config.tboxVersion
+        return inner
+    }
+
+    // ── 单步请求 ───────────────────────────────────────────────────────
+
+    /**
+     * ★★★ 2026-10-02（用户：「你先把云端反馈修好」）：控车反馈 = **受理 + 轮询确认**两段式。
+     *
+     * ## 官方语义（`pybyd_china/_api/control.py`，逐条对照）
+     *   · `/control/rc/remoteControl` 只负责**触发/受理** —— `_fetch_control_endpoint`
+     *     拿到响应后**从不看载荷空不空**，只看能不能拿到 requestSerial，随后立刻转轮询；
+     *   · 真正的执行结果来自 `/control/remoteControlResult` 轮询（或 MQTT 回执）：
+     *       `controlState`：0=进行中 / 1=成功 / 2=失败（terminal）
+     *       兼容字段 `res`：1=进行中 / 2=成功 / 其它=失败
+     *     （依据 `models/control.py:42` ControlState、`:70-83` res 归一化、
+     *      `_api/control.py:122-140` `_is_remote_control_ready`）
+     *
+     * ## 3.14.92 的 requireAck 是误判（本版删除）
+     *   它把「触发响应载荷解密为空」当成"未收到执行回执"直接判失败。但：
+     *     · 同一时刻车况接口（`vehicleRealTimeResult`）能正常解出 117 字段 ⇒ contentKey 没漂；
+     *     · `/control/` 触发端点**本来就回空载荷** —— 这是受理语义，不是失败。
+     *   后果：原本可用的云端解锁被报成「未确认执行」，反馈反而不可信
+     *   （用户 10-02：「云端解锁反馈也出问题了」）。
+     *
+     * ## 现在的契约
+     *   · `postTokenJson` 不抛（code=0）⇒ **已受理**，[send] / [powerOff] 正常返回；
+     *   · 受理后由 [pollControlResult] 轮询执行确认：
+     *       终态成功 → `"success"`；
+     *       终态失败（controlState=2 / res∉{1,2}）→ 抛 `BydException("ctrl_failed")`；
+     *       轮完仍无终态 → `"unconfirmed"`（界面如实说"未确认"，**既不谎报成功也不谎报失败**）。
+     *
+     * ⚠ 3.14.92 要防的「熄火假成功」（界面报成功、`powerGear` 仍是 3）由轮询终态来解决，
+     *   而不是靠"把受理当失败"这种因噎废食的判据。
+     */
+
+    suspend fun verifyPin(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Any? = BydCloud.postTokenJson(
+        http, config, session, BydCloud.EP_VERIFY_PIN,
+        buildVerifyPinInner(config, vin, pwd, nowMs, randomHex), nowMs, nowMs
+    )
+
+    /**
+     * ★ 3.14.101：PIN 校验的 **224 单次退避重试**。
+     *
+     * ## 为什么只重试这一步
+     *   `verifyControlPassword` **纯校验、无任何副作用**（幂等）—— 重发一次最坏多花 1 秒。
+     *   而后面两步绝对不能重试：
+     *     · `/control/rc/remoteControl`（[send]）/ `/control/powerOff` —— **一旦受理就真下发了**，
+     *       重试 = 把解锁/熄火/开空调真发两遍；
+     *     · 轮询（[pollControlResult]）本来就自带 N 次重试。
+     *
+     * ## 日志实测（phone-20261002 14:51~14:52）
+     *   那一批 `code=224` 全部打在 `verifyControlPassword` 上；224 的成因里有一类就是
+     *   "上一发请求刚过去、云端还在忙"—— 退 1 秒再来一次往往就过了，
+     *   用户不用重新喊一遍（省下的是"这一整条链"的时间）。
+     *
+     * ⚠ 只重试 **1** 次：224 也可能是"参数/状态不被接受"，无限重试就是拿云端当靶子打
+     *   （见 [BydCloud.postTokenJson] 里 224 两种成因那段注释）。
+     */
+    private suspend fun verifyPinWithRetry(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
+        nowMs: Long, randomHex: String, sleep: suspend (Long) -> Unit,
+    ): Any? = try {
+        verifyPin(http, config, session, vin, pwd, nowMs, randomHex)
+    } catch (e: BydException) {
+        if (e.code != "224") throw e
+        com.qinl.car.pub.AppLog.add("控车：PIN 校验被云端回 224（网络繁忙）→ 等 1 秒重试一次")
+        sleep(VERIFY_224_RETRY_MS)
+        // 时间戳/随机串必须刷新（签名有时效），不能沿用上一次的注入值
+        verifyPin(http, config, session, vin, pwd, System.currentTimeMillis(), BydCloud.randomHex())
+    }
+
+    /** 唤醒。失败**不抛**（照 Python：唤醒只是提高成功率，失败不阻塞后续指令）。 */
+    suspend fun awake(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        serial: String = newSerial(),
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> = try {
+        val r = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_AWAKE,
+            buildAwakeInner(config, vin, serial, nowMs, randomHex), nowMs, nowMs
+        )
+        linkedMapOf<String, Any?>("sent" to true, "resp" to r)
+    } catch (e: Exception) {
+        linkedMapOf("sent" to false, "err" to (e.message ?: e.javaClass.simpleName))
+    }
+
+    suspend fun send(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
+        commandType: String, functionNo: String?, params: Map<String, Any?>?,
+        serial: String = newSerial(),
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = buildControlInner(config, vin, serial, pwd, commandType, functionNo, params, nowMs, randomHex)
+        val r = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_REMOTE_CONTROL, inner, nowMs, nowMs
+        )
+        // ★★★ 2026-10-02：**受理即成功** —— `/control/` 触发端点回空载荷是正常语义，
+        //   真正的执行确认交给 [pollControlResult] 轮询（见本文件顶部契约说明）。
+        return linkedMapOf("sent" to true, "serial" to serial, "resp" to r)
+    }
+
+    /** 熄火：独立端点 + commandType=**REMOTEPOWER**（不是 CMDS 表里的 VPDREMOTEPOWER）。 */
+    suspend fun powerOff(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
+        serial: String = newSerial(),
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = buildControlInner(config, vin, serial, pwd, "REMOTEPOWER", null, null, nowMs, randomHex)
+        val r = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_POWER_OFF, inner, nowMs, nowMs
+        )
+        // ★★★ 2026-10-02：熄火此前是"假成功"的重灾区（界面报成功、车没熄火）。
+        //   现在受理照常返回，由 [pollControlResult] 轮询 `remoteControlResult` 拿终态：
+        //   终态失败会抛、拿不到终态会如实标 "unconfirmed"，**不再凭空报成功**。
+        return linkedMapOf("sent" to true, "serial" to serial, "resp" to r)
+    }
+
+    /**
+     * ★★★ 2026-10-02（用户：「你先把云端反馈修好」）：控车**执行确认**轮询。
+     *
+     * 官方 `poll_remote_control`（`_api/control.py:193`）的本地对应物 ——
+     * 触发受理之后，用**同一个 requestSerial** 去 `/control/remoteControlResult`
+     * 反复问「到底执行成没成」。判定口径逐条照搬：
+     *
+     * | 字段           | 进行中（继续轮） | 成功（终态） | 失败（终态） |
+     * |----------------|------------------|--------------|--------------|
+     * | `controlState` | 0                | 1            | 2            |
+     * | `res`          | 1                | 2            | 其它值       |
+     *
+     * （依据 `models/control.py:42-47` ControlState、`:70-83` res→controlState 归一化、
+     *   `_api/control.py:122-140` `_is_remote_control_ready`）
+     *
+     * @return `"success"` = 拿到终态成功；`"unconfirmed"` = 轮完仍无终态
+     *         （**如实说"未确认"：既不谎报成功，也不把受理当失败**）；
+     *         终态失败直接抛 [BydException]（code=`ctrl_failed`），由上层翻译成中文。
+     *
+     * ⚠ requestSerial 必须与触发时**完全一致** —— 它是"同一次触发"的关联键，
+     *   中途换号云端会当成另一次请求、永远查无结果（车况轮询踩过这个坑，
+     *   见 [fetchRealtime] 里那段注释）。
+     */
+    suspend fun pollControlResult(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        commandType: String, serial: String,
+        pollTimes: Int = CONTROL_POLL_TIMES,
+        sleep: suspend (Long) -> Unit = { delay(it) },
+    ): String {
+        repeat(pollTimes) { round ->
+            // ★★★ 2026-10-02（用户：「让云端解锁反应更快一点」）：
+            //   原来每轮**都先 sleep 1.5 秒**再查 —— 车端其实常常 1 秒内就执行完了，
+            //   这种情况下也要白等满 1.5 秒才第一次问。
+            //   现在首轮只等 400ms（车端最快一回就拿到终态），之后按 1.5 秒正常退避。
+            sleep(if (round == 0) CONTROL_POLL_FIRST_MS else CONTROL_POLL_MS)
+            // 每轮换新的时间戳/随机数 —— 复用同一信封会被云端按 nonce 去重当重复丢弃，
+            // 车况轮询就为此白轮了 10 次（见 fetchRealtime 的注释）。
+            // ⚠ requestSerial **不换**，它才是"同一次触发"的关联键。
+            val t = System.currentTimeMillis()
+            val rnd = BydCloud.randomHex()
+            val inner = buildControlInner(
+                config, vin, serial, commandPwd(config.controlPin), commandType, null, null, t, rnd
+            )
+            val d: Map<String, Any?> = try {
+                @Suppress("UNCHECKED_CAST")
+                (BydCloud.postTokenJson(
+                    http, config, session, BydCloud.EP_REMOTE_RESULT, inner, t, t
+                ) as? Map<String, Any?>) ?: emptyMap()
+            } catch (e: BydException) {
+                // 224（笼统业务码）/ 2（云端繁忙）继续轮没有意义 → 立刻上抛，让上层如实报错。
+                if (e.code == "224" || e.code == "2") throw e
+                emptyMap()
+            }
+            if (d.isEmpty()) {
+                BydCloud.tr("控车·确认第 ${round + 1}/$pollTimes 轮：空响应（云端已受理、暂无结果）")
+                return@repeat
+            }
+            val state = numOrNull(d["controlState"])
+            val res = numOrNull(d["res"])
+            BydCloud.tr("控车·确认第 ${round + 1}/$pollTimes 轮：controlState=${state ?: "-"} res=${res ?: "-"}")
+            val why = d["message"]?.toString()?.takeIf { it.isNotBlank() }
+                ?: d["msg"]?.toString()?.takeIf { it.isNotBlank() }
+            if (state != null) {
+                when (state.toInt()) {
+                    0 -> Unit                       // PENDING：命令已收到、还在执行
+                    1 -> return "success"
+                    else -> throw BydException(
+                        "ctrl_failed", BydCloud.EP_REMOTE_RESULT, "车端执行失败：${why ?: "controlState=$state"}"
+                    )
+                }
+            } else if (res != null) {
+                if (res >= 2.0) return "success"
+                // res == 1 进行中继续轮；其它值在官方口径里是失败终态
+                if (res != 1.0) throw BydException(
+                    "ctrl_failed", BydCloud.EP_REMOTE_RESULT, "车端执行失败：${why ?: "res=$res"}"
+                )
+            }
+            // 既无 controlState 也无 res：报文不含状态字段，记录后继续轮
+        }
+        BydCloud.tr("控车·确认：$pollTimes 轮都没等到终态 → 如实报「未确认」")
+        return "unconfirmed"
+    }
+
+    /** 取数值字段；缺失/非数值 → null（**不能用 0 兜底** —— 0 是合法的 PENDING）。 */
+    private fun numOrNull(v: Any?): Double? = when (v) {
+        null -> null
+        is Number -> v.toDouble()
+        is String -> v.trim().toDoubleOrNull()
+        else -> null
+    }
+
+    // ── 完整控车流程（`byd_service.py:237` do_cmd）─────────────────────
+
+    data class CommandOptions(
+        val tempC: Double? = null,
+        val minutes: Int? = null,
+        val bookingTime: Long? = null,
+        val wind: Any? = null,
+        val cycle: Any? = null,
+    )
+
+    /**
+     * 完整控车：PIN 校验 → （开类）唤醒 → （开尾箱）先解锁 → 下发。
+     *
+     * ★★★ 2026-10-01 删除「带 wind 改走 BOOKINGAIR」（用户：「云端控制的风量调节没啥用」）：
+     *   autokey 新版 APK 实车证明开空调唯一生效方案 = OPENAIR + controlParamsMap + timeSpan=分钟，
+     *   且官方 App 从不用 BOOKINGAIR；旧实现一见 wind 就改道、还塞了个不存在的 firstWind 键
+     *   ⇒ 用户只要拖过风量，开空调本身就会失败。现在 wind 一律忽略，永远走原指令。
+     *
+     * @param serialProvider 每条子请求各取一个 serial；测试里注入固定序列才能对拍
+     */
+    suspend fun sendCommand(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        name: String, options: CommandOptions = CommandOptions(),
+        nowMs: Long = System.currentTimeMillis(),
+        serialProvider: () -> String = { newSerial() },
+        randomHex: String = BydCloud.randomHex(),
+        sleep: suspend (Long) -> Unit = { delay(it) },
+    ): Map<String, Any?> {
+        val entry = CMDS[name] ?: throw BydException(
+            "unknown_cmd", "", "未知指令：$name（可用：${cmdNames().sorted()}）"
+        )
+        val commandType = entry.first
+        val functionNo = entry.second
+        val bookingTime = options.bookingTime
+
+        // ★ 2026-10-01：`options.wind` 不再参与任何路由判定 —— 比亚迪空调协议里没有风量字段，
+        //   既不能靠它改道 BOOKINGAIR，也不能塞进参数集。（保留入参只为兼容老调用方。）
+        val params: LinkedHashMap<String, Any?>? = when (commandType) {
+            "OPENAIR" -> acParams(options.tempC, options.minutes, 4, null, options.wind, options.cycle)
+            "BOOKINGAIR" -> acParams(
+                options.tempC, options.minutes, 1,
+                bookingTime ?: (nowMs / 1000 + 5), options.wind, options.cycle
+            )
+            else -> null
+        }
+
+        val pwd = commandPwd(config.controlPin)
+
+        val out = LinkedHashMap<String, Any?>()
+        out["ok"] = true
+        out["cmd"] = name
+        out["params"] = params
+
+        // 1) 校验控车 PIN（失败直接抛，Python 里也是这样）
+        //   ★ 3.14.101：撞上 224（网络繁忙）时退避 1 秒重试一次 —— 只在这一步，
+        //     因为它是唯一幂等、无副作用的（见 [verifyPinWithRetry]）。
+        out["verify"] = verifyPinWithRetry(http, config, session, vin, pwd, nowMs, randomHex, sleep)
+
+        // 2) 「开」类先唤醒（失败不阻塞）
+        if (name in AWAKE_BEFORE) {
+            out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)
+        }
+
+        // 3) 开后备箱必须先解锁，再等 2 秒
+        if (commandType == "OPENTRUNK") {
+            out["pre_unlock"] = try {
+                send(http, config, session, vin, pwd, "OPENDOOR", "1006", null,
+                    serialProvider(), nowMs, randomHex)
+            } catch (e: Exception) {
+                linkedMapOf<String, Any?>("sent" to false, "err" to (e.message ?: e.javaClass.simpleName))
+            }
+            sleep(TRUNK_PRE_UNLOCK_WAIT_MS)
+        }
+
+        // 4) 下发（受理）
+        val serialSent = serialProvider()
+        out["result"] = if (name == "off") {
+            powerOff(http, config, session, vin, pwd, serialSent, nowMs, randomHex)
+        } else {
+            send(http, config, session, vin, pwd, commandType, functionNo, params,
+                serialSent, nowMs, randomHex)
+        }
+
+        // 5) ★★★ 2026-10-02：受理之后**必须**轮询执行确认 —— 这就是「修好云端反馈」的核心一步。
+        //    终态失败会在这里抛（上层翻成中文）；轮完无终态则如实标 "unconfirmed"。
+        //    有了它，界面既不会假成功（3.14.92 之前的病），也不会把"受理"误报成失败
+        //    （3.14.92 的病）。
+        out["ack"] = pollControlResult(
+            http, config, session, vin,
+            commandType = if (name == "off") "REMOTEPOWER" else commandType,
+            serial = serialSent,
+            sleep = sleep,
+        )
+        return out
+    }
+
+    // ── 车况（`byd_service.py:291` do_status）──────────────────────────
+
+    /**
+     * 车况「就绪」判定（`models/realtime.py` `is_ready_raw`）：
+     * 非空 且 onlineState != OFFLINE 且（任一轮胎压 >0 或 time >0 或 enduranceMileage >0）。
+     *
+     * ⚠ `OnlineState` 枚举值是 **UNKNOWN=-1 / ONLINE=1 / OFFLINE=2** ——
+     *   **OFFLINE 不是 0**（空壳报文里那个 -1 / 0 是 UNKNOWN，不能被当成离线直接否掉）。
+     *   这里直接比数值，不引枚举是为了不把整个 models 层搬进来。
+     */
+    fun isReadyRaw(d: Map<*, *>?): Boolean {
+        if (d.isNullOrEmpty()) return false
+        if (num(d["onlineState"]) == OFFLINE_VALUE) return false
+        val tires = listOf(
+            "leftFrontTirepressure", "rightFrontTirepressure",
+            "leftRearTirepressure", "rightRearTirepressure"
+        )
+        if (tires.any { num(d[it]) > 0.0 }) return true
+        if (num(d["time"]) > 0.0) return true
+        return num(d["enduranceMileage"]) > 0.0
+    }
+
+    private fun num(v: Any?): Double = when (v) {
+        null -> 0.0
+        is Number -> v.toDouble()
+        is String -> v.trim().toDoubleOrNull() ?: 0.0
+        else -> 0.0
+    }
+
+    /**
+     * 触发 + 轮询车况。
+     *
+     * ⚠ 为什么必须轮询：车把数据推上云要 3~6 秒，只查一次永远拿空壳
+     *   （全 0、onlineState=-1、时间戳 1970）。最多 10 次 × 2 秒。
+     *   20 秒仍无数据 → **如实返回最后一帧，不伪造**。
+     *
+     * @param sleep 注入的等待（测试里传不阻塞的实现）
+     */
+    suspend fun fetchRealtime(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+        pollTimes: Int = REALTIME_POLL_TIMES,
+        sleep: suspend (Long) -> Unit = { delay(it) },
+        serialProvider: () -> String = { newSerial() },
+    ): Map<String, Any?> {
+        fun asMap(v: Any?): Map<String, Any?> =
+            if (v is Map<*, *>) v as Map<String, Any?> else emptyMap()
+
+        var serial: String? = serialProvider()
+        BydCloud.tr("车况·触发：本端生成 serial=$serial")
+        val first = asMap(
+            BydCloud.postTokenJson(
+                http, config, session, BydCloud.EP_REALTIME_REQUEST,
+                buildRealtimeInner(config, vin, serial, nowMs, randomHex), nowMs, nowMs
+            )
+        )
+        if (first.isEmpty()) {
+            BydCloud.tr("车况·触发：响应为空")
+            return linkedMapOf("raw" to emptyMap<String, Any?>())
+        }
+        // ★★★ 2026-09-30 实测确认（用户的诊断流水，铁证）：
+        //   云端在触发响应里回的 requestSerial **才是取结果的钥匙**。
+        //   改之前这一步没读，后面每次轮询都拿本端那个 UUID 去问 →
+        //   云端固定回 `code=29 暂无车况数据`，异常被 runCatching 吞掉 →
+        //   最后一帧永远是触发响应那份"114 个字段全 0"的空壳。
+        //   界面上看到的就是"登录成功、但车况全是 0"，骗了我三个版本。
+        val backSerial = first["requestSerial"]?.toString()
+        BydCloud.tr("车况·触发：云端回的 requestSerial=${backSerial ?: "（响应里没有这个字段）"}")
+        if (!backSerial.isNullOrEmpty() && backSerial != serial) {
+            BydCloud.tr("   ✅ 换成云端的 serial（本端那个云端不认）")
+            serial = backSerial
+        }
+        if (isReadyRaw(first)) {
+            BydCloud.tr("车况·触发：首帧就有数据，直接返回")
+            return first
+        }
+        BydCloud.tr("车况·触发：首帧是空壳（isReady=false），开始轮询取结果")
+
+        var last = first
+        repeat(pollTimes) {
+            sleep(REALTIME_POLL_MS)
+            // ★★ 2026-09-30 修：轮询时**每次都要换新的时间戳和随机数**。
+            //   改之前 11 次请求复用同一个 nowMs / randomHex，整条信封（timeStamp/random/
+            //   sign/reqTimestamp/serviceTime）**逐字节相同** —— 云端极可能按 nonce 去重，
+            //   直接把第一次的空壳原样返回，于是"轮询 10 次"其实只拿到了同一份空数据。
+            //   实测症状完全吻合：114 个字段全 0、onlineStatus=-1，一次都没变过。
+            //   ⚠ requestSerial 必须保持同一个（它才是"同一次触发"的关联键）。
+            val t2 = System.currentTimeMillis()
+            val r2 = BydCloud.randomHex()
+            BydCloud.tr("车况·轮询第 ${it + 1}/$pollTimes 次：用 serial=$serial")
+            val d2 = try {
+                asMap(
+                    BydCloud.postTokenJson(
+                        http, config, session, BydCloud.EP_REALTIME_RESULT,
+                        buildRealtimeInner(config, vin, serial, t2, r2), t2, t2
+                    )
+                )
+            } catch (e: Throwable) {
+                val c = (e as? BydException)?.code
+                BydCloud.tr("   结果：请求失败 code=${c ?: "?"}（${e.message?.take(70) ?: ""}）")
+                // ★★★ 3.14.65：**224 / 2 不许再被吞掉**。
+                //   以前这里是 `runCatching{…}.getOrDefault(emptyMap())` —— 异常整个被吃掉，
+                //   只在下面留一句"结果：空（或请求失败，多为 code=29）"。后果有两层：
+                //     ① 诊断里**看不到真实 code**，224 被伪装成"暂无数据"，无从排查；
+                //     ② 那句兜底文案里含 "code=29"，而诊断第 7 步用 `f.contains("code=29")`
+                //        判定 —— 于是**诊断被自己的文案骗了**，把 224 报成"仍回 code=29"
+                //        （用户那份报告的结论就是这么错的，实际全程 224）。
+                //   224 = 请求被云端拒绝，继续轮询零意义 ⇒ 立刻上抛，让调用方如实报错。
+                if (c == "224" || c == "2") throw e
+                emptyMap()
+            }
+            if (d2.isNotEmpty()) {
+                last = d2
+                // ⚠ 这里**不能再换 serial**：serial 是"同一次触发"的关联键，
+                //   中途换成响应里新给的号，云端会当成另一次触发 → 依旧查无此结果。
+                BydCloud.tr("   结果：${d2.size} 字段 isReady=${isReadyRaw(d2)}")
+                if (isReadyRaw(d2)) return d2
+            } else {
+                // 云端受理了但暂时没数据（车机还没把数推上去）—— 继续等，不算失败。
+                BydCloud.tr("   结果：空（云端已受理、暂无数据）")
+            }
+        }
+        BydCloud.tr("车况：${pollTimes} 次轮询都没拿到数据，返回最后一帧（${last.size} 字段）")
+        return last
+    }
+
+    /**
+     * ★★★ 3.14.65 诊断探针：用**指定的 identifierType** 打一次 `vehicleRealTimeResult`，
+     * 原样返回 `(code, message, 是否有载荷)`，**不抛错、不做 240 降级、不记忆**。
+     *
+     * 为什么必须单独做这个：`BydCloud.preferIdentifierType2` 一旦置位，会把**整个会话**
+     * 所有请求都锁成 `identifierType=2`。于是"Result 换个身份会不会成功"这件事
+     * **永远测不出来** —— 日志里只看到 `idt=2 → 224`，无法区分：
+     *   · 这个端点/身份不被接受（参数类 224），还是
+     *   · 这一刻的请求被整体拒绝（频次类 224）。
+     * 用**同一个 serial**、在同一次实验内换身份各打一次，差异就只剩"身份"一个变量。
+     *
+     * @return Triple(code, message, payload)；payload=true 表示响应里带了 respondData
+     */
+    suspend fun probeResult(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        serial: String, idType: Int?, nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+    ): Triple<String, String, Boolean> {
+        val resp = try {
+            BydCloud.postTokenJson(
+                http, config, session, BydCloud.EP_REALTIME_RESULT,
+                buildRealtimeInner(config, vin, serial, nowMs, randomHex),
+                nowMs, nowMs, forceIdType = idType, raw = true,
+            )
+        } catch (e: Throwable) {
+            return Triple("(异常)", e.javaClass.simpleName + "：" + (e.message ?: "").take(60), false)
+        }
+        val m = resp as? Map<*, *> ?: return Triple("(空响应)", "", false)
+        return Triple(
+            m["code"]?.toString() ?: "",
+            m["message"]?.toString() ?: "",
+            (m["respondData"]?.toString() ?: "").isNotEmpty(),
+        )
+    }
+
+    /** 空调/座舱实时状态 —— realtime 接口**不推**空调字段，必须单独查这个端点。 */
+    suspend fun fetchHvac(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+        serial: String = newSerial(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
+        val decoded = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_STATUS_NOW, inner, nowMs, nowMs
+        )
+        return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
+    }
+
+    // ── brief（`byd_service.py:371`）───────────────────────────────────
+
+    /** App 界面真正吃的那一小撮字段。 */
+    fun brief(d: Map<String, Any?>, hvac: Map<String, Any?>? = null): Map<String, Any?> {
+        fun g(vararg ks: String): Any? {
+            for (k in ks) {
+                val v = d[k]
+                if (v is Int || v is Long || v is Double || v is Float || v is String || v is Boolean) return v
+            }
+            return null
+        }
+        // ★ 两处都照抄 Python 的**原样语义**，包括它的"怪癖"：
+        //   · locked：all(空) == true ⇒ 没有 doors 数据时结果是 **true**（原版如此，别"修"）
+        //   · 字段筛选用的是 `"door" in k`（**区分大小写**），不是 lower() 后匹配
+        val doors = (d["doors"] as? Map<*, *>)?.entries
+            ?.filter { (it.key as? String)?.lowercase()?.contains("lock") == true }
+            ?: emptyList()
+        val out = linkedMapOf<String, Any?>(
+            "battery" to g("elecPercent", "elec_percent", "soc"),
+            "ev_range" to g("enduranceMileage", "endurance_mileage", "ev_range"),
+            "fuel" to g("oilPercent", "oil_percent", "fuel_level"),
+            "fuel_range" to g("oilEndurance", "oil_endurance"),
+            "mileage" to g("totalMileage", "total_mileage"),
+            "locked" to doors.all { (it.value as? Number)?.toInt() == 2 },
+            "doors" to d.filterKeys { it.contains("door") },
+            "windows" to d.filterKeys { it.contains("window") },
+            "tire" to d.filterKeys { it.contains("tire") || it.contains("tyre") },
+            // ★ 服务器 brief() 里有这一项（sorted(d.keys())[:40]），App 日志/排障靠它看云端到底回了哪些字段
+            "raw_keys" to d.keys.sorted().take(40),
+        )
+        if (hvac != null) {
+            fun h(vararg ks: String): Any? {
+                for (k in ks) {
+                    val v = hvac[k]
+                    if (v != null) return v
+                }
+                return null
+            }
+            val ac = h("ac_switch")
+            out["air_on"] = if (ac is Number) ac.toInt() == 1 else ac
+            out["ac_set_temp"] = h("main_setting_temp_new", "main_setting_temp")
+            out["temp_in_car"] = h("temp_in_car")
+            out["temp_out_car"] = h("temp_out_car")
+            out["in_car_temp"] = out["temp_in_car"]        // App 用的别名
+            out["out_car_temp"] = out["temp_out_car"]
+            out["ac_wind_pos"] = h("wind_position")
+            out["ac_cycle"] = h("cycle_choice")
+            out["ac_front_defrost"] = h("front_defrost_status")
+            val raw = hvac["raw"] as? Map<*, *>
+            for (w in listOf("firstWind", "secondWind")) {
+                val v = raw?.get(w)
+                if (v != null) {
+                    out["ac_wind"] = v
+                    break
+                }
+            }
+        }
+        return out
+    }
+}

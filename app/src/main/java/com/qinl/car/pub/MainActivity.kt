@@ -1,0 +1,416 @@
+package com.qinl.car.pub
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.qinl.car.pub.wui.WebBridge
+
+/**
+ * 主界面 —— WebView 宿主。
+ *
+ * ╔══════════════════════════════════════════════════════════════════════════╗
+ * ║ ★ 2026-09-25 架构调整（用户要求）                                        ║
+ * ║   界面从「原生 XML 布局」改为「WebView + assets/ui」：                     ║
+ * ║     ① 界面观感照目标 App 重做（深色卡片 / 底部导航 / 车况面板 / 分组控制）， ║
+ * ║        网页层做版式比 XML 快一个数量级，也更容易保持风格一致；              ║
+ * ║     ② 所有加密、密钥、蓝牙能力仍留在原生侧，JS 只拿结果、拿不到密钥原文；    ║
+ * ║     ③ 只连自有服务器（8788 云桥 + 8787 比亚迪云），                         ║
+ * ║        不保留任何第三方 App 的接口 / 回调 / SDK / 上报通道。                ║
+ * ╚══════════════════════════════════════════════════════════════════════════╝
+ *
+ * ★ 为什么不再需要「蓝牙扫描页」「BLE 测试页」「MAC 输入框」：
+ *   车机广播里带比亚迪私有 Service UUID（42 59 44 20 … = ASCII "BYD AUTO"）
+ *   和厂商 ID 0x3494，BleScanService 据此**自动认车**，
+ *   并用真实数字加签握手确认是哪一台，MAC 由程序自己记住 —— 用户全程不参与。
+ */
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var web: WebView
+    private var bridge: WebBridge? = null
+    private var launcher: androidx.activity.result.ActivityResultLauncher<Array<String>>? = null
+
+    /** ★ 3.14.44：配套设备关联的系统选择框（CompanionDeviceManager 要求必须由用户手动确认） */
+    private var cdmPickLauncher: androidx.activity.result.ActivityResultLauncher<
+        androidx.activity.result.IntentSenderRequest>? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // ★ 2026-09-26 修正调用位置：setTheme 必须在 super.onCreate() **之前**，
+        //   否则 Activity 的 window 已经按旧主题初始化，主题不生效
+        //   （ThemeManager.applyBeforeCreate 自己的注释也是这么写的）。
+        ThemeManager.applyBeforeCreate(this)
+        super.onCreate(savedInstanceState)
+
+        // ★ 3.14.43：授权批次结束后，若前台定位已给、后台定位还没给，
+        //   **单独**再发起 ACCESS_BACKGROUND_LOCATION（Android 10+ 规定它不能与其他权限同批，
+        //   同批会被系统静默忽略 —— 见 maybeRequestBgLocation 注释）。
+        launcher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            maybeRequestBgLocation()
+        }
+
+        // ★★★ 3.14.44：配套设备关联选择框。
+        //   用 ActivityResultLauncher 而不是 startIntentSenderForResult，
+        //   是为了不占用 onActivityResult（那条链路已被 WebBridge 的图片选择器占用）。
+        cdmPickLauncher = registerForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) { r ->
+            CarCompanion.onPickerResult(this, r.resultCode, r.data)
+        }
+        CarCompanion.senderLauncher = { sender ->
+            try {
+                cdmPickLauncher?.launch(
+                    androidx.activity.result.IntentSenderRequest.Builder(sender).build()
+                )
+            } catch (t: Throwable) {
+                AppLog.add("CDM：弹关联框失败 " + (t.message ?: t.javaClass.simpleName))
+            }
+        }
+
+        // ★ 3.14.21（用户指令「把自动解锁权限放开」）：通知 / 附近的设备 / 定位 / 电池优化白名单
+        //   四类权限改为**启动后自动一次要齐** —— 见文件末尾 autoGrantAutoUnlockPermissions()。
+        //   旧代码只在这一处单独申请通知权限，现在统一收归那一个入口，顺序弹完。
+
+        web = WebView(this).apply {
+            setBackgroundColor(0xFF0A0E14.toInt())
+            layoutParams = android.widget.FrameLayout.LayoutParams(-1, -1)
+        }
+        setContentView(web)
+        // ★ 启动打点（2026-09-26）：崩溃时 CrashHandler 会把 AppLog 尾部一起写进崩溃记录，
+        //   于是「走到哪一步崩的」一目了然 —— 启动即闪退这种问题靠这个定位。
+        AppLog.add("启动①：MainActivity 已创建，WebView 已装载")
+
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true          // 界面用 localStorage 存主题与行程采样
+            // ★ 3.14.73（安全审计 run-1 加固项）：关掉 WebView 的 content:// 访问。
+            //   界面只加载打包在 APK 里的 file:///android_asset 页面，从不导航到
+            //   content:// —— 取图片是**原生侧** contentResolver 读的，与此开关无关。
+            allowContentAccess = false
+            // ⚠ allowFileAccess **故意保持 true**：审计把它判为「加固项、非漏洞」
+            //   （没有任何低信任文档能进到这个 WebView，唯一可达文档就是包内 asset）。
+            //   而实测与文档存在冲突：官方文档说 android_asset 不受此开关影响，
+            //   但多份实践反馈表明关掉后 file:///android_asset 页面会加载不出来，
+            //   且本 App minSdk=25（跨 API 30 前后行为不一致）。
+            //   → 拿「界面可能白屏」去换一个零安全收益的开关，不划算。
+            //   真要收这个口子，正解是改用 WebViewAssetLoader（https://appassets...），
+            //   但那样 localStorage 的 origin 会从 file:// 变成 https://，
+            //   主题与行程采样会丢一次 —— 留作后续单独一版做。
+            allowFileAccess = true
+            cacheMode = WebSettings.LOAD_NO_CACHE   // 界面随包更新，别吃旧缓存
+            textZoom = 100
+        }
+        // ⚠ file:// 页面之间跳转必须自己拦，否则点任何链接都会拉起系统浏览器
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean {
+                val u = url ?: return false
+                if (u.startsWith("file://")) return false   // 包内页面之间跳转，交给 WebView 自己走
+                // ★ 3.14.73（安全审计）：加 scheme 白名单 —— 原来任意字符串都会拉起外部
+                //   Activity（file://、content://、intent:// 都能被顶出去）。
+                //   当前界面**没有任何外链**，这里只是把口子收窄，不影响现有功能。
+                val low = u.lowercase()
+                if (!(low.startsWith("http://") || low.startsWith("https://") || low.startsWith("mailto:"))) {
+                    AppLog.add("已拦截非 http(s)/mailto 跳转：" + u.take(40))
+                    return true
+                }
+                try { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(u))) } catch (_: Throwable) {}
+                return true
+            }
+        }
+        web.webChromeClient = WebChromeClient()
+
+        val b = WebBridge(this, web)
+        bridge = b
+        web.addJavascriptInterface(b, "AndroidBridge")
+        AppLog.add("启动②：原生桥已注入")
+
+        web.loadUrl("file:///android_asset/ui/index.html")
+        AppLog.add("启动③：界面 index.html 已加载")
+
+        // 启动即拉起蓝牙守护（走近解锁依赖它；没权限时服务自己会记录原因并退出）
+        com.qinl.car.pub.BleScanService.start(this)
+        AppLog.add("启动④：蓝牙守护服务已拉起 → onCreate 全部完成")
+
+        // ★ 3.14.21（用户指令「把自动解锁权限放开」）：启动后自动把「走近自动解锁」依赖的
+        //   全部权限一次要齐（通知 / 附近的设备 / 定位 / 电池优化白名单），
+        //   不再需要用户跑到设置页去点「申请蓝牙权限」「申请电池白名单」。
+        //   延后 700ms 等界面先渲染出来，免得授权框糊在启动那一帧上。
+        web.postDelayed({
+            if (!isFinishing && !isDestroyed) autoGrantAutoUnlockPermissions()
+        }, 700)
+
+        // ★★★ 3.14.44：权限框弹完后，再弹「关联车机」（系统对话框不能叠着弹）。
+        //   关联成功一次即永久生效 —— 之后由**系统**替我们盯着车机 MAC，
+        //   划掉 App、息屏、后台，车机一进范围就会把 App 唤醒并提权。
+        //   这是 Android 12+ 官方唯一允许的后台启动前台服务通道。
+        web.postDelayed({
+            if (!isFinishing && !isDestroyed) ensureCompanion()
+        }, 3500)
+
+        // ★★★ 2026-10-03：启动自动同步蓝牙钥匙已删除（登录直下发整条链路移除）。
+        //   蓝牙钥匙唯一来源 = 扫码授权，不再在启动时用账号态去直查主域。
+    }
+
+    /**
+     * ★★★ 3.14.44（用户：「你扫描的方式压根就不支持息屏 / 后台 / 划掉后台」）★★★
+     *
+     * 确保「配套设备（CompanionDeviceManager）」通道就绪。这是 Google 官方
+     * 给「车机 / 手表」这类外部设备场景的**唯一**后台存活正道：
+     *
+     *   · 官方《Restrictions on starting a foreground service from the background》豁免清单：
+     *       "Your app uses the Companion Device Manager and declares the
+     *        REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND permission ...
+     *        Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND."
+     *   · AOSP CompanionDeviceService 注释：
+     *       "The app will be kept alive for as long as the device is nearby.
+     *        If the app is not running at the time device gets connected, the app will be woken up."
+     *
+     * 三步走：已关联 → 只补一次观察注册；未关联 → 弹一次系统对话框让用户选中车机。
+     * 幂等，重复调用无副作用。
+     */
+    fun ensureCompanion(force: Boolean = false) {
+        try {
+            if (!CarCompanion.isSupported(this)) {
+                AppLog.add("CDM：本机系统不支持配套设备管理（Android 8+ 才有）")
+                return
+            }
+            if (!CarCompanion.canObserve()) {
+                AppLog.add("CDM：系统低于 Android 12，没有 CompanionDeviceService；后台唤醒只能靠托管扫描")
+                return
+            }
+            val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
+            if (mac.isNotEmpty() && CarCompanion.isAssociated(this, mac)) {
+                // 已关联：只需要确保观察注册还在（系统重启/用户撤销后可能丢）
+                CarCompanion.startObserving(this, mac)
+                return
+            }
+            // ★★★ 3.14.45（用户：「每次 app 打开就会弹一个寻找中的界面……每次都要点」）：
+            //   已经自动问过一次 → 永不自动弹框。根因是小米 HyperOS 的 myAssociations 漏报
+            //   已关联的 BLE 设备，导致 isAssociated 每次判 false、每次开 App 都弹。
+            //   这里用本地「已询问」标记兜住：最多骚扰一次，之后由用户自行决定是否手动重开。
+            // ★ 3.14.114（用户：「点了没反应」）：手动点击必须能重新弹框 ——
+            //   force=true 时无视 everAsked 门控。那道闸只该拦「自动弹框」，不该拦用户主动点。
+            if (!force && CarCompanion.everAsked(this)) {
+                AppLog.add("CDM：已询问过关联，跳过自动弹框（需要时可在蓝牙页手动重开）")
+                return
+            }
+            // 未关联：必须在界面可见时才能弹系统对话框
+            AppLog.add(
+                "CDM：尚未关联车机" + (if (mac.isEmpty()) "（车机 MAC 还没拿到，先连一次车）" else "（$mac）") +
+                    "，弹系统对话框请求关联"
+            )
+            CarCompanion.associate(
+                this,
+                { m ->
+                    AppLog.add("CDM：关联完成 → 后台常驻已开启（$m），划掉 App 也能被系统唤醒")
+                    try {
+                        android.widget.Toast.makeText(
+                            this, "已开启后台常驻：划掉 App 也能自动解锁", android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    } catch (_: Throwable) {}
+                },
+                { err -> AppLog.add("CDM：关联未完成 → $err") }
+            )
+        } catch (t: Throwable) {
+            AppLog.add("CDM：ensureCompanion 异常 " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** ★ 3.14.19：把图片选择器的结果转给桥（长按车图换图用），其余交给系统默认处理 */
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (bridge?.onActivityResult(requestCode, resultCode, data) == true) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    /** 供界面调用（WebBridge.requestBlePerm 里转发过来） */
+    fun requestBlePermissions() {
+        val need = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add(Manifest.permission.BLUETOOTH_SCAN)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED
+        ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (need.isEmpty()) maybeRequestBgLocation() else launcher?.launch(need.toTypedArray())
+    }
+
+    /**
+     * ★★★ 3.14.43（用户报「切后台/熄屏扫描压根不动作」根因②的运行时申请）：
+     * 后台定位 = ACCESS_BACKGROUND_LOCATION（设置里显示为「始终允许」）。
+     * 2026-09-22 去掉 neverForLocation 后，BLE 扫描结果受定位权限管辖：
+     * Android 10+ 只有「始终允许」时，**App 在后台/熄屏下**的扫描结果才会投递；
+     * 只有「仅使用期间允许」时，一进后台系统就把结果整个丢掉 —— 前台正常、后台装死。
+     * ⚠ Android 10+ 规定这个权限**必须单独一批**请求（与其他权限同批会被系统静默忽略），
+     *   所以它不能进上面的批量列表，只能等批量授权回调之后（或全部就绪时）单独再弹。
+     */
+    private fun maybeRequestBgLocation() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val bg = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (fine && !bg) {
+            AppLog.add("后台定位权限：申请「始终允许」（后台/熄屏扫描的硬前提，Android 10+ 必须单独弹）")
+            try {
+                launcher?.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+            } catch (t: Throwable) {
+                AppLog.add("后台定位权限：发起申请失败：" + (t.message ?: t.javaClass.simpleName))
+            }
+        }
+    }
+
+    /**
+     * ★ 3.14.21（用户指令「把自动解锁权限放开」）★★★
+     *
+     * 「走近自动解锁」要真正跑通，得同时具备四类权限，缺一样就白搭：
+     *   ① 通知（Android 13+）           —— 解锁/锁车的结果通知与音效靠它，缺了通知被静默丢弃；
+     *   ② 附近的设备 BLUETOOTH_SCAN     —— 扫车广播必需（Android 12+）；
+     *   ③ 附近的设备 BLUETOOTH_CONNECT  —— 连车加签握手必需（Android 12+）；
+     *   ④ 定位 ACCESS_FINE_LOCATION     —— Android 11 及以下扫 BLE 必需；车机正是 Android 10；
+     *   ⑤ 电池优化白名单                 —— 不加的话锁屏几分钟后台就被系统清掉，靠近解锁直接失效。
+     *
+     * 以前 ①②③④ 要用户在设置页点「申请蓝牙权限」、⑤ 要再点「申请电池白名单」——
+     * 车机上没人愿意点这些按钮。现在改成**启动就自动全要一遍**：
+     *   · 已有权限的项不重复申请（收集到 need 里为空就直接返回），不会反复打扰；
+     *   · 一次 RequestMultiplePermissions 把缺的几项连续弹完，用户只管一路「允许」；
+     *   · 全程写 AppLog，装完在设置页日志里能核对到底哪一项没给。
+     */
+    private fun autoGrantAutoUnlockPermissions() {
+        try {
+            val need = ArrayList<String>()
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add(Manifest.permission.POST_NOTIFICATIONS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
+                    != PackageManager.PERMISSION_GRANTED
+                ) need.add(Manifest.permission.BLUETOOTH_SCAN)
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED
+                ) need.add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+
+            if (need.isEmpty()) {
+                AppLog.add("自动解锁权限：通知/蓝牙/定位 已全部就绪")
+                // ★ 3.14.43：批量权限都齐了也不代表完事 —— 后台定位（始终允许）必须单独查、单独弹。
+                maybeRequestBgLocation()
+            } else {
+                AppLog.add(
+                    "自动解锁权限：自动申请 " + need.size + " 项 → " +
+                        need.joinToString(",") { it.substringAfterLast('.') }
+                )
+                launcher?.launch(need.toTypedArray())
+            }
+        } catch (t: Throwable) {
+            AppLog.add("自动解锁权限：申请异常 " + (t.message ?: t.javaClass.simpleName))
+        }
+        ensureBatteryWhitelist()
+    }
+
+    /**
+     * ★ 3.14.21：电池优化白名单也改成**直接要**，去掉中间那层自绘确认框。
+     *
+     * 旧逻辑先弹一个「去设置 / 以后再说」的 AlertDialog，并把 prompted 标记写盘 ——
+     * 用户点过一次「以后再说」就**再也不会问了**（车机上等于永久放弃后台保活）。
+     * 现在：
+     *   · 已在白名单 → 什么都不做；
+     *   · 未加入     → 直接拉起系统授权页，没有中间确认；
+     *   · 同一次启动最多弹一次（只存在内存里，不写盘）—— 这次没加成功，下次启动还会提醒，
+     *     直到真正加进白名单为止。
+     */
+    private var batteryAsked = false
+    private fun ensureBatteryWhitelist() {
+        if (batteryAsked) return
+        try {
+            if (KeepAliveHelper.isIgnoringBatteryOptimizations(this)) {
+                AppLog.add("自动解锁权限：已在电池优化白名单")
+                KeepAliveHelper.markBatteryPrompted(this)   // ★3.14.46：系统能查到 → 落标记
+                return
+            }
+            // ★★★ 3.14.46（用户：「已经设置了无限制，每次打开还是会弹」）：
+            //   小米 MIUI/HyperOS、华为、魅族等 ROM 上 `isIgnoringBatteryOptimizations()`
+            //   **恒返回 false** —— 厂商自己的省电策略与 AOSP 的 Doze 白名单是两套东西，
+            //   系统不做同步（社区一致结论：无代码解）。所以判据不能只信系统查询。
+            //   ⇒ 只要**引导过一次就落盘**，之后不再自动弹，避免每次开 App 都被拽去设置页。
+            //     设置页的「申请电池白名单」按钮保留，用户想重开随时能点。
+            if (KeepAliveHelper.batteryPrompted(this)) {
+                batteryAsked = true
+                AppLog.add(
+                    "自动解锁权限：电池白名单已引导过（国产 ROM 查询不可信，不再自动弹；" +
+                        "设置页可手动重开）"
+                )
+                return
+            }
+            batteryAsked = true
+            KeepAliveHelper.markBatteryPrompted(this)   // ★3.14.46：落盘，保证只自动弹一次
+            AppLog.add("自动解锁权限：不在电池优化白名单 → 直接拉起系统授权页（仅此一次）")
+            KeepAliveHelper.requestIgnoreBatteryOptimizations(this)
+        } catch (t: Throwable) {
+            AppLog.add("电池白名单授权异常 " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        bridge?.attachBleLog()
+        web.postDelayed({
+            bridge?.pushBleState()
+            // ★★★ 3.14.71（用户 2026-10-01：「APP 后台待了一段时间，切回前台获取不到
+            //   车况，一直停在 20 分钟前」）：
+            //   以前 onResume 只推蓝牙状态和主题，**车况一发都不补** —— 而界面那边的
+            //   5 秒定时器在后台被系统冻结（日志实证：07:22:08→07:42:17 零云请求），
+            //   回前台时它只会让下一发去撞 224 熔断窗口，于是界面永远停在上一次成功的数据上。
+            //   现在回前台显式**强制补一发**（旁路熔断窗口，见 WebBridge.statusResume）。
+            bridge?.statusResume()
+            web.evaluateJavascript("window.Q&&window.Q.onTheme&&window.Q.onTheme();", null)
+        }, 400)
+    }
+
+    override fun onPause() {
+        bridge?.detachBleLog()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        bridge?.detachBleLog()
+        bridge?.destroy()
+        try {
+            web.removeJavascriptInterface("AndroidBridge")
+            web.destroy()
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
+    }
+
+    /** 返回键：界面在非首页时先回首页，首页时退到后台（不退出，保住后台服务） */
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        web.evaluateJavascript(
+            "(function(){var a=document.querySelector('.nav-item.active');" +
+                "if(a&&a.dataset.page!=='home'){document.querySelector('.nav-item[data-page=\"home\"]').click();return '1';}" +
+                "var s=document.getElementById('sheetQr');if(s&&!s.hidden){s.hidden=true;return '1';}return '0';})();"
+        ) { r ->
+            if (r == null || !r.contains("1")) {
+                moveTaskToBack(true)
+            }
+        }
+    }
+}

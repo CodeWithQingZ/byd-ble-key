@@ -1,0 +1,126 @@
+package com.qinl.car.pub
+
+import android.app.Application
+
+/**
+ * 应用入口。
+ *
+ * ⚠ CredentialManager.init() 必须放在这里，不能只放在 MainActivity 里。
+ *   原因（"点设置闪退"的真凶）：Android 在内存不足杀掉进程后，用户从最近任务切回来时，
+ *   系统会**直接重建任务栈顶的 Activity**——如果栈顶是某个 Activity，
+ *   MainActivity.onCreate() 根本不会执行，于是 CredentialManager 的 lateinit prefs
+ *   从未初始化，设置页第一行 get() 就抛 UninitializedPropertyAccessException 直接闪退。
+ *   放在 Application 里才能保证任何入口进来时都已就绪。
+ */
+class QinlApp : Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+        CrashHandler.install(this)
+        // 版本号供日志使用（AppLog 里不能直接用 BuildConfig：AGP 8 默认关闭 buildConfig）
+        try {
+            @Suppress("DEPRECATION")
+            AppLog.appVersion = packageManager.getPackageInfo(packageName, 0).versionName ?: "未知"
+        } catch (_: Throwable) {
+        }
+        // ★ 2026-09-26：把上次崩溃栈读回来注入日志（导出日志里必带），并提示用户去哪取文件。
+        //   以前 crash.log 只写不读，导致「闪退」只能靠猜 —— 这是本次加的核对通道。
+        try {
+            val c = CrashHandler.lastCrash(this)
+            if (c.isNotBlank()) {
+                AppLog.lastCrash = c
+                AppLog.add("⚠ 上次运行崩溃过，完整堆栈已附在「导出日志」顶部")
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    try {
+                        android.widget.Toast.makeText(
+                            this@QinlApp,
+                            "上次运行崩溃过。崩溃日志：设置 → 导出日志，或文件管理里找「"
+                                + CrashHandler.publicHint() + "」",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            CredentialManager.init(this)
+        } catch (e: Throwable) {
+            // Keystore 初始化失败也要让 App 起来，否则连看崩溃日志的机会都没有
+            e.printStackTrace()
+        }
+        // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
+        //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
+        //   用户要日志是为了排障，能力保留、落点换成本机。
+        try {
+            LogUploader.start(this)
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.14.66（用户：「我巴法云关空调关不掉，不知道是后台设置没启动还是怎么的」）：
+        //   小爱语音的 MQTT 原来**只在 BleScanService.onCreate 里起** —— 蓝牙守护没跑起来
+        //   （用户关了蓝牙 / 保活没拉到服务）时，MQTT 压根没连，小爱喊了也没人听。
+        //   这里在 Application 里也起一次（start() 幂等，已在跑就直接返回），
+        //   让"小爱控车"不依赖蓝牙守护是否在岗。
+        try {
+            com.qinl.car.pub.cloud.BemfaMqtt.start(this)
+        } catch (_: Throwable) {
+        }
+        // ★ 2026-09-26：把 Context 交给设备指纹模块。
+        // ★★★ 3.14.74：**并在这里立刻生成一次**（get() 幂等：有缓存就直接返回）。
+        //   为什么必须在这里主动调：全库以前**只有这一句 attach()、从没人调过 get()**，
+        //   于是指纹永远是空 → 每条登录请求都带 imeiMD5=000…0 → 云端判异常设备 → code=2。
+        //   放在启动时生成，一是让「设置 → 导出日志」的诊断能显示「设备指纹 ✅」，
+        //   二是保证任何入口（含从最近任务切回、后台服务先起）都有指纹可用。
+        try {
+            DeviceFingerprint.attach(this)
+            DeviceFingerprint.get()
+        } catch (_: Throwable) {
+        }
+        // ★ 3.14.2（用户要求：APK 里不要内置蓝牙底数据）：**不再写入任何内置钥匙**。
+        //   这里改成一次性清理历史内置/污染数据 —— 旧版 seedDefaults 写进去的假 KA、
+        //   3.14.0 组装出的坏 spVehiclieBtDKs 等。清完必须重新扫码才可能解锁。
+        //   必须放在 CredentialManager.init 之后（依赖它的 prefs）。
+        try {
+            com.qinl.car.pub.bluetooth.BydBleKeyManager.purgeLegacyBuiltinData(this)
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        }
+        // ★★★ 3.14.78（用户：「蓝牙也彻底废了」的**真凶**）：启动即把白盒加密通道拉起来。
+        //
+        //   为什么会废（日志铁证 phone-logs/phone-20261001.log 16:07:23）：
+        //     `钥匙同步：✗ 通道未就绪：`   ← initErr 是空的 ⇒ **WatchChan.init() 从来没被调过**
+        //
+        //   ★ 2026-10-03 更新：`WatchQrService`（扫码授权）是**蓝牙钥匙唯一来源**，
+        //     它建激活件时必走 `BydBleKeyManager.rebuildSpVehicleBtDks`
+        //       → `WatchChan.b(json, "", DEVICE_OFFICIAL)`  ← 通道未就绪就抛「通道未就绪：」
+        //       ⇒ 激活件 spVehiclieBtDKs 建不出来 ⇒ realBleKeyReady() 恒 false
+        //       ⇒ 「开始连接」拿不到真钥匙 ⇒ 认证帧车机回 2bd8（拒绝）。
+        //     （原「登录直下发 / BleKeyServerSync」已删，不再是这条链的一部分。）
+        //
+        //   init() 是**纯本地**的：读 assets/byd/predata_tables.json + wb_keys.json，
+        //   再加载 libwbsk_crypto_tool.so —— 不联网、不涉及任何服务器，幂等（已就绪直接返回）。
+        //   必须放在 CredentialManager.init 之后（rebuild 路径依赖它的 prefs），也必须在
+        //   BydBleKeyManager 相关逻辑之前。
+        try {
+            com.qinl.car.pub.cloud.WatchChan.init(this)
+            AppLog.add(
+                "启动⓪：白盒加密通道 " +
+                    (if (com.qinl.car.pub.cloud.WatchChan.isReady) "已就绪（蓝牙钥匙可正常重建）"
+                    else "初始化失败 → " + com.qinl.car.pub.cloud.WatchChan.lastError)
+            )
+        } catch (e: Throwable) {
+            AppLog.add("启动⓪：白盒加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
+        }
+        // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
+        AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
+
+        // ★★★ 2026-09-29 本地化：启动时的「凭据上传服务器 + 从服务器拉钥匙」两步
+        //   （BleKeySync.syncUp / pullIfMissing）**整体删除** —— 服务器没了，
+        //   凭据只存在本机加密存储里，钥匙用主域直查或扫码授权拿，都不经过第三方机器。
+        //   所以这里不再起那个后台线程：启动更快，也不会因为连不上服务器而卡住。
+        //
+        //   （原位置保留这行打点，方便对照日志看出这条链路真的被拿掉了）
+        AppLog.add("启动⓪：本地化模式，无服务器依赖")
+    }
+}

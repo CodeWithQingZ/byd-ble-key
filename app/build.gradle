@@ -1,0 +1,480 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.qinl.car.pub'
+    compileSdk 34
+    defaultConfig {
+        applicationId "com.qinl.car.pub"
+        minSdk 25
+        targetSdk 34
+        // 版本号与交付文件名保持一致：qinl-car-<versionName>-release.apk
+        // 3.3.0：主界面精简 + 修蓝牙绑定回显 + 新增预约空调（滚轮样式）+ 车内蓝牙抑制 + 控车超时 30s
+        // 3.3.1：修 BookingActivity 启动崩溃（cardDuration/cardCycle 布局是 LinearLayout，代码误转 TextView）
+        // 3.3.2：修"显示失败但车实际动了"——/push 云服务链路响应没有顶层 ok，只有 legacy_ok，
+        //        之前全部误判失败；失败原因改为优先读服务器 legacy 字段的人话文案
+        // 3.3.3：修设置页「车内蓝牙抑制」开关不回显不保存（布局有开关但代码没接逻辑，纯摆设）
+        // 3.3.4：（占位）
+        // 3.3.5：修已配对蓝牙扫不到——绑定页先并入 bondedDevices；绑定目标经典连接
+        //        （A2DP/HFP/LE_AUDIO）时广播停止，服务判定改为 connected-profile 兜底为「近」
+        // 3.3.6：Android 12+ 砍定位权限——BLUETOOTH_SCAN 声明 neverForLocation 后
+        //        扫描与定位脱钩，后台扫描不再持定位（省电）；11 及以下保留旧逻辑
+        // 3.3.7：移除经典蓝牙判近兜底——媒体蓝牙（A2DP/HFP）功率过强导致下车走远仍误判在车旁、
+        //        无法锁车的问题；距离判断严格只认钥匙/车锁 BLE 真实广播 RSSI；车机抑制严格只认 CAR_BT_MAC
+        // 3.4.0：全面升级数字签名蓝牙控车——去传统扫描盲试，引入原厂 JniBtLib / wbsk_crypto_tool
+        //        SO 动态库与加签握手 (AppRnd -> VehicleRnd -> AuthKa -> SignedCtrlFrame)，实现毫秒级蓝牙直控
+        // 3.5.0：智能逐个握手匹配与纯数字签名无感开闭锁——彻底废除 RSSI 猜距离与多余冗余参数，
+        //        支持「智能逐个握手匹配」验证真车硬件，握手成功即解、断开连接即锁
+        // 3.5.1：显式指定 TRANSPORT_LE 物理层隔离——彻底阻断 Android 将车机作为经典蓝牙免提设备连接、
+        //        杜绝车机误弹"网络电话"通话界面；确保只在专属 BLE 特征值通道执行加签握手与控车
+        // 3.5.2：补全 00002902 CCCD 通知描述符写入——打通车机向手机下发随机数的通知通道，
+        //        解决握手收不到车机响应导致按钮超时无效的底层通信故障
+        // 3.5.5：扫描按 BYD BLE3 广播特征精确识别车机(★置顶)，修空串 contains 误匹配，新增 BLE 调试页
+        // 3.5.6：调试页新增 Native 库自检——打印 so 加载结果 + 每个 JNI 调用的真实返回/异常，
+        //        定位「获取指令码失败」根因（so 加载失败 or 方法返回 0）
+        // 3.5.7：★关键修复——补上原厂 so 依赖的兼容类 com.byd.ble.channel.utils.SignCheck
+        //        （so 内部 JNI FindClass 该类并读 realCer/调 check()Z；第三方包缺此类导致
+        //         ClassNotFoundException → 所有 native 调用失败 → "获取指令码失败"）
+        // 3.5.8：SignCheck 成员由 static 改为**实例**——3.5.7 实测报
+        //        NoSuchFieldError: no "Ljava/lang/String;" field "realCer"（无 static 字样）
+        //        证明 so 用的是 GetFieldID/GetMethodID（实例），故 realCer/check() 改为实例成员
+        // 3.7.2：引入毫秒级时间戳——判定车机帧是「主动推送」还是「对 AppRnd 的应答」；
+        //        parseVehicleRndFrame 打印 native ret + outBuf；新增 sentAuthKa 阶段标志避免同帧二次解析
+        // 3.8.0：★静态分析 so 符号表（该 so **未 strip**，含 308 个 JNI 导出函数）——
+        //        官方 SDK 随附的 BtJniUtils.java **并不完整**（缺 createWakeUpFrame 等）；
+        //        同时精确印证了 3.6.0/3.7.0 的签名修正：
+        //          _Z20parseVehicleRndFramePhS_ = parseVehicleRndFrame(uchar*, uchar*)  ← 双缓冲✓
+        //          _Z20parseAuthResultFramePh   = parseAuthResultFrame(uchar*)           ← 单参✓
+        //          _ZN7KaUtils4crc8EPhii        = KaUtils::crc8(uchar*, int, int)        ← 三参✓
+        // 3.8.1：★握手候选帧枚举。3.7.2 实测：AppRnd 发出后 582ms 车机回固定帧（数据长度字段=0），
+        //        parseVehicleRndFrame 返回 null、outBuf 全零 → 该帧不是 VehicleRnd，
+        //        说明「连上就发 AppRnd」不是正确的第一步。公开资料查不到 BYD BLE3 协议层细节，
+        //        故改为**枚举** so 里真实存在的各「首帧」构造函数，让车机自己给出答案。
+        //        两段分离：① 生成候选帧（调 native，有崩溃风险，在家点，闪退自动跳过）
+        //                 ② 依次发送候选帧（只发已生成字节，不碰 native，到车边一次跑完）
+        // 3.8.2：（结论已被 3.8.3 修正）曾以为"只发一帧 Version 就够了"—— 实测证明不够。
+        //        本版留下的有效资产：parse 的两级回退（outBuf 非零前缀 / 按实测帧结构摘 offset[5..12]）。
+        // 3.8.3：★★★ 照搬实测有效序列，前置帧不再做减法 ★★★
+        //        3.8.1 枚举里，AppRnd 之前车机先后收到 WakeUp×2 → Version×2 → StatusInquiry×2
+        //        （共 6 次写入），随后 AppRnd 才拿到 8B 随机数（响应标志=01）；
+        //        而 3.8.2 只发 Version 一帧就发 AppRnd → 车机又回标志=00、数据全 ff，无随机数。
+        //        ⇒ 前置序列不可减，原样复刻三步：
+        //          WakeUp（车机不应答，靠超时推进）→ Version → StatusInquiry → AppRnd → AuthKa → …
+        //        TIMEOUT_MS 由 10s 提到 20s（前置序列本身就要等约 4s）。
+        //        ★ 同时把「自检/后台握手」路径（verifyVehicleHandshake）也补上同款三步前置序列，
+        //          —— 之前只有解锁路径有，自检仍裸发 AppRnd，必然拿不到随机数（只改一半＝没改）。
+        // 3.8.4：★ 内置车钥匙密钥 ★
+        //        用户要求：每次卸载重装都要重输密钥太麻烦，直接内置。
+        //        做法：32 位 hex 不写明文进 APK（防 strings 扫），逐字节 XOR(0x5B) 混淆，
+        //             运行时还原；首次启动写入 Keystore 加密存储；用户手填过则不覆盖。
+        // 3.8.5：★★★ 前置序列「每帧发两遍」——第三次修正同一个坑 ★★★
+        //        3.8.4 主流程日志（车机 16:35）实测：三步都发了、也都有响应，AppRnd 仍回标志=00。
+        //        把 3.8.1 成功那次留档的帧字节/车机响应逐项对齐后，**唯一差异**是：
+        //          3.8.1 = 每帧写两遍（有响应写 + 无响应写），共 6 次写 → AppRnd 拿到随机数 ✅
+        //          3.8.4 = 每帧写一遍，共 3 次写                      → AppRnd 标志=00  ❌
+        //          （帧字节相同：StatusInquiry 两次都是 5bb5939e…；车机响应也完全相同）
+        //        ⇒ 本版把「顺序」和「遍数」一起照搬：WakeUp/Version/StatusInquiry × 各两遍 = 6 次写。
+        //          抽成 HandshakePreSequence 驱动器，**解锁路径与自检路径共用**（不再分叉）。
+        //          另加兜底：AppRnd 第一遍若仍为标志=00，补发第二遍（3.8.1 里第 7、8 次写双双成功）。
+        //          TIMEOUT_MS 20s → 45s（前置最坏 18s）。
+        // 3.8.6：★ 推翻自己前四版的方向，回归官方流程 + 加入"签名探测"★
+        //        关键发现（来自另一个工作区的工作产物，位于 2026-09-18-20-34-08）：
+        //          · 手表版 App 的 APK（未加固）里挖出官方 BLE SDK 的 BtJniUtils 声明：
+        //            createAppRndFrame = "**连接后第一步发出**"（⇒ 根本没有前置序列！）
+        //            createAuthKaFrame(ka, userId, vehicleRnd)、createCtrlCmdFrameWithUserInfo(cmdCode, userId, ka)
+        //            —— 与我们现用签名（少 userId / 顺序相反）**不一致**
+        //          · 我们前四版折腾的 createWakeUpFrame / createVersionFrame /
+        //            createVehicleStatusInquiryFrame **在官方 SDK 里根本不存在**，
+        //            是从 so 符号表挖出来拼的，调用属未定义行为。
+        //        ⇒ 本版：① 主流程删除全部前置序列（回归官方"连接后直接 AppRnd"）
+        //               ② 新增「JNI 签名探测」：把两套说法的每种重载都声明并逐个调用，
+        //                  ✅链接成功 / ⛔UnsatisfiedLinkError / ✗异常，**一次定真身**
+        //                  （在家点「探测带参 native」即可，不必去车边；崩溃安全设计同候选帧）
+        //               ③ 补入 assets/byd/wbsk_tables.json（官方 App 自带的 AES 白盒表）
+        //        ⚠ 两种签名说法互相矛盾（parseVehicleRndFrame 传两参并未崩溃），故不靠猜，靠探测。
+        // 3.9.6：★精准匹配原厂证书 SHA1 指纹：
+        //        1. 注入与 so 内部硬编码 100% 吻合的官方签名 SHA1: 03:E9:5B:3E:E3:53:6E:55:18:BE:E8:68:35:A2:8A:C8:B3:06:7F:D3
+        //        2. 彻底解决 GetStringUTFChars 内存溢出闪退，安全放行 SO 执行动态控车指令计算！
+        // 3.9.42：★★★ 撤回 3.9.39~3.9.41 的「修复 so」方向（那三版是在修一个不存在的问题）★★★
+        //        铁证（3.9.37 真机日志，见 qinl_diag_mi15.txt）：原始 libJniBtLib.so **一直加载正常** ——
+        //          createAuthenticationFrame -> 20B ✅ / createAppRndFrame -> 20B ✅ /
+        //          parseVehicleRndFrame 取到 mCarRandomData ✅ / 控车帧生成 ✅。
+        //        经 ELF 复算确认：原始 so 的 .dynamic 在 linker 的映射路径（PT_LOAD p_offset→p_vaddr）下
+        //          完全有效（30 个 entry，DT_NEEDED/SONAME/DT_INIT 齐全），**它根本没加壳**；
+        //          而 3.9.39 手工 dump 出来的那份在 va 0xb2ef0 处全零 → 才是真正加载不了的坏件。
+        //        ⇒ 本版把 jniLibs 恢复为原厂原始 so（libJniBtLib.so md5=4557131f…，680160B；
+        //          libwbsk_crypto_tool.so md5=099b7b20…，452008B），代码回到 3.9.38 基线。
+        //        另加固 userId 读取：SP 里非 18 位纯数字的脏值（旧版误存的 "10"）自动清除并回落官方
+        //          identifier，避免默认值被脏值顶掉、密钥派生继续用错盐。
+        //        ★ 3.9.43（破案44，btsnoop 实证）—— 2bd8 60 的直接根因已定位：
+        //          官方握手是「反复发 AppRnd，直到车机回 2ad6 data[4]=01+8B vRnd，随后立刻发控制帧」；
+        //          旧版收到 2ad6 00（车机"本轮未就绪"）就 finishOnce 判失败终止，永远走不到成功分支。
+        //          实证 btsnoop_260919_035449：AppRnd→00, AppRnd→00, AppRnd→01+vRnd, CTRL→2bd8 01 ✓。
+        //          ⇒ 本版改为：2ad6 00 → 150ms 后重发 AppRnd（上限 8 轮）；1.2s 无应答 → 同样重发；
+        //            拿到 01+vRnd 立刻发控制帧（不插任何帧）。
+        //        ★ 3.9.44：加「离线复现实验」按钮 —— 抓包 11 组官方样本喂本机 so 复现控制帧，
+        //          判定 2bd8 60 到底是"so/材料不匹配"还是"运行时状态/时序"问题（无需真车）。
+        //        ★ 3.9.45（破案45）：内置 spVehiclieBtDKs 换成手表 App 当前最新值，
+        //          旧的保留为候选#1；离线复现实验改为遍历全部候选 × userId × cmdCode。
+        //        ★ 3.9.46：离线实验扩大参数空间 —— cmd 0..15 × kaKey(pwdHex/dkHex) × userId × sp候选。
+        // 3.12.3：★主界面彻底去重复 + 补齐缺失能力
+        //        1) 删原生「高级工具箱/SettingsActivity」入口（与 WebView 设置完全重复）；
+        //           巴法云 UID 迁到主界面服务器卡（巴法云只认私钥 UID，服务器不存账号密码）。
+        //        2) 删过时的「蓝牙扫描绑定车机」「二维码登录」（云端下发，无需扫）。
+        //        3) 主界面新增比亚迪账号/控车密码/PIN 输入（此前无处登录）；
+        //           全部凭据 AES 加密落盘，绝不存明文。
+        //        4) 夜晚模式图标修复（btnTheme 原来没有 click 监听，点了没反应）。
+        //        5) 新增媒体蓝牙抑制（可选项）+ 座椅占用传感器参与开闭锁判定：
+        //           优先级 座椅有人 > 媒体蓝牙 > RSSI 阈值。
+        //        6) 远控功能补齐（锁/解锁/闪灯/鸣笛/找车/车窗/后备箱/启动/熄火/预约空调），
+        //           删掉冗余项；关于页写明版本与说明；新增图文教程。
+        // 3.12.6：★★深层闪退隐患修复（静态审计发现，均为真实缺陷；含 3.12.5 全部修复）
+        //        1) CredentialManager.init 在 BleScanService.onCreate 里是**裸调**
+        //           （QinlApp 里却有 catch，两边不对称）——Keystore/EncryptedSharedPreferences
+        //           建不起来时的真实故障链：Application 兜住 → MainActivity 起来 →
+        //           启动④拉起服务 → 服务里再 init 再抛 = 【打开即闪退】。
+        //           现改为 init 自己吞异常：先建 → 失败就删掉损坏文件重建 →
+        //           仍失败进入「降级只读」（get 返默认值 / put 静默丢弃），
+        //           ⚠ 绝不回落到明文 SharedPreferences（用户要求资料必须加密），也绝不崩。
+        //           prefs 访问全部走安全取值，顺带消除 lateinit 未初始化异常。
+        //        2) 扫描协程 while 循环体**无任何异常兜底**，CoroutineScope 也没挂
+        //           CoroutineExceptionHandler —— 循环内 CredentialManager.get /
+        //           BydBleKeyManager.getInstance / verifyVehicleHandshake / evaluateProximity
+        //           全是裸调，任一处抛出（蓝牙被系统关、Keystore 失效、GATT 状态异常）都会
+        //           【直接崩掉整个进程】= 打开 App 几秒后闪退。现改为单轮出错只跳过、留痕继续。
+        //        3) @JavascriptInterface 方法跑在 WebView JavaBridge 线程，抛异常无人接 = 崩进程；
+        //           而 version/config/bleState/mediaBtState 是 JS 启动必调的。现全部自带兜底 + 安全返回值。
+        //        4) CarBtSuppressor.init 的 catch 从 SecurityException 放宽到 Throwable。
+        //        5) 修正 MainActivity 里 ThemeManager.applyBeforeCreate 的调用位置
+        //           （原在 super.onCreate 之后 → 主题不生效）。
+        // 3.14.0：★★★ 扫码授权搬进 APK（用户 2026-09-26 指示）★★★
+        //        云端做不到自动扫码（比亚迪硬性要求官方 App 点确认，实测 code=226 绕不过），
+        //        所以不再依赖服务器出码页：**授权窗口直接做在 App 里**。
+        //        用户点「开始连接」/「扫码授权钥匙」→ 弹窗显示二维码 → 用比亚迪官方 App 扫 →
+        //        点确认 → App 自动换 token 并取回**真实蓝牙钥匙 dk** → 写入本机 → 本地 BLE3 链路立刻生效。
+        //        **整个蓝牙数据链路不经任何云端**（只跟比亚迪官方服务器通信拿钥匙）。
+        //
+        //        1) 新增 App 内手表通道客户端（逐字移植服务器实测通过的 Python 实现）：
+        //             LinshuPy       —— Python 风格 JSON（服务端签名/加密作用在 json.dumps 串上，
+        //                               Android 紧凑格式**是错的**，必须带 ", " / ": "）
+        //             LinshuCrypto   —— obfMd5 / hmacSha256Hex / aes256Cbc*Base64Key / buildWatchSign
+        //             LinshuChannel  —— ct.b()/ct.c()：6 张 pre 置换表 + 设备字段追加(checkcode) +
+        //                               白盒 AES + base64
+        //             LinshuWatchClient —— createQrCode / getQRCodeStatus / getToken / getWatchBlueInfo
+        //             WatchQrService —— 出码→轮询→换 token→取 dk→落盘 的编排 + 二维码 PNG 生成
+        //        2) 白盒 AES **不自己实现**：服务器上把白盒算法用纯 Python 复刻后与原生库对不上
+        //           （填充规则不同），所以直接用 JNI 调原厂 libwbsk_crypto_tool.so
+        //           （com/wbsk/CryptoTool.java，只依赖 libc/libdl/liblog）。
+        //           jniLibs 里那份也换成服务器上实测通过的原厂件（md5 6111f3b2…）。
+        //        3) ★★★ 最后一环打通：真实 dk → spVehiclieBtDKs ★★★
+        //           对照分析 ka.p0(userId, vin, dk, keyNumber)（ka 实现）：
+        //             spVehiclieBtDKs = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":…})
+        //           它是 createAuthenticationFrame 的**唯一有效入参**。以前 qinl-app 把内置那份
+        //           （过期的：428 字符里第 300 字符起 127 个不同）硬塞进去，so 派生的控制帧密钥是旧的
+        //           → 车机恒回 2bd8 60。现在扫码后按真实钥匙重建并优先使用。
+        //        4) activateBleKey 里 pwd 改用云端 blueToothPassword（原来写死内置，与真实钥匙不配套）；
+        //           checkIkeyValid 的 crc(-842905528) 只对内置钥匙有效 → 真实钥匙下跳过该本地自检
+        //           （它本来就不阻断流程）。
+        //        5) 每次「开始连接」先尝试**静默刷新**（用托管会话直接拉最新 dk，免再扫），
+        //           只有会话失效时才弹授权窗口。
+        // 3.14.23：★★★ 刷新链路重做 + 设置图标修复 + 标签页左右滑动（用户 2026-09-27 报）★★★
+        //        1) 「车况时间不变化 / 下拉刷新服务器不返回数据或者直接离线 / 右上角刷新也一样」
+        //           —— 三个真病根，全在这版修掉：
+        //             · App 从来没给服务器带过 fresh=1 → 服务器 /status 一直吃 120 秒缓存，
+        //               120 秒内连点刷新拿到的是逐字节相同的旧包（时间当然一动不动）；
+        //             · 顶栏那个时间显示的是 ts（比亚迪云上报的车机数据时间），车没上报就是死的；
+        //             · 刷新失败时前端把真实原因吞成一句「车况读取失败」，看不出卡在哪。
+        //           改法（原生 + 前端 + 服务器三处一起动）：
+        //             · ServerApi.status(fresh) —— fresh 时拼 &fresh=1，并改用 liveClient（读超时 75s；
+        //               原 35s 对"现去比亚迪云取一趟"根本不够，一超时就是用户看到的"直接离线"）；
+        //             · WebBridge 新增 statusFresh()（零参，避开 @JavascriptInterface 参数个数报错），
+        //               fresh 失败时自動回退一次缓存读并标 stale=true → **刷新失败也不清空界面**；
+        //             · 前端：按钮/下拉/控车后/保存配置后一律走 statusFresh；60 秒静默轮询仍走缓存；
+        //               顶栏改显「刷新于 <fetch_ts>」精确到秒（每次刷新都不同，刷没刷一眼可辨）；
+        //               失败时把服务器原话照实显示，并保留上一份数据；
+        //             · 服务器 qinl-live/car_hub.py 的 /status 按 fresh 分流到 car_status_live()
+        //               （不读缓存、失败不回退），brief 增 fetch_ts；byd_service.do_status(fresh=True)
+        //               把轮询节奏从 2.0s×10 压到 首查0.8s + 1.2s×15，更快拿到数据。
+        //        2) 「设置 这个地方图标显示不全」—— 底部导航齿轮。栅格化实测（dpr=2）：
+        //           旧齿轮齿间间隙只有 0.78 物理像素 ≈ 0.39 css px，24px 渲染时牙齿被抗锯齿糊平，
+        //           整个齿轮看着就是"糊了 / 显示不全"；而且它的墨水包围盒 20.6×18 是四个里最大的
+        //           （其他 14~20），右边只剩 1.2 单位余量。
+        //           改法：齿轮按 24px 可辨识度重算（外半径 8.4 / 8 齿 / 齿根间隙 20° 齿顶 25°，
+        //           齿根处间隙 2.22 单位 = 24px 下 2.22px，比旧件清晰 3.6 倍；中心孔 evenodd 挖空）；
+        //           另外把车辆/蓝牙/行程三个图标各包一层 <g> 等比缩放到 ~17 单位宽，
+        //           四个图标光学尺寸拉齐（15.5 / 17.0 / 17.0 / 16.5）。生成脚本见工作区 gen_gear.py。
+        //        3) 「标签页切换可以直接左右滑动切换」—— #content 上加横向手势：
+        //           只在明确横向手势上生效（|dx|>12 且 |dx|>|dy|*1.25），全程不 preventDefault，
+        //           纵向滚动/下拉刷新/首页长按换图全部照旧；起点落在横向可滚动子元素里则不接管；
+        //           拖动跟手（阻尼 0.42，到头 0.16 橡皮筋），松手位移>56px 或速度>0.35px/ms 才切页，
+        //           否则回弹；切页复用 showPage(id, dir)，底部标签栏高亮自动同步。
+        //        4) 顺手修一个隐藏 bug：showPage() 里三处 `warn(...)` 引用的 warn **从未定义**，
+        //           而文件跑在 'use strict' 下 → 抛 ReferenceError，还发生在 catch 内部，
+        //           等于 curPage 落定之后的逻辑会被整个掀掉。已补 warn() 实现。
+        // 3.14.24：★ 修「时间是 1970-01-22」（用户 2026-09-27 报）★
+        //        病根：秒/毫秒时间戳的判据用的是**字符串长度**
+        //              var ms = Number(ts) * (String(ts).length <= 10 ? 1000 : 1);
+        //              服务器 car_hub 的 now() = time.time() 返回 float，
+        //              序列化成 1790445662.0685594 —— 18 个字符 > 10 → 被判成"毫秒"
+        //              → 不乘 1000 → new Date(1790445662) = 1970-01-22 01:20 (CST)。
+        //              老的 ts 恰好是 10 位整数所以一直没爆，是我 3.14.23 新加的浮点
+        //              fetch_ts 把这个潜雷踩出来了。
+        //        改法（两头都堵）：
+        //          · 前端抽 toMs()，改按**数值量级**判断（< 1e11 视为秒）——
+        //            与字符串形态彻底解耦，且字符串数字也能正确解析；
+        //            fmtTime 与 fmtTimeSec 共用它（原实现把这个坏判据抄了两份）。
+        //          · 服务器 fetch_ts 改 int(now())，避免其它消费方（curl / 抓包 / 第三方脚本）
+        //            再踩一次同样的坑。纯 UI 层修复，其余行为不变。
+        // 3.14.45：★★★ 修「每次开 App 都弹系统关联框」（用户 2026-09-29 报）★★★
+        //        现象：每次打开 App，顶部弹一次「正在寻找附近的设备…」，紧跟着弹系统的
+        //              「要允许 BYD 控车访问 BYD BLE3 吗」，每次都必须手动点一下。
+        //        根因：3.14.44 引入 CDM 后，MainActivity.onCreate 每次都调 ensureCompanion()；
+        //              它在「未关联」时会自动弹关联框。而小米 HyperOS / MIUI 的
+        //              CompanionDeviceManager.myAssociations **漏报**已经关联过的 BLE 设备
+        //              （系统设置里关联明明在，API 查不到）→ isAssociated() 每次判 false
+        //              → 每次都以为"还没关联"→ 每次都弹。这是 ROM 的问题，不是逻辑问题。
+        //        修法（两层，双保险，都在 CarCompanion 里）：
+        //          ① everAsked / markAsked —— 「已自动询问过」标记落盘。associate() 一进来就
+        //             打标记；MainActivity.ensureCompanion() 弹框前先查，问过一次就**永不自动弹**。
+        //          ② localAssocOk / setLocalAssocOk —— 本地「关联成功」标记。onAssociationCreated /
+        //             onPickerResult 成功那一刻落盘；isAssociated() 改为「问系统 or 看本地标记」，
+        //             系统漏报时用本地标记兜底，不再误判为未关联。
+        //        效果：关联框最多弹一次，之后无论如何都不再自动骚扰（用户仍可在蓝牙页手动重开）。
+        //        ★ 注意：ensureObserving() 只做"已关联→恢复观察"，绝不弹框；弹框唯一入口是
+        //          MainActivity 的自动询问（受 everAsked 门控）+ 用户手动点击。
+        // 3.14.46：★★★ 两件事 —— ① 修「每次开 App 都弹电池优化页」；② 打通「双控」最后一公里 ★★★
+        //
+        // ① 电池优化页每次都弹（用户 2026-09-29 报：「已经设置了无限制，每次打开还是会弹」）
+        //    根因：**厂商 ROM 的已知缺陷**。小米 MIUI/HyperOS、华为、魅族上，
+        //          即使用户把应用设成「省电策略 → 无限制」，`isIgnoringBatteryOptimizations()`
+        //          也**恒返回 false** —— 厂商省电策略与 AOSP 的 Doze 白名单是两套互不同步的东西
+        //          （社区一致结论：无代码解）。而 ensureBatteryWhitelist() 的 batteryAsked
+        //          只存内存、且判据只信系统查询 → 每次启动都判「未加白」→ 每次都弹。
+        //    修法（与 3.14.45 的 CDM 门控同构）：
+        //          · 新增 BatteryPrompted 本地标记（KeepAliveHelper）；
+        //          · ensureBatteryWhitelist()：引导过就不再自动弹（设置页按钮保留，随时可手动重开）；
+        //          · 统一判据 isBatteryOk() = 系统查询 or 本地标记 —— 状态显示也修了
+        //            （原来在国产 ROM 上会永远显示「未加白」，让用户以为没设成功）。
+        //
+        // ② 「双控」（蓝牙 + 云端）只剩云端（用户：「他们那些参考实现的工程都能双控，为什么你的不行」）
+        //    根因：蓝牙直控要求**本机有蓝牙钥匙**，而原来的唯一路径是「扫码授权」——
+        //          没扫过就永远没有钥匙 → 蓝牙通道不通 → 只剩云端。官方 App 是账号登录即自带钥匙。
+        //    修法：新增 BleKeyServerSync —— App 启动时若本机没钥匙，自动调服务器 8787
+        //          `GET /btkey/status`（账号登录态直查比亚迪主域，**零扫码**）拿
+        //          dk/keyNumber/vin/车机MAC → 按扫码同款方式落盘 + 重建 spVehiclieBtDKs。
+        //          蓝牙通道随之就绪，「双控」闭环。已有钥匙（扫码那份）不覆盖，失败也不影响云端。
+        //          · WebBridge 新增 doSyncBleKey/syncBleKey + push("onKeySync")
+        //          · 蓝牙页新增「蓝牙钥匙（零扫码同步）」行（可点）
+        // 3.14.47：★★★ 保活「保护协议」升级 —— 借鉴迪控（com.ble.control）的 keepalive_daemon ★★★
+        //        来源：另一个窗口完成的 `dikong_reverse` 工程（主包是梆梆全量加固，
+        //        但内嵌了 3 个**未加固**的 APK，其中 keepalive_daemon.apk 是完整的保活实现，99 个 Java 可读）。
+        //        用户评价「那套蓝牙扫描机制和保护协议做得非常好」，选定做前两块（第 3 块"独立守护 APK"待定）。
+        //
+        //        ① **有序广播回执**（原来跨进程拉主服务是**盲发**，成没成不知道）：
+        //           · 新增 `WakeProtocol`：`com.qinl.car.pub.action.KEEPALIVE_WAKEUP` +
+        //             `sendOrderedBroadcast(..., resultReceiver, ...)` —— 有序广播才能拿回执；
+        //           · 新增 `WakeRequestReceiver`（**静态注册**，Manifest 里）：只有静态注册的
+        //             receiver 由系统保管，本 App 进程被杀后系统仍会为投递广播把进程拉起来
+        //             —— 这正是"叫醒"能力的来源；
+        //           · 回执语义（对方 setResultData）：`ok` 已受理并安排拉起 / `running` 本来就在跑 /
+        //             `token` 令牌不符 / `no_ack` 没收到；
+        //           · 带 `token` 防伪，防止外部 App 随意唤醒。
+        //           · `GuardService.ensureMainStarted()` 本地启动被拒时改走本协议。
+        //
+        //        ② **三级阶梯重试**（借 `StartReceiver.scheduleRetries` 的 15s/60s/180s）：
+        //           `ServiceWatchdogReceiver.scheduleLadder()` —— 三次闹钟都直接指向 BleScanService
+        //           （`PendingIntent.getForegroundService`，系统豁免路径）。原来一次拉不起来就没下文了。
+        //
+        //        ⚠ 迪控那套依赖**无障碍服务**做保活目标判定（`getInstalledAccessibilityServiceList`），
+        //          用户早已明确否决无障碍路线（耗电/常驻/不静默）⇒ **本次只取广播协议与重试策略，
+        //          不引入无障碍**。第 3 块（独立守护 APK）要做也是另出包，不在这版。
+        // 3.14.74：★★★ 修「换签名重装后怎么填都登不上」——登录恒回 code=2 ★★★
+        //        现象：装完 3.14.73（轮换了签名、因此必须卸载重装）后，账号密码都对，
+        //              登录一律 `BydException：登录失败：code=2 网络繁忙，请稍后再试`；
+        //              日志诊断里「设备指纹：⚠ 没生成」。
+        //        根因：**设备指纹从来没被生成过**。
+        //          · `BydLocal.config()` 是唯一读指纹的地方，读到空就回落到 `DeviceProfile()`
+        //            默认值 —— 那套默认值的 imeiMd5 是 **32 个 0**；
+        //          · 而全库**只有 `QinlApp` 调了 `DeviceFingerprint.attach()`，
+        //            从来没人调过 `DeviceFingerprint.get()`** → 指纹永远为空。
+        //          · 09-29 之前指纹能work，是因为它是**服务器时代写进加密存储的存量值**；
+        //            换签名 ⇒ 安卓强制卸载重装 ⇒ 加密存储清空 ⇒ 存量值没了 ⇒ 再无代码重建。
+        //          这正是 `DeviceFingerprint` 类头注释 2026-09-26 已实锤的那句：
+        //          「全 0 imeiMd5 ⇒ 比亚迪判异常设备 ⇒ 登录 code=2，怎么填都登不上、换账号也没用」。
+        //        修复三处：
+        //          ① `BydLocal.config()` 改调 `DeviceFingerprint.get()`（现取现建，绝不再落全 0）；
+        //          ② `DeviceFingerprint` 种子**与签名解耦** —— 不再用 ANDROID_ID
+        //             （API 26+ 的 ANDROID_ID = HMAC(签名, 包名+用户)，换签名它就变），
+        //             改用 Build.* 的「机型+固件」常量，跨重装/跨签名/跨重启都稳定；
+        //          ③ `QinlApp.onCreate` 启动即 `get()` 一次，保证落盘且诊断里能看到 ✅。
+        // 3.14.75：★★★ 一轮「功能与预想不一致」的集中修复（只读审计 → 逐条改，共 6 处）★★★
+        //        背景：用户「很多代码实现和我预想的不一样，并且越做问题越多」。
+        //        根因不是某个 bug，而是**项目长期没有唯一真源 + 没有 git**：
+        //        代码散在 7 份会话工作区副本里，每个新会话从另一份旧代码接着改。
+        //        2026-10-01 已把全部源码汇集到唯一真源目录并建 git，
+        //        本版即在该唯一真源上进行的第一轮修复。
+        //
+        //        ① **[高] 空调参数被静默丢弃**（wui/WebBridge.kt cmd 的动作表）
+        //           现象：连着蓝牙时把温度设成 22℃ 点「开启空调」，车按**它自己的旧设定**开，
+        //                 界面却提示"蓝牙直控完成"—— 用户完全看不出参数丢了。
+        //           根因：3.14.38「所有动作优先蓝牙」把空调从云端挪到了蓝牙，而
+        //                 BLE 控制帧是 `e5‖cmd‖counter(BE16)‖ff×8` —— **只有一字节指令，
+        //                 没有任何参数位**（BleScanService/BydBleSignClient 同款格式），
+        //                 而前端每次点开空调都必带 temp + min（拖过风量还带 wind）。
+        //           修复：ac_on / ac_off **强制走云端**（bleCode 置 null ⇒ bleTryable=false）。
+        //                 另一个理由同样致命：蓝牙空调码取自官方 so，但代码自己标注
+        //                 「【推断】未实车验证」—— 未标定的码打给车机可能执行成别的动作。
+        //        ② **[高] 换账号后界面继续显示上一个账号的车**（wui/WebBridge.kt saveConfig）
+        //           根因：换账号只清了会话与 identifierType 记忆，没清车况缓存；
+        //                 而 status() 会「先回缓存、缓存新鲜就一次云都不打」⇒ 至少 8~20 秒显示旧车，
+        //                 若新账号取数失败则**无限期**显示旧车（车牌/电量/门锁），且无任何提示。
+        //           修复：新增 `resetVehicleCache()`，账号变更**或 VIN 变更**时清掉
+        //                 lastBriefJson + 落盘 last_brief + 刷新节流基准 + 224 熔断窗 + 座椅占用缓存。
+        //        ③ **[中] 震动反馈从来没生效过**（app.js 一直在调 call('haptic')）
+        //           根因：前端从很早就调 `haptic`，但原生**没有这个方法**，且 Manifest 里
+        //                 **没有 VIBRATE 权限** —— 两处都缺。而 app.js 的 call() 在方法名
+        //                 不存在时是静默 return null，所以从头到尾没有任何报错。
+        //           修复：补 `WebBridge.haptic(type)` + Manifest 补 VIBRATE。
+        //        ④ **[中] idt2 记忆落盘失败被静默吞**（byd/BydCloud.kt setIdt2Preference）
+        //           根因：put 完不校验。加密存储一旦降级只读，内存生效、磁盘没写 ⇒
+        //                 重启回到 idt=0 ⇒ 云端回 224 ⇒「每次重开都要重新登录」静默复发且无日志。
+        //           修复：写后回读，不一致就往 AppLog 明写一行。
+        //        ⑤ **[中] 注释与代码互相打脸**（BleScanService handshakeVerified）
+        //           注释写「只用于界面展示、不参与任何判定」，实际它 3.14.27 起就是
+        //           自动锁车「走蓝牙还是走云端」的判据之一（:1598 + WebBridge:1090/1410）。
+        //           修复：改写注释说清真身（参与通道判定、不参与远近判定）—— 否则照旧注释重构会改坏行为。
+        //        ⑥ **[低] 自动解锁去抖被冷却窗口绕过**（BleScanService computeProximity）
+        //           冷却期的 return 发生在 `strongStreak = 0` 之前 ⇒ 冷却 15 秒里计数照涨，
+        //           冷却一过第一轮就直接解锁，「连续 N 轮确认」形同虚设。
+        //           修复：冷却分支里把计数归零，冷却结束后仍需 N 轮新鲜强样本。
+        //
+        //        ⚠ 未改（需用户决定，见 docs/FUNCTIONAL_ISSUES.md）：
+        //           · 座椅占用安全闸：车况取不到时占用为 null ⇒ 闸门放行 ⇒ 车内有人也会自动锁车。
+        //             要根治得先确认比亚迪车况接口到底报不报占用字段，不是代码问题。
+        //           · 服务重启后 currentState=UNKNOWN ⇒ 这一次走远不自动锁车。
+        //             这是**故意**的防误锁设计（用户历史上报过「在车里老是自动锁车」），
+        //             要改成"重启继承状态"属于放宽锁车条件，方向相反，必须他本人拍板。
+        // 3.14.76：★★★ 空调「风量调节没啥用」定案 + 三个真 bug 修复（参考实现 autokey 新版核对）★★★
+        //        起因：用户「云端控制的风量调节还是有问题的，APP 没啥用」。
+        //        核对：手机上传的 `20261001064033_base.apk` = `com.byd.autokey` 新版
+        //              （Kotlin/Compose 重写，12.14MB）→ 参考公开资料梳理 7092 个类。
+        //              该 App 的空调实现是实车验证过的权威参考。
+        //        结论（两条独立铁证）：
+        //          · 云端开空调参数集**固定 5 键**、**没有风量**：
+        //            {copilotSettingTemp, mainSettingTemp, cycleMode, remoteMode, timeSpan}
+        //            （BydAirParams.canonical()；整包 2272 个中文串里「风量」零命中）
+        //          · 蓝牙开空调（cmd=3）帧里也没有参数位 —— DATA[4] 是写死的 0x00
+        //            （BydKeyFrame.ctrlFrameAes：`cmd == 3 ? 0 : 255`）
+        //          ⇒ 风量在协议层**不可写**，官方 App 也一样。滑轨从此只做本机记录。
+        //        修复：
+        //          ① **[高] 带风量就把开空调改道 BOOKINGAIR**（byd_service.do_cmd + BydCar.sendCommand）
+        //             旧逻辑：一见到 wind 就把 OPENAIR 改成 BOOKINGAIR（预约通道）+ 塞 firstWind。
+        //             而 BOOKINGAIR 官方从不用、我们也从未验证 ⇒ 只要用户拖过风量，
+        //             开空调本身就会失败 —— **这才是「APP 没啥用」的真凶** → 整段删除，wind 忽略。
+        //          ② **[高] timeSpan 语义搞错**（byd_service._SPAN + BydCar.SPAN）
+        //             旧：分钟压成 1~5 档（20 分钟 → 发 3）。官方 minutesToSpan 证明
+        //             **timeSpan 单位就是分钟**（clamp 1~60）⇒ 旧写法等于「设 20 分钟只开 3 分钟」。
+        //             现改为直接发分钟数。
+        //          ③ **[中] 温度档位范围偏**（byd_service.ac_params + BydCar.acParams）
+        //             旧 clamp(16,30)-16 → 0~14；官方 tempToScale = clamp(17,33)-16 → 1~17。
+        //             16℃ 旧发 0（官方 1）、31~33℃ 旧顶到 14（官方 15~17）→ 已对齐官方。
+        //        前端（assets/ui/app.js）：风量滑轨不再参与任何下发，提示改为
+        //          「风量已记为本机 N 档（比亚迪协议不支持远程调风量，实际以车机为准）」。
+        // ★★★ 2026-10-01 3.14.77（用户：「账户登录之后自动下发蓝牙钥匙，不需要用户再手动去扫二维码，
+        //   那个扫二维码的选项直接去掉。现在蓝牙功能整个不可用」）：
+        //   ① 登录即自动下发钥匙：WebBridge.syncNow() 登录成功后立刻做一次 doSyncBleKey(true)，
+        //      用已登录的账号态直查比亚迪主域拿 dk（BleKeyServerSync.pullAndRebuild），零扫码。
+        //   ② 启动自愈判据修好：MainActivity.autoSyncBleKeyIfMissing() 原来只看 BLE_KA_KEY，
+        //      dk 有、spVehiclieBtDKs 空/坏件时一律判"已有钥匙 → 跳过"，
+        //      结果 realBleKeyReady() 恒 false、点连接永远拿不到真钥匙 ⇒「蓝牙整个不可用」。
+        //      现在要求 **dk + 激活件两件都齐**才算就绪，否则自动补下发。
+        //   ③ 换账号 / 换 VIN 时作废旧钥匙（clearBleKeyMaterial）：dk 是账号+车辆绑定的，
+        //      留着旧账号的钥匙只会让新账号的蓝牙默默连不上。
+        //   ④ 扫码入口整体移除：index.html 的「🔑 扫码授权钥匙」按钮 + 授权弹层、
+        //      app.js 的 openWatchQr/wqLog/btnKeySync/btnWqCancel/btnWqRetry/onWatchQr/onKey
+        //      全部删除；点「开始连接」而钥匙不就绪时改为直接自动下发，不再弹二维码。
+        // ★★★ 3.14.79（用户 2026-10-01：「我只要能用。网络控制和蓝牙控制都需要」）：
+        //   蓝牙直控的钥匙来源从「必须扫码拿 dk」改成 **登录账号即可** —— 走官方老钥匙
+        //   （legacy/CRC）协议：uid11=手机号前11位、pwd14=md5(密码)[0:14]，零 dk、零扫码、
+        //   不内置任何单台车钥匙。别人装上、登录就能蓝牙控车。
+        //   见 LegacyBleFrames.kt（帧算法已用官方 so 自检向量逐项比对）+ BydBleSignClient.legacyRunLocked。
+        // ★★★ 3.14.90（用户：「制定一个确定的下发方案…复核后出包」）：
+        //   DK 下发链路按官方 `fetch()` **真实步骤顺序**重排（autokey BydDk）：
+        //     步骤 0/0.2 手表域最先（原放最后）→ 0.5 主域 stateInfo 纯 inner
+        //     → 1 主域 11 端点纯 inner 全遍历（补 activeActivationBluetooth/activeTwoBluetooth/
+        //        getBindMacAddressInfo/updateMacAddressBind/blueToothFault 五条）
+        //     → 1.6 syn 带身份重试 → 2 getWatchBlueInfo 6 候选（手表域首条优先）。
+        //   改的全是「发哪几条、按什么顺序发」——信封层与官方逐字段已全等（见差异表）。
+        //   零内置密钥：材料全部运行时会话换取。
+        versionCode 226
+        versionName "3.14.119"
+        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
+    }
+    signingConfigs {
+        release {
+            // ★★ 2026-10-01 安全审计后改写（审计 confirmed #1）：
+            //   旧版把 keystore 路径与**明文口令**写在仓库的 gradle.properties 里，
+            //   且签名密钥库就躺在仓库根 —— 谁拿到这份文件夹，谁就能签出
+            //   一个版本号更高、签名相同的 APK，手机当「正常升级」装上。
+            //   现在：路径与口令只来自**用户级** gradle.properties
+            //   （%USERPROFILE%\.gradle\gradle.properties，不随仓库目录分发），
+            //   密钥库也移到了仓库之外的独立目录。
+            def ksPath = findProperty('QINL_KEYSTORE_FILE')
+            def ksPass = findProperty('QINL_KEYSTORE_PASSWORD')
+            def kAlias = findProperty('QINL_KEY_ALIAS')
+            def kPass  = findProperty('QINL_KEY_PASSWORD')
+            def ks = ksPath ? file(ksPath) : null
+            def ksOk = ks != null && ks.exists() &&
+                    ksPass && ksPass != 'CHANGE_ME' && kAlias && kPass
+            if (ksOk) {
+                storeFile ks
+                storePassword ksPass
+                keyAlias kAlias
+                keyPassword kPass
+            } else {
+                logger.lifecycle("[qinl] 未找到发布签名配置（QINL_KEYSTORE_FILE / QINL_KEYSTORE_PASSWORD / " +
+                        "QINL_KEY_ALIAS / QINL_KEY_PASSWORD 其一缺失，或密钥库文件不存在）。" +
+                        "release 将产出 **未签名** 的 APK —— 见 buildTypes.release 的说明。")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            // ★★ 2026-10-01 安全审计后：**取消 debug 签名兜底**。
+            //   旧版拿不到发布密钥时会悄悄回落用 debug 密钥签 —— 结果是「发布包」
+            //   可能带着 debug 签名出去，肉眼与文件名都看不出来。
+            //   现在拿不到发布密钥就直接不签名，产物是 app-release-unsigned.apk：
+            //   文件名本身就说明「这个包没签名」，比悄悄用错密钥安全得多。
+            signingConfig signingConfigs.release.storeFile != null
+                    ? signingConfigs.release
+                    : null
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+    packaging { resources { excludes += '/META-INF/{AL2.0,LGPL2.1}' } }
+    sourceSets { main { assets.srcDirs = ['src/main/assets'] } }
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.zxing:core:3.5.3'   // ★ 扫码授权：生成二维码（给比亚迪 App 扫）
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'com.google.android.material:material:1.11.0'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+
+    // ★ 2026-09-29 全本地化：加密层对拍测试用（只进 test 编译路径，**不打进 APK**）
+    testImplementation 'junit:junit:4.13.2'
+}
