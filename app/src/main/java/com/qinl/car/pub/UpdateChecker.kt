@@ -1,0 +1,266 @@
+package com.qinl.car.pub
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+
+/**
+ * 自动检测更新 —— 3.14.155（用户 2026-10-07：「加入自动检测更新 每次版本更新需要我通过
+ * 你才能下发更新通知 并且要带更新内容 不强制」）。
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 用户那四条要求，逐条落地：
+ *
+ *   ① **自动检测** —— App 启动后 15 秒自动查一次；每次回到前台也会查（内部按 24 小时节流，
+ *      打开 App 再勤也不会反复去打作者服务器）。设置页另有「检查更新」按钮随时手动查。
+ *
+ *   ② **"每次版本更新需要我通过，才能下发更新通知"** —— 发布闸门放在**服务端**：
+ *      清单来源 = 作者自己的接收端（与「上传日志」同一台机器、同一个 token）
+ *          GET <日志地址>/update  →  原样返回同目录下的 update.json
+ *      **没有这个文件 = 404 = 所有 App 一律不提示。**
+ *      所以：作者把 update.json 放上去 = 放行；改它 = 换文案/换链接；删掉它 = 撤回。
+ *      ★ 全程**不用重新编译 App** —— 这道闸门就是你手里的开关。
+ *
+ *   ③ **要带更新内容** —— update.json 里的 `changelog` 原样透传到界面（按行渲染）。
+ *
+ *   ④ **不强制** —— 「稍后再说」会把该版本号记在本机，之后**不再自动弹**；
+ *      App 不会因为版本旧就禁用任何功能。设置页永远留着入口，用户随时能自己去看。
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * 清单格式（UTF-8 JSON，作者手写即可）：
+ *
+ *   {
+ *     "enabled": true,                    // 可省，缺省 true；false = 文件在但不提示
+ *     "versionCode": 257,                 // ★ 必须比用户本机大才提示
+ *     "versionName": "3.14.155",
+ *     "changelog": "· 修复主动锁车…\n· 新增检测更新",   // 换行分条，界面按行渲染
+ *     "apkUrl": "https://…/qinl-car-pub-3.14.155-release.apk"   // 「立即更新」打开它
+ *   }
+ *
+ * ⚠ 网络前提与「上传日志」完全一致：作者端走家庭 IPv6 + DDNS，
+ *   **只有手机自己拿到 IPv6 时才连得上**（4G/5G 一般有；纯 IPv4 的 WiFi 连不上）。
+ *   连不上时本模块**静默当作"没有更新"**，绝不弹错、绝不影响任何其它功能。
+ */
+object UpdateChecker {
+
+    private const val PREFS = "qinl_runtime"        // 与 ActionFeedback 同一份（非敏感数据）
+    private const val K_IGNORED_VC = "update_ignored_vc"
+    private const val K_LAST_CHECK = "update_last_check"
+
+    /** 自动检查的最小间隔：24 小时 */
+    private const val AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000L
+
+    private const val CH_ID = "qinl_update"
+    private const val NOTIF_ID = 8101
+    private const val REQ_CODE = 8102
+
+    private val exec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "UpdateChecker").apply { isDaemon = true }
+    }
+
+    // ───────────────────────── 本机版本 ─────────────────────────
+
+    @Suppress("DEPRECATION")
+    private fun pkgInfo(ctx: Context) = try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun currentVersionCode(ctx: Context): Int = pkgInfo(ctx)?.versionCode ?: 0
+    fun currentVersionName(ctx: Context): String = pkgInfo(ctx)?.versionName ?: "?"
+
+    // ───────────────────────── 记忆（本机） ─────────────────────────
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun ignoredVc(ctx: Context): Int =
+        try { prefs(ctx).getInt(K_IGNORED_VC, 0) } catch (_: Throwable) { 0 }
+
+    /** 「稍后再说」：记下这个版本号，之后不再**自动**打扰（手动检查仍看得到） */
+    fun ignore(ctx: Context, vc: Int) {
+        try { prefs(ctx).edit().putInt(K_IGNORED_VC, vc).apply() } catch (_: Throwable) {}
+    }
+
+    // ───────────────────────── 地址 ─────────────────────────
+
+    /**
+     * 更新清单地址 = 日志地址把结尾的 `/log` 换成 `/update`
+     * （同一台机器、同一个 token；用户在设置页改过日志地址时自动跟着走）。
+     */
+    private fun updateUrl(): String = try {
+        val base = LogUploader.logHost().trim().trimEnd('/')
+        if (base.isEmpty()) "" else {
+            val b = if (base.endsWith("/log")) base.dropLast(4) else base
+            b + "/update"
+        }
+    } catch (_: Throwable) { "" }
+
+    private fun fetchJson(url: String): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 8000
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode != 200) return null
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (text.isBlank()) null else JSONObject(text)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    // ───────────────────────── 主流程 ─────────────────────────
+
+    /**
+     * 检查更新（异步，**回调在后台线程**；调用方若要更新 UI 请自行切主线程）。
+     *
+     * @param manual true = 用户主动点「检查更新」：不受 24 小时节流、也不受"已忽略"影响，
+     *               并且一定会回调（含"已是最新"/"连不上"这类明确结论）。
+     *               false = 自动检查：受节流与"已忽略"约束，**条件不满足时直接不回调**。
+     * @param cb 结果 JSON（见下方注释）
+     */
+    fun check(ctx: Context, manual: Boolean, cb: (JSONObject) -> Unit) {
+        val app = ctx.applicationContext
+        val curVc = currentVersionCode(app)
+        val curVn = currentVersionName(app)
+
+        val now = System.currentTimeMillis()
+        if (!manual) {
+            // 自动检查的节流：24 小时内查过就不再查（失败也计时 —— 网络差时别每开一次 App 都打）
+            val last = try { prefs(app).getLong(K_LAST_CHECK, 0L) } catch (_: Throwable) { 0L }
+            if (now - last < AUTO_INTERVAL_MS) return
+        }
+        try { prefs(app).edit().putLong(K_LAST_CHECK, now).apply() } catch (_: Throwable) {}
+
+        val url = updateUrl()
+        if (url.isEmpty()) {
+            if (manual) cb(JSONObject().put("has", false).put("cur", curVn).put("err", "更新地址未配置"))
+            return
+        }
+
+        try {
+            exec.execute {
+                val obj = fetchJson(url)
+                val out = JSONObject()
+                when {
+                    obj == null -> {
+                        // ★ 404（作者没放清单）与"网络连不上"在这里是同一结果 —— 一律不提示。
+                        //   只有用户手动点时，才如实告诉他一个原因。
+                        out.put("has", false).put("cur", curVn)
+                        if (manual) out.put("err", "没有取到更新信息（作者尚未发布新版本，或当前网络连不上更新服务器）")
+                    }
+
+                    !obj.optBoolean("enabled", true) -> {
+                        out.put("has", false).put("cur", curVn)
+                        if (manual) out.put("err", "作者暂未开放这一版更新")
+                    }
+
+                    else -> {
+                        val vc = obj.optInt("versionCode", 0)
+                        val vn = obj.optString("versionName", "").ifBlank { "#$vc" }
+                        if (vc <= curVc) {
+                            out.put("has", false).put("cur", curVn)
+                            if (manual) out.put("err", "已是最新版本（$curVn）")
+                        } else if (!manual && vc == ignoredVc(app)) {
+                            // 用户点过「稍后」—— 自动检查就闭嘴；手动检查照样能看到
+                            out.put("has", false).put("cur", curVn).put("ignored", true)
+                        } else {
+                            out.put("has", true)
+                                .put("versionCode", vc)
+                                .put("versionName", vn)
+                                .put("changelog", obj.optString("changelog", ""))
+                                .put("apkUrl", obj.optString("apkUrl", ""))
+                                .put("cur", curVn)
+                            maybeNotify(app, out)
+                        }
+                    }
+                }
+                cb(out)
+            }
+        } catch (_: Throwable) {
+            if (manual) cb(JSONObject().put("has", false).put("cur", curVn).put("err", "检查更新失败"))
+        }
+    }
+
+    /** 打开下载页（系统浏览器 / 应用商店）—— 不加任何额外权限，也不做静默安装 */
+    fun openDownload(ctx: Context, url: String): Boolean = try {
+        val u = url.trim()
+        if (u.isEmpty()) false else {
+            ctx.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(u)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            true
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    // ───────────────────────── 通知 ─────────────────────────
+
+    /**
+     * 有新版本时顺手发一条通知 —— 用户没打开 App 也看得到（非强制，划掉即可）。
+     * 与「控车动作反馈」分开一条渠道：用户可以在系统设置里单独关掉更新提醒。
+     */
+    private fun maybeNotify(ctx: Context, info: JSONObject) {
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (nm.getNotificationChannel(CH_ID) == null) {
+                    nm.createNotificationChannel(
+                        NotificationChannel(CH_ID, "版本更新", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                            description = "有新版本时提醒一次（不强制更新，可随时忽略）"
+                            setShowBadge(true)
+                        }
+                    )
+                }
+            }
+            // Android 13+ 通知权限没给就不发（启动时会请求；不给也不崩）
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) return
+
+            val vn = info.optString("versionName", "")
+            val chg = info.optString("changelog", "").trim()
+            val pi = PendingIntent.getActivity(
+                ctx, REQ_CODE,
+                Intent(ctx, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra("openUpdate", true)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val text = "点开查看更新内容（不强制更新）"
+            val n: Notification = NotificationCompat.Builder(ctx, CH_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle("BYD 控车有新版本 $vn")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(if (chg.isBlank()) text else chg))
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pi)
+                .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+                .build()
+            nm.notify(NOTIF_ID, n)
+        } catch (_: Throwable) {
+        }
+    }
+}

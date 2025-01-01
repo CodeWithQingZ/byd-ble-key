@@ -1,0 +1,327 @@
+package com.qinl.car.pub.cloud
+
+import android.util.Base64
+import android.util.Log
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+class WatchApiError(message: String) : Exception(message)
+
+/**
+ * 手表通道 HTTP 客户端 —— 逐字移植自服务器 watch_api.py（**已实测可用**）。
+ *
+ * 域名 https://dilinkwatchapp-cn.byd.auto/
+ *   createQrCode         watch/watchApp/login/watchLogin/createQrCode
+ *   getServerCurrentTime watch/watchApp/login/watchLogin/getServerCurrentTime
+ *   getQRCodeStatus      watch/watchApp/login/watchLogin/getQRCodeStatus
+ *   getToken             watch/watchApp/login/watchLogin/getToken
+ *   getVehicleInfo       watch/watchApp/login/watchLogin/getVehicleInfo
+ *   getWatchBlueInfo     watch/discern/bluetooth/getWatchBlueInfo     ← 拿 dk
+ *
+ * 传输层：
+ *   请求体 {"request": ct.b(body_json)}；请求头 Content-Type / X-Request-id / User-Agent，无 cookie
+ *   响应 jc.b()：code 为空则 ct.c(respondData) 解外层，取内层 respondData，再 AES 解一次
+ *   解密 key：登录前三步 → watchImei；登录后 → encryToken
+ *
+ * ★ 这些请求全部直连**比亚迪官方服务器**，与用户自己的服务器无关 —— 蓝牙链路完全不经云端。
+ */
+class WatchApiClient(
+    var watchImei: String = newWatchImei(),
+    private val watchModel: String = "WATCH",
+    private val watchBrand: String = "byd",
+    private val watchName: String = "WATCH",
+    private val device: Map<String, String>? = null,
+    timeoutSec: Long = 25L
+) {
+
+    companion object {
+        private const val TAG = "WatchApiClient"
+
+        const val BASE = "https://dilinkwatchapp-cn.byd.auto/"
+        const val P_CREATE_QR = "watch/watchApp/login/watchLogin/createQrCode"
+        const val P_TIME = "watch/watchApp/login/watchLogin/getServerCurrentTime"
+        const val P_QR_STATUS = "watch/watchApp/login/watchLogin/getQRCodeStatus"
+        const val P_TOKEN = "watch/watchApp/login/watchLogin/getToken"
+        const val P_VEHICLE = "watch/watchApp/login/watchLogin/getVehicleInfo"
+        const val P_BLUE = "watch/discern/bluetooth/getWatchBlueInfo"
+
+        const val WATCH_APP_VERSION = "470"
+        const val WATCH_OS = "ANDROID"
+
+        /** 对齐 zd.b()：32 个随机字节 → Base64（Java NO_WRAP）。不是真机 IMEI。 */
+        fun newWatchImei(): String {
+            val b = ByteArray(32)
+            SecureRandom().nextBytes(b)
+            return Base64.encodeToString(b, Base64.NO_WRAP)
+        }
+
+        /** 对齐 s3.m()：null → 空串。 */
+        fun s3AppVersion(v: Any?): String = if (v == null) "" else v.toString()
+    }
+
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+        .readTimeout(timeoutSec, TimeUnit.SECONDS)
+        .writeTimeout(timeoutSec, TimeUnit.SECONDS)
+        .build()
+
+    // ── 会话态 ──
+    var timeBase: Long = 0L
+    var signToken: String? = null
+    var encryToken: String? = null
+    var appChannel: String? = null
+    var identifier: String? = null
+    var identifierType: String? = null
+    var objective: String? = null
+    var vehicleBrand: String? = null
+    var appVersion: String? = WATCH_APP_VERSION
+    /** ★ 实测：登录后 softType 必须是 "0"（空串会返回 code=273 参数格式错误）。 */
+    var softType: String? = "0"
+    var terminalType: String? = null
+
+    var verboseLog: ((String) -> Unit)? = null
+    private fun log(s: String) {
+        Log.i(TAG, s)
+        try { verboseLog?.invoke(s) } catch (_: Throwable) {}
+    }
+
+    /** 注入扫码一次得到的凭据 → 之后免扫码。 */
+    fun setSession(
+        signToken: String? = null, encryToken: String? = null, watchImei: String? = null,
+        appChannel: String? = null, identifier: String? = null, identifierType: String? = null,
+        objective: String? = null, vehicleBrand: String? = null, timeBase: Long? = null,
+        appVersion: String? = null, softType: String? = null, terminalType: String? = null
+    ): WatchApiClient {
+        if (!signToken.isNullOrBlank()) this.signToken = signToken
+        if (!encryToken.isNullOrBlank()) this.encryToken = encryToken
+        if (!watchImei.isNullOrBlank()) this.watchImei = watchImei
+        if (!appChannel.isNullOrBlank()) this.appChannel = appChannel
+        if (!identifier.isNullOrBlank()) this.identifier = identifier
+        if (!identifierType.isNullOrBlank()) this.identifierType = identifierType
+        if (!objective.isNullOrBlank()) this.objective = objective
+        if (!vehicleBrand.isNullOrBlank()) this.vehicleBrand = vehicleBrand
+        if (timeBase != null) this.timeBase = timeBase
+        // ★ 0 是合法值，必须用 != null 判断，不能用 isNullOrBlank
+        if (appVersion != null) this.appVersion = appVersion.toString()
+        if (softType != null) this.softType = softType.toString()
+        if (terminalType != null) this.terminalType = terminalType.toString()
+        return this
+    }
+
+    // ───────────────────────── 底层 HTTP ─────────────────────────
+
+    private fun reqTs(): String = (timeBase + System.currentTimeMillis()).toString()
+
+    private fun post(path: String, bodyJson: String, serviceTime: String? = null): String {
+        val inner = WatchChan.b(bodyJson, "F", device, serviceTime)
+        val outer = WatchPy.obj("request" to inner)
+        val url = BASE + path
+        val req = Request.Builder().url(url)
+            .addHeader("Content-Type", "application/json; charset=utf-8")
+            .addHeader("X-Request-id", "android-" + UUID.randomUUID())
+            .addHeader("User-Agent", "okhttp/4.9.1")
+            .post(outer.toRequestBody(JSON_MEDIA))
+            .build()
+        http.newCall(req).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            log("[<- ${path.substringAfterLast('/')}] HTTP ${r.code} ${text.take(200)}")
+            return text
+        }
+    }
+
+    private fun safeJson(s: String): JSONObject? =
+        try { JSONObject(s.ifBlank { "{}" }) } catch (_: Throwable) { null }
+
+    /** 对齐 jc.b()：code 为空时 ct.c(respondData) 解外层，取内层 respondData/response。 */
+    private fun unwrap(raw: String): JSONObject {
+        val res = safeJson(raw) ?: return JSONObject().apply {
+            put("code", "bad_json"); put("message", raw.take(300))
+        }
+        val code = res.opt("code")
+        val hasCode = code != null && code.toString().isNotEmpty()
+        val rdOuter = firstStr(res, listOf("respondData", "response"))
+        if (hasCode || rdOuter.isNullOrEmpty()) return res
+        val innerTxt = try { WatchChan.c(rdOuter) } catch (t: Throwable) {
+            log("解外层失败：${t.message}"); return res
+        }
+        if (innerTxt.isEmpty()) return res
+        val inner = safeJson(innerTxt) ?: return res
+        val out = JSONObject(inner.toString())
+        val rdIn = firstStr(inner, listOf("respondData", "response"))
+        if (!rdIn.isNullOrEmpty()) out.put("respondData", rdIn)
+        return out
+    }
+
+    /** 解出业务 JSON。失败抛 WatchApiError。 */
+    private fun business(raw: String, aesKey: String): JSONObject {
+        val res = unwrap(raw)
+        val code = res.opt("code")
+        if (code != null && code.toString().isNotEmpty() && code.toString() != "0") {
+            throw WatchApiError("code=${code} message=${res.optString("message")}")
+        }
+        val rd = firstStr(res, listOf("respondData"))
+        if (rd.isNullOrEmpty()) return JSONObject()
+        val plain = WatchCipher.aes256CbcDecryptBase64Key(rd, aesKey)
+        return safeJson(plain) ?: JSONObject().put("_raw", plain)
+    }
+
+    private fun firstStr(o: JSONObject, keys: List<String>): String? {
+        for (k in keys) {
+            if (!o.has(k)) continue
+            val v = o.opt(k) ?: continue
+            if (v is String && v.isNotEmpty()) return v
+        }
+        return null
+    }
+
+    // ───────────────────────── body 组装 ─────────────────────────
+
+    /** 对齐 s30.a.f(treeMap)：h6.a()/h6.d() 用的**裸 JSON**（无 encryData 包装）。 */
+    private fun bodyWatchInfo(extra: Map<String, String>? = null): String {
+        val tm = LinkedHashMap<String, String>()
+        tm["watchImei"] = watchImei
+        tm["watchModel"] = watchModel
+        tm["watchBrand"] = watchBrand
+        tm["watchName"] = watchName
+        tm["reqTimestamp"] = reqTs()
+        tm["watchAppVersion"] = WATCH_APP_VERSION
+        tm["watchOs"] = WATCH_OS
+        extra?.let { tm.putAll(it) }
+        tm["sign"] = WatchCipher.buildWatchSign(tm, watchImei)
+        return WatchPy.value(tm)
+    }
+
+    /** 对齐 s3.b()（withIdentity=true）与 s3.c()（false）。 */
+    private fun bodyParams(
+        innerMap: Map<String, String>,
+        encKey: String,
+        signKey: String,
+        withIdentity: Boolean = true,
+        withAppChannel: Boolean = true
+    ): String {
+        val encryData = WatchCipher.aes256CbcEncryptBase64Key(WatchPy.value(innerMap), encKey)
+        val ts = reqTs()
+        val body = LinkedHashMap<String, String>()
+        body["encryData"] = encryData
+        body["reqTimestamp"] = ts
+        body["watchImei"] = watchImei
+
+        val signMap = LinkedHashMap<String, String>(innerMap)
+        signMap["watchImei"] = watchImei
+        signMap["reqTimestamp"] = ts
+        if (withIdentity) {
+            signMap["identifierType"] = WatchPy.s(identifierType)
+            signMap["objective"] = WatchPy.s(objective)
+            signMap["identifier"] = WatchPy.s(identifier)
+            signMap["appChannel"] = WatchPy.s(appChannel)
+            signMap["vehicleBrand"] = WatchPy.s(vehicleBrand)
+        } else if (withAppChannel) {
+            signMap["appChannel"] = WatchPy.s(appChannel)
+        }
+        body["sign"] = WatchCipher.buildWatchSign(signMap, signKey)
+
+        // 对齐 ParamsBean.toJsonString()：Gson 省略 null，非 null 一律输出（含 "0"）
+        if (withIdentity) {
+            val pairs = listOf(
+                "identifier" to identifier, "identifierType" to identifierType,
+                "objective" to objective, "vehicleBrand" to vehicleBrand,
+                "appChannel" to appChannel
+            )
+            for ((k, v) in pairs) if (v != null) body[k] = WatchPy.s(v)
+        } else if (withAppChannel && appChannel != null) {
+            body["appChannel"] = WatchPy.s(appChannel)
+        }
+        return WatchPy.value(body)
+    }
+
+    private fun bodyLoginParams(): String {
+        val inner = LinkedHashMap<String, String>()
+        inner["appVersion"] = s3AppVersion(appVersion)
+        inner["softType"] = s3AppVersion(softType)
+        val tt = terminalType
+        if (tt != null && tt.trim().isNotEmpty()) inner["terminalType"] = tt
+        val key = signToken ?: watchImei
+        return bodyParams(inner, encryToken ?: "", key, withIdentity = true)
+    }
+
+    // ───────────────────────── ① 校时 ─────────────────────────
+
+    fun serverTime(): JSONObject? {
+        val body = bodyWatchInfo(linkedMapOf("objective" to "", "identifier" to ""))
+        val raw = post(P_TIME, body)
+        val res = unwrap(raw)
+        val rd = firstStr(res, listOf("respondData")) ?: return null
+        val obj = safeJson(WatchCipher.aes256CbcDecryptBase64Key(rd, watchImei)) ?: return null
+        val serverTime = obj.optString("serverTime", "0").toLongOrNull() ?: 0L
+        val timeSpan = obj.optString("timeSpan", "0").toLongOrNull() ?: 0L
+        if (serverTime != 0L) {
+            var diff = serverTime - System.currentTimeMillis()
+            if (kotlin.math.abs(diff) <= timeSpan) diff = 0L
+            timeBase = diff
+        }
+        log("校时 serverTime=$serverTime timeSpan=$timeSpan offset=${timeBase}ms")
+        return obj
+    }
+
+    // ───────────────────────── ② 扫码三步 ─────────────────────────
+
+    /** 生成二维码，返回 dict（含 uuid / qrCode 等）。 */
+    fun createQrCode(): JSONObject {
+        val body = bodyWatchInfo()
+        return business(post(P_CREATE_QR, body), watchImei)
+    }
+
+    /** 轮询扫码状态（登录成功后含 appChannel / codeStatus）。 */
+    fun qrCodeStatus(qrUuid: String): JSONObject {
+        val body = bodyParams(linkedMapOf("uuid" to qrUuid), watchImei, watchImei,
+            withIdentity = false, withAppChannel = false)
+        val st = business(post(P_QR_STATUS, body), watchImei)
+        val ch = st.optString("appChannel", "")
+        if (ch.isNotEmpty()) appChannel = ch
+        return st
+    }
+
+    /** 用 uuid 换 TokenInfoBean（内部自动填充 signToken/encryToken）。 */
+    fun getToken(qrUuid: String): JSONObject {
+        val body = bodyParams(linkedMapOf("uuid" to qrUuid), watchImei, watchImei,
+            withIdentity = false, withAppChannel = true)
+        val info = business(post(P_TOKEN, body), watchImei)
+        // ★ 必须用 opt 判 null：identifierType/terminalType 的合法值是 0（不是假值）
+        info.optString("signToken", "").takeIf { it.isNotEmpty() }?.let { signToken = it }
+        info.optString("encryToken", "").takeIf { it.isNotEmpty() }?.let { encryToken = it }
+        info.optString("appChannel", "").takeIf { it.isNotEmpty() }?.let { appChannel = it }
+        info.optString("identifier", "").takeIf { it.isNotEmpty() }?.let { identifier = it }
+        info.optString("identifierType", "").takeIf { it.isNotEmpty() }?.let { identifierType = it }
+        info.optString("objective", "").takeIf { it.isNotEmpty() }?.let { objective = it }
+        info.optString("vehicleBrand", "").takeIf { it.isNotEmpty() }?.let { vehicleBrand = it }
+        info.optString("appVersion", "").takeIf { it.isNotEmpty() }?.let { appVersion = it }
+        info.optString("softType", "").takeIf { it.isNotEmpty() }?.let { softType = it }
+        info.optString("terminalType", "").takeIf { it.isNotEmpty() }?.let { terminalType = it }
+        return info
+    }
+
+    // ───────────────────────── ③ 登录后两步 ─────────────────────────
+
+    private fun requireToken() {
+        if (encryToken.isNullOrEmpty()) throw WatchApiError("缺 encryToken：请先 getToken() 或 setSession()")
+    }
+
+    fun vehicleInfo(): JSONObject {
+        requireToken()
+        return business(post(P_VEHICLE, bodyLoginParams()), encryToken!!)
+    }
+
+    /** ★★ 拿蓝牙数字钥匙 dk。返回 dk / empowerBluetoothKeyNo / blueToothPassword / vin … */
+    fun watchBlueInfo(): JSONObject {
+        requireToken()
+        return business(post(P_BLUE, bodyLoginParams()), encryToken!!)
+    }
+}

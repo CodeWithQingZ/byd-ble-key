@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  BYD 控车 App 图标：白色卡通小汽车（侧视图）
+
+  画布 108x108，图形占 x:24~85 / y:38.5~69.5，中心 (54,54)。
+  ⚠ adaptive icon 只有中心 72x72 是安全区（四周会被裁切），
+    所以图形必须控制在 x/y ∈ 18~90 之内，否则不同 launcher 上会被切掉车头车尾。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 车身（白色，圆润卡通轮廓：车头在右） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,62 L24,58 C24,56 25.5,54.5 27.5,54.5 L33,54.5 L38.5,42.5
+        C39.8,40 42.4,38.5 45.3,38.5 L64.7,38.5 C67.6,38.5 70.2,40 71.5,42.5
+        L77,54.5 L81.5,54.5 C83.5,54.5 85,56 85,58 L85,62 Z" />
+
+    <!-- 车窗（深蓝，与图标背景同色系，形成通透感） -->
+    <path
+        android:fillColor="#22365E"
+        android:pathData="M41.5,53 L45,42.5 L55,42.5 L55,53 Z" />
+    <path
+        android:fillColor="#22365E"
+        android:pathData="M57.5,53 L57.5,42.5 L67,42.5 L70.5,53 Z" />
+
+    <!-- 车灯（暖黄，加一点卡通表情感） -->
+    <path
+        android:fillColor="#FFD479"
+        android:pathData="M79.8,57 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+
+    <!-- 车轮：上半压在白色车身上、下半露在近黑的背景外，两种底色都得看得见，
+         所以填充用深蓝灰 + 一圈白色描边勾轮廓 -->
+    <path
+        android:fillColor="#2A3550"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M28.5,62 a7.5,7.5 0 1,0 15,0 a7.5,7.5 0 1,0 -15,0" />
+    <path
+        android:fillColor="#2A3550"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M65.5,62 a7.5,7.5 0 1,0 15,0 a7.5,7.5 0 1,0 -15,0" />
+
+    <!-- 轮毂（白色） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M33,62 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M70,62 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+</vector>

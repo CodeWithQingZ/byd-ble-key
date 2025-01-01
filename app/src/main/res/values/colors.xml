@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 启动图标背景 -->
+    <color name="ic_launcher_background">#0B1220</color>
+
+    <!-- 深色车控主题调色板 -->
+    <color name="bg_app">#0B1220</color>
+    <color name="bg_surface">#131C2E</color>
+    <color name="bg_surface_2">#1B2740</color>
+    <color name="stroke_card">#243049</color>
+
+    <color name="text_primary">#E6EDF3</color>
+    <color name="text_secondary">#9FB0C3</color>
+    <color name="text_muted">#66758C</color>
+
+    <!-- 品牌强调色（青绿，车机仪表风） -->
+    <color name="accent">#00E5C0</color>
+    <color name="accent_soft">#1B6E63</color>
+    <color name="accent_on">#001B16</color>
+
+    <!-- 状态色 -->
+    <color name="ok">#22C55E</color>
+    <color name="warn">#F5A623</color>
+    <color name="danger">#FF5470</color>
+    <color name="info">#4F9DFF</color>
+
+    <!-- 动作按钮配色 -->
+    <color name="act_unlock">#00E5C0</color>
+    <color name="act_lock">#4F9DFF</color>
+    <color name="act_flash">#F5A623</color>
+    <color name="act_find">#A78BFA</color>
+    <color name="act_windows">#22C55E</color>
+    <color name="act_trunk">#38BDF8</color>
+    <color name="act_start">#34D399</color>
+    <color name="act_off">#FF5470</color>
+    <color name="act_acoff">#94A3B8</color>
+</resources>

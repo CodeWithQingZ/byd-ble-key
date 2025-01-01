@@ -1,0 +1,729 @@
+package com.qinl.car.pub.byd
+
+import com.qinl.car.pub.AppLog
+
+/**
+ * 比亚迪云 **传输层 + 登录** —— 照抄 `_transport.py` / `_api/login_cn.py` /
+ * `_api/cn_envelope.py` / `_api/_common.py`。
+ *
+ * ## 与 Python 版的对应关系
+ * | Python | Kotlin |
+ * |---|---|
+ * | `SecureTransport.post_secure` | [postSecure] |
+ * | `build_cn_login_request` | [buildCnLoginRequest] |
+ * | `parse_cn_login_response` | [parseCnLoginResponse] |
+ * | `build_cn_inner_base` | [buildCnInnerBase] |
+ * | `build_cn_token_outer_envelope` | [buildCnTokenOuterEnvelope] |
+ * | `post_token_json` | [postTokenJson] |
+ *
+ * ## ★ 为什么 HTTP 要抽成 [BydHttp] 接口
+ * 每个请求体都要跟 PC 上原版 Python 逐字节对拍，而单测跑在 JVM 上不能真发网络请求。
+ * 抽出来之后，测试注入一个"记录请求 + 回放响应"的假实现即可，
+ * 生产注入 [BydHttpUrlConnection]。
+ */
+class BydException(
+    val code: String,
+    val endpoint: String,
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause) {
+    /**
+     * 会话过期 → 调用方应重新登录。
+     *
+     * ★ 3.14.81：把 `22` 也算了进来。
+     *   22 是比亚迪云的「安全通知」码（"您的账号在 XX 上通过密码登录"）。
+     *   它有两种完全相反的语义，**必须按有无载荷区分**：
+     *     · 带 respondData → 只是提醒，会话还活着（老服务器 pybyd 就是按"通知"处理的）；
+     *     · **不带 respondData** → 会话已经被那次新登录顶掉了，此后所有请求都是空响应。
+     *   只有后者才会抛本异常（见 postTokenJson），所以这里加 22 是安全的。
+     */
+    val isSessionExpired: Boolean get() = code in SESSION_EXPIRED_CODES
+    val isAuthFailed: Boolean get() = code == "3008"
+
+    companion object {
+        private val SESSION_EXPIRED_CODES = setOf("1002", "1005", "1010", "22")
+    }
+}
+
+/** HTTP POST 的最小抽象：只做一件事 —— 发字符串、拿字符串。 */
+interface BydHttp {
+    @Throws(Exception::class)
+    fun post(url: String, body: String, headers: Map<String, String>): String
+}
+
+/** 生产实现：标准 `HttpURLConnection`（minSdk 25 可用，不引第三方）。 */
+class BydHttpUrlConnection(
+    private val connectTimeoutMs: Int = 15_000,
+    private val readTimeoutMs: Int = 20_000,
+) : BydHttp {
+    override fun post(url: String, body: String, headers: Map<String, String>): String {
+        val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.instanceFollowRedirects = false
+            for ((k, v) in headers) conn.setRequestProperty(k, v)
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.outputStream.use { it.write(bytes) }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (status != 200) {
+                throw BydException(status.toString(), url, "HTTP $status：$text".take(300))
+            }
+            return text
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
+
+internal object BydCloud {
+
+    const val USER_AGENT = "okhttp/4.12.0"
+
+    // ── 端点 ─────────────────────────────────────────────────────────────
+    const val EP_LOGIN = "/app/auth/login"
+    const val EP_VERIFY_PIN = "/vehicle/vehicleswitch/verifyControlPassword"
+    const val EP_REMOTE_CONTROL = "/control/rc/remoteControl"
+    const val EP_REMOTE_RESULT = "/control/remoteControlResult"
+    const val EP_AWAKE = "/control/rc/remoteAwakeRequest"
+    const val EP_POWER_OFF = "/control/vehicleCommon/remotePowerOff"
+    const val EP_REALTIME_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
+    const val EP_REALTIME_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
+    const val EP_STATUS_NOW = "/control/rc/getStatusNow"
+
+    // ★ 2026-09-30：国内车辆列表（含 empower* 权限字段）。用来核对「填的 VIN 到底在不在
+    //   这个账号名下」—— VIN 填错时云端既不报错也不给数，只回一份全 0 空壳，最难排查。
+    const val EP_VEHICLE_LIST = "/app/auth/getAllListByUserId"
+
+    // ★ 2026-09-29：主域蓝牙钥匙端点（零扫码拿钥匙，原来这一步是服务器 8787 /btkey/status 代劳）
+    const val EP_BTKEY_REGISTER = "/discern/bluetooth/getBluetoothKeyRegisterInfo"
+    const val EP_BTKEY_STATE = "/discern/bluetooth/getBluetoothKeyStateInfo"
+    // ★★★ 3.14.86：官方登录后**自动**打的另两个端点的顺序（BydDk 实现）：
+    //   synBluetoothKeyInfo   = 「同步钥匙信息（下发）」→ 密钥材料/蓝牙凭证在这里下发
+    //   activeAuthBluetoothKey= 「认证蓝牙钥匙」      → 把本设备登记进授权关系
+    //   用户要求「登录后蓝牙签证自动下发」，就是这两步。官方对这两个端点还额外带
+    //   appVersion=9.13.1(AV_AUTOPILOT) / softType=0。
+    const val EP_BTKEY_SYN = "/discern/bluetooth/synBluetoothKeyInfo"
+    const val EP_BTKEY_ACTIVE_AUTH = "/discern/bluetooth/activeAuthBluetoothKey"
+    const val EP_BTKEY_STATE_SIMPLE = "/discern/bluetooth/getBluetoothKeyState"
+    const val EP_BTKEY_CALIBRATION = "/discern/bluetooth/getBluetoothCalibrationInfo"
+    // ★★★ 3.14.87：官方手机端在主域也调 `/discern/bluetooth/getWatchBlueInfo`
+    //   （BydDk，用**普通登录会话 baseUrl**，非手表域名）。名字带 Watch 只是历史命名，
+    //   它是主域端点。官方 harvestKeyMaterial 从这个返回里提取的正是 DK 密钥材料：
+    //     kaKey / certificate / blueToothPassword / dk / bluetoothMacAddress / keyNo
+    const val EP_BTKEY_WATCH_INFO = "/discern/bluetooth/getWatchBlueInfo"
+
+    // ★★★ 3.14.88：官方 DK_PATHS —— getWatchBlueInfo 的**真实路径是逐条试出来的**
+    //   （autokey BydDk DK_PATHS / 2578「确定 getWatchBlueInfo 的真实路径（共 6 个候选）」）。
+    //   我们 3.14.87 只试了 1 条 `/discern/...`，云端回 `code=2 网络繁忙`（=该前缀下无此服务）。
+    //   官方会按顺序把下面这些全试一遍，哪条回 code=0/可解密就用哪条。
+    //   ⚠ 首条 `/watch/discern/...` 属**手表域名**（dilinkwatchapp-cn.byd.auto），不是 baseUrl，
+    //     放到 [BydWatchDomain] 里单独处理，这里只放主域 baseUrl 下的候选。
+    val EP_BTKEY_WATCH_INFO_PATHS = listOf(
+        "/discern/bluetooth/getWatchBlueInfo",
+        "/vehicle/discern/bluetooth/getWatchBlueInfo",
+        "/applications/discern/bluetooth/getWatchBlueInfo",
+        "/control/discern/bluetooth/getWatchBlueInfo",
+        "/app/discern/bluetooth/getWatchBlueInfo",
+    )
+
+    // ★★★ 3.14.90：官方 fetchViaPostSecure 的 11 端点族**补齐**（BydDk 实现）。
+    //   我们 3.14.89 只打了 4 条（register/state/syn/auth），漏掉 5 条。
+    //   官方对**这 11 条全部用纯 inner**（buildInner+vin+appVersion+softType）按序打一遍，
+    //   命中即停 —— syn 带身份体是**独立的后续步骤**（官方步骤 1.6），不是替代品。
+    const val EP_BTKEY_ACTIVE_ACTIVATION = "/discern/bluetooth/activeActivationBluetooth"
+    const val EP_BTKEY_ACTIVE_TWO = "/discern/bluetooth/activeTwoBluetooth"
+    const val EP_BTKEY_BIND_MAC_INFO = "/discern/bluetooth/getBindMacAddressInfo"
+    const val EP_BTKEY_UPDATE_MAC_BIND = "/discern/bluetooth/updateMacAddressBind"
+    const val EP_BTKEY_FAULT = "/discern/bluetooth/blueToothFault"
+
+    /**
+     * ★ 3.14.90：官方 fetchViaPostSecure 的**完整端点顺序**（BydDk，逐字对齐）。
+     *   入参一律**纯 inner**（无设备身份体）。
+     */
+    val DK_MAIN_ENDPOINTS = listOf(
+        EP_BTKEY_REGISTER,
+        EP_BTKEY_STATE,
+        EP_BTKEY_SYN,
+        EP_BTKEY_ACTIVE_AUTH,
+        EP_BTKEY_ACTIVE_ACTIVATION,
+        EP_BTKEY_ACTIVE_TWO,
+        EP_BTKEY_BIND_MAC_INFO,
+        EP_BTKEY_UPDATE_MAC_BIND,
+        EP_BTKEY_CALIBRATION,
+        EP_BTKEY_STATE_SIMPLE,
+        EP_BTKEY_FAULT,
+    )
+
+    /** 官方蓝牙端点族专用的 appVersion（BydDk.AV_AUTOPILOT）。 */
+    const val BT_KEY_APP_VERSION = "9.13.1"
+
+    /**
+     * code 22 不是错误，是「安全通知」（例如"账号在新设备登录"），
+     * 响应体里照样有有效数据 —— 吞掉，别当失败抛。
+     */
+    private val SECURITY_NOTIFY_CODES = setOf("22")
+
+    private val secureRandom = java.security.SecureRandom()
+
+    /** 等价 Python `secrets.token_hex(16).upper()`：16 字节 → 32 位**大写** hex。 */
+    @Synchronized
+    fun randomHex(): String {
+        val b = ByteArray(16)
+        secureRandom.nextBytes(b)
+        return BydCrypto.toHex(b).uppercase()
+    }
+
+    // ── 传输（_transport.py:60）──────────────────────────────────────────
+
+    /**
+     * 把外层报文 WBSK 加密后 POST，拿回信封再解密成 JSON。
+     *
+     * 顺序（原版一字不改）：
+     *   1. `compact_json(outer)`（**保序**、中文不转义）
+     *   2. `WBSK.encode`
+     *   3. body = `{"request": "<b64>"}`
+     *   4. 响应 `{"response": "<b64>"}` → `WBSK.decode` → 若以 `F{`/`F[` 开头则去掉首字符 F
+     */
+    fun postSecure(
+        http: BydHttp,
+        config: BydConfig,
+        endpoint: String,
+        outer: LinkedHashMap<String, Any?>,
+    ): Map<String, Any?> {
+        val encoded = Wbsk.encode(BydJson.compact(outer))
+        val body = BydJson.compact(BydJson.obj("request" to encoded))
+
+        val headers = LinkedHashMap<String, String>()
+        headers["accept-encoding"] = "identity"
+        headers["content-type"] = "application/json; charset=UTF-8"
+        headers["user-agent"] = USER_AGENT
+        if (config.isChinaRegion) {
+            headers["version"] = config.cnAppInnerVersion
+            headers["platform"] = "ANDROID"
+            headers["BrandFlag"] = config.brandFlag
+        }
+
+        val text = http.post(config.baseUrl + endpoint, body, headers)
+
+        val root = BydJson.parse(text) as? Map<*, *>
+            ?: throw BydException("bad_json", endpoint, "响应不是 JSON 对象：${text.take(120)}")
+        val response = root["response"] as? String
+        if (response.isNullOrBlank()) {
+            throw BydException("no_response", endpoint, "响应缺少 response 字段：${text.take(120)}")
+        }
+        var decoded = Wbsk.decode(response).trim()
+        if (decoded.startsWith("F{") || decoded.startsWith("F[")) decoded = decoded.substring(1)
+        val result = BydJson.parse(decoded) as? Map<*, *>
+            ?: throw BydException("bad_envelope", endpoint, "信封解出的不是 JSON：${decoded.take(120)}")
+        @Suppress("UNCHECKED_CAST")
+        return result as Map<String, Any?>
+    }
+
+    // ── 登录（_api/login_cn.py）──────────────────────────────────────────
+
+    /**
+     * 构造登录外层报文（**在加 checkcode 之前的全部字段**）。
+     *
+     * @param randomHex  32 位大写 hex；测试里固定值才能对拍
+     * @param serviceTimeMs 原版是另取一次 `time.time()`，这里允许注入以便对拍
+     */
+    fun buildCnLoginRequest(
+        config: BydConfig,
+        nowMs: Long,
+        randomHex: String,
+        serviceTimeMs: Long = nowMs,
+    ): LinkedHashMap<String, Any?> {
+        val d = config.device
+        val reqTimestamp = nowMs.toString()
+
+        val inner = BydJson.obj(
+            "appInnerVersion" to config.cnAppInnerVersion,
+            "appVersion" to config.cnAppVersion,
+            "bluetoothMac" to "",
+            "city" to "",
+            "configVersion" to "10000",
+            "deviceType" to d.deviceType,
+            "devicename" to (d.mobileBrand + d.mobileModel),
+            "imeiMD5" to d.imeiMd5,
+            "isAuto" to "0",
+            "latitude" to "",
+            "longitude" to "",
+            "mobileBrand" to d.mobileBrand,
+            "mobileModel" to d.mobileModel,
+            "networkOperator" to config.networkOperator,
+            "networkType" to d.networkType,
+            "osType" to "Android",
+            // ★ 原版登录用的是 device.os_type（不是 os_version）—— 别"改正"
+            "osVersion" to d.osType,
+            "random" to randomHex,
+            "softType" to config.softType,
+            "timeStamp" to reqTimestamp,
+        )
+
+        // ★ ensure_ascii=True（中文转 \uXXXX）—— 原版 `json.dumps` 没带 ensure_ascii=False
+        val encryData = BydCrypto.aesEncryptHex(
+            BydJson.compactAscii(inner),
+            BydCrypto.pwdLoginKey(config.password)
+        )
+
+        val signFields = LinkedHashMap<String, Any?>(inner)
+        signFields["appChannel"] = config.appChannel
+        signFields["identifier"] = config.username
+        signFields["loginType"] = 0
+        signFields["reqTimestamp"] = reqTimestamp
+        signFields["targetBrand"] = config.targetBrand
+        val sign = BydCrypto.sha1Mixed(
+            BydCrypto.buildCnSignString(signFields, BydCrypto.md5Hex(config.password))
+        )
+
+        val outer = BydJson.obj(
+            "appChannel" to config.appChannel,
+            "encryData" to encryData,
+            "identifier" to config.username,
+            "imeiMD5" to d.imeiMd5,
+            "isAuto" to "0",
+            "loginType" to 0,
+            "reqTimestamp" to reqTimestamp,
+            "sign" to sign,
+            "targetBrand" to config.targetBrand,
+        )
+        outer["ostype"] = d.ostype
+        outer["imei"] = d.imei
+        outer["mac"] = d.mac
+        outer["model"] = d.model
+        outer["sdk"] = d.sdk
+        outer["mod"] = d.mod
+        outer["serviceTime"] = serviceTimeMs.toString()
+        outer["checkcode"] = BydCrypto.cnCheckcode(BydJson.compact(outer))
+        return outer
+    }
+
+    fun parseCnLoginResponse(
+        response: Map<String, Any?>,
+        password: String,
+        targetBrand: String,
+    ): BydSession {
+        val code = BydJson.str(response, "code")
+        if (code != "0") {
+            throw BydException(
+                code, EP_LOGIN,
+                "登录失败：code=$code message=${BydJson.str(response, "message")}"
+            )
+        }
+        val respondData = BydJson.str(response, "respondData")
+        if (respondData.isEmpty()) {
+            throw BydException("no_data", EP_LOGIN, "登录响应缺少 respondData")
+        }
+        val plaintext = BydCrypto.aesDecryptUtf8(respondData, BydCrypto.pwdLoginKey(password))
+        val inner = BydJson.parse(plaintext) as? Map<*, *>
+            ?: throw BydException("bad_inner", EP_LOGIN, "respondData 解出的不是 JSON")
+        val token = inner["token"] as? Map<*, *>
+            ?: throw BydException("no_token", EP_LOGIN, "登录响应缺少 token")
+
+        val signToken = BydJson.str(token, "signToken")
+        val encryToken = BydJson.str(token, "encryToken").ifEmpty { BydJson.str(token, "encryptToken") }
+        val superId = BydJson.str(token, "superId")
+
+        var brandUserId = ""
+        val rel = token["superBindRelationDtoMap"] as? Map<*, *>
+        val entry = rel?.get(targetBrand) as? Map<*, *>
+        val relUserId = entry?.get("userId")
+        if (relUserId != null) brandUserId = relUserId.toString()
+
+        val userId = brandUserId.ifEmpty { superId }
+        if (userId.isEmpty() || signToken.isEmpty() || encryToken.isEmpty()) {
+            throw BydException("no_token_fields", EP_LOGIN, "登录响应 token 字段不全")
+        }
+        return BydSession(
+            userId = userId,
+            signToken = signToken,
+            encryToken = encryToken,
+            superId = superId.ifEmpty { null },
+        )
+    }
+
+    fun login(
+        http: BydHttp,
+        config: BydConfig,
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = randomHex(),
+        serviceTimeMs: Long = nowMs,
+    ): BydSession {
+        val outer = buildCnLoginRequest(config, nowMs, randomHex, serviceTimeMs)
+        val response = postSecure(http, config, EP_LOGIN, outer)
+        return parseCnLoginResponse(response, config.password, config.targetBrand)
+    }
+
+    // ── 登录后通用请求（_api/cn_envelope.py + _common.py）────────────────
+
+    fun buildCnInnerBase(
+        config: BydConfig,
+        nowMs: Long,
+        vin: String? = null,
+        requestSerial: String? = null,
+        randomHex: String = randomHex(),
+    ): LinkedHashMap<String, Any?> {
+        val d = config.device
+        val inner = BydJson.obj(
+            "deviceName" to (d.mobileBrand + d.mobileModel),
+            "deviceType" to d.deviceType,
+            "imeiMD5" to d.imeiMd5,
+            "mobileBrand" to d.mobileBrand,
+            "mobileModel" to d.mobileModel,
+            "networkOperator" to config.networkOperator,
+            "networkType" to d.networkType,
+            "osType" to "Android",
+            "osVersion" to d.osVersion,
+            "random" to randomHex,
+            "softType" to config.softType,
+            "timeStamp" to nowMs.toString(),
+            "version" to config.cnAppInnerVersion,
+        )
+        if (!vin.isNullOrEmpty()) inner["vin"] = vin
+        if (!requestSerial.isNullOrEmpty()) inner["requestSerial"] = requestSerial
+        return inner
+    }
+
+    /** @return (外层报文, contentKey) */
+    fun buildCnTokenOuterEnvelope(
+        config: BydConfig,
+        session: BydSession,
+        inner: LinkedHashMap<String, Any?>,
+        nowMs: Long,
+        identifierType: Int? = null,
+        serviceTimeMs: Long = nowMs,
+    ): Pair<LinkedHashMap<String, Any?>, String> {
+        val reqTimestamp = nowMs.toString()
+        val contentKey = session.contentKey()
+        val signKey = session.signKey()
+        val apiId = session.effectiveApiIdentifier
+        val d = config.device
+
+        // ★ 同上：inner 走 ensure_ascii=True
+        val encryData = BydCrypto.aesEncryptHex(BydJson.compactAscii(inner), contentKey)
+
+        val vin = inner["vin"] as? String
+        val hasVin = !vin.isNullOrEmpty()
+        val idType = identifierType ?: (if (hasVin) 0 else 2)
+
+        val signFields = LinkedHashMap<String, Any?>(inner)
+        signFields["appChannel"] = config.appChannel
+        signFields["identifier"] = apiId
+        signFields["identifierType"] = idType
+        signFields["imeiMD5"] = d.imeiMd5
+        signFields["reqTimestamp"] = reqTimestamp
+        signFields["targetBrand"] = config.targetBrand
+        signFields["vehicleBrand"] = config.vehicleBrand
+        if (hasVin) signFields["objective"] = vin
+
+        val sign = BydCrypto.sha1Mixed(BydCrypto.buildCnSignString(signFields, signKey))
+
+        // ⚠ objective / outModelTypes / softType / version 四个键**即使为 null 也必须存在**，
+        //   它们参与 checkcode 的计算（键序与键集合都影响 SHA256）。
+        val outer = BydJson.obj(
+            "appChannel" to config.appChannel,
+            "encryData" to encryData,
+            "identifier" to apiId,
+            "identifierType" to idType,
+            "imeiMD5" to d.imeiMd5,
+            "objective" to vin,
+            "outModelTypes" to null,
+            "reqTimestamp" to reqTimestamp,
+            "sign" to sign,
+            "softType" to null,
+            "targetBrand" to config.targetBrand,
+            "vehicleBrand" to config.vehicleBrand,
+            "version" to null,
+        )
+        outer["ostype"] = d.ostype
+        outer["imei"] = d.imei
+        outer["mac"] = d.mac
+        outer["model"] = d.model
+        outer["sdk"] = d.sdk
+        outer["mod"] = d.mod
+        outer["serviceTime"] = serviceTimeMs.toString()
+        outer["checkcode"] = BydCrypto.cnCheckcode(BydJson.compact(outer))
+        return Pair(outer, contentKey)
+    }
+
+    /**
+     * 登录后通用请求：加信封 → POST → 解 respondData。
+     *
+     * ★ `code=240`（该功能需要车主认证）时，被授权的非车主账号必须降级成
+     *   `identifierType=2` 重试一次 —— 原版行为，车主账号不受影响。
+     *
+     * @return 解密后的 respondData（对象/数组），没有则返回 null
+     */
+    fun postTokenJson(
+        http: BydHttp,
+        config: BydConfig,
+        session: BydSession,
+        endpoint: String,
+        inner: LinkedHashMap<String, Any?>,
+        nowMs: Long = System.currentTimeMillis(),
+        serviceTimeMs: Long = nowMs,
+        // ★★★ 3.14.65 诊断探针专用（正常调用一律不传）：
+        //   forceIdType —— 强制指定 identifierType，且**跳过 240 自动降级、不记忆**。
+        //     没有它就没法做对照实验：`preferIdentifierType2` 一旦置位会把整个会话锁成 2，
+        //     于是"Result 换个身份会不会成功"这件事**永远测不出来**（这就是当前诊断的盲区）。
+        //   raw —— 原样返回响应 map（不抛错、不解码），让探针自己读 code/message/respondData。
+        forceIdType: Int? = null,
+        raw: Boolean = false,
+    ): Any? {
+        // ★★★ 2026-09-30：每一趟请求都留痕。以前只抛异常时才知道 code，
+        //   正常返回时什么都不记 —— 于是"返回一堆 0"这种**成功但没数据**的情况
+        //   完全看不见，只能靠猜。现在请求侧（serial/时间戳/随机数）和
+        //   响应侧（code/字段数/关键字段）都打出来，一眼就能分辨是"云端没给"
+        //   还是"我们问错了"。
+        val ser = inner["requestSerial"]?.toString() ?: "-"
+        // ★ 3.14.65：日志必须带**本次实际用的身份（identifierType）**。
+        //   以前不打它，于是"Result 全是 224"时根本判断不出用的哪个身份（2 还是 0），
+        //   这就是诊断能力的缺失 —— 补上它，224 才有得分析。
+        // ★★★ 3.14.69：读盘恢复「本账号必须用 identifierType=2」这条记忆（一次性、零开销）。
+        //   必须在下面读 preferIdentifierType2 之前 ——
+        //   否则重启后第一轮又退回默认档 → 云端回 224 → 卡死（就是"每次都要重新登录"的那个 bug）。
+        ensureAccountStateLoaded()
+        val idtUsed = forceIdType ?: (if (preferIdentifierType2) 2 else null)
+        tr("→ $endpoint")
+        tr("   请求：serial=$ser ts=$nowMs random=${inner["random"]} identifierType=${idtUsed ?: "默认(有VIN→0)"}")
+        AppLog.add("[云] → ${endpoint.substringAfterLast('/')} serial=${ser.take(8)} idt=${idtUsed ?: "-"}")
+
+        // ★★ 3.14.62 请求量减半（用户「界面从来没能取到过车况」的治理之一）：
+        //   原实现每次都是「先发默认 identifierType → 被 240 拒 → 再发一次 2」，
+        //   等于**每个请求恒定打 2 次 HTTP**。用户的账号 100% 命中 240，
+        //   请求量直接翻倍 —— 请求量越大越容易撞上 code=224（224 是笼统业务码，
+        //   不是"云端限流"的同义词，见 WebBridge.bydFriendly 的说明）。
+        //   现在：本账号出现过一次 240 就记住，后续请求**直接用 2**，不再空跑一次。
+        var pair = buildCnTokenOuterEnvelope(config, session, inner, nowMs, idtUsed, serviceTimeMs)
+        var response = postSecure(http, config, endpoint, pair.first)
+        var code = BydJson.str(response, "code")
+        tr("   响应：code=$code msg=${BydJson.str(response, "message")}")
+
+        // ★ 3.14.65：探针模式**原样返回** —— 不降级、不抛错、不记忆。
+        //   否则 240 自动降级会把对照实验污染掉（明明指定 idt=0，却被自动改成 2 重发，
+        //   测出来的还是 2 的结果）。
+        if (raw) return response
+
+        // ★★★ 3.14.69：身份档降级重试 —— 把触发条件从「只认 240」扩到「240 或 224」。
+        //
+        //   为什么必须扩（用户现象的最后一环，日志铁证）：
+        //     · 本账号是非车主（被授权）账号，**必须**用 identifierType=2；
+        //     · 手动登录后：`idt=2` → `code=0`，一切正常（日志 20:21:06 起全部 idt=2）；
+        //     · 重启 App 后：内存记忆丢了 → 第一轮退回默认档 `idt=-` →
+        //       云端回的是 **224**（不是 240！见 21:04:46 / 21:11:21 两行）→
+        //       旧逻辑只认 240 ⇒ 永不降级 ⇒ 永久卡死 ⇒ 用户只能手动重新登录一次。
+        //
+        //   现在的规则：
+        //     · 240 = 云端明确语义（需车主认证）→ 无条件采纳重试结果（保留原行为）；
+        //     · 224 = 笼统业务码 → **只有重试真的成功**才采纳，否则原样保留原错误
+        //       （不把"真限流"掩盖成别的码，也不误改判定）；
+        //     · 任一情况只要重试成功，就**永久落盘**「本账号需要 identifierType=2」——
+        //       这一步才是"再也不用手动重新登录"的根治点。
+        if ((code == "240" || code == "224") && config.isChinaRegion && !preferIdentifierType2) {
+            val from240 = (code == "240")
+            tr("   ⚠ code=$code → 试 identifierType=2 重发（本账号可能是非车主档）")
+            val retryPair = buildCnTokenOuterEnvelope(config, session, inner, nowMs, 2, serviceTimeMs)
+            val retryResponse = postSecure(http, config, endpoint, retryPair.first)
+            val retryCode = BydJson.str(retryResponse, "code")
+            tr("   重试响应：code=$retryCode msg=${BydJson.str(retryResponse, "message")}")
+            val retryOk = (retryCode == "0" || retryCode in SECURITY_NOTIFY_CODES)
+            if (retryOk) {
+                // ★ 只有重试成功，才能断定"本账号确实需要 identifierType=2" → 永久记住
+                setIdt2Preference(true)
+            }
+            if (from240 || retryOk) {
+                pair = retryPair
+                response = retryResponse
+                code = retryCode
+            }
+        }
+
+        if (code != "0" && code !in SECURITY_NOTIFY_CODES) {
+            val msg = BydJson.str(response, "message")
+            val rd = BydJson.str(response, "respondData")
+            // ★★★ 3.14.64（用户三连问：「界面获取车辆信息失败，返回的具体是什么，你诊断了吗？」
+            //   「224 到底是参数错误还是请求不符合？」「224 的日志反馈是你臆想的吗？」）：
+            //   以前 tr() 只在 diag() 里挂 trace，**界面这条路径从不打印云端 message** ——
+            //   于是我只能猜，还猜错了（把用户 2026-09-26 明确否决的"云端风控/限流"又搬了回来）。
+            //   现在无论哪条路径，失败一律**原样留痕**：code + 云端 message + 是否有可解密载荷。
+            //   ⚠ `respondData` 有无是**关键核对点**：官方 App 的 isDecryptableCode() 把
+            //     224 与 "0"/"216"/"271" 并列成「可解密」的码 —— 若 224 真的带了载荷，
+            //     我们现在的写法是**在解密之前就抛错、把数据扔了**（可能就是界面取不到车况的真因）。
+            //     先把证据记下来，用真实数据定案，绝不盲改判定。
+            AppLog.add("[云] ❌ code=$code msg=${msg.ifEmpty { "(云端未给 message)" }} " +
+                "respondData=${if (rd.isEmpty()) "无" else "${rd.length}字符"}")
+            tr("   ❌ 抛错 code=$code")
+            throw BydException(
+                code, endpoint,
+                "$endpoint 失败：code=$code message=${msg.ifEmpty { "云端未给 message" }}"
+            )
+        }
+
+        // ★★★ 3.14.81（用户 2026-10-01：「后台强行结束一次之后它显示的是已登录，
+        //   但是他们没有下发成功」）—— 根因就在这里。
+        //
+        //   日志铁证（phone-logs/phone-20261001.log，18:51 那一场）：
+        //     18:51:06  控车 lock  → code=0                      ✅ 成功
+        //     18:51:08  控车 unlock → code=22 msg=「您的账号在 XIAOMI24129PN74C 上通过密码登录…」
+        //     18:51:09  之后**每一条**（realtime / awake / verifyPin / remoteControl）
+        //               都是 code=22 且 respondData **全空**，直到永远。
+        //
+        //   22 的双面性：带载荷 = 单纯安全提醒（老服务器 pybyd 就这么处理，会话还活着）；
+        //   **不带载荷 = 会话已被那次新登录顶掉**，此后所有请求都是空响应。
+        //   我们的旧逻辑把 22 一律当成"不是错误"，于是照常解密 → 解出空 → 界面报
+        //   "没数据/未下发"，而 token 早就死了，永远不会自愈 —— 这就是"显示已登录、
+        //   实则下发不了"的全部原因（本地会话 TTL 还有一小时，所以看起来仍有效）。
+        //
+        //   现在：22 且无载荷 → 按会话失效抛出，交给 BydLocal.withSession 自动重登一次再试。
+        //   带载荷的 22 仍然照常走下面的解密分支，不受影响。
+        if (code == "22" && BydJson.str(response, "respondData").isEmpty()) {
+            AppLog.add("[云] ⚠ code=22 且**无载荷** → 会话已被新登录顶掉，自动重登一次再试")
+            throw BydException(
+                "22", endpoint,
+                "会话已被新登录顶掉（code=22 无载荷）：云端要求重新登录后请求才生效"
+            )
+        }
+
+        val data = decodeRespondData(response, pair.second)
+        when (data) {
+            is Map<*, *> -> {
+                val n = data.size
+                val interesting = listOf("requestSerial", "onlineStatus", "onlineState",
+                    "elecPercent", "powerGear", "time", "enduranceMileage")
+                    .filter { data.containsKey(it) }
+                    .joinToString(" ") { "$it=${data[it]}" }
+                tr("   数据：$n 个字段" + if (interesting.isEmpty()) "" else "  [$interesting]")
+                AppLog.add("[云] ← code=$code ${n}字段" +
+                    (if (interesting.isEmpty()) "" else " $interesting"))
+            }
+            is Iterable<*> -> {
+                val n = (data as Iterable<*>).count()
+                tr("   数据：数组 $n 项")
+                // ★★★ 3.14.80：**非 Map 的响应以前只写 tr()（诊断态才落盘）→ AppLog 里一片空白。**
+                AppLog.add("[云] ← code=$code 数组 ${n}项（非 Map，界面按无数据处理）")
+            }
+            else -> {
+                // ★★★ 3.14.80：**这是 2026-10-01 全天最大的一块核对盲区。**
+                //
+                //   事实（phone-logs/phone-20261001.log）：当天 `vehicleRealTimeRequest` 打了 136 次，
+                //   但只有 38 次走到"取结果"那一步 —— **98 次触发换不回一份数据**。
+                //   而 18:10:28 之后连续 20 分钟，云端一条响应都没记：
+                //     没有 `[云] ←`（那是 Map 分支才打的）、
+                //     没有 `[云] ❌`（code 不是非 0）、
+                //     没有 `车况刷新失败`（没抛异常）。
+                //   原因就在这个 else —— 以前它**只 tr()**，AppLog 一个字都不写，
+                //   于是"请求发出去了、然后什么都没有"，事后完全查不动。
+                //
+                //   `decodeRespondData` 对两种情况都返回 null，以前分不开；现在分开写死：
+                //     · respondData 为空   → 云端**确实没给载荷**（code=0 空响应）；
+                //     · respondData 非空   → **解密后为空** ⇒ 会话密钥/身份档漂了（另一类 bug）。
+                val raw = BydJson.str(response, "respondData")
+                val why = if (raw.isEmpty()) {
+                    "云端未给 respondData（code=$code 的空响应）"
+                } else {
+                    "respondData ${raw.length} 字符，但**解密后为空**（会话密钥/identifierType 可能已漂）"
+                }
+                AppLog.add("[云] ⚠ code=$code 无数据：$why" +
+                    " msg=${BydJson.str(response, "message").ifEmpty { "(无)" }}")
+            }
+        }
+        return data
+    }
+
+    /**
+     * ★★ 2026-09-30：请求流水钩子。**默认 null（零开销）**，只有一键诊断期间才挂上，
+     *   用来把整条链路的每一步收集成文本给用户看（服务器没了，没有别的地方能翻日志）。
+     */
+    @Volatile
+    var trace: ((String) -> Unit)? = null
+
+    /**
+     * ★★ 3.14.62：本账号是否已确认要走 `identifierType=2`（非车主账号的降级档）。
+     *   命中过一次 240 就记住，后续请求直接用 2 —— 省掉那次"注定被拒"的空跑，
+     *   请求量直接减半（用户账号 100% 命中 240，这一项收益最大）。
+     *   换账号 / 登出必须清掉（不同账号权限不同）：见 [resetAccountScopedState]。
+     *
+     * ★★★ 3.14.69：**改为落盘持久化** —— 以前它是纯内存变量，划掉后台就丢，
+     *   而重启后又未必能再次探明（实测退回默认档时云端回的是 224 而不是 240，
+     *   降级逻辑压根不触发）⇒ 用户现象「每次重开 App 都要重新登录一次才看得到车况」。
+     *   现在：只在 [ensureAccountStateLoaded] 里从磁盘恢复、只经 [setIdt2Preference] 修改。
+     */
+    @Volatile
+    var preferIdentifierType2: Boolean = false
+        private set
+
+    /** 账号级记忆是否已从磁盘读过（一次性，读回后置位）。 */
+    @Volatile
+    private var accountStateLoaded = false
+
+    /**
+     * ★ 3.14.69：从加密存储恢复"本账号必须走 identifierType=2"这条记忆。
+     *   幂等、只在首次调用时真读一次盘 —— 放到 [postTokenJson] 最前面，零感知。
+     *   ⚠ 换账号后 [resetAccountScopedState] 已清盘，所以这里读到的必定是本账号的。
+     */
+    fun ensureAccountStateLoaded() {
+        if (accountStateLoaded) return
+        accountStateLoaded = true
+        try {
+            preferIdentifierType2 =
+                com.qinl.car.pub.CredentialManager.get(com.qinl.car.pub.CredentialManager.BYD_IDT2)
+                    .trim() == "1"
+        } catch (_: Throwable) {
+            preferIdentifierType2 = false
+        }
+    }
+
+    /** 置位并落盘（唯一修改入口，防止"改了内存忘了盘"再次分叉）。 */
+    private fun setIdt2Preference(v: Boolean) {
+        preferIdentifierType2 = v
+        accountStateLoaded = true
+        val want = if (v) "1" else ""
+        try {
+            com.qinl.car.pub.CredentialManager.put(
+                com.qinl.car.pub.CredentialManager.BYD_IDT2, want
+            )
+            // ★★★ 2026-10-01（F5 修复）：**写后回读**。
+            //   原来这里 put 完就返回，写没写进去没有任何人看 ——
+            //   而 CredentialManager 有一条"Keystore 失效 → 降级只读"的路径，那时 put() 是
+            //   **静默丢弃**的（saveConfig 就是为这个专门做了回读校验，这里却漏了）。
+            //   后果：内存里 idt=1 生效、磁盘没写 → 重启回到 0 → 云端回 224 →
+            //   「每次重开 App 都要重新登录才看得到车况」这个已宣称修好的问题**静默复发**，
+            //   而且日志里一个字都没有，排查时完全无迹可寻。
+            //   现在写不进就明说：本次运行不受影响（内存里已生效），只是下次冷启动会重探一次。
+            val back = com.qinl.car.pub.CredentialManager.get(
+                com.qinl.car.pub.CredentialManager.BYD_IDT2
+            ).trim()
+            if (back != want) {
+                AppLog.add("⚠ idt2 记忆落盘失败（加密存储降级只读？）—— 本次运行有效，" +
+                    "重启后会重新探测 identifierType（若反复出现，见设置页「保存」时的回读提示）")
+            }
+        } catch (t: Throwable) {
+            AppLog.add("⚠ idt2 记忆落盘异常：" + t.javaClass.simpleName + "：" + (t.message ?: "无 message"))
+        }
+    }
+
+    /** 登出 / 换账号时清掉账号级记忆（内存 + 磁盘一起清）。 */
+    fun resetAccountScopedState() {
+        setIdt2Preference(false)
+    }
+
+    /** 写一行流水（只有诊断期间挂了 [trace] 才有输出，平时零开销） */
+    fun tr(s: String) {
+        try { trace?.invoke(s) } catch (_: Throwable) {}
+    }
+
+    /** 解 respondData（AES-CBC + contentKey → JSON）。缺失/空 → null。 */
+    fun decodeRespondData(response: Map<String, Any?>, contentKey: String): Any? {
+        val respondData = BydJson.str(response, "respondData")
+        if (respondData.isEmpty()) return null
+        val plaintext = BydCrypto.aesDecryptUtf8(respondData, contentKey)
+        if (plaintext.isBlank()) return null
+        return BydJson.parse(plaintext.trim())
+    }
+}

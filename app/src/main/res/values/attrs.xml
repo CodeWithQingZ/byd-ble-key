@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  主题语义色属性表。
+
+  ★ 为什么要走 attr 而不是直接用 @color/xxx：
+    布局里写 @color/bg_app 是**编译期**资源引用，运行时 setTheme() 改不动它 ——
+     想换主题必须重建资源，而多主题（>2 套）没法用 values-night 这类限定符表达。
+    写成 ?attr/q_bg 之后，颜色由「当前 Theme 样式」决定，切主题 = 换 Theme 样式 + recreate()，
+    所有 View 自动跟着变。这是 Android 原生唯一干净的多主题做法。
+
+  ★ 新增主题时：在 themes.xml 里加一个 Theme.QinL.<Xxx>，把这 22 个值都填上即可。
+-->
+<resources>
+
+    <!-- ── 表面 / 结构 ── -->
+    <attr name="q_bg" format="color" />        <!-- 页面背景 -->
+    <attr name="q_surface" format="color" />   <!-- 卡片 / 面板 -->
+    <attr name="q_surface2" format="color" />  <!-- 次级面板（输入框、分组头） -->
+    <attr name="q_stroke" format="color" />    <!-- 描边 / 分割线 -->
+
+    <!-- ── 文字 ── -->
+    <attr name="q_text" format="color" />       <!-- 主文字 -->
+    <attr name="q_text_sub" format="color" />   <!-- 次要文字 -->
+    <attr name="q_text_muted" format="color" /> <!-- 弱化文字 / 提示 -->
+
+    <!-- ── 品牌强调 ── -->
+    <attr name="q_accent" format="color" />
+    <attr name="q_accent_on" format="color" />  <!-- 强调色底上的文字 -->
+    <attr name="q_accent_soft" format="color" /> <!-- 强调色的柔和底（浅色块背景） -->
+
+    <!-- ── 状态语义（各主题内保持一致语义，只调明度）── -->
+    <attr name="q_ok" format="color" />
+    <attr name="q_warn" format="color" />
+    <attr name="q_danger" format="color" />
+    <attr name="q_info" format="color" />
+
+    <!-- ── 9 个快捷控车动作按钮各自的色 ── -->
+    <attr name="q_act_unlock" format="color" />
+    <attr name="q_act_lock" format="color" />
+    <attr name="q_act_flash" format="color" />
+    <attr name="q_act_find" format="color" />
+    <attr name="q_act_windows" format="color" />
+    <attr name="q_act_trunk" format="color" />
+    <attr name="q_act_start" format="color" />
+    <attr name="q_act_off" format="color" />
+    <attr name="q_act_acoff" format="color" />
+
+</resources>

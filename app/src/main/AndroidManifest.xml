@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.qinl.car.pub">
+
+    <!-- ★★★ 2026-09-22 修复（用户小米15 点扫描无反应）：
+         neverForLocation 在小米 HyperOS 上有兼容性 bug —— 权限管理里不显示「附近的设备」，
+         requestPermissions 也不弹窗，导致 BLUETOOTH_SCAN 永远拿不到、点扫描静默无反应。
+         已去掉 neverForLocation，并恢复 ACCESS_FINE_LOCATION（去掉 maxSdkVersion=30），
+         因为去掉 neverForLocation 后 Android 12+ 的 BLE 扫描又需要定位权限了。
+         现在 Android 12+ 正常弹「附近的设备(蓝牙扫描/连接)」+「位置」两组权限。 -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- ★★★ 车机 Android 10（API 29）的 BLE connectGatt 需要旧权限 BLUETOOTH/BLUETOOTH_ADMIN
+         （Android 12+ 才用 BLUETOOTH_SCAN/CONNECT）。maxSdkVersion=30 封顶，避免 Android 12+ 冗余。 -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <!-- ★ 定位权限全版本保留（去掉 maxSdkVersion）：Android 11- 强制、Android 12+ 去掉
+         neverForLocation 后同样需要。 -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- ★★★ 3.14.43（用户报「切后台/熄屏扫描压根不动作」根因②）：
+         去掉 neverForLocation 后，BLE 扫描吃定位权限；而定位权限在**后台**必须
+         「始终允许」（ACCESS_BACKGROUND_LOCATION）才生效 —— 只有「仅使用期间」时，
+         App 一进后台系统就把扫描结果整个丢弃，表现 = 前台正常、后台不动作。
+         运行时申请见 MainActivity.maybeRequestBgLocation()（Android 10+ 必须单独弹）。 -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- ★★★ 2026-10-01（F3 修复）：震动反馈权限。
+         前端 app.js 从很早就调 call('haptic', ...)（切页/按下/解锁锁车），
+         但原生侧既没有 haptic 方法、清单里也没有 VIBRATE —— 两处都缺，
+         少了任何一处震动都不会有。本次两处一并补上。 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- ★★★ 3.14.37 修复（用户报「息屏后解锁/上锁失效 + 蓝牙连接不稳」）：
+         BydBleSignClient.executeSignedCommand 里用 PARTIAL_WAKE_LOCK 保证 GATT 会话期间
+         CPU 不休眠，但这个权限**从未在 Manifest 里声明**：
+           → newWakeLock() 抛 SecurityException
+           → 被 catch (_: Throwable) {} 静默吞掉（日志里一行都看不到）
+           → WakeLock 实际上从未生效过。
+         后果：息屏后 CPU 进入 suspend，GATT 的 onCharacteristicChanged 回调被推迟或丢弃，
+         认证帧/车机应答错过时间窗 → 45 秒 TIMEOUT_MS 超时 → 表现为「连接不稳」「息屏直接不执行」。
+         ★ 这是"息屏也能解锁上锁"的硬前提，缺它后面所有保活都白做。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- ★★★ 3.14.141（用户 2026-10-05：「做一版 CDM 和 GATT 的版本」）★★★
+         恢复 3.14.44 引入、3.14.132 瘦身时删掉的 CDM 三件套权限。
+
+         为什么必须有（官方《Restrictions on starting a foreground service from the background》
+         豁免清单原文）：
+           "Your app uses the Companion Device Manager and declares the
+            REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND permission or the
+            REQUEST_COMPANION_RUN_IN_BACKGROUND permission.
+            Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND."
+         ⇒ 这是 Android 12+ **唯一官方允许**的「从后台启动前台服务」通道；
+           缺了它，后台 startForegroundService 一律抛 ForegroundServiceStartNotAllowedException。
+
+         REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE：允许调 startObservingDevicePresence，
+           让**系统自己去盯**车机 MAC —— 车机一进范围就把 App 唤醒（我们进程死没死都不影响）。
+           这就是「CDM」和「自己扫广播」的本质区别：**干活的人从我们换成了系统**。
+
+         ⚠ 本版是纯探针：CDM 只用来观测 + 唤醒，不参与任何判定。
+         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。 -->
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+
+
+    <!-- ★ 电池优化白名单（用户 2026-09-18：从最近任务划掉 App 后，靠近解锁不能失效）。
+         REQUEST_IGNORE_BATTERY_OPTIMIZATIONS：申请电池优化白名单。国产 ROM 一旦把 App 纳入
+           省电管控，锁屏几分钟就会把后台服务清掉 —— 这是"划掉后解锁失效"的系统级原因，
+           代码救不回来，必须让用户点一下授权。 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+    <!-- ★ 3.14.141：告诉系统「本应用要设置配套设备」—— 官方《配套设备配对》要求声明此 feature，
+         否则系统的「允许 BYD 控车访问 BYD BLE3 吗」关联对话框不会出现。 -->
+    <uses-feature android:name="android.software.companion_device_setup" />
+
+    <application
+        android:name=".QinlApp"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="BYD 控车"
+        android:theme="@style/Theme.QinL"
+        android:networkSecurityConfig="@xml/network_security_config">
+
+        <!-- ★★★ 2026-09-25 修正：启动页还原为 MainActivity（完整云控界面）
+             —— 3.9.31~3.10.0 期间被改成 BleUnlockTestActivity（蓝牙测试页）当启动页，
+                导致装完一打开就是"蓝牙解锁测试"页，看起来像蓝牙测试版 App。
+                现在恢复成 cloud 主界面（车况面板 + 解锁/锁车/闪灯/寻车/关窗/后备箱/启动/熄火/空调）。 -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- ★ 2026-09-25 清理：蓝牙解锁测试页（BleUnlockTestActivity）与林枢协议云端远控页
+             （CloudRemoteActivity）已整体删除，不再保留这两个模块：
+               · 蓝牙测试页：曾被误设为启动页，且属排障性质；
+               · 林枢云控页：需手输比亚迪账号+密码+6位PIN，存在凭据泄露风险，
+                 云端远控已全部由自有服务器（8788 云桥 + 8787 比亚迪云）承担。
+             云控主页 = MainActivity（内嵌 WebView 全功能界面）。 -->
+
+        <!-- ★ 2026-09-26 删除：SettingsActivity / QrLoginActivity / BookingActivity。
+             —— 高级设置页与主窗口 WebView 设置页完全重复（服务器/保活/主题/日志全在外）
+                且仍含过时的蓝牙扫描绑定入口；巴法云 UID 已移到 WebView 设置页；
+                扫码授权改由服务器生成二维码（WebView 弹层展示）；预约空调由主窗口直控取代。
+                ⇒ 三个页面及 WheelPicker 均已整体移除，零死代码。 -->
+        <!-- ★ 2026-09-25 删除：BLE 信号侦察页（BleScanActivity）与蓝牙调试页（BleDebugActivity）——
+             车机广播带比亚迪私有 UUID，BleScanService 自动认车，无需扫描选设备页。 -->
+
+        <!-- ★ android:stopWithTask="false" 是"划掉后台还能用"的关键。
+             默认值是 true —— 用户从最近任务把 App 划掉时，系统会顺手 stopService，
+             蓝牙扫描当场停摆，靠近解锁自然失效。改成 false 后服务与任务栈解绑，
+             划掉界面不影响后台扫描。 -->
+        <service
+            android:name=".BleScanService"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="false"
+            android:exported="false" />
+
+        <!-- ★★★ 3.14.160：老钥匙「凭据校验」的**独立进程**入口（官方 BydAutoKey 的
+             NativeProbeService 同款做法，android:process=":probe"）。
+
+             为什么必须独立进程：libJniBtLib.so 是**进程级全局有状态**的黑盒 ——
+             checkIkeyValid / setSocG2 / createKaFrame 都会写跨握手持久的会话态。
+             在主握手进程里跑它 = 污染下一轮（3.14.151 已因此停用进程内诊断）。
+             放到 :probe 里跑，既拿到「本机 uid/pwd 形式到底对不对」的硬结论，
+             又碰不到主进程的 so 会话态。
+
+             主进程握手发出 User/Pwd 帧时触发一次；探测结果直接追加进当天日志文件
+             （filesDir/logs/app-yyyyMMdd.txt），随「上传日志」一并回传。 -->
+        <service
+            android:name=".bluetooth.LegacyProbeService"
+            android:process=":probe"
+            android:exported="false" />
+
+        <!-- ★★★ 3.14.141：配套设备服务（CompanionDeviceService，Android 12+）。
+             声明这个 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求
+             （AOSP CompanionDeviceService 类注释指定，缺一 system_server 就不 bind）。
+
+             它换来的能力：
+               · 车机进入 BLE 范围时，**系统**直接 bind 本服务并把 App 唤醒
+                 （App 已被划掉、进程不在，照样被唤醒）；
+               · 被 bind 期间进程优先级提升，低内存杀手不优先杀；
+               · 凭 Manifest 里 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND
+                 的豁免，可以在后台合法启动 BleScanService 前台服务。
+
+             ⚠ exported 必须为 true —— 调用方是系统（system_server），不是本应用。 -->
+        <service
+            android:name=".CarCompanionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
+            <intent-filter>
+                <action android:name="android.companion.CompanionDeviceService" />
+            </intent-filter>
+        </service>
+
+        <!-- ★★★ 3.14.149：心跳看门狗（从 git 历史恢复）。
+             3.14.125「方案二瘦身」把它连同调用点一起删了，注释说改由「托管扫描」兜底，
+             但那段托管扫描代码在工程里从未落地 ⇒ 划掉后台后**没有任何复活通道**
+             （实测：划掉后台后静默 52s / 64s，只能手动打开 App 才恢复）。
+
+             它是「AlarmManager → PendingIntent.getForegroundService → 直指 BleScanService」
+             的落点：闹钟到点由**系统**替我们启动前台服务（Android 12+ 官方豁免路径），
+             不经过"App 从后台启动 FGS"那条在 Android 12+ 必然被拒的路。
+
+             exported=false：只有本应用自己的 AlarmManager 会用到它。 -->
+        <receiver
+            android:name=".ServiceWatchdogReceiver"
+            android:exported="false" />
+
+    </application>
+</manifest>

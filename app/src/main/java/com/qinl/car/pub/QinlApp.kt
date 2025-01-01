@@ -1,0 +1,152 @@
+package com.qinl.car.pub
+
+import android.app.Application
+
+/**
+ * 应用入口。
+ *
+ * ⚠ CredentialManager.init() 必须放在这里，不能只放在 MainActivity 里。
+ *   原因（"点设置闪退"的真凶）：Android 在内存不足杀掉进程后，用户从最近任务切回来时，
+ *   系统会**直接重建任务栈顶的 Activity**——如果栈顶是某个 Activity，
+ *   MainActivity.onCreate() 根本不会执行，于是 CredentialManager 的 lateinit prefs
+ *   从未初始化，设置页第一行 get() 就抛 UninitializedPropertyAccessException 直接闪退。
+ *   放在 Application 里才能保证任何入口进来时都已就绪。
+ */
+class QinlApp : Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+        CrashHandler.install(this)
+        // 版本号供日志使用（AppLog 里不能直接用 BuildConfig：AGP 8 默认关闭 buildConfig）
+        try {
+            @Suppress("DEPRECATION")
+            AppLog.appVersion = packageManager.getPackageInfo(packageName, 0).versionName ?: "未知"
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.14.156（用户 2026-10-07：「他自动拉起 会判定为APP闪退。然后一直弹窗
+        //   去掉闪退检测。去掉闪退弹窗。」）：**删掉所有面向用户的"上次崩溃过"提示**
+        //   —— 原先这里有一条 `AppLog.add("⚠ 上次运行崩溃过…")` + 一个 Toast。
+        //
+        //   ★ 为什么之前会"一直弹"：`crash.log` 是**累积写、从不清**的（只要历史上崩过一次就永远非空），
+        //     而每次**冷启动**都会走到这里；服务被看门狗闹钟 / CDM 自动拉起时进程会重建，
+        //     `QinlApp.onCreate` 于是又跑一遍 ⇒ 观感就是"自动拉起一次、弹一次窗"，
+        //     并且被误读成"App 又闪退了"。
+        //
+        //   现在的做法：**读还是读**（把栈注入 `AppLog.lastCrash`，让「导出日志」与「上传日志」
+        //   仍然带得上崩溃栈 —— 那是真出问题时唯一查得动的东西），但**一个字都不提示**。
+        try {
+            val c = CrashHandler.lastCrash(this)
+            if (c.isNotBlank()) AppLog.lastCrash = c
+        } catch (_: Throwable) {
+        }
+        try {
+            CredentialManager.init(this)
+        } catch (e: Throwable) {
+            // Keystore 初始化失败也要让 App 起来，否则连看崩溃日志的机会都没有
+            e.printStackTrace()
+        }
+        // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
+        //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
+        //   用户要日志是为了排障，能力保留、落点换成本机。
+        try {
+            LogUploader.start(this)
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.14.66（用户：「我巴法云关空调关不掉，不知道是后台设置没启动还是怎么的」）：
+        //   小爱语音的 MQTT 原来**只在 BleScanService.onCreate 里起** —— 蓝牙守护没跑起来
+        //   （用户关了蓝牙 / 保活没拉到服务）时，MQTT 压根没连，小爱喊了也没人听。
+        //   这里在 Application 里也起一次（start() 幂等，已在跑就直接返回），
+        //   让"小爱控车"不依赖蓝牙守护是否在岗。
+        try {
+            com.qinl.car.pub.cloud.BemfaMqtt.start(this)
+        } catch (_: Throwable) {
+        }
+        // ★ 2026-09-26：把 Context 交给设备指纹模块。
+        // ★★★ 3.14.74：**并在这里立刻生成一次**（get() 幂等：有缓存就直接返回）。
+        //   为什么必须在这里主动调：全库以前**只有这一句 attach()、从没人调过 get()**，
+        //   于是指纹永远是空 → 每条登录请求都带 imeiMD5=000…0 → 云端判异常设备 → code=2。
+        //   放在启动时生成，一是让「设置 → 导出日志」的诊断能显示「设备指纹 ✅」，
+        //   二是保证任何入口（含从最近任务切回、后台服务先起）都有指纹可用。
+        try {
+            DeviceFingerprint.attach(this)
+            DeviceFingerprint.get()
+        } catch (_: Throwable) {
+        }
+        // ★ 3.14.2（用户要求：APK 里不要内置蓝牙底数据）：**不再写入任何内置钥匙**。
+        //   这里改成一次性清理历史内置/污染数据 —— 旧版 seedDefaults 写进去的假 KA、
+        //   3.14.0 组装出的坏 spVehiclieBtDKs 等。清完必须重新扫码才可能解锁。
+        //   必须放在 CredentialManager.init 之后（依赖它的 prefs）。
+        try {
+            com.qinl.car.pub.bluetooth.BydBleKeyManager.purgeLegacyBuiltinData(this)
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        }
+        // ★★★ 3.14.78（用户：「蓝牙也彻底废了」的**真凶**）：启动即把白盒加密通道拉起来。
+        //
+        //   为什么会废（日志铁证 phone-logs/phone-20261001.log 16:07:23）：
+        //     `钥匙同步：✗ 通道未就绪：`   ← initErr 是空的 ⇒ **WatchChan.init() 从来没被调过**
+        //
+        //   ★ 2026-10-03 更新：`WatchQrService`（扫码授权）是**蓝牙钥匙唯一来源**，
+        //     它建激活件时必走 `BydBleKeyManager.rebuildSpVehicleBtDks`
+        //       → `WatchChan.b(json, "", DEVICE_OFFICIAL)`  ← 通道未就绪就抛「通道未就绪：」
+        //       ⇒ 激活件 spVehiclieBtDKs 建不出来 ⇒ realBleKeyReady() 恒 false
+        //       ⇒ 「开始连接」拿不到真钥匙 ⇒ 认证帧车机回 2bd8（拒绝）。
+        //     （原「登录直下发 / BleKeyServerSync」已删，不再是这条链的一部分。）
+        //
+        //   init() 是**纯本地**的：读 assets/byd/predata_tables.json + wb_keys.json，
+        //   再加载 libwbsk_crypto_tool.so —— 不联网、不涉及任何服务器，幂等（已就绪直接返回）。
+        //   必须放在 CredentialManager.init 之后（rebuild 路径依赖它的 prefs），也必须在
+        //   BydBleKeyManager 相关逻辑之前。
+        try {
+            com.qinl.car.pub.cloud.WatchChan.init(this)
+            AppLog.add(
+                "启动⓪：白盒加密通道 " +
+                    (if (com.qinl.car.pub.cloud.WatchChan.isReady) "已就绪（蓝牙钥匙可正常重建）"
+                    else "初始化失败 → " + com.qinl.car.pub.cloud.WatchChan.lastError)
+            )
+        } catch (e: Throwable) {
+            AppLog.add("启动⓪：白盒加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
+        }
+        // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
+        AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
+
+        // ★★★ 2026-09-29 本地化：启动时的「凭据上传服务器 + 从服务器拉钥匙」两步
+        //   （BleKeySync.syncUp / pullIfMissing）**整体删除** —— 服务器没了，
+        //   凭据只存在本机加密存储里，钥匙用主域直查或扫码授权拿，都不经过第三方机器。
+        //   所以这里不再起那个后台线程：启动更快，也不会因为连不上服务器而卡住。
+        //
+        //   （原位置保留这行打点，方便对照日志看出这条链路真的被拿掉了）
+        AppLog.add("启动⓪：本地化模式，无服务器依赖")
+
+        // ★★★ 3.14.149（实机铁证：公版「划掉后台就没反应」）：
+        //   **进程被任何原因拉起时，必须把蓝牙守护服务一起拉回来。**
+        //
+        //   证据（用户车机 02:00:00:00:00:20，3.14.148）：
+        //     20:12:11 本方法跑了（连打 4 行「启动⓪」），但**服务没起** ——
+        //     之后 64 秒零日志（连每秒一条的「靠近诊断」都停），直到 20:13:15
+        //     用户手动打开 App（走 MainActivity 的「启动④」）才恢复。
+        //     更早一次：20:11:04 → 20:11:56 静默 52 秒，同样是手动打开才恢复。
+        //
+        //   根因：BleScanService 的**唯一**拉起点是 MainActivity.onCreate 的「启动④」，
+        //     进程被后台拉起（START_STICKY 重试 / CDM bind / 系统组件）时不走 Activity，
+        //     ⇒ 服务永远不恢复 ⇒ 划掉后台后蓝牙认证、靠近解锁全部停摆。
+        //
+        //   放在 Application 里还能顺手兜住另一种情况：服务实例在、扫描协程死了
+        //   （0.5s 判定循环就跑在扫描协程里）—— start() 幂等，已在跑时不会叠。
+        //
+        //   ⚠ Android 12+ 在后台调 startForegroundService 可能被拒；start() 已捕获并落日志，
+        //     最坏情况退回现状，不会更糟。
+        try {
+            // ★★★ 3.14.153（152 的修正）：**有权限才拉**。
+            //   缺权限时 startForegroundService 必然失败 → 服务立刻 stopSelf，没有任何收益，
+            //   反而会被自愈闹钟反复叫起来（用户日志实证：48 秒里第 1~4 次连轴转）。
+            //   权限是"等人授权"的状态 ⇒ 这里不拉，等 MainActivity 的权限回调补拉一次。
+            if (BleScanService.hasPermissions(this)) {
+                BleScanService.start(this)
+            } else {
+                AppLog.add("QinlApp：缺少蓝牙权限 → 暂不拉起蓝牙守护服务（授权后由 MainActivity 权限回调补拉）")
+            }
+        } catch (_: Throwable) {
+        }
+    }
+}
