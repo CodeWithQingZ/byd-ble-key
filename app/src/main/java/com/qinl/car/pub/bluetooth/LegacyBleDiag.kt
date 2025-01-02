@@ -225,6 +225,16 @@ object LegacyBleDiag {
             if (pass.isNotEmpty()) {
                 pwds["pwd=md5(密码)[0:14]"] = LegacyBleFrames.hexOf(LegacyBleFrames.pwd14Of(pass))
             }
+            // ④ ★ 3.14.120：若云端下发的那串其实是"原始密码"（官方字段 shared_bt_password 的语义就是 password），
+            //   官方 applyCloudAccount 口径要 **md5(password)[0:14]** —— 这一组 3.14.119 漏测了，是本版重点。
+            if (bt.isNotEmpty()) {
+                pwds["pwd=md5(shared原文)[0:14]"] = LegacyBleFrames.hexOf(LegacyBleFrames.pwd14Of(bt))
+            }
+            // ⑤ ★ 3.14.120：若那串既不是 hex 也不是原文密码，而是 base64
+            try {
+                val b64 = android.util.Base64.decode(bt, android.util.Base64.DEFAULT)
+                if (b64.size >= 14) pwds["pwd=base64(shared)[0:14]"] = LegacyBleFrames.hexOf(b64.copyOfRange(0, 14))
+            } catch (_: Throwable) {}
 
             var hit = 0
             for ((un, u) in uids) {
