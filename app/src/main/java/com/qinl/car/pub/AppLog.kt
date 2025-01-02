@@ -16,6 +16,17 @@ import java.util.*
 object AppLog {
 
     private const val MAX_LINES = 500
+
+    /**
+     * ★ 3.14.168：**单行字符上限**。
+     *
+     *   实测有一次性把 110+ 个字段拼成一行的日志（4000+ 字符）—— 一条这样的行要吃掉
+     *   500 行窗口里的 8 行，而它的信息密度远低于"同等行数的 8 条短行"。
+     *   截断（而不是整条丢掉）既保住头部信息，又不让它挤占窗口。
+     *   ⚠ 真正要紧的异常/堆栈行通常都在 200 字符内，2000 是很宽的余量。
+     */
+    private const val MAX_LINE_CHARS = 2_000
+
     private val lines = Collections.synchronizedList(mutableListOf<String>())
 
     /**
@@ -24,6 +35,34 @@ object AppLog {
      */
     @Volatile
     var appVersion: String = "未知"
+
+    /**
+     * ★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：
+     *   **机型串（厂商 + 型号）** —— 重新理保活链之前必须先有的可观测性。
+     *
+     *   为什么必须加（这是本次改动的**前提**，不是"顺便"）：日志里原来**完全没有机型** ——
+     *   服务端全库 grep `HUAWEI` / `EMUI` / `荣耀` 一条都命中不了。于是两件事都做不到：
+     *     ① 「华为用户是否确实占多数」无法验证（只能听转述）；
+     *     ② 改完之后无法验证有没有生效（分不清某条日志来自哪个厂商）。
+     *   [reportBody]（手动导出 / 邮件）里早就有机型，但**上传那条路没有** ——
+     *   本函数是上传 body 与启动日志**共用的唯一来源**。
+     *   ⚠ 机型指不到具体的人，不构成个人标识，故**不做** [maskId] 脱敏。
+     */
+    @Volatile
+    private var deviceModelCache: String = ""
+
+    fun deviceModel(): String {
+        val c = deviceModelCache
+        if (c.isNotEmpty()) return c
+        val v = try {
+            val s = ((Build.MANUFACTURER ?: "").trim() + " " + (Build.MODEL ?: "").trim()).trim()
+            if (s.isEmpty()) "未知" else s.take(48)
+        } catch (_: Throwable) {
+            "未知"
+        }
+        deviceModelCache = v
+        return v
+    }
 
     /**
      * 上次崩溃栈（由 QinlApp 启动时从 CrashHandler 读回注入）。
@@ -35,7 +74,12 @@ object AppLog {
 
     fun add(msg: String) {
         val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        val line = "[$ts] $msg"
+        var line = "[$ts] $msg"
+        // ★ 3.14.168：超长行截断（见 [MAX_LINE_CHARS]）。
+        if (line.length > MAX_LINE_CHARS) {
+            val full = line.length
+            line = line.take(MAX_LINE_CHARS) + "…（本行共 $full 字符，已截断）"
+        }
         synchronized(lines) {
             lines.add(line)
             while (lines.size > MAX_LINES) lines.removeAt(0)

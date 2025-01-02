@@ -127,6 +127,14 @@ object CloudCmdQueue {
      *                小爱语音、其他所有动作都走默认值，**不受任何保护、行为一字不变**。
      */
     fun submit(action: String, args: Map<String, String>, cb: Callback, guarded: Boolean = false) {
+        // ★★★ 3.15.35（用户 2026-10-10）：「没有登录账户 / 退出了账号 → 不自动进行任何网络收发」。
+        //   云端控车是**出网请求**；未登录时直接拒绝、不入队、不打云端。
+        //   （手动点控车 与 自动走近/离开 的云端兜底 都汇聚到本函数。）
+        if (!BydLocal.isConfigured()) {
+            AppLog.add("控车→未登录账户，不发送云端请求：$action")
+            cb.onDone(0, false, "", "未登录账户，请先登录后再控车", false, 0L)
+            return
+        }
         val id = ++seq
         // ★ 3.14.104：风控保护（**只对靠近自动路径**，见 [guarded]）——
         //   拦在入队之前，既不打云端、也不占队列位置。
@@ -180,7 +188,8 @@ object CloudCmdQueue {
                         detail = ""
                         note = when (ack) {
                             "success" -> "已执行（车端已确认）"
-                            "unconfirmed" -> "已下发（未收到车端执行确认，请看下车辆状态）"
+                            // ★ 3.15.26：文案中性化（远端不下发终态是常态，见 WebBridge 台账处注释）
+                            "unconfirmed" -> "已下发给云端（车端未回执，通常已执行）"
                             else -> "已下发云端"
                         }
                         if (cost >= TIMEOUT_MS - 50) cancelled = true

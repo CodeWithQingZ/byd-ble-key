@@ -70,6 +70,7 @@ b{font-weight:600}
   transition:all .15s ease;
 }
 .icon-btn:active{transform:scale(.92);background:var(--card2);color:var(--accent)}
+.icon-btn.active{color:var(--accent);background:var(--card2)}   /* ★ 3.15.26：⚙️ 停在设置页时高亮 */
 .icon-btn svg{width:20px;height:20px}
 
 /* ═══════════════════ 内容区（流畅滚动）═════════════════════════ */
@@ -146,6 +147,8 @@ b{font-weight:600}
   padding-right:6px;              /* 与右侧胶囊留一道缝，别贴脸 */
 }
 .hero-name{font-size:24px;font-weight:600;letter-spacing:.3px}
+/* ★★★ 3.14.180：长按车型名（3 秒）改名字的按住反馈。纯视觉，不参与任何判定。 */
+.hero-name.holding{opacity:.7;transform:scale(.96);transition:none}
 .hero-plate{
   display:inline-block;margin-top:8px;padding:4px 12px;border-radius:10px;
   font-size:12px;font-weight:600;letter-spacing:1.5px;
@@ -359,6 +362,17 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
 
 /* ═══════════════════ 滑轨组件（HMI 舒适版 · 低对比 · 大触控）═════════ */
 
+/* ★ 3.14.172（用户反馈：「预约时间和蓝牙阈值那个总是触碰到」）：
+   每条滑轨都套一个 .rglock 外壳 —— 手指先落外壳上，**长按 0.35 秒**才解锁拖动。
+   `.armed` 是解锁态：整条轨道亮蓝边，配合一次震动，明确告诉用户"现在可以拖了"。
+   ⚠ 外壳宽度 100% + block，保证不改变原有的布局（原来 input 就是 block 全宽）。 */
+.rglock{position:relative;width:100%;touch-action:pan-y}
+.rglock.armed .range,
+.rglock.armed .tl2-range{
+  border-color:var(--accent);
+  box-shadow:0 0 0 3px rgba(59,158,255,.20);
+}
+
 /* ── 通用滑轨基础（温度 / 风量 / 阈值 共用）── */
 .range{
   -webkit-appearance:none;appearance:none;width:100%;
@@ -374,7 +388,17 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
   border:3px solid var(--card);
   box-shadow:0 2px 8px rgba(0,0,0,.25),0 0 0 4px rgba(59,158,255,.08);
   cursor:pointer;transition:all .15s cubic-bezier(.4,0,.2,1);
-  margin-top:-10px; /* 滑块28px vs 轨道8px：负偏移让原点垂直居中于轨道 */
+  /* ★★★ 3.15.11（用户 2026-10-09「他这个圆点…有点偏上了」）：原来是 `margin-top:-10px`
+     （注释写"28px vs 轨道8px：负偏移让原点垂直居中"）—— **这个负偏移是多余的**。
+     实测（_uitest/_sc313.py，Edge --force-device-scale-factor=3 逐像素量 thumb bbox 中心）：
+        margin-top  -10px  ⇒ 圆心比轨道中心**偏上 2.67px**、且 thumb 顶部被吃掉 5px（bbox 28×23）
+                    -6px   ⇒ 偏上 1.67px
+                    -2px   ⇒ 偏上 0.67px
+                    **0px  ⇒ 偏上 0.17px（= 居中）、bbox 完整 28×28**  ← 正解
+                    +2px   ⇒ 偏下 0.33px
+     ⇒ Chrome/Edge 对 `-webkit-slider-thumb` **本来就是垂直居中于轨道**的，再叠负偏移只会把
+       圆点顶上去。改成 0。 */
+  margin-top:0;
 }
 .range::-webkit-slider-thumb:hover{
   box-shadow:0 3px 12px rgba(0,0,0,.3),0 0 0 6px rgba(59,158,255,.12);
@@ -404,7 +428,39 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
     rgba(59,158,255,.45) 100%);
 }
 
-/* 阈值滑轨（蓝牙页，更低调） */
+/* ★★★ 3.15.19（#227，用户 2026-10-10「空调的圆点偏下于滑轨了」）：**空调两条滑轨的垂直补偿**。
+ *
+ * ── 规则（本轮实测，推翻 3.15.11 的旧结论）──
+ *   Blink 里 thumb 是 **`thumb.top = track.top + margin-top`（顶对齐 track 顶）**，
+ *   **不是**"自动垂直居中"。所以"居中"的充要条件是
+ *       `margin-top = (trackH − thumbH) / 2`
+ *
+ * ── 为什么只有这两条要补 ──
+ *   · **其它滑轨**（设置页防抖、空调预约 .tl2-range…）**没有**自定义
+ *     `::-webkit-slider-runnable-track` ⇒ 走 Blink 默认 track，而默认高度**恰好等于
+ *     thumb 高度** ⇒ 顶对齐 track 顶 == 居中 ⇒ `margin-top:0` 正确（3.15.11 的改法对它们是对的）。
+ *   · **`#acTemp` / `#acWind`** 为了画 8px 的渐变色带，把 track 显式设成了 `height:8px`
+ *     ⇒ thumb(28px) 顶对齐 8px track 顶 ⇒ 圆点整条往下挂 **10px** ⇒ 就是用户看到的"偏下"。
+ *
+ * ── 3.15.11 的错 ──
+ *   3.15.11 的定标脚本（_uitest/_sc313.py）只量了**裸 `.range`**，量到 `margin-top:0` 居中，
+ *   就把 `.range::-webkit-slider-thumb` 的 `-10px` 统一改成 `0` —— 对裸 `.range` 是对的，
+ *   却把这两条**原本正确（-10px 正好居中）**的滑轨一起改坏了。
+ *
+ * ── 实测（_uitest/_sc316.py，Edge --force-device-scale-factor=3 逐像素量 thumb/track 中心）──
+ *     margin-top:0     ⇒ 圆点距轨道中心 **+10.00px**（偏下）
+ *     margin-top:-6px  ⇒ +4.00px
+ *     margin-top:-10px ⇒ **+0.00px（居中）**   ← 正解
+ *     margin-top:-12px ⇒ -2.00px（偏上）
+ *   算式：(8 − 28) / 2 = −10
+ *   ⚠ 以后再加"自定义 track 高度"的滑轨，必须同步给它的 thumb 配 (trackH−thumbH)/2，
+ *     否则会重现同一个 bug。 */
+#acTemp::-webkit-slider-thumb,
+#acWind::-webkit-slider-thumb{margin-top:-10px}
+
+/* 阈值滑轨（蓝牙页，更低调）—— ★ 3.15.11：这三条滑条（#rgEnter/#rgExit/#rgDeb）
+   已随 3.15.7 的「阈值判定退役」从 HTML 整块删除，这里保留样式只为不误伤历史，
+   但原来的 `margin-top:-9px` 同 .range 一样是多余负偏移，一并归零。 */
 #rgEnter,#rgExit,#rgDeb{
   height:6px;border-radius:4px;margin:8px 0 4px;
   background:linear-gradient(90deg,
@@ -420,7 +476,7 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
   background:linear-gradient(145deg,rgba(59,158,255,.7),rgba(59,158,255,.9));
   border:2px solid var(--card);
   box-shadow:0 1px 6px rgba(0,0,0,.2);
-  margin-top:-9px; /* 滑块24px vs 轨道6px：垂直居中 */
+  margin-top:0;
 }
 #rgEnter::-webkit-slider-thumb:active,
 #rgExit::-webkit-slider-thumb:active,
@@ -454,7 +510,10 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
   border:2px solid var(--card);
   box-shadow:0 2px 10px rgba(0,0,0,.3),0 0 0 3px rgba(38,166,154,.1);
   cursor:pointer;transition:all .12s cubic-bezier(.4,0,.2,1);
-  margin-top:-8px; /* 竖滑块30px vs 粗轨14px：垂直居中 */
+  /* ★★★ 3.15.11：原 `margin-top:-8px` 同样是多余的（与 .range 同因）——
+     实测偏移 -3.42px（竖条竖高 30px、轨道 14px），改 0 后偏移 -0.42px ≈ 居中。
+     测量方法见 .range::-webkit-slider-thumb 上方的注释（_uitest/_sc313.py）。 */
+  margin-top:0;
 }
 .tl2-range::-webkit-slider-thumb:hover{
   transform:scale(1.08);box-shadow:0 2px 14px rgba(0,0,0,.35),0 0 0 5px rgba(38,166,154,.15);
@@ -462,10 +521,27 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .tl2-range::-webkit-slider-thumb:active{
   transform:scale(1.14);box-shadow:0 1px 8px rgba(0,0,0,.25),0 0 0 8px rgba(38,166,154,.2);
 }
+/* ★★★ 3.15.11（用户 2026-10-09「他这个圆点。和刻度线。不对中」）：
+   原来用 `display:flex; justify-content:space-between` —— 那是按**容器宽度**均布，
+   而 thumb 的圆心只在 [半径, 宽-半径] 之间跑（16px 宽 ⇒ 半径 8px）⇒ 两端天生差
+   「半个 thumb 宽度 + 半个字宽」。实测(320px 卡)：左端差 +1.8px、右端差 **+5.4px**。
+   改为**绝对定位**，把每个刻度的**中心**钉在 thumb 圆心的等分点上：
+       第 i 个点 = calc(8px + (100% - 16px) × i/(n-1))       （i = 0..n-1）
+   ⚠ 本规则按**5 段刻度**写死（当前唯一使用者 = 空调「预约时间」滑条，5 个档位）。
+     以后加刻度要同步补 nth-child。 */
 .tl2-scale{
-  display:flex;justify-content:space-between;font-size:11px;color:var(--sub);
+  position:relative;height:16px;
+  font-size:11px;color:var(--sub);
   margin-top:8px;font-variant-numeric:tabular-nums;font-weight:500;
 }
+.tl2-scale>span{
+  position:absolute;top:0;white-space:nowrap;transform:translateX(-50%);
+}
+.tl2-scale>span:nth-child(1){left:8px}
+.tl2-scale>span:nth-child(2){left:calc(8px + (100% - 16px) * .25)}
+.tl2-scale>span:nth-child(3){left:calc(8px + (100% - 16px) * .5)}
+.tl2-scale>span:nth-child(4){left:calc(8px + (100% - 16px) * .75)}
+.tl2-scale>span:nth-child(5){left:calc(100% - 8px)}
 .ac-hint{font-size:12px;color:var(--sub);margin:-4px 0 14px;line-height:1.55}
 .ac-hint-inline{font-size:11.5px;color:var(--sub);font-weight:400;margin-left:4px}
 .ac-btns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}
@@ -484,6 +560,13 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
   box-shadow:0 3px 12px rgba(59,158,255,.3)
 }
 .chip:active{transform:scale(.94)}
+/* ★ 3.15.21（#231）：判定方案二选一 —— 两枚**等宽** chip（阈值方案 / 趋势方案）。
+   用 grid 1fr/1fr 保证等宽，比 flex:1 更稳（长文案也不会把比例压歪）。 */
+.chips.seg2{display:grid;grid-template-columns:1fr 1fr}
+/* ★ 3.15.23（#236，用户 2026-10-10「切换的时候只有一个弹窗，标签上面没有显示它正在使用的是
+   哪个模式」）：卡片标题右侧的**常驻「当前生效档」**文字 —— 弹窗一闪就没了，得有一直看得见的。
+   （`.sec-inline` 本身已是 flex + space-between ⇒ 直接当第二个子元素即可右对齐。） */
+.sec-now{font-size:12px;font-weight:500;color:var(--accent);letter-spacing:.2px}
 
 /* 全局按钮 */
 .btn{
@@ -501,17 +584,45 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .btn.busy{opacity:.5;pointer-events:none}
 .ble-actions{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 
+/* ★★★ 3.15.28（用户 2026-10-10）：「保存并测试连接 / 退出账户」两按钮布局重做。
+   主操作整行；「退出账户」是破坏性低频操作 ⇒ 降级为右下角小号描边按钮（--danger 色）。 */
+.cfg-actions{display:flex;flex-direction:column;gap:10px;margin-top:2px}
+/* ★★★ 3.15.31：账户卡改**单按钮两态** —— 已登录时 #btnSaveCfg 变「退出登录」并套 .btn-logout
+   （整行、破坏性描边色；原并排的 #btnLogout 已删除）。 */
+.cfg-actions .btn-logout{
+  background:transparent;color:var(--danger);border:1px solid rgba(255,107,107,.35);
+  box-shadow:none;
+}
+.cfg-actions .btn-logout:active{background:var(--danger-bg);transform:scale(.97)}
+
+/* ★★★ 3.14.164 手动选择车机：附近车机列表行
+   ⚠⚠ `.btn` 自带 `width:100%` + `min-height:50px` —— 行内小按钮必须**显式覆盖这两条**，
+      否则按钮会撑满整行、把左侧车机名挤成 0 宽 ⇒ 文字逐字竖排、行高爆炸
+      （2026-10-07 21:07 用户截图那个"一团乱"就是这个：`.car-pick` 撑满 = `.car-main` 坍缩）。
+   ⚠ `.car-sub` 用 nowrap+ellipsis 单行省略，**不要** word-break:break-all（窄宽度下会逐字换行）。 */
+.car-list{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.car-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card2)}
+.car-main{flex:1 1 auto;min-width:0}
+.car-name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.car-sub{font-size:12px;opacity:.65;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.car-pick{flex:0 0 auto;width:auto;min-height:0;padding:8px 14px;font-size:13px;border-radius:10px;white-space:nowrap}
+.car-cur{font-size:11px;opacity:.6;white-space:nowrap}
+
 /* ═══════════════════ 键值行（车况详情）═════════════════════════════ */
 .kv{
-  display:flex;justify-content:space-between;align-items:center;
+  display:flex;justify-content:space-between;align-items:center;gap:10px;min-width:0;
   padding:12px 0;border-bottom:1px solid var(--line);
   transition:background .15s;
 }
 .kv:last-child{border-bottom:none;padding-bottom:0}
 .kv:first-child{padding-top:0}
 .kv:active{background:rgba(255,255,255,.03);border-radius:8px}
-.kv-k{font-size:14px;color:var(--muted);font-weight:500}
-.kv-v{font-size:14px;font-weight:600;text-align:right;max-width:60%;word-break:break-all}
+/* ★ 3.14.196：flex item 默认 min-width:auto ⇒ 长标签（如「通知权限（息屏）」）
+   会把 .kv 行撑破、把右侧的值挤出屏幕（360 视口实测）。显式 min-width:0 才允许收缩。 */
+.kv-k{font-size:14px;color:var(--muted);font-weight:500;flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* ★ 3.14.196：值**保留折行**（长值如「开机自启」的解释文案要完整显示，不能省略）；
+   单行右对齐的短值不受影响。溢出由上面的 .kv-k 可收缩 + gap 兜住。 */
+.kv-v{font-size:14px;font-weight:600;text-align:right;max-width:60%;min-width:0;word-break:break-all}
 .kv-v.ok{color:var(--ok)}.kv-v.warn{color:var(--warn)}.kv-v.danger{color:var(--danger)}
 .switch-row{padding:14px 0}
 
@@ -637,6 +748,30 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .ble-rb.done::before{content:"✓ ";font-weight:700}
 html[data-theme="light"] .ble-rb{background:rgba(22,40,70,.05)}
 html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+/* ★★★ 3.14.195：蓝牙卡片信息区改「两行两列」（用户：「竖排太大了…比亚迪车机和 mac 地址同一排、
+   运动状态和信号值第二排、明确一下名称」）。每个值是「标签 + 值」，行内左右分列。
+   ⚠ 旧的 .ble-name / .ble-mac / .ble-rssi 是**块级单行**样式（.ble-mac margin-top:5px、
+     .ble-rssi margin-top:8px）：在 flex 子项里这些 margin 会把基线顶偏 ⇒ 本版起 index.html
+     不再引用它们（保留类名定义仅为兼容旧引用，实际无元素使用）。
+   布局：每行 space-between；cell 内 label 固定、值 flex 收窄 + 省略号（长车机名 / MAC 不撑破卡片）。 */
+.ble-info{margin-top:11px;display:flex;flex-direction:column;gap:9px}
+.ble-info-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.ble-info-cell{display:flex;align-items:baseline;gap:6px;flex:1 1 0;min-width:0}
+/* ★ 右侧列（第 1 行=MAC、第 2 行=信号）多分一份弹性：MAC 是 17 字符定长（129px），
+   360 屏下 1:1 平分只剩 108px 会截成「B0:10:A0:77…」；1:1.5 后右侧 ≈173px ⇒ MAC 完整、
+   左侧车机名仍有 115px（≈ 6 个中文字）够用。400px 以上两者本就都放得下，比例无副作用。
+   ⚠ 这**不是**写死宽度（写死会在长车机名/大字号下重新溢出）——弹性仍会收缩 + 省略号兜底。 */
+.ble-info-cell:last-child{justify-content:flex-end;flex:1.5 1 0}
+/* ★ 3.14.196：**第 2 行单独调弹性**（运动 / 信号）。
+   第 1 行右列是 MAC（17 字符定长，需要 1.5 那份宽），但第 2 行右列只是「-80 dBm」这类短值
+   （约 56px）—— 而左边的运动文案最长是「静止 18s 后停扫」（约 167px），
+   跟着第 1 行用 1.5 会被省略号截掉 20px（真渲染实测：motionCut=20:CUT）。
+   ⇒ 第 2 行右列让到 0.6：左列 ≈180px（放得下最长文案）、右列 ≈108px（信号值 79px 够用）。 */
+.ble-info-row:nth-child(2) .ble-info-cell:last-child{flex:0.6 1 0}
+.ble-info-k{font-size:11.5px;color:var(--sub);font-weight:600;letter-spacing:.4px;flex:0 0 auto;opacity:.85}
+.ble-info-v{font-size:14px;font-weight:600;color:var(--txt);letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ble-info-v.mono{font-family:ui-monospace,monospace;font-size:12.5px;letter-spacing:.6px;color:var(--sub);font-weight:500}
+.ble-info-v.accent{color:var(--accent)}
 .ble-name{font-size:18px;font-weight:600;letter-spacing:.3px}
 .ble-mac{font-size:12px;color:var(--sub);font-family:ui-monospace,monospace;margin-top:5px;letter-spacing:.8px}
 .ble-rssi{font-size:14px;color:var(--accent);font-weight:600;margin-top:8px}
@@ -696,6 +831,23 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .trip-item .mi{font-weight:600}
 .empty{text-align:center;color:var(--sub);font-size:13px;padding:22px 0}
 
+/* ═══ 车辆能耗 · 7 天条形（★ 3.15.17 / #226）═══
+   条高按当日最大值等比缩放；数值标签在柱下方，驾驶场景一眼可读。 */
+.en-bars{display:flex;align-items:flex-end;gap:6px;min-height:66px;padding:8px 2px 2px}
+.en-bar{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:3px;min-width:0}
+.en-bar i{display:block;width:100%;max-width:26px;border-radius:4px 4px 2px 2px;
+  background:linear-gradient(180deg,var(--accent),rgba(59,158,255,.35))}
+.en-bar b{font-size:9px;font-weight:500;color:var(--muted);white-space:nowrap}
+
+/* ═══ 自定义控车音效 行（★ 3.15.17 / #229）═══
+   `.snd-k` 是 flex item：必须给 min-width:0，否则长文案不可收缩会撑破整行（老坑）。 */
+.snd-row{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)}
+.snd-row:last-child{border-bottom:0}
+.snd-k{flex:1 1 auto;min-width:0;font-size:13px;color:var(--txt);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snd-btn{flex:0 0 auto;font-size:11px;padding:5px 9px;margin:0}
+.snd-btn.on{border-color:var(--accent);color:var(--accent)}
+
 /* 表单输入框 */
 .fld{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line)}
 .fld:last-of-type{border-bottom:none}
@@ -707,6 +859,18 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   transition:border-color .15s;
 }
 .fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+/* ★ 3.14.184：控制 PIN 的「显示/隐藏」小控件。
+   ⚠ 它是 .fld 内的绝对定位小图标，**绝不能带 .btn 类**（.btn 有 width:100%，
+     会把这一行撑坏 —— 车机名被挤成竖排那次事故就是这个原因）。 */
+.pinbox{position:relative;flex:1;display:flex;min-width:0}
+.pinbox input{padding-right:42px}
+.pin-eye{
+  position:absolute;right:10px;top:50%;transform:translateY(-50%);
+  width:26px;height:26px;display:flex;align-items:center;justify-content:center;
+  font-style:normal;font-size:15px;line-height:1;color:var(--muted);
+  cursor:pointer;user-select:none;-webkit-user-select:none;
+}
+.pin-eye.on{color:var(--accent)}
 .hint{font-size:12.5px;color:var(--muted);margin-top:12px;min-height:18px;line-height:1.55}
 .hint.ok{color:var(--ok)}.hint.err{color:var(--danger)}
 
@@ -751,29 +915,11 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 @keyframes cardUp{from{opacity:0;transform:translateY(20px) scale(.96)}to{opacity:1;transform:none}}
 .sheet-title{font-size:17px;font-weight:600}
 .sheet-sub{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.6;min-height:38px}
-.qr-box{
-  margin:18px auto;width:220px;height:220px;background:#fff;border-radius:16px;
-  display:flex;align-items:center;justify-content:center;overflow:hidden;
-  box-shadow:0 4px 20px rgba(0,0,0,.3);
-}
-.qr-box img{width:100%;height:100%;object-fit:contain}
-.qr-box .qr-ph{color:#888;font-size:13px;padding:18px;text-align:center}
 .sheet-actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
 
-/* 扫码授权弹层 */
-.wq-qrbox{
-  background:#fff;border-radius:14px;padding:12px;margin:14px auto 8px;
-  width:min(76vw,320px);box-shadow:0 6px 24px rgba(0,0,0,.4);
-}
-.wq-qrbox img{display:block;width:100%;height:auto;image-rendering:pixelated}
-.wq-steps{margin:14px 0 6px;display:flex;flex-direction:column;gap:10px}
-.wq-step{display:flex;align-items:flex-start;gap:10px;font-size:13.5px;line-height:1.6;color:var(--txt)}
-.wq-step i{
-  flex:0 0 22px;height:22px;border-radius:50%;background:var(--accent);color:#fff;
-  font-style:normal;font-size:12px;font-weight:700;display:flex;align-items:center;
-  justify-content:center;margin-top:2px;
-}
-.wq-step b{color:var(--accent)}
+/* ★★★ 3.15.13（用户：「去掉扫码授权…包括出二维码的这个功能。」）：
+   原「扫码授权弹层」样式（`.wq-qrbox` / `.wq-steps` / `.wq-step`）已随弹层一起删除。
+   同理 `.qr-box`（852-858，二维码白底容器）也一并移除 —— 全工程零引用。 */
 
 /* Toast 提示（底部居中，带动画） */
 .toast{
@@ -788,17 +934,9 @@ html[data-theme="light"] .toast{background:rgba(255,255,255,.97)}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.ok{border-color:var(--ok-line);color:var(--ok);background:rgba(0,230,118,.08)}
 .toast.err{border-color:rgba(255,107,107,.3);color:var(--danger);background:rgba(255,107,107,.08)}
-
-/* 使用教程 */
-.tutorial { text-align: left; font-size:13.5px; line-height:1.7; color: var(--muted); }
-.t-step { display: flex; gap:12px; padding:12px 0; border-bottom:1px dashed var(--line); }
-.t-step:last-of-type { border-bottom: 0; }
-.t-num { flex:0 0 28px;height:28px;border-radius:50%;background:var(--accent);color:#fff;
-         font-weight:700;display:flex;align-items:center;justify-content:center;font-size:13px; }
-.t-step b { display:block;margin-bottom:3px;font-size:14px }
-.t-step p { margin:3px 0 8px; }
-.t-pic { background:var(--card2);border-radius:10px;padding:10px 12px;
-         font-size:12.5px;color:var(--accent);letter-spacing:.4px;font-weight:500; }
+/* ★★★ 3.15.19（#230）：中性档 toast —— 代码里早就在用 'warn'（排队提示 / 191 的"未回执"），
+   样式表却一直没有对应规则 ⇒ 以前落到默认灰底。现在补上，与控制台账的黄色「未确认」一致。 */
+.toast.warn{border-color:var(--warn-line);color:var(--warn);background:var(--warn-bg)}
 
 /* 关于作者 */
 .about-author { margin-top:12px;padding:12px 14px;border-radius:14px;
@@ -951,6 +1089,10 @@ html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
   background:var(--card2);border-left:2px solid var(--ok-line);
 }
 .cmdlog-row.bad{border-left-color:var(--danger)}
+/* ★★★ 3.15.19（#230）：**未确认**档 —— 指令已下发、但没等到车端执行确认
+   （既不是成功、也不是失败）。以前这类记录走 `.bad` 红字 ⇒ 一排「解锁｜失败」，
+   把"只是没回执"报成了"没解锁"，正是用户 2026-10-10 反馈的现象。 */
+.cmdlog-row.unc{border-left-color:var(--warn-line)}
 .cl-l{min-width:0}
 .cl-t{font-size:10.5px;color:var(--sub)}
 .cl-m{font-size:13px;font-weight:500;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -963,6 +1105,7 @@ html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
 .cl-via.cloud{background:rgba(160,170,190,.14);color:var(--muted)}
 .cl-res{font-size:11px;font-weight:600;color:var(--ok)}
 .cmdlog-row.bad .cl-res{color:var(--danger)}
+.cmdlog-row.unc .cl-res{color:var(--warn)}   /* ★ 3.15.19（#230）未确认 = 黄字 */
 /* ★ 3.14.113：触发类型标签（自动·走近 / 自动·离开 / 手动） */
 .cl-trig{
   font-size:10px;font-weight:600;padding:1px 7px;border-radius:8px;
@@ -1022,3 +1165,46 @@ body.ble-live .ble-badge{
 .bt-name em{font-style:normal;font-size:12px;color:var(--ok);margin-left:6px}
 .bt-mac{font-size:12px;color:var(--muted);flex:none;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+/* ═══ ★ 3.14.177 锁车动作多选（锁车必选 · 关空调/熄火/关车窗可多选）═══ */
+/* 用户 2026-10-08：「这个按钮不要做成简单的开启和关闭。要做成多选项 ——
+   锁车是必选项，剩下的三个按钮是多选项。」
+   · .locksteps 一行放不下就自动换行（窄屏也不挤）；
+   · .locked（锁车那项）用弱化色 + disabled，一眼看出"取消不了"。
+   ⚠ 判据/落盘全在原生侧（CredentialManager.lockSteps），这里只管长什么样。 */
+.locksteps{display:flex;flex-wrap:wrap;gap:9px 20px;margin:7px 0 3px;padding:1px 0}
+.lstep{display:flex;align-items:center;gap:8px;font-size:14px;
+  color:var(--txt);cursor:pointer;-webkit-user-select:none;user-select:none}
+.lstep input[type=checkbox]{width:18px;height:18px;flex:none;margin:0;
+  accent-color:#3b82f6;cursor:pointer}
+.lstep.locked{color:var(--muted);cursor:default}
+.lstep.locked input[type=checkbox]{cursor:default;opacity:.7}
+
+
+/* ═══════════════════ ★ 3.15.32 音效库面板 ═══════════════════════════ */
+.snd-lib{
+  display:grid;grid-template-columns:1fr 1fr;gap:8px;
+  margin:12px 0 4px;max-height:46vh;overflow-y:auto;padding-right:2px;
+}
+.snd-item{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:9px 9px 9px 12px;border-radius:12px;background:var(--card2);
+  border:1px solid var(--line);cursor:pointer;font-size:13.5px;transition:all .15s;
+}
+.snd-item:active{transform:scale(.98)}
+.snd-item.active{border-color:var(--accent);color:var(--accent);background:rgba(64,158,255,.10)}
+.snd-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snd-play{
+  flex:none;width:28px;height:28px;border-radius:50%;border:1px solid var(--line);
+  background:transparent;color:var(--txt);font-size:11px;line-height:1;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;padding:0;
+}
+.snd-play:active{background:var(--bg2)}
+
+/* ★★★ 3.15.40（用户 2026-10-10）：「纯电车隐藏燃油类数据，且隐藏后保持布局对齐」——
+   隐藏后把容器列数一起改，避免留出空档 / 塌向一侧。
+   · #heroMetric.ev：首页指标行 4 列 → 2 列（电量 / 纯电续航 居中撑满）。
+   · #tripStats.ev ：行程统计行 2 列 → 3 列（总里程 / 纯电里程 / 平均能耗 一行摆满）。
+   优先级：#id.class 高于 .hero-metric / .grid2，稳定覆盖。 */
+#heroMetric.ev{grid-template-columns:repeat(2,1fr)}
+#tripStats.ev{grid-template-columns:repeat(3,1fr)}

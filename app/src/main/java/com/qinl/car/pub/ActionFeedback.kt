@@ -15,6 +15,7 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.qinl.car.pub.R
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -119,6 +120,173 @@ object ActionFeedback {
         if (soundEnabled(ctx)) playOfficial(ctx, action, ok)
     }
 
+    /* ═══════════ ★ 3.15.17（#229，用户 2026-10-10「添加自定义控车音效」）═══════════
+       用户可给每个动作的「成功 / 失败」各换一段自己的音频（手机里的 mp3 / m4a / wav…）。
+       存法与优先级：
+         · 用 SAF（ACTION_GET_CONTENT）选文件 —— **不需要任何存储权限**；
+           选中的音频被**拷进 App 私有目录** `filesDir/qinl_sounds/<key>.custom`，
+           之后就算原文件被删/换机也照样能播（不依赖外部 URI 的读取授权）。
+         · 播放时**先看有没有自定义文件** —— 有就播它；没有才播官方原声。
+           自定义文件损坏/解码失败 → 自动回落官方音，再不行才 ToneGenerator。
+       key 的粒度 = 「听感动作组 + 成败」：unlock / lock / windows / find /
+       engine(启动·熄火) / ac / trunk / other × _ok / _fail ⇒ 16 个槽位。
+       为什么按"组"而不按每个原始 action：用户听感上「解锁」和「走近自动解锁」是同一个声音，
+       分开设置只会让人困惑。映射见 [soundSlot]。 */
+
+    private const val SOUND_DIR = "qinl_sounds"
+
+    /** 原始 action → 音效槽位前缀（同一"听感动作"归一组）。 */
+    fun soundSlot(action: String): String = when (action) {
+        "near" -> "unlock"
+        "far" -> "lock"
+        "findcar", "flash" -> "find"
+        "start", "off" -> "engine"
+        "ac_on", "ac_off", "booking_air" -> "ac"
+        "trunk_open", "trunk_close" -> "trunk"
+        "unlock", "lock", "windows", "find", "trunk" -> action
+        else -> "other"
+    }
+
+    /** 槽位键：<slot>_ok / <slot>_fail */
+    fun soundKey(action: String, ok: Boolean): String =
+        soundSlot(action) + if (ok) "_ok" else "_fail"
+
+    /** 允许自定义的全部槽位（顺序即前端界面顺序，8 组 × 成败 2）。 */
+    val SOUND_SLOTS: List<String> =
+        listOf("unlock", "lock", "windows", "find", "engine", "ac", "trunk", "other")
+
+    val SOUND_KEYS: List<String> = SOUND_SLOTS.flatMap { listOf(it + "_ok", it + "_fail") }
+
+    /* ═══════════ ★ 3.15.32（用户 2026-10-10）：「给自定义音效里面放上几十种音效，并且可以自定义」═══════════
+       在原有「手机里的自定义文件」之外，新增一套**内置音效库**（45 种合成音，随包发布，无版权问题）。
+       每个槽位现在三选一：官方原声 / 内置某音 / 手机自定义文件。
+       播放优先级：**自定义文件 > 内置选中 > 官方原声 > 合成兜底**。
+       选择存 SharedPreferences("qinl_runtime") 的 `snd_builtin_<槽位键>`（值 = 内置 id；空 = 未选）。 */
+
+    /** 内置音效：id（前端用）/ 中文名（界面显示）/ 音频资源 */
+    data class BuiltinSound(val id: String, val name: String, val res: Int)
+
+    /** 内置音效库（顺序即界面顺序）。 */
+    val BUILTIN: List<BuiltinSound> = listOf(
+        BuiltinSound("alarm2", "警报×2", R.raw.qinl_s_alarm2),
+        BuiltinSound("beep", "哔", R.raw.qinl_s_beep),
+        BuiltinSound("bell", "铃音", R.raw.qinl_s_bell),
+        BuiltinSound("bell_low", "低铃", R.raw.qinl_s_bell_low),
+        BuiltinSound("blip", "嘀", R.raw.qinl_s_blip),
+        BuiltinSound("boop", "啵", R.raw.qinl_s_boop),
+        BuiltinSound("bubble", "气泡", R.raw.qinl_s_bubble),
+        BuiltinSound("cgc", "C-G-C", R.raw.qinl_s_cgc),
+        BuiltinSound("chime", "风铃", R.raw.qinl_s_chime),
+        BuiltinSound("chirp", "啾（上滑）", R.raw.qinl_s_chirp),
+        BuiltinSound("chord_am", "Am 和弦", R.raw.qinl_s_chord_am),
+        BuiltinSound("chord_c", "C 大三和弦", R.raw.qinl_s_chord_c),
+        BuiltinSound("chord_f", "F 和弦", R.raw.qinl_s_chord_f),
+        BuiltinSound("chord_g", "G 和弦", R.raw.qinl_s_chord_g),
+        BuiltinSound("click2", "咔哒", R.raw.qinl_s_click2),
+        BuiltinSound("coin", "金币", R.raw.qinl_s_coin),
+        BuiltinSound("ding", "叮", R.raw.qinl_s_ding),
+        BuiltinSound("dingdong", "叮咚", R.raw.qinl_s_dingdong),
+        BuiltinSound("dong", "咚", R.raw.qinl_s_dong),
+        BuiltinSound("dongding", "咚叮", R.raw.qinl_s_dongding),
+        BuiltinSound("fail_dn", "失败（降）", R.raw.qinl_s_fail_dn),
+        BuiltinSound("fall2", "下行×2", R.raw.qinl_s_fall2),
+        BuiltinSound("fall3", "下行×3", R.raw.qinl_s_fall3),
+        BuiltinSound("fall5", "下行×5", R.raw.qinl_s_fall5),
+        BuiltinSound("gcg", "G-C-G", R.raw.qinl_s_gcg),
+        BuiltinSound("laser", "激光", R.raw.qinl_s_laser),
+        BuiltinSound("music5", "小曲（5 音）", R.raw.qinl_s_music5),
+        BuiltinSound("music8", "八音盒", R.raw.qinl_s_music8),
+        BuiltinSound("nack", "否定", R.raw.qinl_s_nack),
+        BuiltinSound("pip3", "三连嘀", R.raw.qinl_s_pip3),
+        BuiltinSound("pulse2", "脉冲×2", R.raw.qinl_s_pulse2),
+        BuiltinSound("rise2", "上行×2", R.raw.qinl_s_rise2),
+        BuiltinSound("rise3", "上行×3", R.raw.qinl_s_rise3),
+        BuiltinSound("rise5", "上行×5", R.raw.qinl_s_rise5),
+        BuiltinSound("siren", "警笛", R.raw.qinl_s_siren),
+        BuiltinSound("sparkle", "闪亮", R.raw.qinl_s_sparkle),
+        BuiltinSound("suc3", "成功三连", R.raw.qinl_s_suc3),
+        BuiltinSound("sweep_dn", "扫频下", R.raw.qinl_s_sweep_dn),
+        BuiltinSound("sweep_up", "扫频上", R.raw.qinl_s_sweep_up),
+        BuiltinSound("tada", "完成（哒哒）", R.raw.qinl_s_tada),
+        BuiltinSound("tick", "咔", R.raw.qinl_s_tick),
+        BuiltinSound("tock", "嗒", R.raw.qinl_s_tock),
+        BuiltinSound("warm", "温暖", R.raw.qinl_s_warm),
+        BuiltinSound("water", "水滴", R.raw.qinl_s_water),
+        BuiltinSound("wood", "木鱼", R.raw.qinl_s_wood),
+    )
+
+    private fun cbKey(key: String) = "snd_builtin_$key"
+
+    fun builtinById(id: String): BuiltinSound? = BUILTIN.firstOrNull { it.id == id }
+
+    /** 该槽位当前选中的内置音（未选 → null）。 */
+    fun builtinOf(ctx: Context, key: String): BuiltinSound? = try {
+        val id = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(cbKey(key), "") ?: ""
+        if (id.isEmpty()) null else builtinById(id)
+    } catch (_: Throwable) { null }
+
+    /** 选中 / 清除某槽位的内置音（[id] 为空 = 清除）。返回是否成功。 */
+    fun setBuiltin(ctx: Context, key: String, id: String): Boolean = try {
+        if (id.isNotEmpty() && builtinById(id) == null) false else {
+            val e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            if (id.isEmpty()) e.remove(cbKey(key)) else e.putString(cbKey(key), id)
+            e.apply(); true
+        }
+    } catch (_: Throwable) { false }
+
+    /** 内置音效库 → JSON（前端面板用）：[{"id":"ding","name":"叮"},...] */
+    fun builtinLibJson(): String = try {
+        val a = JSONArray()
+        BUILTIN.forEach { s ->
+            a.put(JSONObject().apply { put("id", s.id); put("name", s.name) })
+        }
+        a.toString()
+    } catch (_: Throwable) { "[]" }
+
+    private fun soundDir(ctx: Context) = java.io.File(ctx.filesDir, SOUND_DIR)
+
+    /** 某槽位已设的自定义音频；没有 / 空文件 → null。 */
+    fun customSoundFile(ctx: Context, key: String): java.io.File? = try {
+        val f = java.io.File(soundDir(ctx), key + ".custom")
+        if (f.isFile && f.length() > 0) f else null
+    } catch (_: Throwable) { null }
+
+    /** 把 [src] 拷进槽位 [key]（先写 .tmp 再改名，避免写一半被打断留下坏文件）。 */
+    fun saveCustomSound(ctx: Context, key: String, src: java.io.InputStream): Boolean = try {
+        val dir = soundDir(ctx)
+        if (!dir.exists()) dir.mkdirs()
+        val tmp = java.io.File(dir, key + ".tmp")
+        val dst = java.io.File(dir, key + ".custom")
+        tmp.outputStream().use { out -> src.use { it.copyTo(out) } }
+        if (dst.exists()) dst.delete()
+        tmp.renameTo(dst)
+    } catch (_: Throwable) { false }
+
+    /** 该槽位是否已自定义。 */
+    fun hasCustomSound(ctx: Context, key: String): Boolean = customSoundFile(ctx, key) != null
+
+    /** 还原成官方音。 */
+    fun clearCustomSound(ctx: Context, key: String): Boolean = try {
+        java.io.File(soundDir(ctx), key + ".custom").delete()
+        true
+    } catch (_: Throwable) { false }
+
+    /** 全部槽位状态 → JSON（前端回显）。★ 3.15.32：每槽位升级为 {mode,custom,builtin,builtinName}。 */
+    fun soundStateJson(ctx: Context): String = try {
+        val o = JSONObject()
+        SOUND_KEYS.forEach { k ->
+            val custom = hasCustomSound(ctx, k)
+            val b = builtinOf(ctx, k)
+            o.put(k, JSONObject().apply {
+                put("custom", custom)
+                put("builtin", b?.id ?: "")
+                put("builtinName", b?.name ?: "")
+                put("mode", if (custom) "custom" else if (b != null) "builtin" else "official")
+            })
+        }
+        o.toString()
+    } catch (_: Throwable) { "{}" }
+
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */
     private fun officialRes(action: String, ok: Boolean): Int {
         if (!ok) return R.raw.byd_error
@@ -140,10 +308,29 @@ object ActionFeedback {
      */
     private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
         val resId = officialRes(action, ok)
+        // ★ 3.15.17（#229）：用户自定义音频优先 —— 在这里（可能非主线程）先查好文件，
+        //   post 进去后直接用，避免在主线程里做文件 IO。
+        val custom = customSoundFile(ctx, soundKey(action, ok))
+        // ★ 3.15.32：内置库选中的音（自定义文件优先于它；必须在进主线程前查好）
+        val builtinSnd = if (custom != null) null else builtinOf(ctx, soundKey(action, ok))
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null
             try {
-                mp = MediaPlayer.create(ctx.applicationContext, resId)
+                mp = when {
+                    custom != null -> try {
+                        MediaPlayer().apply {
+                            setAudioStreamType(AudioManager.STREAM_MUSIC)
+                            setDataSource(custom.absolutePath)
+                            prepare()
+                        }
+                    } catch (_: Throwable) {
+                        // 自定义文件坏了 / 格式不支持 → 回落内置/官方音（不静默丢声音）
+                        if (builtinSnd != null) MediaPlayer.create(ctx.applicationContext, builtinSnd.res)
+                        else MediaPlayer.create(ctx.applicationContext, resId)
+                    }
+                    builtinSnd != null -> MediaPlayer.create(ctx.applicationContext, builtinSnd.res)
+                    else -> MediaPlayer.create(ctx.applicationContext, resId)
+                }
                 if (mp == null) { playTone(ctx, action, ok); return@post }
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
                 mp.setOnCompletionListener { p ->
@@ -180,11 +367,21 @@ object ActionFeedback {
                     }
                 )
             }
-            // Android 13+ 通知权限没给就不发（MainActivity 启动时会请求；不给也不崩）
+            // Android 13+ 通知权限没给 ⇒ 这条通知发不出去。
+            // ★★★ 3.14.196（用户 2026-10-09：「**息屏状态下的解锁和锁车都要在通知栏里面显示。
+            //   可以在 APP 里面让用户授予权限。**」）：
+            //   这里**绝不能静默 return** —— 权限被拒时锁屏上什么都不会出现，
+            //   而用户侧看到的只是"解锁成功了却毫无反馈"，会直接判定 App 坏了。
+            //   ⇒ ① 留一行日志（作者端能查到是权限问题、不是没执行）；
+            //     ② 设置页「保活 → 通知权限」那一项给出补授入口（见 WebBridge.permState / requestPerm）。
             if (Build.VERSION.SDK_INT >= 33 &&
                 ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
-            ) return
+            ) {
+                AppLog.add("动作通知未发出（缺「通知权限」）：$name（$via）" +
+                    " —— 到 设置 → 保活 →「通知权限」补授后，息屏/锁屏上才能看到结果")
+                return
+            }
 
             val text = StringBuilder()
                 .append(if (ok) "✓ " else "✗ ").append(name)
@@ -217,7 +414,10 @@ object ActionFeedback {
             //   系统按 param_v2 渲染成岛/焦点通知。
             //   ⚠ 非小米 ROM、或用户没给「焦点通知」权限时，系统**直接忽略**这个 extra，
             //     退化成上面那条普通通知 —— 不会报错、不会有副作用。
-            val island = if (islandSupported(ctx)) buildIslandParam(name, ok, via) else null
+            // ★★★ 3.15.27（用户 2026-10-10）：默认**不注入**超级岛参数（SUPER_ISLAND_ENABLED=false）。
+            //   带了 miui.focus.param 就会被 HyperOS 当焦点通知处理，参数校验不过即**整条丢弃**
+            //   ⇒ 通知栏什么都不会出现（详见 SUPER_ISLAND_ENABLED 常量注释）。这里恢复普通通知。
+            val island = if (SUPER_ISLAND_ENABLED && islandSupported(ctx)) buildIslandParam(name, ok, via) else null
             if (island != null) {
                 try { n.extras.putString("miui.focus.param", island) } catch (_: Throwable) {}
             }
@@ -225,6 +425,8 @@ object ActionFeedback {
             //   通知栏也同步只留最新一条（这正是灵动岛该有的样子）。
             nm.notify(ISLAND_NOTIFY_ID, n)
             if (island != null) diagIslandOnce(ctx)
+            // ★ 3.15.27：首次发通知时打一条渠道自检 —— 下次出问题时一眼分清是「渠道被禁」还是别的。
+            diagChannelOnce(ctx)
         } catch (_: Throwable) {}
     }
 
@@ -241,9 +443,35 @@ object ActionFeedback {
     /** 岛通知固定 id：连续动作**更新同一条**，不在岛上堆一排。 */
     private const val ISLAND_NOTIFY_ID = 3101
 
+    /**
+     * ★★★ 3.15.27（用户 2026-10-10：「控制成功、控制失败都不会通知」）：
+     *   **默认关闭超级岛注入** —— 这是「控车通知在通知栏里什么都不出现」的真因。
+     *
+     * 为什么必须默认关（不是权限问题，是代码问题）：
+     *   一旦通知的 extras 里带了 `miui.focus.param`，小米 HyperOS 就**把这条通知按「焦点通知 /
+     *   超级岛」通道处理**，而不再走普通通知通道。而超级岛要能用，前提是**应用已在小米开发者
+     *   平台「开通超级岛服务」并报备 business / 通过《模板库》校验**（官方《超级岛开发指南》
+     *   + 常见 Q&A 明文要求）。本 App 是第三方自签名应用，**没有开通该服务**，`param_island`
+     *   的字段（islandProperty/bigIslandArea/imageTextInfoLeft…）也是在**没有官方模板库的情况下自拟的**
+     *   ⇒ 系统对这条通知的「岛参数」校验不通过 ⇒ **整条通知被丢弃**（既不上岛、也不进通知栏）。
+     *   对照：前台服务通知（`qinl_ble_service_v2`）**不带** focus.param，一直显示正常 —— 这正好
+     *   坐实了「带 focus.param 就没了」。
+     *
+     * ⇒ 结论：**先保证「控车结果一定出现在通知栏」这条底线**，恢复为标准普通通知。
+     *   超级岛作为**可选增强**保留在代码里（[buildIslandParam]/[islandSupported]/[diagIslandOnce]
+     *   全部原样保留）。将来若在小米平台开通了超级岛服务、并按《模板库》把 param_island 改成
+     *   合规模板，把这里改回 true 即可启用。
+     *   ⚠ 不要只改回 true 就发版 —— 未开通服务时它会重新把通知吞掉（本次就是教训）。
+     */
+    private const val SUPER_ISLAND_ENABLED = false
+
     /** 诊断日志限频（只打一次，避免每次控车都刷屏）。 */
     @Volatile
     private var islandDiagLogged = false
+
+    /** 渠道自检日志限频（只打一次）。 */
+    @Volatile
+    private var channelDiagLogged = false
 
     /** 本机是否支持小米超级岛（persist.sys.feature.island）。反射取，非小米 ROM 直接 false。 */
     fun islandSupported(ctx: Context): Boolean = try {
@@ -370,6 +598,43 @@ object ActionFeedback {
                 )
             } catch (_: Throwable) {}
         }.start()
+    }
+
+    /**
+     * 渠道自检（限频一次）：确认「控车动作反馈」渠道确实创建成功、且未被系统/用户封禁。
+     * 下次若又出现「控车通知看不到」，这条日志能一眼分辨是「渠道被禁」还是「岛参数吞了通知」。
+     */
+    private fun diagChannelOnce(ctx: Context) {
+        if (channelDiagLogged) return
+        channelDiagLogged = true
+        Thread {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val ch = nm.getNotificationChannel(CHANNEL_ID)
+                AppLog.add(
+                    "控车通知自检：渠道=$CHANNEL_ID 存在=${ch != null} " +
+                        "重要级=${ch?.importance ?: -1} " +
+                        "封禁=${ch?.importance == NotificationManager.IMPORTANCE_NONE} " +
+                        "超级岛注入=$SUPER_ISLAND_ENABLED"
+                )
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
+    /**
+     * ★ 3.15.32：试听内置音效（音效库面板里点「试听」）。
+     * **不受「操作音效」总开关限制** —— 用户主动点的试听就该响；同样必须在主线程播。
+     */
+    fun previewBuiltin(ctx: Context, id: String) {
+        val s = builtinById(id) ?: return
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val mp = MediaPlayer.create(ctx.applicationContext, s.res) ?: return@post
+                mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+                mp.setOnCompletionListener { p -> try { p.release() } catch (_: Throwable) {} }
+                mp.start()
+            } catch (_: Throwable) {}
+        }
     }
 
     /** 各动作专属音效（后台线程；ToneGenerator 实例用完必须 release） */

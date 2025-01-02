@@ -398,6 +398,50 @@ object BydLocal {
     private const val VEH_TTL_OK = 60 * 60_000L      // 成功：1 小时
     private const val VEH_TTL_FAIL = 5 * 60_000L     // 失败：5 分钟内不重试（别拖慢每次刷新）
 
+    // ★★★ 3.14.168：**「车况全量」那一行的降噪**。
+    //
+    //   原来每次车况刷新都把全部 110+ 字段打一整行（实测单次 4000+ 字符 / 78 行共 134 KB）。
+    //   而这一行的用途是「**发现云端新给了哪些字段**」—— 字段集合没变时它只是重复刷屏，
+    //   直接把 500 行的上传窗口顶满（实测多个用户上传的日志里连 `Application 就绪`（版本号）
+    //   都被挤出去了，排障时连用户版本都读不到）。
+    //   现在：**字段集合一变就立刻打**（保住它原本的用途），否则每 10 分钟保底打一条。
+    @Volatile private var fullDumpKeysSig: String = ""
+    @Volatile private var fullDumpAt: Long = 0L
+    private const val FULL_DUMP_INTERVAL_MS = 10 * 60_000L
+
+    /**
+     * ★ 3.14.171：车型名净化。
+     *
+     * 比亚迪云「车辆列表」(`getAllListByUserId`) 对**部分车**返回的 `modelName` 会把
+     * **生产型号代码**一起塞进来，形如 `秦L (HA3HL HA3HK HA3HU)` —— 界面上就是车名后面
+     * 跟一长串字母数字（用户 2026-10-07 截图反馈：「车型后面跟的这一长串数字。修复一下呗。」）。
+     * 实测其他车是干净的（`秦L DM-i` / `2023款秦PLUS DM-i` / `宋PLUS DM-i` / `驱逐舰05`）。
+     *
+     * 规则（**只做减法，宁可少删**）：
+     * - 删掉**括号内不含中日韩文字、且含空格（多段代码）**的括号段 —— 这是型号代码的形态；
+     * - **保留**有意义的括号：含中文的（如「（冠军版）」）、单段的（如「（120KM）」「（DM-i）」）
+     *   —— 后者与"版本/续航"没法可靠区分，删了反而丢信息；
+     * - 清理后若为空（整串都是代码）则**原样保留**，绝不让车名变空。
+     */
+    private fun cleanModelName(raw: String): String {
+        val s0 = raw.trim()
+        if (s0.isEmpty()) return ""
+        val cleaned = Regex("[（(]\\s*([^)）]*?)\\s*[)）]").replace(s0) { m ->
+            val inner = m.groupValues[1]
+            val hasCjk = inner.any { it.code in 0x4E00..0x9FFF || it.code in 0x3400..0x4DBF }
+            val hasLower = inner.any { it in 'a'..'z' }
+            val hasDigit = inner.any { it in '0'..'9' }
+            // ★ 3.15.41：型号代码的三种形态都要认 ——
+            //   空格分段 `HA3HL HA3HK HA3HU`、下划线分段 `HA3HL_HA3HK_HA3HU`、
+            //   纯大写字母代号 `SNHB`（实机「腾势N8L（SNHB）」）；
+            //   而 `120KM`（含数字）/`DM-i`（含小写）/`冠军版`（含中文）一律保留。
+            val hasSep = inner.contains(' ') || inner.contains('_')
+            val allUpper = !hasDigit && inner.length >= 4 && inner.all { it in 'A'..'Z' }
+            if (!hasCjk && !hasLower && (hasSep || allUpper)) " " else m.value
+        }
+        return cleaned.replace(Regex("\\s+"), " ").trim().ifEmpty { s0 }
+    }
+
     /**
      * 拉一次「车牌 / 车型」并缓存。失败静默（车牌拿不到绝不影响车况主链路）。
      * 与 [brief] 同处一个会话（[withSession]）里调用。
@@ -456,7 +500,18 @@ object BydLocal {
             return ""
         }
         vehPlate = deep("autoPlate", "plateNo", "plateNumber", "plate", "licensePlate", "auto_plate")
-        vehModel = deep("modelName", "displayModelName", "vehicleName", "model", "model_name")
+        // ★ 3.14.171：云端对部分车会把生产型号代码塞进 modelName（`秦L (HA3HL HA3HK HA3HU)`），
+        //   这里统一净化（见 cleanModelName），界面/日志/缓存一起干净。
+        vehModel = cleanModelName(deep("modelName", "displayModelName", "vehicleName", "model", "model_name"))
+        // ★ 3.15.41：品牌锚定到「当前车」——车辆记录自带品牌号 `vehicleBrand`
+        //   （实机「唐 DM-i」该字段=1 佐证），用它校正 [BrandOverride]，
+        //   修掉「多品牌账号仅凭 rel 表猜键 ⇒ 腾势车判成仰望」的误判。
+        AppLog.add("[品牌诊断] 车辆列表记录键=" + pick.keys.joinToString(",") { it.toString() })
+        val vehBrandField = deep("vehicleBrand", "vehicle_brand", "brandFlag", "brandName", "brand_name")
+        if (vehBrandField.isNotEmpty()) {
+            AppLog.add("[品牌诊断] 当前车品牌字段=$vehBrandField")
+            BrandOverride.setBrandOverrideByVehicle(vehBrandField)
+        }
         vehOk = vehPlate.isNotEmpty() || vehModel.isNotEmpty()
         if (vehOk) AppLog.add("车况：车牌/车型已取到（${vehPlate.ifEmpty { "?" }} / ${vehModel.ifEmpty { "?" }}）")
         else AppLog.add("车况：车辆列表里没找到 autoPlate / modelName")
@@ -474,6 +529,22 @@ object BydLocal {
      */
     suspend fun hvacBrief(): Map<String, Any?> = withSession { cfg, s ->
         toAppBrief(null, BydCar.fetchHvac(http, cfg, s, vin()))
+    }
+
+    /**
+     * 车辆能耗（电耗 / 油耗）—— `/vehicleInfo/vehicle/getEnergyConsumption`（见 [BydCar.fetchEnergy]）。
+     *
+     * ★ 3.15.17（#226「充电记录 / 加油记录」）：
+     *   官方 App 那种「充电订单记录」（时间 / 地点 / 金额 / 充了多少度）走的是**充电地图 /
+     *   充电订单**体系，不在本工程已验证的车云域内，公开资料里也查不到端点 —— 不猜、不试。
+     *   这里接的是车云域里**确实存在**的能耗数据：最近 50km 电耗/油耗、终身平均、7 天曲线。
+     *
+     * @param powerType "0"=纯电视图 / "1"=燃油视图 / "2"=混动合并（默认）
+     * @throws Throwable 原样上抛：让调用方能把「接口不支持」和「暂时没数据」分开显示，
+     *                   吞掉就会变成用户看到一片空白却不知道为什么。
+     */
+    suspend fun energy(powerType: String = "2"): Map<String, Any?> = withSession { cfg, s ->
+        BydCar.fetchEnergy(http, cfg, s, vin(), powerType = powerType)
     }
 
     /**
@@ -607,10 +678,21 @@ object BydLocal {
             } else {
                 tireKeys.joinToString(" ") { "$it=${r[it]}" }
             })
-            r.entries.sortedBy { it.key.toString() }
-                .joinToString("  ") { "${it.key}=${it.value}" }
-                .chunked(3000)
-                .forEachIndexed { i, chunk -> AppLog.add("[车况] 全量#${i + 1}：$chunk") }
+            // ★ 3.14.168：见 [fullDumpKeysSig] —— 集合没变就 10 分钟才打一条（原来每次都打）。
+            val keysSig = r.keys.map { it.toString() }.sorted().joinToString(",")
+            val nowMs = System.currentTimeMillis()
+            val keysChanged = keysSig != fullDumpKeysSig
+            if (keysChanged || nowMs - fullDumpAt >= FULL_DUMP_INTERVAL_MS) {
+                fullDumpKeysSig = keysSig
+                fullDumpAt = nowMs
+                val whyTag = if (keysChanged) "字段集合变化" else "10 分钟保底"
+                r.entries.sortedBy { it.key.toString() }
+                    .joinToString("  ") { "${it.key}=${it.value}" }
+                    .chunked(3000)
+                    .forEachIndexed { i, chunk ->
+                        AppLog.add("[车况] 全量#${i + 1}（$whyTag）：$chunk")
+                    }
+            }
         }
         fun rawNum(vararg keys: String, def: Double = 0.0): Double {
             for (k in keys) {
@@ -701,7 +783,22 @@ object BydLocal {
         // 门锁：一个都没上报时返回 null（界面显示「--」），
         //   否则"全 null ⇒ all{} = false ⇒ 显示未锁车"就是凭空造了一个"没锁"的假状态。
         out["locked"] = if (locks.any { it != null }) locks.all { it == 2 } else null   // ⚠ 2 = 已锁
-        out["windows_closed"] = wins.all { it == 1 }   // ⚠ 1 = 已关
+        // ★★★ 3.14.175（用户：「车窗他确定已经关了，但是上面显示未关」）：
+        //   **车窗补「未上报」防护** —— 与门锁（上面那行 locks.any{}）、车门（door_open_known）对齐。
+        //
+        //   旧代码 `windows_closed = wins.all { it == 1 }` + `windows = wins.map { it == 1 }`：
+        //   四扇窗的字段**一个都没上报**时，`rawInt` 返回 null，而 `null == 1` 恒为 false
+        //   ⇒ `windows = [false,false,false,false]` ⇒ 前端按 `x === false` 计数得 4
+        //   ⇒ **界面必然报「4 扇开启」**。这不是车机说的，是判据造出来的假告警。
+        //   实证：同一天另一台车（PLATE_1001 宋Pro DM-i）的 117 字段全量 dump 里
+        //         leftFrontWindow/rightFrontWindow/leftRearWindow/rightRearWindow **全是 1（已关）**
+        //         ⇒ 字段名没错、编码没错（1 = 已关），错的只是"缺字段时的兜底"。
+        //
+        //   windows_known = 车机**真的上报了**几扇（0~4）。=0 ⇒ 前端显示 "--"，绝不硬报。
+        //   前端对没有这个字段的旧版原生做兼容（回退到 wins.length），所以是纯加法、不会倒退。
+        val winKnown = wins.count { it != null }
+        out["windows_known"] = winKnown
+        out["windows_closed"] = if (winKnown > 0) wins.all { it == 1 } else null   // ⚠ 1 = 已关
         out["doors"] = locks.map { it == 2 }           // ⚠ 这数组是【门锁】，true = 已锁，不是"开着"
         out["door_lock_locked_n"] = locks.count { it == 2 }     // 已锁的门数
         out["door_lock_unlocked_n"] = locks.count { it == 1 }   // 明确"未锁"的门数（0/缺失都算没上报，不算未锁）
@@ -710,6 +807,8 @@ object BydLocal {
         out["door_open_n"] = openN            // 开着的门数 0~4
         out["door_open_known"] = openKnown    // 车机真的上报了几扇 0~4；=0 ⇒ 界面整行不显示
         out["trunk_open"] = rawInt("trunkLid") == 1
+        out["skylight"] = rawInt("skylight")?.takeIf { it == 1 || it == 2 }?.let { it == 1 }
+        out["forehold"] = rawInt("forehold") == 1
         out["tires"] = listOf(
             rawInt("leftFrontTirepressure"), rawInt("rightFrontTirepressure"),
             rawInt("leftRearTirepressure"), rawInt("rightRearTirepressure")
@@ -743,7 +842,23 @@ object BydLocal {
             tireTempOf(listOf("left", "rear"), "rl"),
             tireTempOf(listOf("right", "rear"), "rr")
         )
-        out["charging"] = rawInt("chargeState") == 1
+        // ★★★ 3.15.30（用户 2026-10-10）：充电不再压成 Yes/No ——
+        //   实测 chargeState 有 6 种取值（15/1/0/2/9/5），旧写法 ==1 把「枪已插但未充(15)」也显示成“未充电”。
+        //   分档：1=CHARGING；15/枪已连=CONNECTED；0=NOT_CHARGING；其余=未知。
+        val chargeStateRaw = rawInt("chargeState")
+        val gunConnected = rawInt("chargeGunConnectStatus") == 1
+        val chargePhase = when {
+            chargeStateRaw == 1 -> "charging"
+            chargeStateRaw == 15 || gunConnected -> "gun"
+            chargeStateRaw == 0 -> "off"
+            else -> "unknown"
+        }
+        out["charging"] = chargeStateRaw == 1
+        out["charge_phase"] = chargePhase
+        out["charge_gun"] = if (chargeStateRaw == null && rawInt("chargeGunConnectStatus") == null) null else gunConnected
+        out["charge_state_raw"] = chargeStateRaw
+        val rateRaw = rawInt("rate")
+        out["charge_rate"] = if (chargePhase == "charging" && rateRaw != null && rateRaw >= 0) rateRaw else null
         out["charge_tip"] = (r["smallUiSmartChargeTips"] as? String) ?: ""
         out["charge_left_min"] = leftMin
         out["speed"] = rawNum("speed")
@@ -785,11 +900,29 @@ object BydLocal {
         val onlineState = rawInt("onlineState")
         val onlineStatus = rawInt("onlineStatus")
         out["online"] = (onlineStatus == 1) || (onlineState == 1)
+        out["online_known"] = (onlineStatus != null) || (onlineState != null)
         out["coolant_temp"] = saneTemp(rawNum("ectValue"))
         // ★ 2026-09-30 新增（用户要"日志里有、界面没有"的那批字段）：
         //   车机信号强度。负数（-1 / -2）是"无信号 / 未上报"的哨兵，不能当信号格数显示。
         out["signal"] = rawInt("signalStrength")?.takeIf { it >= 0 }
         out["ts"] = r["time"]
+        out["vehicle_state"] = rawInt("vehicleState")
+        val net = (r["networkType"] as? String)?.trim().orEmpty().ifEmpty { rawInt("networkType")?.toString().orEmpty() }
+        out["network"] = net.ifEmpty { null }
+        out["epb"] = rawInt("epb")?.takeIf { it >= 0 }
+        out["ok_light"] = rawInt("okLight")?.let { it != 0 }
+        out["tire_leak"] = rawInt("rapidTireLeak")?.takeIf { it >= 0 }?.let { it != 0 }
+        val warnMap = listOf(
+            "abs" to "ABS", "svs" to "SVS", "srs" to "气囊", "eps" to "转向助力",
+            "esp" to "ESP", "brakingSystem" to "制动系统", "steeringSystem" to "转向系统",
+            "oilPressureSystem" to "机油压力", "chargingSystem" to "充电系统", "powerSystem" to "动力系统"
+        )
+        out["warnings"] = warnMap.mapNotNull { (k, cn) -> rawInt(k)?.takeIf { it > 0 }?.let { cn } }
+        // 是否有"任一告警位被上报" —— 用来区分「无告警」与「该车根本不上报告警位」，
+        //   否则界面对一辆从不上报告警位的车会说"无告警"（那是编的）。
+        out["warning_known"] = warnMap.any { rawInt(it.first) != null }
+        // ★ 2026-10-09 废弃清理：原「双闪测试」用的 `out["hazard"] = rawInt("hazardLightStatus")`
+        //   已删除。该字段实测**恒为 0**（开双闪也不变）⇒ 云端不上报双闪状态，留着无用。
 
         // ── 空调 / 座舱（hvac 拿不到就整组 null，界面显示"未上报"，不写"已关闭"）──
         // ⚠ 空调开关的编码（2026-09-16 实测，SKILL 里有记录）：**1 = 关 / 2 = 开**。
@@ -814,7 +947,7 @@ object BydLocal {
         // 车牌 / 车型：车况接口不给 —— 来自「车辆列表」的 autoPlate / modelName（见 refreshVehicleInfo）。
         //   取不到才退回本机手填值（老版本可能在设置页填过）。两者都没有就 null（界面显示"——"）。
         out["plate"] = vehPlate.ifBlank { CredentialManager.get("car_plate").trim() }.ifEmpty { null }
-        out["model"] = vehModel.ifBlank { CredentialManager.get("car_model").trim() }.ifEmpty { null }
+        out["model"] = cleanModelName(vehModel.ifBlank { CredentialManager.get("car_model").trim() }).ifEmpty { null }
         // ★ 本次取数时间（界面"刷新于 HH:MM:SS"靠它，每次刷新都不同）
         out["fetch_ts"] = System.currentTimeMillis()
         return out

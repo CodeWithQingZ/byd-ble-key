@@ -27,8 +27,8 @@ import java.util.concurrent.TimeUnit
  *   · 唯一出口 = 设置页「上传日志」按钮 → [uploadNow] → flush(upload = true) → [uploadPending]。
  *   · 上传的每一行都带**设备标识**（车机蓝牙 MAC，未认车前用 Android ID 兜底）——
  *     接收端靠它区分「这份日志是哪台车 / 哪个用户传的」（见 [deviceTag]）。
- *   · ★ 接收地址在 [DEFAULT_LOG_HOST] 内置（**分享包已替换为占位符**，想收日志请填自己的）：
- *     走 IPv6 DDNS 域名 + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）。
+ *   · ★ 接收地址由作者**内置**（[DEFAULT_LOG_HOST]）——公版用户的日志传回作者这边：
+ *     走作者家里的 IPv6 DDNS 域名 + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）。
  *     用户在设置页填了地址就用用户填的（用户值优先）。
  *   · 上传**只加不减**：上传失败不影响写盘，日志一条都不会丢（缓冲留着下次再传）。
  */
@@ -39,10 +39,8 @@ object LogUploader {
     private const val FLUSH_THRESHOLD = 40      // 缓冲满这么多条就提前 flush
     private const val KEEP_DAYS = 7             // 日志文件保留天数
 
-    // ★ 日志接收地址：内置默认值。
-    //   ⚠ **分享包已把原地址替换为占位符** —— 想收日志请换成你自己的接收端；
-    //     不改也行，只是「上传日志」会失败（不影响其它任何功能）。
-    //   · 走 IPv6 DDNS + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）；
+    // ★ 日志接收地址：**由作者内置**（公版用户的日志传回作者这边）。
+    //   · 走作者家里的 IPv6 DDNS + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）；
     //   · **只支持有 IPv6 的手机**（4G/5G 默认有；纯 IPv4 的 WiFi 传不出去）；
     //   · 用户在设置页填了地址 → 优先用用户填的（见 [candidates]）。
     private const val DEFAULT_LOG_HOST = "http://YOUR_DDNS_DOMAIN:8798/YOUR_UPLOAD_TOKEN"
@@ -88,8 +86,13 @@ object LogUploader {
         started = true
         appCtx = ctx.applicationContext
         // ★ 这个定时任务**只写本机文件**（flush 默认 upload=false，永不联网）。
-        //   把日志发出去只有一条路 —— 设置页「上传日志」按钮 → [uploadNow]。
+        //   把日志发出去只有两条路 —— 设置页「上传日志」按钮 → [uploadNow]；
+        //   以及**自动上传** → [scheduleAutoUpload]。
         exec.scheduleWithFixedDelay({ flush() }, FLUSH_INTERVAL_SEC, FLUSH_INTERVAL_SEC, TimeUnit.SECONDS)
+        // ★★★ 3.14.173（用户 2026-10-08：「改成所有用户蓝牙解锁失败 / 云端解锁失败都自动上传」）：
+        //   **不再限定老钥匙用户** —— 所有用户都排上自动上传（详见下方 scheduleAutoUpload 的说明）。
+        //   放在 start() 里 = 每次冷启动都会（重新）确保它排上；schedule 是幂等的。
+        scheduleAutoUpload()
     }
 
     /** AppLog.add() 里回调；只是入缓冲，绝不抛 */
@@ -191,20 +194,25 @@ object LogUploader {
     @Volatile private var devTag: String = ""
 
     private fun deviceTag(): String {
+        // ★★★ 3.14.173（用户：「每个用户日志区分保存」）：**MAC 一旦有就立刻切过去**。
+        //   旧实现的坑：`devTag` 第一次算完就**永久缓存** —— 用户先装 App 后扫码绑车，
+        //   绑车前的首传会先落一个 `unbound-<androidId>`，之后**再也不更新**，
+        //   同一个人的日志被劈成 `unbound-xxx` 与 `<MAC>` **两个目录**，"按用户区分"就失真了。
+        //   现在：MAC 非空一律用 MAC（绑车后下一份上传就归到正确目录）；没有 MAC 才用缓存 / androidId 兜底。
+        val mac = try { CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim() } catch (_: Throwable) { "" }
+        if (mac.isNotEmpty()) {
+            devTag = mac
+            return mac
+        }
         val cached = devTag
-        if (cached.isNotEmpty()) return cached
+        if (cached.isNotEmpty() && cached != "unknown") return cached
         val t = try {
-            val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
-            if (mac.isNotEmpty()) {
-                mac
-            } else {
-                val id = try {
-                    android.provider.Settings.Secure.getString(
-                        appCtx?.contentResolver, android.provider.Settings.Secure.ANDROID_ID
-                    )
-                } catch (_: Throwable) { null }
-                if (!id.isNullOrEmpty()) "unbound-" + id.take(12) else "unknown"
-            }
+            val id = try {
+                android.provider.Settings.Secure.getString(
+                    appCtx?.contentResolver, android.provider.Settings.Secure.ANDROID_ID
+                )
+            } catch (_: Throwable) { null }
+            if (!id.isNullOrEmpty()) "unbound-" + id.take(12) else "unknown"
         } catch (_: Throwable) {
             "unknown"
         }
@@ -226,6 +234,40 @@ object LogUploader {
      * 成功才清队列；失败留着下次再传（**日志一条都不丢**）。
      * ⚠ 本方法在单线程执行器上跑（flush 里调用），绝不能放主线程。
      */
+    // ★★★ 3.14.166：**上传前统一脱敏** —— 用户「老钥匙日志自动上传」的安全前置闸。
+    //
+    //   背景：日志走的是**明文 HTTP** 上传，而日志正文里实测含两类能直接定位到人的标识：
+    //     · 11 位手机号（uid11 —— 有的是真手机号，有的是 superId 前 11 位切片）；
+    //     · VIN（`vin=LZZZZZZZZZZZZZZZZ` 这种，AppLog.maskId 有漏点）。
+    //   这两样比车机 MAC 敏感得多（MAC 只能指到"车"，手机号 / VIN 能指到"人和车"）。
+    //   ⇒ 上传那一份**一律打码**（保留头尾，够排障用：号段 / 车型仍可辨）。
+    //
+    //   ⚠ 只打**上传**这一份。本机日志文件保持完整 —— 用户自己要看、作者现场连机取日志都照旧。
+    private val RE_PHONE = Regex("(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
+    private val RE_VIN = Regex("(?i)vin=([A-HJ-NPR-Z0-9]{11,20})")
+    // ★★★ 3.15.38：**裸车架号**（无 `vin=` 前缀，如「车辆 VIN 变更（LGX… → LGX…）」）。
+    //   VIN 是 17 位 `[A-HJ-NPR-Z0-9]`（不含 I/O/Q，标准大写）。旧 sanitize 只认 `vin=` 前缀，
+    //   这类写法会漏网明文外发 —— 这是本次补的兜底闸（源头另有 maskId）。
+    //   ⚠ 前后必须是"非字母数字"边界，避免从更长串里截一段误伤；MAC 带冒号、base64 带 +/ 均不匹配。
+    private val RE_VIN_BARE = Regex("(?<![A-Za-z0-9])([A-HJ-NPR-Z0-9]{17})(?![A-Za-z0-9])")
+
+    private fun sanitize(lines: List<String>): List<String> = try {
+        lines.map { ln ->
+            var s = ln
+            s = RE_PHONE.replace(s) { m -> m.value.take(3) + "****" + m.value.takeLast(4) }
+            s = RE_VIN.replace(s) { m ->
+                val v = m.groupValues[1]
+                "vin=" + v.take(2) + "****" + v.takeLast(2)
+            }
+            // 裸 VIN（无前缀）
+            s = RE_VIN_BARE.replace(s) { m ->
+                val v = m.groupValues[1]
+                v.take(2) + "****" + v.takeLast(2)
+            }
+            s
+        }
+    } catch (_: Throwable) { lines }
+
     private fun uploadPending() {
         // ★★★ 2026-10-06 修：上传内容 = **本机日志文件的尾部**，不是易失的内存缓冲。
         //   旧实现发 upBuf（= 点按钮前那 30 秒的行 —— flush 每 30s 就把缓冲清空一次），
@@ -244,9 +286,10 @@ object LogUploader {
                     c.split("\n").filter { it.isNotBlank() } +
                     listOf("==== 崩溃记录结束 ====")
         } catch (_: Throwable) { emptyList() }
-        val lines = crashLines + try {
+        // ★★★ 3.14.166：先过 [sanitize]（手机号 / VIN 打码）再组装 —— 上传的是打码后的那一份。
+        val lines = sanitize(crashLines + try {
             readRecent(600).split("\n").filter { it.isNotBlank() }
-        } catch (_: Throwable) { emptyList() }
+        } catch (_: Throwable) { emptyList() })
         if (lines.isEmpty()) {
             lastUploadNote = "本机暂无日志可上传"
             return
@@ -262,6 +305,26 @@ object LogUploader {
             JSONObject().apply {
                 put("v", AppLog.appVersion)
                 put("ts", System.currentTimeMillis())
+                // ★★★ 3.14.173（用户：「每个用户日志区分保存」）：把**设备标识**作为**独立字段**发出去。
+                //   原来接收端只能从**每行行首的 `[xxx]`** 反解设备标识 —— 一旦某份日志的行首格式变了
+                //   （或整份都不带前缀），就全落到 `unknown/` 目录、按用户区分就失效。
+                //   现在显式带上 `dev`，接收端**优先用它**分目录（行首前缀仍作兜底）。
+                put("dev", deviceTag())
+                // ★★★ 3.14.174（用户：「后台保活不住，华为用户居多」）：机型作为**独立字段**发出去。
+                //   为什么不靠日志行：那行会随 500 行窗口滚动被挤掉；字段**每次上传都在**，
+                //   不受窗口影响。接收端收到后会在日志最前面插一行「[机型] …」，
+                //   于是「哪些用户是华为/荣耀」一条 grep 就能统计 —— 这是验证修复是否生效的唯一依据。
+                put("model", AppLog.deviceModel())
+                // ★★★ 3.15.38（用户：「手机信息和 mac 地址要上传，区分用户」）：
+                //   补全"手机信息"（品牌 + 系统），与机型一起作为**区分用户**的设备侧标识；
+                //   车机侧标识仍是上面的 `dev`（车机蓝牙 MAC，无 MAC 时 unbound-AndroidID）。
+                //   ⚠ 手机号 / 车架号等**隐私**一律走 [sanitize] 打码，不外发。
+                put("brand", (android.os.Build.MANUFACTURER ?: "").trim())
+                put(
+                    "android",
+                    "Android " + android.os.Build.VERSION.RELEASE +
+                        " (API " + android.os.Build.VERSION.SDK_INT + ")"
+                )
                 put("lines", JSONArray(lines))
             }.toString()
         } catch (_: Throwable) { return }
@@ -321,6 +384,69 @@ object LogUploader {
      */
     fun uploadNow() {
         try { exec.execute { flush(upload = true) } } catch (_: Throwable) {}
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 日志自动上传
+    //
+    //   3.14.166（用户 2026-10-07）：「把老钥匙用户的日志自动上传，然后自动分析」
+    //     —— 当时**只对老钥匙用户**（老钥匙链路问题最多，而用户不点「上传日志」就拿不到现场）。
+    //
+    //   ★★★ 3.14.173（用户 2026-10-08）：「改成所有用户蓝牙解锁失败、或者云端解锁失败，
+    //     都自动上传日志。并且每个用户日志区分保存」
+    //     —— ① 去掉「只老钥匙」的门槛：**所有用户**都自动上传；
+    //        ② 把**解锁失败**（蓝牙 / 云端两条路）加成**即时触发点**。
+    //
+    //   频率与闸门（对所有用户统一）：
+    //     · 首次：App 启动后 90 秒（等日志先攒点内容）；
+    //     · 之后：每天一次（兜底：即使没失败也能定期看到现场）；
+    //     · 另有**即时触发** [autoUpload]（蓝牙解锁失败 / 云端解锁失败 / 链路失败）；
+    //     · **24 小时内最多 1 次**（落盘计数，跨进程生效）—— 一天只传一次，不刷爆接收端。
+    //   ⚠ 隐私：上传的每行仍带设备标识（见 [deviceTag]），界面「关于」已如实写明。
+    //   ⚠ 手动「上传日志」按钮**照常可用**，两者互不影响。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 自动上传最小间隔（24 小时）——防刷：全天最多一次。 */
+    private const val AUTO_MIN_GAP_MS = 24 * 60 * 60 * 1000L
+    /** 启动后首次自动上传的延迟（等日志攒内容）。 */
+    private const val AUTO_FIRST_DELAY_MS = 90 * 1000L
+    /** 之后的固定周期（每天一次）。 */
+    private const val AUTO_PERIOD_MS = 24 * 60 * 60 * 1000L
+    private const val KEY_LAST_AUTO = "log_auto_upload_at"
+
+    @Volatile private var autoScheduled = false
+
+    private fun autoPrefs() = try {
+        appCtx?.getSharedPreferences("qinl_runtime", Context.MODE_PRIVATE)
+    } catch (_: Throwable) { null }
+
+    /** 由 [start] 调用：排上「自动上传」（幂等）。3.14.173 起**对所有用户**生效。 */
+    private fun scheduleAutoUpload() {
+        try {
+            if (autoScheduled) return
+            autoScheduled = true
+            exec.scheduleWithFixedDelay(
+                { try { autoUpload("定时") } catch (_: Throwable) {} },
+                AUTO_FIRST_DELAY_MS, AUTO_PERIOD_MS, TimeUnit.MILLISECONDS
+            )
+            AppLog.add("日志自动上传已启用（所有用户；启动 90 秒后首次、之后每天一次；当天首次解锁失败提前触发；全天最多一次）")
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * 自动上传日志（**带限频**，所有用户生效）。
+     * @param reason 触发原因（如「蓝牙解锁失败」/「云端解锁失败」/「定时」），
+     *               会写进日志，便于在接收端区分是哪条路径触发的。
+     */
+    fun autoUpload(reason: String) {
+        try {
+            val p = autoPrefs() ?: return
+            val now = System.currentTimeMillis()
+            if (now - p.getLong(KEY_LAST_AUTO, 0L) < AUTO_MIN_GAP_MS) return
+            p.edit().putLong(KEY_LAST_AUTO, now).apply()
+            AppLog.add("日志自动上传（$reason）…")
+            exec.execute { flush(upload = true) }
+        } catch (_: Throwable) {}
     }
 
     /**

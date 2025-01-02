@@ -21,9 +21,13 @@ import java.security.MessageDigest
  *       ctrlFrameCrc(5,1,"00000000000", 同 pwd14)        = 5BB5E5050001FFFFFFFFFFFFFF39E91B118AF5FA
  *
  * 全程不依赖 dk、不依赖白盒 so 的密钥 —— 只要 (uid11, pwd14) 两个静态值在手就能跑。
- *   · uid11 = 手机号前 11 位，**或**扫码下发的 identifier(superId) 前 11 位（官方 pickUid11 口径）；
- *   · pwd14 = 扫码/云端下发的 shared_bt_password（BLE_WATCH_PWD），兜底才是 md5(登录密码)。
- * ⇒ **扫码一条道就跑通**，不需要登录账号。登录只服务云端控车；两条链路完全独立。
+ *   · uid11 = **车机认的车主手机号**前 11 位（官方 pickUid11 口径；授权账户靠登录直连挖
+ *     `empowerMobile` 得到），退化才是 identifier(superId) 前 11 位
+ *     —— 本车实测此路 code=40，**只在手机号全缺时**才用；
+ *   · pwd14 = 云端 `blueToothPassword`（BLE_WATCH_PWD，**设备级、同车同一把**），兜底才是 md5(登录密码)。
+ * ⇒ **登录一条道就跑通**（3.15.13 起：账号登录 → 挖车主手机号 + 取蓝牙密码 → legacy 直控）。
+ *   实机铁证（2026-10-09 交接文档）：飞行模式（纯蓝牙、无网络）解锁 **571ms** 成功
+ *   ⇒ 控车与云端彻底解耦；车主账号与授权账号都能连。
  */
 object LegacyBleFrames {
 
@@ -169,16 +173,24 @@ object LegacyBleFrames {
      *   （实机：13800138000，:probe 命中过、主链路 code=1 过）。
      *   ⇒ 这里把「号码候选首选」接进主链路兜底，不让单键为空就废掉整条链路。
      */
+    /**
+     * ★★★ 3.14.167：**规范 11 位手机号形态**（1 开头、全数字、恰 11 位）—— uid 候选的第一道闸门。
+     *   为什么要闸：候选/直取值只要不是"规规矩矩的手机号"，拿去当 uid11 必然被车机 code=40
+     *   （实测：18 位 superId `100000000000000001` 前 11 位 = `13800138000` ⇒ 必拒）。
+     *   ⇒ 宁可不进候选（退回 superId 兜底并**落日志说明**），也不拿一个注定失败的值去握手。
+     */
+    private fun okPhone11(s: String) = s.length == 11 && s[0] == '1' && s.all { it.isDigit() }
+
     fun watchPhoneCands(): List<String> {
         val csv = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE_CANDS, "").trim()
         if (csv.isEmpty()) return emptyList()
-        return csv.split(',').map { it.trim() }.filter { it.length == 11 }
+        return csv.split(',').map { it.trim() }.filter { okPhone11(it) }
     }
 
     /** 老钥匙手机号 = 手填/云端直取优先，其次「号码候选」首个 11 位。 */
     fun watchPhone(): String {
         val p = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE).trim()
-        if (p.length >= 11) return p
+        if (okPhone11(p)) return p
         return watchPhoneCands().firstOrNull().orEmpty()
     }
 
@@ -189,10 +201,12 @@ object LegacyBleFrames {
     fun uidCandidates(): List<String> {
         val out = LinkedHashSet<String>()
         val phone = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE).trim()
-        if (phone.length >= 11) out.add(phone.substring(0, 11))
-        for (c in watchPhoneCands()) out.add(c.substring(0, 11))
+        // ★★★ 3.14.167：三条来源一律过 [okPhone11] 形态闸 —— 不合格的（如 18 位 superId）**不进候选**，
+        //   而不是 `substring(0,11)` 切一段注定被车机拒掉的号去握手（旧写法 `length >= 11` 就会这么干）。
+        if (okPhone11(phone)) out.add(phone)
+        for (c in watchPhoneCands()) if (okPhone11(c)) out.add(c)
         val user = CredentialManager.get(CredentialManager.BYD_USERNAME).trim()
-        if (user.length >= 11) out.add(user.substring(0, 11))
+        if (okPhone11(user)) out.add(user)
         // ★★★ 3.15.11（合并自测试版线）：superId 前 11 位是**退化来源** —— 本车实测此路 **code=40**
         //   （车机只认手机号，superId 切片 ≠ 手机号）。原先**无条件**挂在候选链尾（3.14.162），
         //   会白多试一轮，且日志里看不出"这是退化"。现在**只在前面完全没有手机号来源时才启用**，
@@ -225,12 +239,16 @@ object LegacyBleFrames {
         val cands = watchPhoneCands()
         val user = CredentialManager.get(CredentialManager.BYD_USERNAME).trim()
         val superId = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID).trim()
+        // ★ 3.14.167：与 [uidCandidates] 同口径（okPhone11），保证日志写的"实际来源"就是真用的那一个。
         return when {
-            phone.length >= 11 -> "扫码 shared_bt_phone（BLE_WATCH_PHONE）✅ 车机认的手机号，官方 pickUid11 首选"
-            cands.isNotEmpty() -> "⚠ BLE_WATCH_PHONE 为空 → 用「号码候选」首个（BLE_WATCH_PHONE_CANDS，共 ${cands.size} 个）"
-            user.length >= 11 -> "账号手机号前 11 位（BYD_USERNAME）"
-            superId.length >= 11 -> "⚠ 退化：扫码 identifier/superId 前 11 位（BLE_WATCH_USER_ID，${superId.length} 位）—— 手机号缺失，本车实测此路 code=40"
-            else -> "无（既没手机号，也没扫码下发 identifier）"
+            // ★★★ 3.15.13（交接文档 §6.1）：原来这里写「来源：扫码 shared_bt_phone」是**误导** ——
+            //   该键的值现在主要由**登录直连挖号**（`empowerMobile`）写入，根本不经扫码。
+            //   标签如实改成"车机认的车主手机号"，并列出三种可能来源（挖号 / 已存值 / 历史扫码头）。
+            okPhone11(phone) -> "车机认的车主手机号（BLE_WATCH_PHONE：登录直连挖号 / 已存值 / 历史扫码头）✅ 官方 pickUid11 首选"
+            cands.isNotEmpty() -> "⚠ BLE_WATCH_PHONE 为空/形态不符 → 用「号码候选」首个（BLE_WATCH_PHONE_CANDS，共 ${cands.size} 个）"
+            okPhone11(user) -> "账号手机号（BYD_USERNAME）"
+            superId.length >= 11 -> "⚠ 退化：identifier/superId 前 11 位（BLE_WATCH_USER_ID，${superId.length} 位）—— 手机号缺失，本车实测此路 code=40"
+            else -> "无（既没手机号，也没 identifier）"
         }
     }
 
@@ -293,7 +311,7 @@ object LegacyBleFrames {
         // ★★★ 2026-10-07：手机号来源优先级 = 扫码下发的 shared_bt_phone > 登录用户名。
         //   本车离线实证（解官方 golden btsnoop + vc 闭环 + :probe checkIkeyValid 命中）：
         //   车机认的 uid=13800138000（手机号），而 identifier(superId)=100000000000000001
-        //   前 11 位=10000000000 ≠ 该手机号 ⇒ 认证 code=40。shared_bt_phone 才是官方
+        //   前 11 位=13800138000 ≠ 该手机号 ⇒ 认证 code=40。shared_bt_phone 才是官方
         //   pickUid11 里那个「phone」。
         // ★ 3.14.162：改用 watchPhone() —— 手机号 → 号码候选 → 账号手机号，三级兜底。
         val phone = watchPhone().ifEmpty { CredentialManager.get(CredentialManager.BYD_USERNAME).trim() }

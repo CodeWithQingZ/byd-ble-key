@@ -212,18 +212,68 @@ object CarCompanion {
         }
     }
 
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.169：**「问了但没成」不再算用掉机会**（用户 2026-10-07 指出的真缺陷）
+    //
+    //   用户原话：「CDM 界面只有在 App 安装后启动的第一次会弹。之后都不能选择了。
+    //             如果用户第一次启动的时候不在车边，那么这个选择是失效的是不是？」
+    //   —— **对，而且就是这里写死的**：原来 `associate()` **一进来就落 `asked_once`**
+    //      （注释原文"无论用户最终确认/取消"）⇒ 用户在家/办公室第一次打开 App
+    //      （车不在旁边，系统选择框里**根本没有设备可选**）⇒ 那次机会**一次性用光**
+    //      ⇒「系统后台常驻（划掉后台也能被唤醒）」**永久开不成**，只剩扫描兜底。
+    //
+    //   新规则：
+    //     · **只有"真的关联成功"才置 `asked_once`**（见 [associate] 的 onAssociationCreated
+    //       / picker 成功路径）——失败/取消**一律不置位** ⇒ 下次进 App 还能再弹；
+    //     · 但也不能无限弹（上次就是因为"每次开 App 都弹"才加的这道闸）⇒
+    //       失败累计 [MAX_AUTO_FAILS] 次后停止自动弹，**界面上的手动入口照常可用**；
+    //     · 再叠加 [MainActivity] 的「**附近先得有车才弹**」（选择框里没设备 = 白弹）。
+    // ══════════════════════════════════════════════════════════════════════
+
+    private const val KEY_FAILS = "assoc_fails"
+    private const val MAX_AUTO_FAILS = 3
+
+    /** 关联失败/取消的累计次数（跨重启，落盘）。 */
+    fun failCount(ctx: Context): Int = try {
+        prefs(ctx).getInt(KEY_FAILS, 0)
+    } catch (_: Throwable) {
+        0
+    }
+
+    /** 记一次"发起过但没成"（用户取消 / 系统报错 / 框里没设备可选）。 */
+    fun bumpFail(ctx: Context) {
+        try {
+            prefs(ctx).edit().putInt(KEY_FAILS, failCount(ctx) + 1).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 关联成功 ⇒ 失败计数清零（将来若要重关联，重新给足机会）。 */
+    fun resetFails(ctx: Context) {
+        try {
+            prefs(ctx).edit().putInt(KEY_FAILS, 0).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 自动弹框是否还有机会：没成功过、且失败次数没到上限。 */
+    fun canAutoAsk(ctx: Context): Boolean =
+        !everAsked(ctx) && failCount(ctx) < MAX_AUTO_FAILS
+
     // ── 关联（一次性动作：用户点一下系统对话框选中车机）────────────
 
     /**
      * 发起关联。必须在 Activity 可见时调用（系统规定必须弹用户确认框，不能静默关联）。
      *
-     * ★3.14.45：一进来就落「已询问」标记 —— 无论用户最终确认/取消，都不会再自动弹。
+     * ★★★ 3.14.169：**不再一进来就落「已询问」标记**（原来那样做等于"点了就算用掉机会"：
+     *   用户第一次不在车边、框里没设备可选，一次机会就没了，见上面 [canAutoAsk] 的说明）。
+     *   现在：**只有真正关联成功**才置位（成功路径里调 [markAsked] + [resetFails]）；
+     *   失败/取消走 [bumpFail]，累计到 [MAX_AUTO_FAILS] 次才停止自动弹。
      *
      * @param onCreated 关联成功回调，参数是车机 MAC
      * @param onFailed  失败回调，参数是原因（给界面提示用）
      */
     fun associate(activity: Activity, onCreated: (String) -> Unit, onFailed: (String) -> Unit) {
-        markAsked(activity)   // ★3.14.45：先落标记，保证「最多自动弹一次」
         if (!isSupported(activity)) {
             onFailed("本机系统不支持配套设备管理（需 Android 8+）")
             return
@@ -262,6 +312,9 @@ object CarCompanion {
                 val mac = associationInfo.deviceMacAddress?.toString().orEmpty()
                 if (mac.isNotBlank()) saveMac(activity, mac)
                 setLocalAssocOk(activity, true)   // ★3.14.45：落兜底标记
+                // ★ 3.14.169：**成功才算"问过了"**；失败/取消一律不置位（见 canAutoAsk 的说明）。
+                markAsked(activity)
+                resetFails(activity)
                 AppLog.add("CDM：关联成功 → ${AppLog.maskId(mac)}（系统已接管该设备的进出观测）")
                 createdCb?.invoke(mac)
                 createdCb = null
@@ -271,7 +324,11 @@ object CarCompanion {
 
             override fun onFailure(error: CharSequence?) {
                 val msg = error?.toString() ?: "未知错误"
-                AppLog.add("CDM：关联失败 → $msg")
+                // ★ 3.14.169：**失败不落「已询问」标记**，只累计失败次数 ⇒ 下次进 App 还能再弹
+                //   （累计到 MAX_AUTO_FAILS 次才停手）。原来这里什么都不做、而标记已提前落盘，
+                //   导致"第一次没选成 ⇒ 以后再也没机会"。
+                bumpFail(activity)
+                AppLog.add("CDM：关联失败（第 ${failCount(activity)}/$MAX_AUTO_FAILS 次）→ $msg")
                 failedCb?.invoke(msg)
                 createdCb = null
                 failedCb = null
@@ -316,7 +373,9 @@ object CarCompanion {
         if (createdCb == null && failedCb == null) return   // 已由 onAssociationCreated 处理
 
         if (resultCode != Activity.RESULT_OK) {
-            AppLog.add("CDM：用户取消了关联选择")
+            // ★ 3.14.169：取消 = 没关联成 ⇒ 只累计失败，**不落「已询问」标记**（下次还能再弹）。
+            bumpFail(ctx)
+            AppLog.add("CDM：用户取消了关联选择（第 ${failCount(ctx)}/$MAX_AUTO_FAILS 次）")
             failedCb?.invoke("已取消")
             createdCb = null
             failedCb = null
@@ -334,6 +393,9 @@ object CarCompanion {
 
         saveMac(ctx, mac)
         setLocalAssocOk(ctx, true)   // ★3.14.45：落兜底标记
+        // ★ 3.14.169：picker 成功路径同样"成功才算问过"。
+        markAsked(ctx)
+        resetFails(ctx)
         AppLog.add("CDM：关联成功（picker 路径）→ ${AppLog.maskId(mac)}")
         createdCb?.invoke(mac)
         createdCb = null
@@ -404,7 +466,7 @@ object CarCompanion {
         return startObserving(ctx, mac)
     }
 
-    /** 给界面 / 日志用的一行状态 */
+    /** 给界面 / 日志用的一行状态（当前无界面调用点，仅诊断用）。 */
     fun statusText(ctx: Context): String {
         if (!isSupported(ctx)) return "系统不支持"
         if (!canObserve()) return "系统版本过低（需 Android 13+ 才能后台唤醒）"
@@ -412,12 +474,12 @@ object CarCompanion {
             CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
         }
         return when {
-            mac.isBlank() -> "待开启（先连一次车机）"
+            mac.isBlank() -> "待开启（先扫码连一次车机）"
             isAssociated(ctx, mac) -> "已开启 · 系统后台常驻（$mac）"
-            // ★3.14.45：已经问过一次但仍判定未关联时，明确告诉用户可以手动重开，
-            //          并提示「不会再自动弹」。
-            everAsked(ctx) -> "未开启（点这里可重开，不会再自动弹）"
-            else -> "待开启（$mac）"
+            // ★ 3.14.169：闸门已改成「失败累计 MAX_AUTO_FAILS 次才停手」（见 canAutoAsk）。
+            //   走到车旁、切回 App 时会自动再弹一次 ⇒ 这里不承诺任何"手动重开"入口（界面没有）。
+            failCount(ctx) >= MAX_AUTO_FAILS -> "未开启（自动尝试 $MAX_AUTO_FAILS 次未成功，已停手）"
+            else -> "待开启（走到车旁会自动弹系统选择框）"
         }
     }
 }

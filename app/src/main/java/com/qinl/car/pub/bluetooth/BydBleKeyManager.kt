@@ -49,7 +49,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
         //     · seedDefaults() 装机即把内置 KA 写进 BLE_KA_KEY —— **不用扫码就"有钥匙"**；
         //     · watchBundle() 又拿 KA 兜底上传 ⇒ 一把**过期假 dk** 被托管到服务器；
         //     · pullIfMissing() 之后把它当"钥匙"拉回本机 ⇒ 永久顶掉真实钥匙；
-        //     · 现象：日志里 `选用 dk=E58434…8852（内置）`、`认证帧采用「服务器下发dk」`，
+        //     · 现象：日志里 `选用 dk=（实机值，不落仓库）（内置）`、`认证帧采用「服务器下发dk」`，
         //       看着像"用了真钥匙"，实际全程在用**过期的混淆常量**，车机恒回 2bd8 60 ——
         //       把"其实根本没拿到真钥匙"这个事实彻底掩盖了。
         //
@@ -104,7 +104,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
                 AppLog.add(
                     "已清除历史内置/污染钥匙数据（KA ${nKa} 字符 / DK ${nDk} 字符 / spDks ${nSp} 字符" +
                         "；旧 sp 残留 ka ${legacyKa.length} 字符 / cert ${legacyCert.length} 字符 / vin ${legacyVin.length} 字符）" +
-                        " → 现在没有蓝牙钥匙，请点「扫码授权钥匙」"
+                        " → 现在没有蓝牙钥匙，请到「设置」页填好比亚迪账号密码并保存，App 会自动获取钥匙（无需扫码）"
                 )
             } catch (t: Throwable) {
                 Log.e(TAG, "purgeLegacyBuiltinData 失败: ${t.message}")
@@ -345,7 +345,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
         if (isSpDksWellFormed(real)) return real
         AppLog.add(
             "⚠ spVehiclieBtDKs 是坏件（长度 ${real.length}，非 4 的倍数或带档位前缀）→ 已作废，" +
-                "请重新扫码授权以按真实 dk 重建。"
+                "请到设置页重新保存账号密码以按真实 dk 重建。"
         )
         CredentialManager.put(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "")
         return ""
@@ -364,14 +364,14 @@ class BydBleKeyManager private constructor(private val context: Context) {
             // dk = 扫码授权写入的 BLE_KA_KEY（32 位大写 hex 会话密钥根）
             val dk = getKaBytes()?.joinToString("") { "%02X".format(it) }.orEmpty()
             if (dk.isEmpty()) {
-                onLog("   ✗ 本机没有蓝牙钥匙（未扫码授权）→ 跳过激活。请先点「扫码授权钥匙」。")
+                onLog("   ✗ 本机没有蓝牙钥匙（未扫码授权）→ 跳过激活。请到设置页填好比亚迪账号密码并保存。")
                 return false
             }
             onLog("   · 选用 dk=$dk（扫码授权获得）")
 
             val pwd = getPwdHex()
             if (pwd.isEmpty()) {
-                onLog("   ✗ 缺少 blueToothPassword（未随钥匙下发）→ 跳过激活。请重新扫码授权。")
+                onLog("   ✗ 缺少 blueToothPassword（未随钥匙下发）→ 跳过激活。请到设置页重新保存账号密码。")
                 return false
             }
             onLog("   · 选用 pwd=$pwd（云端下发）")
@@ -383,7 +383,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
             // 激活：入参必须是 spVehiclieBtDKs 密文（createAuthenticationFrame 的唯一签名）
             val sp = getSpVehiclieBtDKs()
             if (sp.isEmpty()) {
-                onLog("   ✗ 没有可用的 spVehiclieBtDKs（未按真实 dk 组装）→ 跳过激活。请重新扫码授权。")
+                onLog("   ✗ 没有可用的 spVehiclieBtDKs（未按真实 dk 组装）→ 跳过激活。请到设置页重新保存账号密码。")
                 return false
             }
             val r = BtJniUtils.createAuthenticationFrame(sp)
@@ -413,7 +413,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
         //   否则会拿空/错误盐生成一帧必然被车机 2bd8 拒绝的密文，把真相掩盖成"钥匙不对"。
         val uid = getUserInfo()
         if (uid.isEmpty()) {
-            AppLog.add("控制帧签名中止：本机没有账号 identifier —— 请先在蓝牙页「扫码授权钥匙」")
+            AppLog.add("控制帧签名中止：本机没有账号 identifier —— 请先到设置页填好比亚迪账号密码并保存")
             return null
         }
         // ★★★ 破案5/21：官方签名 (byte cmdCode, String userId, String kaKey)。

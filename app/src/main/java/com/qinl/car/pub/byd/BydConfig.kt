@@ -79,7 +79,13 @@ data class BydConfig(
     val softType: String = "0",
     val tboxVersion: String = "3",
     val isAuto: String = "1",
-    /** 6 位控车 PIN（会 md5 后下发）。为 null 时控车接口不可用。 */
+    /**
+     * 控车 PIN（`MD5(PIN).upper()` 后下发）。
+     *
+     * ★ 3.14.182：为 null / 空串时**不再视为"控车不可用"** —— 照官方口径，
+     * 此时跳过 `verifyControlPassword` 且下发 `commandPwd: ""`，由云端按账号设置判定
+     * （见 `BydCar.commandPwd` / `buildControlInner` / `sendCommand`）。
+     */
     val controlPin: String? = null,
     val device: DeviceProfile = DeviceProfile(),
     /**

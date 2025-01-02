@@ -38,16 +38,18 @@ class BydBleSignClient private constructor(private val context: Context) {
     companion object {
         private const val TAG = "BydBleSignClient"
 
-        /**
-         * ★★★ 3.14.151：老钥匙「进程内逐步诊断」总开关。**出厂一律 false。**
-         *
-         *   libJniBtLib.so 是进程级全局有状态的黑盒（createKaFrame 覆写会话 G_dh，
-         *   setSocG2/checkIkeyValid 改会话态），而这些态**跨握手持久** ⇒ 诊断一旦跑过，
-         *   后续握手会连环失败（10-04 真机：跑过诊断的 134 次挂 130 次，没跑过的 34 次过 33 次）。
-         *   官方 BydAutoKey 把同类自检放进 `:probe` 独立进程（NativeProbeService）正是这个原因。
-         *   ⇒ 只在**专门排查**时把它改成 true，并务必用独立进程跑；生产构建永远 false。
-         */
-        private const val LEGACY_INPROC_DIAG = false
+        // ★ 2026-10-09 废弃清理：原「双闪测试」用的 `lastHazFrame` / `lastHazFrameAt`
+        //   （3.15.0 临时物，过测即撤）已删除。
+        //   ── 结论留档：**双闪状态全链路不可得** —— 云端 hazardLightStatus 实测恒为 0，
+        //   蓝牙 3d00 车况帧开双闪前后逐字节相同，公开资料亦无线索。
+
+        // ★ 2026-10-09 废弃清理：原 `LEGACY_INPROC_DIAG` 开关（3.14.151 起恒为 false、
+        //   从未执行）与 `LegacyBleDiag` 诊断类已整块删除。
+        //   ── 原设计留档：libJniBtLib.so 是进程级全局有状态的黑盒（createKaFrame 覆写
+        //   会话 G_dh，setSocG2/checkIkeyValid 改会话态），这些态**跨握手持久** ⇒ 诊断一旦
+        //   跑过，后续握手会连环失败（10-04 实测：跑过诊断 134 次挂 130 次，没跑过 34 次过 33 次）。
+        //   官方 BydAutoKey 用 `:probe` 独立进程（NativeProbeService）隔离正是这个原因。
+        //   完整实现见 F 盘备份 qinl-car-pub-bak-20261009-174243。
 
         // ★ 3.8.5：20s → 45s。前置序列本身就是 3 帧×2 遍 = 6 次写，
         //   其中 WakeUp 两遍都不应答、各要等满 FRAME_WAIT_MS(3s)，最坏 18s；
@@ -380,117 +382,6 @@ class BydBleSignClient private constructor(private val context: Context) {
     }
 
     /**
-     * ⛔⛔⛔【已停用 · 仅留档 · 主流程不再调用】⛔⛔⛔
-     *
-     * 3.8.6 起本类被移出主流程：它实现的"前置序列"思路已被实测**彻底证伪**——
-     *   裸发 AppRnd / 1 帧 Version / 3 帧各 1 遍 / 3 帧各 2 遍，四种组合**全部失败**
-     *   （车机一律回 a55a2ad600ffff…，标志=00，拿不到 VehicleRnd）；
-     *   而官方 SDK 的注释白纸黑字写着 createAppRndFrame 是"**连接后第一步发出**"，
-     *   且官方 SDK 的 BtJniUtils 里**根本没有** createWakeUpFrame / createVersionFrame /
-     *   createVehicleStatusInquiryFrame —— 那三个是从 so 符号表里自己挖出来拼的，
-     *   不是 JNI 注册接口，调用它们属于未定义行为。
-     *   ⇒ 结论：这条路从一开始就建立在错误前提上。代码保留只为留档，**不要再启用**。
-     *
-     * ── 以下为原 3.8.5 说明 ──
-     * 握手前置序列驱动器
-     *
-     * 完整复刻 3.8.1 枚举里**唯一被证明有效**的顺序与节奏，一次都不许改：
-     *   对 WakeUp / Version / StatusInquiry 三个帧，**每帧各发两次**：
-     *     第 1 次「有响应写」(WRITE_TYPE_DEFAULT)
-     *     第 2 次「无响应写」(WRITE_TYPE_NO_RESPONSE)
-     *   同一帧的两次写**共用同一份字节**（一次生成、发两遍，与 3.8.1 枚举一致）。
-     *   每帧最多等 FRAME_WAIT_MS(3s)；收到车机响应就立即推进。共 6 次写入。
-     *   6 次全部走完后才回调 onAllSent()（此时才允许发 AppRnd）。
-     *
-     * 对照实验（同一台车 / 同一通道 / 帧字节与车机响应已逐项对齐）：
-     *   3.8.1 枚举：前置 **6 次写**（每帧两遍）→ AppRnd 拿到 8B 随机数（响应标志=01）✅
-     *   3.8.4 主流程：前置 **3 次写**（每帧一遍）→ AppRnd 回标志=00、数据全 ff ❌
-     *   （3.8.2 更少，只发 1 帧 Version → 同样失败）
-     *   ⇒ 差异**只有「每帧发两遍」这一处**。所以这里原样照搬：
-     *     **不做减法、不做任何"我觉得没必要"的删减** —— 这是踩过两次的坑。
-     */
-    private inner class HandshakePreSequence(
-        private val handler: Handler,
-        private val isAborted: () -> Boolean,
-        private val genFrame: (Int) -> ByteArray?,
-        private val sendFrame: (frame: ByteArray, noResponse: Boolean) -> Unit,
-        private val onLog: (String) -> Unit,
-        private val onAllSent: () -> Unit
-    ) {
-        private val names = arrayOf("WakeUp", "Version", "StatusInquiry")
-        private val token = Any()
-        private var step = 0          // 0..5 = 3 帧 × 2 遍写
-        private var waiting = false
-        private var cancelled = false
-        private var cached: ByteArray? = null
-
-        fun cancel() {
-            cancelled = true
-            waiting = false
-            handler.removeCallbacksAndMessages(token)
-        }
-
-        fun start() = sendCurrent()
-
-        /** 车机来响应时调用。返回 true = 该响应已被本序列消费掉（调用方不要再当业务帧解析）。 */
-        fun onVehicleResponse(data: ByteArray): Boolean {
-            if (cancelled || isAborted() || !waiting) return false
-            val frameName = names.getOrElse(step / 2) { "?" }
-            val round = if (step % 2 == 1) "无响应写" else "有响应写"
-            onLog("     ⬅ [前置 ${step + 1}/6] $frameName($round) 车机响应 ${data.size}B: " + data.joinToString("") { "%02x".format(it) })
-            waiting = false
-            advance()
-            return true
-        }
-
-        private fun onTimeout() {
-            if (cancelled || isAborted() || !waiting) return
-            val frameName = names.getOrElse(step / 2) { "?" }
-            onLog("     ⏱ [前置 ${step + 1}/6] $frameName 无响应（${FRAME_WAIT_MS}ms 超时），继续下一帧")
-            waiting = false
-            advance()
-        }
-
-        private fun advance() {
-            step++
-            sendCurrent()
-        }
-
-        private fun sendCurrent() {
-            if (cancelled || isAborted()) return
-            if (step >= 6) {
-                onLog("──── 前置序列完成（6 次写全部发出），开始发 AppRnd")
-                onAllSent()
-                return
-            }
-            val frameIdx = step / 2
-            val frameName = names[frameIdx]
-            val noResp = (step % 2 == 1)
-            val roundLabel = if (noResp) "无响应写" else "有响应写"
-            // 同一帧的两遍写共用同一份字节：偶数步（第一遍）时生成一次并缓存
-            if (step % 2 == 0) {
-                cached = try { genFrame(frameIdx) } catch (t: Throwable) {
-                    onLog("     ⚠ $frameName 生成异常(${t.javaClass.simpleName})")
-                    null
-                }
-            }
-            val frame = cached
-            if (frame == null || frame.isEmpty()) {
-                // 该帧生成不出来 → 连同它的第二遍一起跳过（保持序列形状）
-                onLog("     ⚠ $frameName 帧为空，跳过该帧的两遍写")
-                step += 2
-                sendCurrent()
-                return
-            }
-            onLog("──── [前置 ${step + 1}/6] 发送 $frameName($roundLabel) (${frame.size}B): " + frame.joinToString("") { "%02x".format(it) })
-            waiting = true
-            sendFrame(frame, noResp)
-            // 注意参数顺序：postDelayed(Runnable, Object token, long delayMillis)
-            handler.postDelayed({ onTimeout() }, token, FRAME_WAIT_MS)
-        }
-    }
-
-    /**
      * 智能验证并匹配该蓝牙设备是否为真正的BYD车钥匙硬件。
      * 过程：连接GATT -> 发现服务 -> 使能 notify(2902) -> 发送 AppRnd -> 验证车机是否回合法 VehicleRnd。
      * @return Result<Boolean> true 表示匹配验证通过，确认是真车钥匙！
@@ -669,7 +560,8 @@ class BydBleSignClient private constructor(private val context: Context) {
 
             // ★ 3.8.6：前置序列已删除 —— 官方 SDK 注释明确写 createAppRndFrame 是"连接后第一步发出"，
             //   而 3.8.1~3.8.5 实测的三种前置组合（1 帧 / 3 帧 / 3 帧×2 遍）**全部失败**，该方向已证伪。
-            //   旧实现（HandshakePreSequence 类）保留仅为留档，主流程不再调用。
+            //   旧实现（HandshakePreSequence 类）已于 2026-10-09 废弃清理中整块删除
+            //   （完整留档见 F 盘备份 qinl-car-pub-bak-20261009-174243）。
 
             try {
                 val dev = adapter.getRemoteDevice(targetMac)
@@ -868,8 +760,8 @@ class BydBleSignClient private constructor(private val context: Context) {
             //   只看到「连接 GATT → 2ad6 受理 → 收到 VehicleRnd」循环却始终没有认证帧，
             //   完全看不出是"没钥匙"。现在必须把原因写进日志。
             writeDiag("✗ 本机没有蓝牙钥匙（未扫码授权）→ 不发认证帧、不下控车指令。" +
-                "请先点「扫码授权钥匙」拿到真实 dk。")
-            return@withContext Result.failure(Exception("蓝牙数字钥匙未激活，请先点「扫码授权钥匙」"))
+                "请到设置页填好比亚迪账号密码并保存（App 会自动获取钥匙）。")
+            return@withContext Result.failure(Exception("蓝牙数字钥匙未激活，请到设置页填好比亚迪账号密码并保存（App 会自动获取钥匙）"))
         }
 
         // ★ 3.14.5：不再调白盒 so 的 activateBleKey/createAuthenticationFrame ——
@@ -1064,7 +956,12 @@ class BydBleSignClient private constructor(private val context: Context) {
                     handler.postDelayed({
                         if (!gotConfirm) {
                             writeDiag("   · 控制帧发出后 3s 未收到执行结果帧（24xx/3d00）→ 提前结束，尽快回落云端")
-                            finishOnce(Result.failure(Exception("车机未回执行结果(0x24xx)，已等 3s")))
+                            // ★★★ 3.14.173（用户：「把「未回执行结果」报红改成中性提示」）：
+                            //   措辞改成**中性** —— 事实是「指令已发出去、只是没等到车端回执」，
+                            //   不等于执行失败（车机对**幂等**动作如前 12 秒刚解锁过的启动，本就不回执）。
+                            //   ⚠ **关键字「未回执行结果」必须保留**：`BleLinkage.tolerantNoAck` 的判据
+                            //     就是 `why.contains("未回执行结果")`（熄火步骤宽容无回执），改掉会连累锁车链。
+                            finishOnce(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)，已等 3s —— 请确认车辆状态")))
                         }
                     }, 3000)
                 } catch (t: Throwable) {
@@ -1093,7 +990,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                 val car = sessionCarRnd
                 val app = sessionAppRnd
                 if (dkBytes == null || dkBytes.isEmpty()) {
-                    writeDiag("   ✗ 本机没有蓝牙钥匙（未扫码授权）→ 无法构造认证帧。请先点「扫码授权钥匙」。")
+                    writeDiag("   ✗ 本机没有蓝牙钥匙（未扫码授权）→ 无法构造认证帧。请到设置页填好比亚迪账号密码并保存（App 会自动获取钥匙）。")
                     sendCtrlFrame(ctrlTag)
                     return
                 }
@@ -1107,13 +1004,13 @@ class BydBleSignClient private constructor(private val context: Context) {
                     // ★★★ 3.14.96：认证帧**改回软件手表算法优先** —— 这是唯一被实机验证成功过的配置。
                     //
                     //   铁证（三份日志交叉，同一算法换钥匙则结果反转 ⇒ 变量是钥匙，不是算法）：
-                    //   · 09-30 20:21:55：dk=E58434（**扫码授权**的手表域钥匙）+ 软件手表算法
+                    //   · 09-30 20:21:55：dk=（实机值，不落仓库）（**扫码授权**的手表域钥匙）+ 软件手表算法
                     //       → 车机 2bd8 payload=[1,255] **认证通过** → 控制帧 → 3d00 执行确认 → 成功。
                     //       当时跑的源码（`src0926` v3.14.20 起）里 `sendAuthFrame` **只有这一条路**：
                     //       `val fr = WatchBleCrypto.buildAuthFrame(dkHex, car, app)`，没有原厂 so 分支。
-                    //   · 10-01 15:30–16:07：dk=DCBE0D（**登录直查**主域）+ **同一个软件手表算法**
+                    //   · 10-01 15:30–16:07：dk=（实机值，不落仓库）（**登录直查**主域）+ **同一个软件手表算法**
                     //       → 车机回 2bd8 payload=[96,255]（0x60 拒绝）—— 说明软件帧**能触达车机**。
-                    //   · 10-02 全天 27 次：dk=DCBE0D + **原厂 so** → 2bd8 **零回应/超时**。
+                    //   · 10-02 全天 27 次：dk=（实机值，不落仓库） + **原厂 so** → 2bd8 **零回应/超时**。
                     //
                     //   3.14.88 以"登录下发走的是 DiLink 手机链路、不是手表钥匙"为由把原厂 so 提为主路，
                     //   该判断从无实测支撑，且它恰好把**唯一成功过的那条路**降级成了兜底。
@@ -1250,13 +1147,14 @@ class BydBleSignClient private constructor(private val context: Context) {
                 // ★ 3.14.5：成功判定 = 车机回 0x24xx 且 result==1（3d00 分支保留作兼容）。
                 handler.postDelayed({
                     if (!gotConfirm) {
-                        finishOnce(Result.failure(Exception("车机未回执行结果(0x24xx)。本次收到的下行帧 cmd = [$downLinkLog]" +
+                        // ★★★ 3.14.173：同上，措辞中性（关键字「未回执行结果」保留，供 tolerantNoAck 判定）。
+                        finishOnce(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)。本次收到的下行帧 cmd = [$downLinkLog]" +
                             (if (authSent) "；认证帧已发（官方手表算法）" else "；认证帧未发"))))
                     }
                 }, 7000)
             }
 
-            // ★ 3.8.6：前置序列整段删除（见类注释里 HandshakePreSequence 的留档说明）。
+            // ★ 3.8.6：前置序列整段删除（旧 HandshakePreSequence 类已于 2026-10-09 清理）。
             //   官方流程：连接 → 订阅 notify → **直接** createAppRndFrame → parseVehicleRndFrame
             //            → createAuthKaFrame(ka,userId,vRnd) → parseAuthResultFrame → 控制帧
 
@@ -1494,14 +1392,28 @@ class BydBleSignClient private constructor(private val context: Context) {
                                     writeDiag("   ✓✓ 车机认证通过（2bd8 payload=[$p0,$p1]）→ 立刻发控制帧(官方)")
                                     sendCtrlFrame("控制帧(0x%02x)".format(cmdCode))
                                 } else {
+                                    // ★★★ 3.15.3（2026-10-09，用户「Ab」）：认证**明确被拒 ⇒ 当场定案**，
+                                    //   不再"兜底发一次控制帧供判读"。
+                                    //   原行为的代价（实机 EEF69C61EF12 2026-10-09 15:30:31 实测）：
+                                    //     认证被拒 → 兜底发控制帧 → 车机当然不回 → 3s 超时
+                                    //     ⇒ 最终上报成 173 那条中性文案「指令已发出，车机未回执行结果(0x24xx)」
+                                    //     ⇒ **"车机不认这把钥匙"被说成了"指令已发出、车机没回"**，
+                                    //       用户从控制日志根本分不清是钥匙问题还是车机问题。
+                                    //   新口径：当场返回**专用原因**。文案里**刻意不含**"未回执行结果"——
+                                    //   那个词是 `BleLinkage.tolerantNoAck`（熄火宽容无回执）与 `WebBridge`
+                                    //   的 `bleNoAck` 判据，带上会被误当成"宽容无回执"而放行。
+                                    //   ⚠ 认证通过（p0/p1==1）那条分支不动 —— 09-30 的成功路径就是它。
                                     writeDiag("   ✗ 车机认证**拒绝**（2bd8 payload=[$p0,$p1]，0x60/0xff=失败）" +
                                         " —— 官方算法帧被拒 ⇒ 钥匙本身不被车端认（dk 失效/车端未登记该钥匙）。")
-                                    handler.postDelayed({
-                                        if (!ctrlSent && !gotConfirm) {
-                                            writeDiag("   · 兜底：仍发一次控制帧（供日志判读）")
-                                            sendCtrlFrame("控制帧(0x%02x)".format(cmdCode))
-                                        }
-                                    }, 300)
+                                    handler.removeCallbacks(timeoutRunnable)
+                                    finishOnce(Result.failure(Exception(
+                                        // ★★★ 3.15.5（用户 2026-10-09）：旧文案只说「请重新扫码授权」——
+                                        //   实测（同日同车）：**主账号**扫码 ⇒ 蓝牙直控成功；**授权账号**扫码 ⇒
+                                        //   云端只会再发一次同一把兜底钥匙（dk=（实机值，不落仓库）），扫多少次都一样。
+                                        //   ⇒ 对授权账号那句是**死循环**，改成能指明真因的。
+                                        "车机不认这把蓝牙钥匙（车端拒绝认证，2bd8 payload=[$p0,$p1]）" +
+                                            "—— 该钥匙未在车端登记。若当前登录的不是车主账号（而是被授权的家人账号），" +
+                                            "云端没给这把钥匙（多为非车主账号）；请改用车主账号登录，或确认该账号能在比亚迪官方 App 里控车")))
                                 }
                             } else {
                                 writeDiag("   · 车机 2bd8 payload=[$p0,$p1]（非认证等待阶段，仅记录）")
@@ -1594,6 +1506,17 @@ class BydBleSignClient private constructor(private val context: Context) {
             fun fin(r: Result<String>) {
                 if (resumed) return
                 resumed = true
+                // ★★★ 3.14.166 起：蓝牙链路**当场失败**就立刻回传一次日志 —— 把问题现场第一时间送回来，
+                //   而不是干等下一个 6 小时周期（见 LogUploader.autoUpload）。
+                // ★★★ 3.14.173（用户：「所有用户蓝牙解锁失败…都自动上传」）：
+                //   · 不再限定老钥匙用户（所有用户都传）；
+                //   · **解锁失败**单独标一个原因（`cmdCode == 0x05`，＝官方 v2CmdOf 的 OPENDOOR=5），
+                //     接收端一眼能挑出"解锁失败"那批，别的链路失败照旧归"蓝牙链路失败"。
+                //   1 小时内已传过的话内部直接 return，这里多调无妨。
+                if (r.isFailure) {
+                    val tag = if (cmdCode == 0x05) "蓝牙解锁失败" else "蓝牙链路失败"
+                    try { com.qinl.car.pub.LogUploader.autoUpload(tag) } catch (_: Throwable) {}
+                }
                 try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
                 try { gatt?.disconnect() } catch (_: Throwable) {}
                 try { gatt?.close() } catch (_: Throwable) {}
@@ -1790,19 +1713,17 @@ class BydBleSignClient private constructor(private val context: Context) {
                         //     形成**失败自锁**（这正是 15:22~15:48 连挂 80 次、16:17~16:19 连挂 13 次的样子）。
                         //   官方 BydAutoKey 就是为此把原厂库自检放进**独立进程**：
                         //     AndroidManifest.xml → NativeProbeService，`android:process=":probe"`。
-                        //   ⇒ 结论：握手进程里**一个诊断调用都不许跑**。要看诊断，另起独立进程看。
-                        if (LEGACY_INPROC_DIAG) {
-                            try {
-                                LegacyBleDiag.run(object : LegacyBleDiag.ICollector {
-                                    override fun add(line: String) = writeDiag(line)
-                                }, uid11, pwd14, pwdHex, lastKaPl)
-                            } catch (t: Throwable) {
-                                writeDiag("   ⚠ 诊断异常：${t.javaClass.simpleName}: ${t.message}")
-                            }
-                        } else {
-                            writeDiag("   · 进程内诊断已停用（3.14.151）—— 它会把 so 会话态搅乱并让后续握手连挂；如需排查请走独立进程")
-                        }
-                        fin(Result.failure(Exception("老钥匙链路失败：$why")))
+                        //   ⇒ 结论：握手进程里**一个诊断调用都不许跑**。
+                        //   ★ 2026-10-09 废弃清理：`LEGACY_INPROC_DIAG` 开关与 `LegacyBleDiag`
+                        //     诊断类已整块删除（该开关自 3.14.151 起恒为 false、从未执行）。
+                        //     完整实现见 F 盘备份 qinl-car-pub-bak-20261009-174243。
+                        // ★★★ 3.14.173：stage=3（控制帧已发出去、只是没等到车端回执）改用**中性**措辞 ——
+                        //   车机对**幂等**动作（如"前 12 秒刚解锁过、又点启动"）本就不回执，报"失败"是误伤。
+                        //   ⚠ 关键字「未回执行结果」必须保留：`BleLinkage.tolerantNoAck` 靠它判「熄火宽容无回执」。
+                        fin(Result.failure(Exception(
+                            if (stage == 3) "指令已发出，车机未回执行结果（已重发 $maxRetry 次）—— 请确认车辆状态"
+                            else "老钥匙链路失败：$why"
+                        )))
                         return
                     }
                     retry++
@@ -1927,7 +1848,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             //     ⇒ 固定常量 KA 帧 = 重放帧，车机新鲜性校验不过 → 直接沉默。
             //
             //   真机对照（同一台车、同一台手机）：
-            //     · 3.14.82/83 发 so 动态 KA 帧 → 车机回 `A5 5A 20 …` ✅（LegacyBleDiag 注释存档）
+            //     · 3.14.82/83 发 so 动态 KA 帧 → 车机回 `A5 5A 20 …` ✅（原诊断工具注释存档）
             //     · 3.14.84~107 发常量 KA 帧 → 车机对 KA 帧**完全无应答** ❌（2026-10-03 日志）
             //   结论：这一步是"能过 → 过不去"的退化，回退到官方口径。
             versionFr = LegacyBleFrames.VERSION_FRAME

@@ -82,13 +82,60 @@ object GattProbe {
      * 采样不加密则「连续 2 轮确认」永远要 2 秒。读 RSSI 只发一条 HCI 命令、
      * 不产生 ATT 包，成本可忽略（真正费电的是 BLE 扫描，而连接态下扫描已经停了）。
      */
-    private const val RSSI_POLL_MS = 500L
+    // ★★★ 3.15.1（用户要求轮询 ≤200ms）：500 → 200，与 [BleScanService.SCAN_ROUND_MS] 同步。
+    //   探针采样必须至少和判定轮询一样快，否则判定每轮读到的是同一个值、纯白转。
+    //
+    // ★★★ 3.15.1 二次改动（用户 2026-10-09：「2 如果拿不到运动传感器。就把 200ms 改成 500」）：
+    //   `const` → **可变**。没有运动传感器的机器上运动门控整套失效（永不关扫描），
+    //   那种机器把采样放慢到 500ms 省电；[BleScanService] 每轮用 [setPollMs] 同步过来。
+    @Volatile
+    private var pollMs = 200L
+
+    /** ★★★ 3.15.1：由 [BleScanService] 同步（有运动传感器 = 200ms，没有 = 500ms）。 */
+    fun setPollMs(ms: Long) {
+        if (ms > 0L && ms != pollMs) pollMs = ms
+    }
 
     /** 断开后的重连尝试间隔（★ 3.14.146：10s → 2s；断开那一刻另有 RECONNECT_FAST_MS 的立即重连）。 */
     private const val RECONNECT_MS = 2_000L
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.15.2-dc1 **直连试验**（用户 2026-10-09：「这个不要扫描不行吗？检测到车机直接连接。
+    //   和手表连手机这种一样。」）—— ⚠ **临时测试版，不进正式线**
+    // ═══════════════════════════════════════════════════════════════════════
+    //
+    //   机制：`connectGatt(autoConnect = true)` = 把"等车机出现"交给**蓝牙控制器**
+    //   （硬件层挂着、几乎不占 CPU/电量），车机一广播就自动连上 —— 这正是手表/耳机那套。
+    //   配套：BleScanService 未连接时走「低频发现扫」（扫 0.5s / 停 3s，见其 DISCOVER_SCAN_WINDOW_MS）——
+    //   不再"完全不扫描"：低频扫让系统"见过"车机地址，autoConnect 更容易连上。
+    //
+    //   ⚠ autoConnect 模式下**绝不能手动反复 `gatt.connect()`** —— 那是系统/控制器的活，
+    //     手动调会把它降级成 direct connect、并打乱控制器状态。所以 [reconnectLoop] 改走
+    //     "挂久了没连上就重建客户端重新挂一次"（见 [AUTO_REBUILD_MS]）。
+    //
+    //   为什么正式版是 false：判定链要求"稳定连接 + 连接态 RSSI 每 200ms"，
+    //   而 autoConnect 的首连时机由控制器决定（可能几秒~几十秒），这点必须实机验。
+    private const val AUTO_CONNECT = true
+
+    /** autoConnect 挂载超过这么久还没连上 ⇒ 重建客户端重新挂一次（不手动 connect）。 */
+    private const val AUTO_REBUILD_MS = 90_000L
+
     /** 「无效 RSSI」日志限频（避免一秒一条刷屏）。 */
     private const val INVALID_LOG_MS = 5_000L
+
+    /**
+     * ★ 3.14.168：**「有效 RSSI」那条日志的限频**。
+     *
+     *   它原来**每次读回有效 RSSI 就打一条**（≈每秒一条），而内容与 BleScanService 的
+     *   「靠近诊断」高度重复（都是 RSSI + 屏态）。实测上传日志里噪声占 **42%**，
+     *   500 行的窗口被这种行顶满 ⇒ 连 `Application 就绪`（版本号）都被挤出去，排障时读不到用户版本。
+     *   现在 10 秒一条；RSSI 跳变 ≥ [RSSI_LOG_JUMP]（信号突变，最有诊断价值的时刻）立刻照打。
+     *   ⚠ **只降日志频率**：[lastConnRssi] / [lastAliveAt] 仍每次刷新，判定链一个字没动。
+     */
+    private const val RSSI_LOG_MIN_MS = 10_000L
+    private const val RSSI_LOG_JUMP = 8
+    private var lastRssiLogAt = 0L
+    private var lastRssiLogValue = Int.MIN_VALUE
 
     /**
      * 心跳间隔：读一次设备名，让 ATT 链路上始终有包（车机的 24 秒空闲墙进不来）。
@@ -108,6 +155,33 @@ object GattProbe {
 
     /** ★ 3.14.146：断链后的**立即重连**延迟（原来要等 reconnectLoop 的一整个周期，实测白等 5 秒）。 */
     private const val RECONNECT_FAST_MS = 300L
+
+    /**
+     * ★★★ 3.15.25（用户 2026-10-10：「蓝牙断开了，它还是显示蓝牙优先」）：**活性新鲜度阈值**。
+     *
+     * ── 问题（实机日志 post-3.15.24 铁证）──
+     *   车机侧 BLE 有 **24s 空闲超时** ⇒ 每 24s 主动断一次（日志 `✗ 断开（status=8｜保持了 24s）`），
+     *   App 每次 0~1s 内重连（`✓ 已连接（耗时 0s）`）。**但息屏/后台时进程会被系统冻结**
+     *   （日志 `本轮间隔 10s，正常 500ms`）——冻结期间 [onConnectionStateChange] 的
+     *   STATE_DISCONNECTED **可能被丢弃**。恢复后 [connected] 仍是 true（**假活**），
+     *   [lastConnRssi] 还是冻结前的旧值 ⇒ [isConnected] 恒真 ⇒
+     *   `BleScanService.lastFound/handshakeVerified` 恒真 ⇒ WebBridge 的
+     *   `connected` / `channel` 恒真 ⇒ **界面一直显示「已连接 / 蓝牙优先」**。
+     *   而 `connected` 同时驱动圆环、图标、按钮文字、控制卡角标、通道标签 ——
+     *   **一处假活，五处 UI 全错**（用户说的「所有 UI 界面的刷新都有问题」）。
+     *
+     * ── 判据 ──
+     *   **只认「有活性时间戳」**：最近一次有效 RSSI（[lastAliveAt]）或首次连上（[lastConnectedAt]）
+     *   起算，超过本阈值没再刷新 ⇒ 判为「连着但已死」。
+     *
+     *   ⚠ **只在亮屏时启用**（[screenOn]）——熄屏时整进程可能被 Doze 冻结，200ms 的 RSSI 轮询
+     *     本来就会停十几秒（日志 `失联=5~49s` 全是这个），用时间差判假活会大面积误伤；
+     *     而熄屏时用户根本看不到界面，不修也无害。**亮屏时轮询一定在跑**，5s 没刷新即真异常。
+     *
+     *   ⚠ 不破坏判定链：这只让「亮屏 + 假活」这一种情形翻假。真断开有回调（[connected]=false，
+     *     原本就返回 false）、真连着 lastAliveAt 每 ≤200ms 刷新（恒新鲜，不受影响）。
+     */
+    private const val LINK_STALE_SCREEN_ON_MS = 5_000L
 
     /** Generic Access 服务（蓝牙规范强制，每个设备都有）。 */
     private val UUID_GENERIC_ACCESS: UUID = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
@@ -185,7 +259,23 @@ object GattProbe {
     fun isRunning(): Boolean = enabled
 
     /** ★ 3.14.143：连接是否活着（判定链用它判断"现在有没有实时数据"）。 */
-    fun isConnected(): Boolean = enabled && connected
+    // ★★★ 3.15.25：再叠一道**活性新鲜度**（[linkStale]）—— 治「断开回调丢失 ⇒ 假活」，
+    //   即"蓝牙实际断了、界面却一直显示已连接/蓝牙优先"（见 [LINK_STALE_SCREEN_ON_MS] 全注释）。
+    fun isConnected(): Boolean = enabled && connected && !linkStale()
+
+    /**
+     * ★★★ 3.15.25：**亮屏时**，「连着」但已超过 [LINK_STALE_SCREEN_ON_MS] 没有任何活性时间戳
+     *   刷新 ⇒ 判为「假活」（[connected] 是冻结期前的残留）。熄屏时不判（见常量注释）。
+     *
+     *   活性时间戳取 [lastAliveAt]（最近一次读到有效 RSSI，正常每 ≤200ms 刷一次）；
+     *   从未读到过（刚连上、[lastAliveAt]==0）时退回 [lastConnectedAt]，两者都为 0 则不判。
+     */
+    private fun linkStale(): Boolean {
+        if (!screenOn()) return false
+        val t = if (lastAliveAt > 0L) lastAliveAt else lastConnectedAt
+        if (t <= 0L) return false
+        return System.currentTimeMillis() - t > LINK_STALE_SCREEN_ON_MS
+    }
 
     /**
      * 幂等启动入口 —— 可以被高频调用（扫描回调每次命中车机都会调一次）。
@@ -279,10 +369,11 @@ object GattProbe {
             AppLog.add("[GATT探针] MAC 非法：$m → " + (t.message ?: t.javaClass.simpleName))
             return
         }
-        AppLog.add("[GATT探针] 发起连接（主动连）｜屏=${screenWord()}")
+        AppLog.add("[GATT探针] 发起连接（autoConnect=$AUTO_CONNECT" +
+            (if (AUTO_CONNECT) "，等车机出现即自动连上，不依赖扫描" else "，主动连") + "）｜屏=${screenWord()}")
         connectStartAt = System.currentTimeMillis()
         gatt = try {
-            dev.connectGatt(c, /* autoConnect = */ false, cb, BluetoothDevice.TRANSPORT_LE)
+            dev.connectGatt(c, /* autoConnect = */ AUTO_CONNECT, cb, BluetoothDevice.TRANSPORT_LE)
         } catch (t: Throwable) {
             AppLog.add("[GATT探针] connectGatt 异常：" + (t.message ?: t.javaClass.simpleName))
             null
@@ -299,13 +390,26 @@ object GattProbe {
         try { g?.close() } catch (_: Throwable) {}
     }
 
-    /** 重连循环：没连上就每 10 秒试一次（这条日志本身就是"熄屏下能不能连上"的证据）。 */
+    /** 重连循环：没连上就每 2 秒看一次（这条日志本身就是"熄屏下能不能连上"的证据）。 */
     private val reconnectLoop = object : Runnable {
         override fun run() {
             if (!enabled) return
             if (!connected) {
                 val g = gatt
-                if (g == null) {
+                if (AUTO_CONNECT) {
+                    // ★★★ 3.15.2-dc1：autoConnect 模式下**不手动 connect()**（理由见 [AUTO_CONNECT]）。
+                    //   只做一件事：挂太久还没连上 ⇒ 重建客户端、重新挂一次等待。
+                    //   （不加节流会每 2 秒重建一次 = 反而更费电，所以用 [AUTO_REBUILD_MS]。）
+                    if (g == null) {
+                        openClient()
+                    } else if (System.currentTimeMillis() - connectStartAt >= AUTO_REBUILD_MS) {
+                        retryCount++
+                        AppLog.add("[GATT探针] autoConnect 已挂 ${AUTO_REBUILD_MS / 1000}s 仍未连上" +
+                            " → 重建客户端重新挂载（第 $retryCount 次）｜屏=${screenWord()}")
+                        closeClient()
+                        openClient()
+                    }
+                } else if (g == null) {
                     openClient()
                 } else {
                     retryCount++
@@ -372,6 +476,11 @@ object GattProbe {
                     //   17:38:09 才连上，中间 5 秒一个读数都没有，而人正好在这 5 秒里走到车跟前。
                     //   现在断开即把周期回调顶掉、改成 ${RECONNECT_FAST_MS}ms 快触发。
                     //   后续若仍连不上，reconnectLoop 会以 RECONNECT_MS 的节奏继续重试。
+                    // ★★★ 3.15.2-dc1（autoConnect 试验）：断开后**先让控制器自己重连** ——
+                    //   重置计时起点。不重置的话 `connectStartAt` 还是上次连接的旧时刻（可能几小时前）
+                    //   ⇒ [reconnectLoop] 的 AUTO_REBUILD_MS 判定立刻成立 ⇒ 马上 closeClient+openClient，
+                    //   把 autoConnect 自己正在做的重连打断，来回抖。
+                    connectStartAt = System.currentTimeMillis()
                     if (enabled) {
                         handler.removeCallbacks(reconnectLoop)
                         handler.postDelayed(reconnectLoop, RECONNECT_FAST_MS)
@@ -442,7 +551,16 @@ object GattProbe {
                 //   把「连接态 RSSI」与「确认活着的时刻」暴露给判定链。
                 lastConnRssi = rssi
                 lastAliveAt = System.currentTimeMillis()
-                AppLog.add("[GATT探针] RSSI=${rssi}dBm status=$status｜有效 $rssiOk/$rssiTotal｜屏=${screenWord()}")
+                // ★ 3.14.168：见 [RSSI_LOG_MIN_MS] —— 10 秒一条；跳变 ≥ 8dB 立刻照打。
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastRssiLogAt >= RSSI_LOG_MIN_MS ||
+                    lastRssiLogValue == Int.MIN_VALUE ||
+                    kotlin.math.abs(rssi - lastRssiLogValue) >= RSSI_LOG_JUMP
+                ) {
+                    lastRssiLogAt = nowMs
+                    lastRssiLogValue = rssi
+                    AppLog.add("[GATT探针] RSSI=${rssi}dBm status=$status｜有效 $rssiOk/$rssiTotal｜屏=${screenWord()}")
+                }
             } else {
                 lastConnRssi = INVALID_RSSI
                 val now = System.currentTimeMillis()
@@ -505,11 +623,11 @@ object GattProbe {
                 } catch (t: Throwable) {
                     AppLog.add("[GATT探针] readRemoteRssi 异常：" + (t.message ?: t.javaClass.simpleName))
                 }
-                handler.postDelayed(this, RSSI_POLL_MS)
+                handler.postDelayed(this, pollMs)
             }
         }
         pollTask = r
-        handler.postDelayed(r, RSSI_POLL_MS)
+        handler.postDelayed(r, pollMs)
     }
 
     private fun stopPoll() {
@@ -567,5 +685,13 @@ object GattProbe {
         if (pm?.isInteractive == true) "亮" else "灭"
     } catch (_: Throwable) {
         "?"
+    }
+
+    /** ★★★ 3.15.25：屏幕是否亮着（[linkStale] 只在亮屏时启用新鲜度门控）。取不到 ⇒ 视为亮（保守，宁可多查一次）。 */
+    private fun screenOn(): Boolean = try {
+        val pm = appCtx?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isInteractive ?: true
+    } catch (_: Throwable) {
+        true
     }
 }

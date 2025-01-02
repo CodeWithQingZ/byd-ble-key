@@ -94,6 +94,44 @@ object CredentialManager {
     const val RSSI_ENTER = "rssi_enter"
     const val RSSI_EXIT = "rssi_exit"
     const val DEBOUNCE_COUNT = "debounce_count"
+
+    /**
+     * ★★★ 3.15.1：**真正生效**的去抖次数（取样次数）。
+     *
+     * 为什么不复用 [DEBOUNCE_COUNT]：那个 key 从 3.14.143 起就是「存了但没人读」的摆设 ——
+     * 自动锁车判定一直写死 6 轮。若直接把旧值接上，老用户存的默认 `3` 会立刻生效，
+     * 变成「3 × 200ms = 0.6 秒就锁车」⇒ **误锁暴增**。
+     * 所以另起一个 key：老 key 一律不读（等同于"未设置"），统一走新默认 5。
+     */
+    const val DEBOUNCE_COUNT_V2 = "debounce_count_v2"
+
+    /**
+     * ★★★ 3.15.8：**防抖时长（秒）** —— 判定窗口的组数（1 组 = 1 秒）。范围 2~10，默认 5。
+     *
+     * 为什么不复用 [DEBOUNCE_COUNT_V2]：那个 key 的语义是「取样**次数**」（3.15.1 起范围 3~15），
+     * 而这里要的是「**秒**」（2~10）—— 同一个数值在两套语义下差 5 倍（「5 次」= 1 秒 vs「5 秒」）。
+     * 若复用，老用户存的 15 会被当成 15 秒（窗口 15 组）⇒ 要等 15 秒才判，看起来像"更新完就不灵了"。
+     * 另起 key ⇒ 所有用户一律回到新默认 5（用户 2026-10-09 定案：「默认值就设成 5 秒」）。
+     */
+    const val DEBOUNCE_SECS = "debounce_secs"
+
+    /**
+     * ★★★ 3.15.21（#231，用户 2026-10-10：「把原来的阈值方案还原，两套方案做成按钮切换
+     * **默认阈值方案**」）：**靠近 / 远离的判定方案**。
+     *
+     *   · [PROX_MODE_THRESHOLD]（**默认**；空值 / 非法值一律回落它）= **阈值方案**
+     *     = 3.15.6 及以前的口径：「三段迟滞 + 连续确认」——
+     *       进入阈值 [RSSI_ENTER]（默认 -70）、离开阈值 [RSSI_EXIT]（默认 -80）、
+     *       去抖**次数** [DEBOUNCE_COUNT_V2]（3~15，默认 5）。
+     *   · [PROX_MODE_TREND] = **趋势方案** = 3.15.8+ 的口径：
+     *       「组 + 滑动窗口 + 变化速率」，参数只有防抖**时长** [DEBOUNCE_SECS]（5~10 秒）。
+     *
+     * 两套参数**各自独立、互不影响**（切方案只是换判定分支，不覆盖对方的参数）；
+     * 切换时两套判定状态都会清零（见 `BleScanService.evaluateProximity`）。
+     */
+    const val PROX_MODE = "prox_mode"
+    const val PROX_MODE_THRESHOLD = "threshold"
+    const val PROX_MODE_TREND = "trend"
     // 媒体蓝牙闭环校验总开关（2026-10-04 定案）。1=开，0=关（默认关 —— 设置页那一行手动开）
     const val CAR_BT_SUPPRESS = "car_bt_suppress"
     // ★★★ 2026-10-04（「做成可调的。但是直接不显示界面…连点5次就出现微调界面」）：
@@ -111,30 +149,63 @@ object CredentialManager {
     const val CAR_BT_MAC = "car_bt_mac"
     const val CAR_BT_NAME = "car_bt_name"
 
+    /**
+     * ★★★ 3.14.180（用户 2026-10-08：「车型 长按3秒后就能自定义」）：
+     * 顶栏车型名的**用户自定义值**（长按顶栏车型名 3 秒设置）。
+     *
+     * 空串 = 未自定义 ⇒ 显示云端下发的车型名（经 cleanModelName 净化）。
+     * 只影响**显示层**，不参与任何协议/判定 —— 改错了随时改回来，零风险。
+     */
+    const val CAR_NAME_OVERRIDE = "car_name_override"
+
+    // ★★★ 3.15.19（#226，用户 2026-10-10：「…这个近7天趋势。报错的。」）：
+    //   车辆能耗接口**本机确认不可用**的标记。值 "1" = 已确认（404 / 路径不存在）。
+    //
+    //   为什么要有这个位：
+    //     3.15.17 引入的「车辆能耗」抄的是 `/vehicleInfo/vehicle/getEnergyConsumption`（源自 pyBYD）。
+    //     2026-10-10 实测该端点**直接回 HTTP 404**（pub-logs 里所有机型、所有账号一致）——
+    //     即这个路径在比亚迪车云域里根本不存在，官方 dex 里 `/vehicleInfo/vehicle/` 下也**没有**能耗路径。
+    //   ⇒ 继续发只会每次刷新都刷一行 404 报错（用户看到的就是那句红色 toast）。
+    //
+    //   策略（与「不猜端点」一致）：**探到一次就记住，此后一个请求都不再发**；
+    //   前端见 `unsupported:true` 就把整块「车辆能耗」隐藏，不留报错、不占位置。
+    //   不写死成"永久不支持" —— 万一以后比亚迪把这个端点开出来，用户清一次数据即可恢复探测。
+    const val ENERGY_UNSUPPORTED = "energy_unsupported"
+
     // ★★★ 3.14.150（用户 2026-10-06：「把上锁4联动做个开关 用户可以自由选择。
     //   如果打开 那么上锁指令，蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」）
     //
-    //   锁车四联动**总开关**，同时作用于两条上锁通道：
+    //   锁车**联动**总开关，同时作用于两条上锁通道：
     //     · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.runLockChain]
     //     · 云端 —— [CloudLockChain.run]
-    //   开（默认）：关空调 → 熄火 → 关车窗 → 锁车
-    //   关：只发一条上锁指令，不关空调 / 不熄火 / 不关窗
+    //   开（默认）：熄火 → 关车窗 → 锁车   ★ 3.14.194 起去掉了「关空调」（三联动）
+    //   关：只发一条上锁指令，不熄火 / 不关窗
     //
     //   值语义："1" / 空 = 开；"0" = 关。默认开 = 保持既有行为，老用户升级后体感不变。
+    //
+    //   ★★★ 3.14.177（用户 2026-10-08：「锁车四联动。必须要保证蓝牙云端小爱这三个控制指令
+    //   都是这个按钮控制。并且这个按钮不要做成简单的开启和关闭。要做成多选项 ——
+    //   锁车是必选项，剩下的三个按钮是多选项。」）：
+    //   **这个键退居"兼容老用户"用**，新的权威是下面的 [LOCK_STEPS]。
+    //   没写过 LOCK_STEPS 时，[lockSteps] 会把本键翻译成"全选 / 一个不选"。
     const val LOCK_CHAIN = "lock_chain"
 
-    // ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
-    //   锁车「失败持续告警」的**铃声**开关。默认开 = 保持既有行为，老用户升级后体感不变。
+    // ★★★ 3.14.177：**锁车联动步骤**（逗号分隔的 action 名，取值只能从 [LOCK_STEP_ALL] 里挑）。
     //
-    //   为什么单独做一枚、而不是复用主页那个全局 🔊：
-    //     · 全局音效开关（[com.qinl.car.pub.ActionFeedback.soundEnabled]）管的是"每个动作
-    //       success / fail 各一声"的短提示音；
-    //     · 这里管的是**循环铃**（MediaPlayer isLooping=true）—— 车没锁上时会一直响下去。
-    //     用户要的是"别一直吵"，但**不等于连提醒都不要**。
-    //   ⇒ 关掉它：只静音铃声；通知栏那条「⚠ 车没锁上」（含「停止告警」按钮）照常显示。
+    //   "off" = 熄火 · "windows" = 关车窗
+    //   （★ 3.14.194 起 **"ac_off"=关空调 已从可选步骤里移除** —— 熄火即关空调，冗余。
+    //     老用户配置里遗留的 `ac_off` 会被 [lockSteps] 的过滤自动丢弃，无需迁移。）
+    //   · **"lock"（锁车）恒执行、不入库** —— 它是必选项，不存在"不锁车"这种配置；
+    //   · **空串 = 只锁车**（等价于旧开关的"关"）。
     //
-    //   值语义："1" / 空 = 开；"0" = 关。默认开。
-    const val LOCK_ALARM_SOUND = "lock_alarm_sound"
+    //   ★ 三条控制通道**共用这一份配置**（3.14.177 前小爱那条是硬编码三步、完全不读配置）：
+    //     · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]
+    //     · 云端 —— [CloudLockChain.chain]
+    //     · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
+    const val LOCK_STEPS = "lock_steps"
+
+    /* ★ 3.15.17（#228）：原 LOCK_ALARM_SOUND（锁车失败告警音）常量已删除 ——
+       整条「锁车告警」链路（60 秒云端复核 + 循环铃 + 告警通知）都不要了，见 BleScanService。 */
 
     private lateinit var prefs: SharedPreferences
 
@@ -202,24 +273,91 @@ object CredentialManager {
     fun getInt(key: String, default: Int = 0): Int = p()?.getInt(key, default) ?: default
 
     /**
-     * ★ 3.14.150：锁车四联动是否开启（默认开）。
+     * ★ 3.15.21（#231）：当前生效的**靠近/远离判定方案**。
      *
-     * 两条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain]）**共用**本判据，
-     * 保证界面那一个开关同时决定两边的行为，不会一边四联动一边单锁。
-     *
-     * 只有显式存过 "0" 才算关；空串 / 读不到（加密存储降级）一律按**开**处理 ——
-     * 与 [get] 的默认值语义一致，且避免存储故障让功能静默退化。
+     * 返回 [PROX_MODE_TREND] 或 [PROX_MODE_THRESHOLD]（**后者是默认**）。
+     * 任何非法/空值都**回落阈值方案** —— 这样老用户升级后（从没写过这个键）
+     * 直接就是用户定的默认档「阈值方案」。
      */
-    fun lockChainEnabled(): Boolean = get(LOCK_CHAIN, "1") != "0"
+    fun proxMode(): String {
+        val v = get(PROX_MODE, PROX_MODE_THRESHOLD)
+        return if (v == PROX_MODE_TREND) PROX_MODE_TREND else PROX_MODE_THRESHOLD
+    }
 
     /**
-     * ★ 3.14.152：锁车失败「持续告警铃声」是否允许（默认开）。
+     * ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
+     *   不让用户手动选择」）：**车机蓝牙 MAC 规范化 + 形态校验**。
      *
-     * 语义与 [lockChainEnabled] 一致：只有显式存过 "0" 才算关；
-     * 空串 / 读不到（加密存储降级）一律按**开**处理 ——
-     * 「车没锁上」是安全类提醒，不能因为存储故障就静默失效。
+     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:21`（12 位 hex + 冒号），
+     *   但分隔符/大小写/格式可能因车型或接口版本而异。**脏值写进 [BLE_TARGET_MAC] 比不写还糟**
+     *   —— 那样会直接连一台根本不存在的设备，用户看到的是"一直连不上"。
+     *   ⇒ 统一成 `AA:BB:CC:DD:EE:FF`（大写、冒号）；**不合格返回空串**，调用方据此放弃绑定。
      */
-    fun lockAlarmSoundEnabled(): Boolean = get(LOCK_ALARM_SOUND, "1") != "0"
+    fun normMac(raw: String?): String {
+        val hex = raw.orEmpty().trim().replace(Regex("[^0-9A-Fa-f]"), "")
+        if (hex.length != 12) return ""
+        // ★ 3.14.170：全 0 是"没填/占位"的典型写法（`00:00:00:00:00:00`）——
+        //   它**形态合法但绝不可能是真实车机**，写进 BLE_TARGET_MAC 会让用户
+        //   "绑定成功却永远连不上、且看不出哪里错"。宁可判为不合格、退回其它路径。
+        if (hex.all { it == '0' }) return ""
+        return hex.uppercase().chunked(2).joinToString(":")
+    }
+
+    /**
+     * ★★★ 3.14.177：锁车联动里**可选**的步骤（**不含**必选的 lock）。
+     *
+     * 数组顺序 = 执行顺序，是固定的：`熄火 → 关车窗`。
+     * ⚠ 顺序**不能改**：云端「关车窗」有前置校验（车必须已熄火，否则固定回 code=283），
+     *   所以熄火必须排在关窗之前。
+     * 用户勾选的先后顺序**不影响**这里 —— [lockSteps] 一律按本数组的次序输出。
+     *
+     * ★★★ 3.14.194（用户 2026-10-09：「比亚迪的熄火，和关空调的执行结果是一样。所以锁车联动中
+     *   去掉关空调，只留熄火关窗锁车，四联动全部改成三联动」）：
+     *   **「关空调」已从链里删除** —— 比亚迪上熄火本身就把空调关掉，这一步是冗余的，
+     *   只会多占一次握手 / 一次超时（蓝牙侧每步都是一次完整重连，弱信号下最容易挂的就是它）。
+     *   ⚠ 删的是**链里这一步**，不是「关空调」这个功能本身：
+     *     · 手动按钮 `ac_off`、小爱卡片 `caracoff006` 照旧，随时能单独关空调；
+     *     · 老用户已落盘的 `LOCK_STEPS="ac_off,off,windows"` **无需迁移** ——
+     *       [lockSteps] 用本数组做过滤，`ac_off` 不在数组里 ⇒ 自动失效（读时就自愈了）。
+     */
+    val LOCK_STEP_ALL = listOf("off", "windows")
+
+    /**
+     * ★★★ 3.14.177：当前生效的锁车联动步骤（**不含** lock，lock 恒执行）。
+     *
+     * ── 兼容老用户（关键）──
+     * 从没写过新键 [LOCK_STEPS] 时，**回落到 3.14.150 那个旧布尔开关** [LOCK_CHAIN]：
+     *   · 旧开关没关过（空串 / "1"）→ 步骤全选（= 原来「联动：开」）
+     *   · 旧开关显式关过（"0"）    → 空集（= 原来「只锁车」）
+     * 这样老用户升级后**体感完全不变**，第一次进新界面看到的就是自己原来那一档。
+     *
+     * ⚠ 一旦用户在新界面勾过一次（写了 LOCK_STEPS），旧键就彻底让位 —— 不会再被读。
+     * ★ 3.14.194：默认值里的 `ac_off` 一并去掉；老配置里遗留的 `ac_off` 由下面的
+     *   `LOCK_STEP_ALL.filter` 自动丢弃，不需要任何迁移代码。
+     */
+    fun lockSteps(): List<String> {
+        val pr = p()
+        val raw: String = if (pr != null && pr.contains(LOCK_STEPS)) {
+            pr.getString(LOCK_STEPS, "").orEmpty()
+        } else {
+            if (get(LOCK_CHAIN, "1") != "0") "off,windows" else ""
+        }
+        val picked = raw.split(',').map { it.trim() }.toHashSet()
+        // ★ 按 LOCK_STEP_ALL 的固定顺序输出：勾选次序 / 脏值（多写、写错）都不会污染执行序
+        return LOCK_STEP_ALL.filter { picked.contains(it) }
+    }
+
+    /**
+     * ★ 3.14.150（3.14.177 起改由 [lockSteps] 推导）：锁车**联动**是否开启。
+     *
+     * 语义 = 「上锁时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
+     * 三条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain] /
+     * [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006）共用本判据，
+     * 保证界面那一份设置同时决定三边的行为，不会一边联动一边单锁。
+     */
+    fun lockChainEnabled(): Boolean = lockSteps().isNotEmpty()
+
+    /* ★ 3.15.17（#228）：原 lockAlarmSoundEnabled()（锁车失败持续告警铃声开关）已删除。 */
 
     /**
      * ★★★ 3.14.91：**唯一的协议族判据** —— 全部调用点必须共用，杜绝再次分叉。
@@ -309,11 +447,11 @@ object CredentialManager {
         //     · 旧版 seedDefaults() 装机即把内置假 KA 写进加密存储；
         //     · 旧 watchBundle() 用 KA 兜底上传 ⇒ 一把**过期假 dk** 被托管到服务器；
         //     · pullIfMissing() 之后把它当"钥匙"拉回本机 ⇒ 永久顶掉真实钥匙；
-        //     · 现象：日志 `选用 dk=E58434…8852（内置）`，看着用了真钥匙，实际全是过期常量。
+        //     · 现象：日志 `选用 dk=（实机值，不落仓库）（内置）`，看着用了真钥匙，实际全是过期常量。
         //   加来源标记后：服务器下发的值（src 非 "scan"）**不可能再被回传**，
         //   即使服务器上残着历史假值，循环也就此切断。
         //
-        //   实测证据（2026-09-26 真机日志）：`· 选用 dk=E58434D3DCD0709D909BC85861DC8852（内置）`。
+        //   实测证据（2026-09-26 真机日志）：`· 选用 dk=（32 位实机值，不落仓库）（内置）`。
         val dk = if (get(BLE_DK_SRC).trim() == "scan") get(BLE_DK_KEY).trim() else ""
         return linkedMapOf(
             "dk" to dk,
@@ -357,22 +495,29 @@ object CredentialManager {
         setOnly(BLE_KEY_NO, b["key_no"])
         setOnly(BLE_WATCH_VIN, b["vin"])
         setOnly(BLE_WATCH_MAC, b["mac"])
-        // ★★★ 2026-09-26（用户质问，他是对的）：
-        //   「服务器下发钥匙的话应该有 mac 地址吧？你为什么还要发现疑似车机呢？
-        //     你根据那个地址匹配的就是车机呀。」
-        //   原来下发的 mac **只写进 BLE_WATCH_MAC**（那个常量注释还写着"伪地址，仅供参考"），
-        //   而真正参与扫描匹配的 BLE_TARGET_MAC **从来没被写过** ——
-        //   于是每次都得靠 autoLearn()「发现疑似车钥匙」现场猜，猜不到就一直干等。
-        //   现在下发即绑定：本机没绑过真实车机 MAC 时，直接用下发值填 BLE_TARGET_MAC，
-        //   之后就稳定走「按 MAC 直连」分支，不再出现"发现疑似"。
-        //   ⚠ 若本机已有 BLE_TARGET_MAC（来自 autoLearn 的握手验证），**不覆盖** ——
-        //     那是实测握手通过后写下的，可信度高于扫码链路带下来的值。
-        if (get(BLE_TARGET_MAC).trim().isEmpty()) {
-            setOnly(BLE_TARGET_MAC, b["mac"])
-            if (get(BLE_TARGET_MAC).trim().isNotEmpty() &&
-                get(BLE_TARGET_NAME).trim().isEmpty()
-            ) put(BLE_TARGET_NAME, "BYD 车钥匙")
-        }
+        // ★★★ 3.14.164（用户 2026-10-07：「新老用户都不自动绑定。手动选择。好多用户反馈。
+        //   选错车了。」）—— 本条只在「服务端下发」这条路径上成立，见下面的 169 修正。
+        //
+        //   这里原来是**第二个自动绑定点**（第一个在 BleScanService.autoLearn）：
+        //   2026-09-26 为了让"扫码后不用再猜车机"而加 —— 本机没绑过 MAC 时，直接把**服务端
+        //   下发**的 mac 填进 BLE_TARGET_MAC（"下发即绑定"）。
+        //
+        //   现在**整块删除**：服务端下发值无法保证就是用户站的那台车；
+        //   与 autoLearn（按广播猜）一样会绑错（用户实测反馈"选错车了"）。
+        //   ⇒ 服务端下发在这里只落 [BLE_WATCH_MAC]（参考值，供「车机选择」列表预填/诊断用）。
+        //
+        //   ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
+        //   不让用户手动选择。用户手动选择。全是问题。」）——
+        //   与上面**不是同一件事**：164 删的是「服务端下发即绑定」（来源不可信）；
+        //   169 建的是「**云端权威值直绑**」；★ 3.15.13 起来源由"扫码响应"换成"登录直连"
+        //   （`BydLoginKeyFetch.prepareLegacyLogin` 读 watchInfo 的 `bluetoothMacAddress`）：
+        //   那个值来自用户**自己账号、自己那台车**，是云端权威值，
+        //   且老钥匙（authBluetoothProtocol=0）同样返回（日志实证）。
+        //   ⇒ 现在 BLE_TARGET_MAC 的写入口共三处，**要么取云端权威值、要么过握手核验**：
+        //     ① BydLoginKeyFetch.prepareLegacyLogin —— 登录直连时直绑（主路径，**只在未绑时写**）；
+        //     ② BleScanService.bindCar —— 界面点选，WebBridge 后台握手核验，非本车自动撤销；
+        //     ③ BleScanService.autoLearn —— 握手验证通过后补空白绑定。
+        //   ⚠ 只做加法/更正，**已绑定的老用户 MAC 原样保留**，不会被这段改动清掉。
         setOnly(BLE_WATCH_IMEI, b["watch_imei"])
         setOnly(BLE_WATCH_USER_ID, b["user_id"])
         setOnly(BLE_ENCRY_TOKEN, b["encry_token"])

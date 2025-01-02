@@ -34,7 +34,11 @@ internal object BydCar {
         "BOOKINGAIR" to ("BOOKINGAIR" to null),
     )
 
-    /** 下发「开」类指令前必须先唤醒车辆（唤醒失败不阻塞）。 */
+    /**
+     * ⚠ **3.14.187 起不再参与判定** —— [sendCommand] 已改成**无条件**先发唤醒（对齐官方
+     *   `BydControl.triggerAndPoll`：只要 family 有 awake 端点就先打一次，与动作无关）。
+     *   保留定义只为老对拍测试 [awakeBeforeForTest] 仍读它。
+     */
     private val AWAKE_BEFORE = setOf("ac_on", "start")
 
     /** 控制 inner 固定补的三项（林枢 de.java 同款）。 */
@@ -77,22 +81,99 @@ internal object BydCar {
      */
     private const val VERIFY_224_RETRY_MS = 1_000L
 
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.182（用户 2026-10-08 授权改法「A」）：PIN **10 分钟免密缓存**
+    // ══════════════════════════════════════════════════════════════════════
+    //
+    // ── 直接照抄官方（`BydControl / :301 / :945-950`，autokey 新版无壳）──
+    //     private static final long PIN_TTL_MS = 600000;
+    //     private final boolean pinVerifiedRecently(String vin, String pin) {
+    //         Long last = PIN_OK_CACHE.get(vin + "|" + md5Hex(pin));
+    //         return last != null && (now - last < PIN_TTL_MS);
+    //     }
+    //     // send() 里：
+    //     if (pin.length() > 0 && !pinVerifiedRecently(vin, pin)) {
+    //         VerifyPasswordResult r = core.verifyControlPassword(session, vin, pin);
+    //         if (r.code != "0") throw BydException("操作码校验失败: code=" + r.code);
+    //         PIN_OK_CACHE.put(vin + "|" + md5Hex(pin), now);
+    //     }
+    //   ⇒ 官方口径两条：① PIN 为空 ⇒ **直接不验**；
+    //                    ② 验过一次成功 ⇒ 此后 **10 分钟**内所有控车都不再验。
+    //     我们两条都照做（见 [sendCommand] 第 1 步）。
+    //
+    // ── 我们改之前的病 ──
+    //   我们**每一步都验**。锁车联动（3.14.194 起为「熄火 → 关窗 → 锁车」三步）= 一次动作
+    //   打 **3 次** `verifyControlPassword`（`CloudLockChain` 每步一个 `sendCommand` → 各验一次），
+    //   云端 PIN 配额很快见底 ⇒ 用户看到「还剩 2 次 / 1 次机会」，点两三次就当天用光。
+    //
+    // ── 为什么 key 要带 md5(pin) ──
+    //   用户改了 PIN ⇒ key 自然不同 ⇒ 旧缓存**自动失效**，不需要任何额外的清理逻辑。
+    //   （这一点很重要：`WebBridge.saveConfig` 改了 PIN 会清云会话，但这里不能依赖它。）
+    //
+    // ── 为什么用内存 Map 而不是落盘 ──
+    //   照官方（官方也是纯内存 `PIN_OK_CACHE`）。TTL 只有 10 分钟，
+    //   而"进程被杀 → 缓存丢失"最多让用户多验一次，代价可接受；落盘反而多一处状态要维护。
+    private const val PIN_TTL_MS = 600_000L
+
+    /** `"<vin>|<md5Hex(pin)>" -> 最近一次校验成功的时刻(ms)`。照官方 `PIN_OK_CACHE`。 */
+    private val PIN_OK_CACHE = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun pinCacheKey(vin: String, pwdHash: String) = vin + "|" + pwdHash
+
+    /** 照官方 `pinVerifiedRecently`：这个 (vin, PIN) 组合在 [PIN_TTL_MS] 内验过吗。 */
+    private fun pinVerifiedRecently(vin: String, pwdHash: String): Boolean {
+        val at = PIN_OK_CACHE[pinCacheKey(vin, pwdHash)] ?: return false
+        return System.currentTimeMillis() - at < PIN_TTL_MS
+    }
+
+    /** 校验成功后登记（照官方 `PIN_OK_CACHE[...] = now`）。 */
+    private fun markPinVerified(vin: String, pwdHash: String) {
+        PIN_OK_CACHE[pinCacheKey(vin, pwdHash)] = System.currentTimeMillis()
+    }
+
     // ── 控车「执行确认」轮询参数（官方 `poll_remote_control` 的本地对应物）───
     /**
-     * 轮询次数。官方默认 `poll_attempts=10`；这里取 **8**，因为整条链总共只有
-     * `CloudCmdQueue.TIMEOUT_MS` = 30 秒（PIN 校验 + 唤醒已先吃掉几秒），
-     * 8 × 1.5 秒 ≈ 12 秒留给执行确认，超时由调用方如实报「未确认」，不硬等。
+     * ★★★ 3.14.179（用户 2026-10-08：「云端解锁，客户反应太慢了。基本都四联动下来 1 分钟了。
+     *   这个能不能检测一下就是云端只要返回值出来就立马下发第二条。」）：**8 → 2**。
+     *
+     *   ★ 依据是**全量日志核对**，不是拍脑袋：
+     *     · 我们**从来没有**拿到过执行终态 —— 全库（pub-logs + pub-logs-test）搜 `controlState=`
+     *       **0 命中**；
+     *     · `/control/remoteControlResult` 的响应**永远是 `code=0 4字段`**（163 次），
+     *       这 4 个键里**不含** `controlState` / `res`（否则上一行就该有命中）；
+     *     · ⇒ 原来 8 轮里，**第 2~8 轮 100% 白等**：`d` 非空 → 取不到状态 → `return@repeat`。
+     *     · 实测每步耗时（成功链的 `锁车联动：… 完成` 行，`FAD01F2C52DE` / `unbound-anon0005`）：
+     *       **11~12 秒/步**，四步 ≈ 48 秒 —— 用户报的「1 分钟」就是它，且**几乎全是空等**。
+     *
+     *   ⇒ 压到 2 轮（300 + 800ms ≈ 1.1 秒）：真给出终态时第 1 轮就能拿到（语义不变），
+     *     拿不到的不再白等 10 秒。四步从 ~48 秒降到 ~9 秒。
+     *   ⚠ 关窗在云端有「必须先熄火」的前置校验（code=283）—— 提速后可能撞上，
+     *     已在 [com.qinl.car.pub.CloudLockChain.run] 里加**撞 283 自动退避重试**兜住。
+     *
+     *   （官方 `poll_attempts=10` 是"云端会给终态"前提下的值；我们这里**实测拿不到**，
+     *    照抄 8/10 只会让每一步都白等满 —— 这才是"慢"的根因。）
      */
-    private const val CONTROL_POLL_TIMES = 8
+    private const val CONTROL_POLL_TIMES = 2
     /** 轮询间隔：对齐官方 `poll_interval=1.5` 秒。 */
     private const val CONTROL_POLL_MS = 1_500L
 
     /**
      * ★ 2026-10-02：轮询**首轮**的等待（比正轮短得多）。
-     * 车端执行很快，首轮 400ms 就能覆盖"命令已生效"的常见情况，
-     * 让「已执行」反馈提前约 1.1 秒返回；没结果的再按 [CONTROL_POLL_MS] 正常退避。
+     * 车端执行很快，首轮就能覆盖"命令已生效"的常见情况，让「已执行」反馈提前返回。
+     * ★ 3.14.173（用户：「云端 / 小爱解锁特别慢」）：400 → 300ms，并新增第 2/3 轮的短等待（见下）。
      */
-    private const val CONTROL_POLL_FIRST_MS = 400L
+    private const val CONTROL_POLL_FIRST_MS = 300L
+    /**
+     * ★ 3.14.173（用户：「云端 / 小爱解锁特别慢，看能不能再优化一下」）：
+     * 第 2、3 轮的等待（800 / 1200ms，比正轮 1500ms 短）—— 车端常在 1~3 秒内执行完，
+     * 把前几轮拉密能让「已执行」反馈**平均提前约 1 秒**返回。
+     * ⚠ **成功语义不变** —— 只是把"其实早就好了、却在按 1.5 秒一下干等"的那点时间省掉。
+     * ★ 3.14.179 起总轮数已由 [CONTROL_POLL_TIMES] 从 8 改成 **2**（拿不到终态的**不再**退避到 8 轮，
+     *   见那个常量的注释：实测云端压根不下发执行状态）。因此第 3 轮（1200ms）已用不到，
+     *   [CONTROL_POLL_EARLY3_MS] 保留只为不动 [CONTROL_POLL_EARLY2_MS] 的语义。
+     */
+    private const val CONTROL_POLL_EARLY2_MS = 800L
+    private const val CONTROL_POLL_EARLY3_MS = 1_200L
 
     fun cmdNames(): Set<String> = CMDS.keys
 
@@ -105,11 +186,85 @@ internal object BydCar {
     /** 32 位大写 hex —— 等价 Python `uuid.uuid4().hex.upper()`。 */
     fun newSerial(): String = UUID.randomUUID().toString().replace("-", "").uppercase()
 
-    /** 控车密码 = `MD5(PIN).upper()`（`client.py:272`）。PIN 为空 → 抛。 */
-    fun commandPwd(pin: String?): String {
-        val p = pin?.trim().orEmpty()
-        if (p.isEmpty()) throw BydException("no_pin", "", "未配置控车 PIN，无法下发远控指令")
+    /**
+     * 控车密码 = `MD5(PIN).upper()`（`client.py:272`）。
+     *
+     * ★★★ 3.14.182（用户 2026-10-08 授权改法「B」）：**PIN 为空不再抛异常，改为返回 null**。
+     *
+     *   Why：官方**主 App** 里可以「关掉远程控制密码」——那是**比亚迪账号级设置**，
+     *   关掉之后云端不再要求 PIN。而这里原来是
+     *   `if (p.isEmpty()) throw BydException("no_pin", …)`
+     *   ⇒ 用户把 PIN 留空后，我们**连请求都发不出去**（报"未配置控车 PIN"），
+     *   根本到不了云端，官方关没关都无从判定。
+     *
+     *   现在：PIN 为空 → 返回 null ⇒
+     *     · 上层**跳过** `verifyControlPassword`（没有 PIN 可验）；
+     *     · 控车请求下发 `commandPwd: ""`（**照官方逐字行为**，见 [buildControlInner]）；
+     *     · 由**云端**去判定 —— 官方关了 PIN 就能免 PIN 控车，没关则由云端拒绝。
+     *   ⚠ 前提：官方 autokey 参考实现里确实**没有**"关闭 PIN"的接口（只有 3 个
+     *     vehicleswitch 端点），所以那个开关只在官方主 App 的账号设置里，我们替不了。
+     *   ★ 返回 null 只表示"没有 PIN"，**不是**"跳过校验的开关" —— 是否校验由
+     *     [sendCommand] 按官方口径判定（PIN 空 或 10 分钟内验过 ⇒ 不验）。
+     */
+    fun commandPwd(pin: String?): String? {
+        val raw = pin?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        // ★★★ 3.14.184：**全角 → 半角归一化**。
+        //   2026-10-08 查证：有用户「官方 App 同一 PIN 能过、我们回 code=16 操作密码错误」。
+        //   协议层已逐字对拍官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
+        //   / trim 口径），没有任何差异 ⇒ 差异只可能在**用户实际输入的字符**上。
+        //   最典型的一类：中文输入法在密码框里把数字打成**全角**（１２３４５６，U+FF11…）——
+        //   肉眼看上去一模一样，但 md5 完全不同 ⇒ 云端永远判"密码错误"，
+        //   而官方主 App 用的是 NumberPassword 键盘（只能出半角）⇒ 同一串数字它就能过。
+        //   ⇒ 这里按半角归一化后再算 md5；**没检测到全角时逐字不变**（对已正常使用的用户零影响）。
+        val p = normalizeAsciiFullWidth(raw)
+        if (p != raw) {
+            com.qinl.car.pub.AppLog.add("[PIN] 检测到全角字符 → 已按半角归一化后计算 md5")
+        }
         return BydCrypto.md5Hex(p)
+    }
+
+    /**
+     * 全角 → 半角（只覆盖"全角 ASCII 区" U+FF01..U+FF5E 与全角空格 U+3000）。
+     *
+     * 没检测到全角字符时**原样返回**（零开销、零语义变化）。
+     */
+    private fun normalizeAsciiFullWidth(s: String): String {
+        if (s.none { it.code in 0xFF01..0xFF5E || it == '\u3000' }) return s
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            val c = ch.code
+            sb.append(
+                when {
+                    c in 0xFF01..0xFF5E -> (c - 0xFEE0).toChar()
+                    ch == '\u3000' -> ' '
+                    else -> ch
+                }
+            )
+        }
+        return sb.toString()
+    }
+
+    /**
+     * ★★★ 3.14.184：PIN **形态**诊断（**绝不含明文**，md5 不可逆，仅用于与官方抓包对拍）。
+     *
+     * 背景：2026-10-08 排查「官方同 PIN 能过、我们 code=16」时发现，
+     * 日志里**看不到我们送验的 commandPwd 到底是什么** —— 于是只能猜"是协议错还是输入错"。
+     * 补上这一行，下次出问题一眼就能判定：
+     *   · `md5前8` 与官方抓包一致 ⇒ 我们发得没错，问题在别处（配额/账号）；
+     *   · 不一致 ⇒ 用户输入的字面量与我们理解的不同（全角 / 多余字符 / 长度不对）。
+     */
+    private fun pinDiag(pin: String?): String {
+        val raw = pin?.trim().orEmpty()
+        val norm = normalizeAsciiFullWidth(raw)
+        val md5 = BydCrypto.md5Hex(norm)
+        val pureDigits = raw.isNotEmpty() && raw.all { it in '0'..'9' }
+        val nonAscii = raw.any { it.code > 127 }
+        val fullWidth = raw.any { it.code in 0xFF01..0xFF5E || it == '\u3000' }
+        return "len=${raw.length}｜纯半角数字=${if (pureDigits) "是" else "否"}" +
+            "｜含非ASCII=${if (nonAscii) "是" else "否"}" +
+            "｜含全角=${if (fullWidth) "是" else "否"}" +
+            "｜md5前8=${md5.take(8)}"
     }
 
     // ── 空调参数（`byd_service.py:136`）────────────────────────────────
@@ -190,12 +345,21 @@ internal object BydCar {
      *   这是全项目唯一一处排序的 JSON，其它地方都保插入序。
      */
     fun buildControlInner(
-        config: BydConfig, vin: String, serial: String, pwd: String,
+        config: BydConfig, vin: String, serial: String, pwd: String?,
         commandType: String, functionNo: String?, params: Map<String, Any?>?,
         nowMs: Long, randomHex: String,
     ): LinkedHashMap<String, Any?> {
         val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
-        inner["commandPwd"] = pwd
+        // ★★★ 3.14.182（改法「B」）：PIN 为空 ⇒ 下发 **空串** `""`。
+        //   —— 这是**官方的逐字行为**，不是我们猜的：
+        //     · `BydControl`（postControl）：
+        //         `buildControlEnvelope(…, string.length() > 0 ? md5Hex(string) : "", …)`
+        //       `string = getConfig().getControlPin().orEmpty()` ⇒ PIN 空 → 传 `""`；
+        //     · `BydControl`（buildControlEnvelope）：
+        //         `linkedHashMap.put("commandPwd", str4)` —— **无条件 put**（字段必在）。
+        //   ⇒ 官方口径 = 「PIN 空 → `commandPwd: ""`」，**不是**"省略这个字段"。
+        //   （改法 B 的原设想是"不放字段"；对拍官方后改成空串，语义等价但一字不差照抄官方。）
+        inner["commandPwd"] = pwd ?: ""
         inner["commandType"] = commandType
         if (!functionNo.isNullOrEmpty()) inner["functionNo"] = functionNo
         if (params != null) {
@@ -252,7 +416,9 @@ internal object BydCar {
         nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
     ): Any? = BydCloud.postTokenJson(
         http, config, session, BydCloud.EP_VERIFY_PIN,
-        buildVerifyPinInner(config, vin, pwd, nowMs, randomHex), nowMs, nowMs
+        buildVerifyPinInner(config, vin, pwd, nowMs, randomHex), nowMs, nowMs,
+        // ★ 3.14.185：验 PIN 属**控车链路** → 按官方口径（有 vin → 0），不吃身份档记忆。
+        controlPath = true,
     )
 
     /**
@@ -294,22 +460,25 @@ internal object BydCar {
     ): Map<String, Any?> = try {
         val r = BydCloud.postTokenJson(
             http, config, session, BydCloud.EP_AWAKE,
-            buildAwakeInner(config, vin, serial, nowMs, randomHex), nowMs, nowMs
+            buildAwakeInner(config, vin, serial, nowMs, randomHex), nowMs, nowMs,
+            controlPath = true,   // ★ 3.14.185 控车链路：按官方口径
         )
         linkedMapOf<String, Any?>("sent" to true, "resp" to r)
     } catch (e: Exception) {
         linkedMapOf("sent" to false, "err" to (e.message ?: e.javaClass.simpleName))
     }
 
+    /** ⚠ 3.14.182（改法「B」）：`pwd` 可为 null —— 空 PIN 时 [buildControlInner] 不带 `commandPwd`。 */
     suspend fun send(
-        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String?,
         commandType: String, functionNo: String?, params: Map<String, Any?>?,
         serial: String = newSerial(),
         nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
     ): Map<String, Any?> {
         val inner = buildControlInner(config, vin, serial, pwd, commandType, functionNo, params, nowMs, randomHex)
         val r = BydCloud.postTokenJson(
-            http, config, session, BydCloud.EP_REMOTE_CONTROL, inner, nowMs, nowMs
+            http, config, session, BydCloud.EP_REMOTE_CONTROL, inner, nowMs, nowMs,
+            controlPath = true,   // ★ 3.14.185 控车链路：按官方口径
         )
         // ★★★ 2026-10-02：**受理即成功** —— `/control/` 触发端点回空载荷是正常语义，
         //   真正的执行确认交给 [pollControlResult] 轮询（见本文件顶部契约说明）。
@@ -318,13 +487,14 @@ internal object BydCar {
 
     /** 熄火：独立端点 + commandType=**REMOTEPOWER**（不是 CMDS 表里的 VPDREMOTEPOWER）。 */
     suspend fun powerOff(
-        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String?,
         serial: String = newSerial(),
         nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
     ): Map<String, Any?> {
         val inner = buildControlInner(config, vin, serial, pwd, "REMOTEPOWER", null, null, nowMs, randomHex)
         val r = BydCloud.postTokenJson(
-            http, config, session, BydCloud.EP_POWER_OFF, inner, nowMs, nowMs
+            http, config, session, BydCloud.EP_POWER_OFF, inner, nowMs, nowMs,
+            controlPath = true,   // ★ 3.14.185 控车链路：按官方口径
         )
         // ★★★ 2026-10-02：熄火此前是"假成功"的重灾区（界面报成功、车没熄火）。
         //   现在受理照常返回，由 [pollControlResult] 轮询 `remoteControlResult` 拿终态：
@@ -366,7 +536,15 @@ internal object BydCar {
             //   原来每轮**都先 sleep 1.5 秒**再查 —— 车端其实常常 1 秒内就执行完了，
             //   这种情况下也要白等满 1.5 秒才第一次问。
             //   现在首轮只等 400ms（车端最快一回就拿到终态），之后按 1.5 秒正常退避。
-            sleep(if (round == 0) CONTROL_POLL_FIRST_MS else CONTROL_POLL_MS)
+            // ★ 3.14.173：前 3 轮拉密（300 / 800 / 1200ms），第 4 轮起按官方的 1.5 秒退避。
+            sleep(
+                when (round) {
+                    0 -> CONTROL_POLL_FIRST_MS
+                    1 -> CONTROL_POLL_EARLY2_MS
+                    2 -> CONTROL_POLL_EARLY3_MS
+                    else -> CONTROL_POLL_MS
+                }
+            )
             // 每轮换新的时间戳/随机数 —— 复用同一信封会被云端按 nonce 去重当重复丢弃，
             // 车况轮询就为此白轮了 10 次（见 fetchRealtime 的注释）。
             // ⚠ requestSerial **不换**，它才是"同一次触发"的关联键。
@@ -378,7 +556,8 @@ internal object BydCar {
             val d: Map<String, Any?> = try {
                 @Suppress("UNCHECKED_CAST")
                 (BydCloud.postTokenJson(
-                    http, config, session, BydCloud.EP_REMOTE_RESULT, inner, t, t
+                    http, config, session, BydCloud.EP_REMOTE_RESULT, inner, t, t,
+                    controlPath = true,   // ★ 3.14.185 控车链路：按官方口径（与验 PIN/下发同一身份）
                 ) as? Map<String, Any?>) ?: emptyMap()
             } catch (e: BydException) {
                 // 224（笼统业务码）/ 2（云端繁忙）继续轮没有意义 → 立刻上抛，让上层如实报错。
@@ -388,6 +567,14 @@ internal object BydCar {
             if (d.isEmpty()) {
                 BydCloud.tr("控车·确认第 ${round + 1}/$pollTimes 轮：空响应（云端已受理、暂无结果）")
                 return@repeat
+            }
+            // ★★★ 3.14.179：**把响应里的字段名原样记下来**（每步只记第 1 轮，避免刷屏）。
+            //   背景：全库搜 `controlState=` 是 0 命中 ⇒ 这里回的 `code=0 4字段` 到底有哪 4 个键，
+            //   从没被记录过（`interesting` 白名单里没有它们，日志只写"4字段"）。
+            //   记下来才能判断到底是"云端不下发执行状态"，还是"字段名跟我们猜的不一样"。
+            if (round == 0) {
+                // ⚠ 本文件不 import AppLog（见上面 :308 的同款写法）—— 用全限定名。
+                com.qinl.car.pub.AppLog.add("控车·确认字段（$commandType）：${d.keys.joinToString(",")}")
             }
             val state = numOrNull(d["controlState"])
             val res = numOrNull(d["res"])
@@ -476,15 +663,98 @@ internal object BydCar {
         out["cmd"] = name
         out["params"] = params
 
-        // 1) 校验控车 PIN（失败直接抛，Python 里也是这样）
-        //   ★ 3.14.101：撞上 224（网络繁忙）时退避 1 秒重试一次 —— 只在这一步，
-        //     因为它是唯一幂等、无副作用的（见 [verifyPinWithRetry]）。
-        out["verify"] = verifyPinWithRetry(http, config, session, vin, pwd, nowMs, randomHex, sleep)
-
-        // 2) 「开」类先唤醒（失败不阻塞）
-        if (name in AWAKE_BEFORE) {
-            out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)
+        // ── 1) 校验控车 PIN（★★★ 3.14.182 改法 A+B）────────────────────
+        //   A：**10 分钟免密缓存**（照官方 `BydControl PIN_TTL_MS=600000`）——
+        //      同一个 (vin, md5(PIN)) 验过一次成功，10 分钟内所有控车都跳过重复校验。
+        //      改前的病：锁车联动每步各验一次 ⇒ 一次动作打多次配额 ⇒ 用户点两三次就
+        //      「还剩 1 次机会」⇒ 用完即 code=15。
+        //   B：**PIN 为空不阻断** —— 官方主 App 关掉远程控制密码后，我们跟着不带
+        //      `commandPwd`，交给云端按账号设置判定（见 [commandPwd] 的注释）。
+        if (pwd == null) {
+            out["verify"] = "skipped"
+            com.qinl.car.pub.AppLog.add(
+                "控车：未配置 PIN（或官方主 App 已关远程控制密码）→ 跳过 PIN 校验，直接下发由云端判定"
+            )
+        } else if (pinVerifiedRecently(vin, pwd)) {
+            out["verify"] = "cached"
+            com.qinl.car.pub.AppLog.add(
+                "控车：PIN 10 分钟内已校验通过（官方同款免密缓存）→ 跳过重复校验，不消耗剩余尝试次数"
+            )
+        } else {
+            // ★ 3.14.101：撞上 224（网络繁忙）时退避 1 秒重试一次 —— 只在这一步，
+            //   因为它是唯一幂等、无副作用的（见 [verifyPinWithRetry]）。
+            //   ⚠ markPinVerified 放在**成功之后**：verifyPinWithRetry 抛异常时不会走到，
+            //     校验失败（含 code=1/15）不会被错误地缓存成"已验证"。
+            // ★★★ 3.14.184：送验前先记一行**形态**诊断（无明文，见 [pinDiag]）——
+            //   与紧随其后的 `[云] → verifyControlPassword` / `[云] ❌ code=…` 配对，
+            //   一旦云端回"操作密码错误"，就能立刻分辨是"我们发错了"还是"用户输入的字面量不同"。
+            com.qinl.car.pub.AppLog.add("[PIN] 送验：" + pinDiag(config.controlPin))
+            try {
+                out["verify"] = verifyPinWithRetry(http, config, session, vin, pwd, nowMs, randomHex, sleep)
+                markPinVerified(vin, pwd)
+            } catch (e: BydException) {
+                // ★★★ 3.14.186：`240 该功能需要车主认证` **不阻断控车**。
+                //
+                //   现场（2026-10-08 22:40，用户 `PLATE_1003`，装了 185 之后）：
+                //     [PIN] 送验：len=6｜纯半角数字=是｜含非ASCII=否｜含全角=否｜md5前8=C3D65D22
+                //     [云] → verifyControlPassword … idt=-（控车·官方口径）
+                //     [云] ❌ code=240 msg=该功能需要车主认证 respondData=无
+                //   ⇒ PIN 干净、身份档已按官方口径、协议层逐字一致 ⇒ **240 不是"我们发错了"**。
+                //
+                //   240 的语义是「**该功能**需要车主认证」—— 指的是
+                //   `/vehicle/vehicleswitch/verifyControlPassword` **这个端点**对"非车主/被授权"
+                //   账号不开放（端点名里的 vehicleswitch = 车辆切换，那是车主权限）。
+                //   **它不等于"这台车不能控"** —— 用户实测官方 App 用**授权账号可以云控**。
+                //
+                //   ★ 官方自己也有"完全不调 verify 直接下发"的路径（`BydControl.send()`）：
+                //       `if (pin.length() > 0 && !pinVerifiedRecently(vin, pin)) { verify…; if(code!="0") throw; }`
+                //       —— 10 分钟免密缓存命中时**整段跳过**，直接 `triggerAndPoll` 发 remoteControl，
+                //          而 `buildControlEnvelope(…, md5Hex(pin), …)` 里 **commandPwd 照样带**。
+                //     ⇒ **verify 只是"提前挡一道、让用户早点看到错误"，不是协议必需**；
+                //       PIN 的真正判定在 remoteControl 自己那一步。
+                //
+                //   ⇒ 所以这里放行：`out["verify"] = "bypassed_240"`，继续用**真 PIN 的 md5** 下发。
+                //     云端的判定结果会在后面 `[控制] … 失败｜…` 那行如实记下来。
+                //   ⚠ 只放行 240：`code=3/16/15` 是**PIN 真的错/被锁**，继续发只会白发一次请求，
+                //     仍然照旧上抛（那些才是用户需要立刻看到的）。
+                //
+                //   ★★★ 3.14.188 起语义收紧了：`BydCloud.postTokenJson` 在 240 时**会先用
+                //     `identifierType=2` 再发一次**（`canRetryIdt2` 分支）⇒ 走到这里意味着
+                //     **idt=0 与 idt=2 两条身份都被云端拒了**，240 是真实结论、不是"试得不够"。
+                if (e.code != "240") throw e
+                out["verify"] = "bypassed_240"
+                com.qinl.car.pub.AppLog.add(
+                    "控车：verifyControlPassword 在 idt=0 与 idt=2 下**都**回 240（该功能需要车主认证）" +
+                        " → 不阻断，仍用真 PIN 的 md5 下发，由云端在 remoteControl 时判定"
+                )
+            }
         }
+
+        // 2) 先唤醒（失败不阻塞）
+        //
+        // ★★★ 3.14.187（2026-10-08）：从"白名单（只有 ac_on/start）"改成**无条件发**，对齐官方。
+        //
+        //   官方依据（`BydControl.triggerAndPoll`，`BydControl`）：
+        //     if (endpointFamily.getAwake() == null || (options.skipAwake && !options.forceAwake)) {
+        //         /* 不唤醒 */
+        //     } else {
+        //         postControl(endpointFamily.getAwake(), session, vin, command, null, null, style);
+        //     }
+        //   `BydControlOptions.skipAwake` 默认 false ⇒ **只要这套 family 带 awake 端点
+        //   （rc 有 = `/control/rc/remoteAwakeRequest`；control/vehicleswitch 没有），
+        //   官方**每个**控车动作都会先打一次唤醒**，与 commandType 无关 —— 源码里没有任何
+        //   按动作分支的写法。
+        //
+        //   为什么要改（现场铁证，`unbound-anon0004` 2026-10-08 22:52，3.14.186）：
+        //     [PIN] 送验 → verifyControlPassword 回 240（186 已按官方"免密缓存命中"路径放行）
+        //       → 【直接】→ remoteControl 也回 240（`/control/rc/remoteControl`）
+        //   而全库 `remoteAwakeRequest` 请求计数 = **0** —— 闪灯 `flash` 不在旧白名单里，
+        //   我们**从来没发过唤醒**就直奔 remoteControl。这是目前查出的**唯一**一处
+        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐字对拍一致）。
+        //
+        //   ⚠ 唤醒失败**不阻塞**后续指令（[awake] 内部 try/catch 吞掉，照官方 `onAwakeError` 语义）。
+        //   ⚠ `AWAKE_BEFORE` 定义**保留**（老对拍测试 [awakeBeforeForTest] 仍读它），但不再参与判定。
+        out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)
 
         // 3) 开后备箱必须先解锁，再等 2 秒
         if (commandType == "OPENTRUNK") {
@@ -691,6 +961,38 @@ internal object BydCar {
         val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
         val decoded = BydCloud.postTokenJson(
             http, config, session, BydCloud.EP_STATUS_NOW, inner, nowMs, nowMs
+        )
+        return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
+    }
+
+    /**
+     * 车辆能耗（电耗 / 油耗）—— `/vehicleInfo/vehicle/getEnergyConsumption`。
+     *
+     * ★ 3.15.17（#226「充电记录 / 加油记录」）：这是车云域里**确有其数据**、且公开项目
+     *   （pyBYD `_api/energy.py`）有完整记录的那个接口。返回四大块：
+     *     · `selfGraph.energyConsumption[]`  最近 7 天逐日消耗（按 powerType 决定单位）
+     *     · `cumulativeEnergyConsumption`    终身**平均**消耗率（不是累计总量）
+     *     · `nearestEnergyConsumption`       最近 50km：电耗/油耗/等效油耗 + 电驱/空调占比
+     *     · `autoModelGraph`                 同车型平均对比（不传车型名时全 0）
+     *
+     * 请求体比通用 inner 多两个字段（照 pyBYD 原样，见其注释）：
+     *   · `powerType`      "0"=纯电视图 / "1"=燃油视图 / "2"=混动合并
+     *   · `requestType`    固定 0（官方也发，用途未明）
+     *
+     * ⚠ 返回字段名以云端原文为准（camelCase，如 `nearestEnergyConsumption`）；
+     *   调用侧会把原始字段名打进运行日志，便于日后核对/纠偏。
+     */
+    suspend fun fetchEnergy(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        powerType: String = "2",
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, randomHex = randomHex)
+        inner["powerType"] = powerType
+        inner["requestType"] = 0
+        val decoded = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_ENERGY_CONSUMPTION, inner, nowMs, nowMs
         )
         return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
     }

@@ -60,6 +60,32 @@ object BemfaMqtt {
     private const val DEAD_ROUNDS = 3
     private const val DEBOUNCE_MS = 2_000L
 
+    /**
+     * ★★★ 3.14.168：**连接"活过这么久"才算真的稳**，否则视为「连上即断」。
+     *
+     *   2026-10-07 用户日志（`FC6EBABF3D64` v3.14.165）实证：21:23:53~21:24:32 出现
+     *   「正在连接 → 已在线(12 主题) → 断开」**每 2 秒一轮、连续 32 轮、从不自愈**；
+     *   而**同一时刻**车机 GATT 正常（`♥ 心跳 OK #6`、RSSI -88）、云端车况全量正常
+     *   ⇒ 唯一异常就是 MQTT「连上即被对端关掉」。
+     *   MQTT 协议层：**同一个 clientId（= 巴法云私钥 UID）只允许一个连接在线**，
+     *   新连接会把旧连接踢掉 ⇒ **两处用同一个私钥的客户端互相踢，谁也别想稳住**。
+     *   （我们这个 clientId 就是 UID，见 [connectPacket]。）
+     */
+    private const val STABLE_ALIVE_MS = 15_000L
+    private const val MAX_BACKOFF_MS = 30_000L
+
+    /**
+     * ★ 3.14.168：连续多少轮「连上即断」。
+     *   <p>为什么要有它：原来 `backoff` 在"连上"那一刻就重置回 2 秒 ⇒ 死循环时
+     *   变成「每 2 秒握手一次」的靶机，一路刷日志、一路耗电，而且把 broker 也打着。
+     *   现在**只有活够 [STABLE_ALIVE_MS] 才重置退避**；短命连接让退避一路涨到 [MAX_BACKOFF_MS]，
+     *   并在第 1/2 次、之后每 20 次打一条**明确的诊断**（告诉用户去关掉另一头）。
+     */
+    private var shortLivedRounds = 0
+
+    /** 最近一次"网络变化主动重连"的时刻（那种断是正常的，不该算进「连上即断」）。 */
+    @Volatile private var netWakeAt = 0L
+
     // ── 外部回调（都在 MQTT 线程里回调，调用方自己切线程）─────────────
 
     /** 连接状态变化：connected=true 表示已连上并订阅完成 */
@@ -89,14 +115,47 @@ object BemfaMqtt {
         "carflash006" to listOf(mapOf("action" to "flash")),
         "carfind006" to listOf(mapOf("action" to "find")),
         "cardoor006" to listOf(mapOf("action" to "unlock")),
-        // 锁车链：先熄火 → 再关窗 → 最后落锁（顺序不能乱，否则云端回 283）
-        "carlock006" to listOf(
-            mapOf("action" to "off"),
-            mapOf("action" to "windows"),
-            mapOf("action" to "lock"),
-        ),
+        // ★★★ 3.14.177（用户 2026-10-08：「锁车四联动。必须要保证蓝牙云端小爱这三个控制指令
+        //   都是这个按钮控制」）：**carlock006 从这张静态表里移除了** ——
+        //   它原来是**硬编码的三步**（off → windows → lock），完全不读界面配置，
+        //   所以用户在界面上改锁车动作，小爱这条路根本不听（"三边统一"卡就卡在这）。
+        //   现在改由 [actsFor] 走 [lockChainActs] **每次实时按配置生成**。
         "carwin006" to listOf(mapOf("action" to "windows")),
     )
+
+    /** ★ 3.14.177：锁车那条 topic —— 从静态表移出、改为动态生成（见 [lockChainActs]）。 */
+    private const val TOPIC_LOCK = "carlock006"
+
+    /**
+     * ★★★ 3.14.177：锁车链的**动态**动作表 —— 每次收到指令现从
+     * [CredentialManager.lockSteps] 算，与蓝牙 / 云端两条通道共用**同一份**界面配置。
+     *
+     *   · 勾了熄火 / 关车窗 → 按「熄火 → 关车窗」的**固定顺序**下发；
+     *   · **锁车永远在最后**（必选，不受配置影响）；
+     *   · 都没勾 → 只有一条 `lock`（等价于旧开关的"只锁车"）。
+     *
+     * ★ 3.14.194（用户 2026-10-09）：**去掉「关空调」** —— 比亚迪熄火即关空调，这一步冗余
+     *   ⇒ 四联动改三联动。⚠ 只删链里这一步：小爱自己的关空调卡片 `caracoff006` 照旧有效。
+     *
+     * ⚠ 顺序不能乱：云端「关车窗」要求车辆**已熄火**，否则固定回 code=283。
+     *   固定顺序由 [CredentialManager.lockSteps] 保证，这里只管映射成动作表。
+     */
+    private fun lockChainActs(): List<Map<String, String>> {
+        val steps = CredentialManager.lockSteps()
+        return buildList {
+            // ★ 3.14.194：`ac_off`（关空调）已移除 —— 熄火即关空调，冗余。
+            if (steps.contains("off")) add(mapOf("action" to "off"))
+            if (steps.contains("windows")) add(mapOf("action" to "windows"))
+            add(mapOf("action" to "lock"))          // ★ 必选：永远在
+        }
+    }
+
+    /**
+     * ★ 3.14.177：取某主题要执行的动作表。
+     * 只有锁车那条 topic 是**动态**的（因为它受界面多选配置控制），其余查静态表。
+     */
+    private fun actsFor(topic: String): List<Map<String, String>>? =
+        if (topic == TOPIC_LOCK) lockChainActs() else TOPIC_ACTIONS[topic]
 
     /**
      * ★ 3.14.102：**只认「开」**。
@@ -166,6 +225,16 @@ object BemfaMqtt {
      */
     @Synchronized
     fun start(ctx: Context): Boolean {
+        // ★★★ 3.15.35（用户 2026-10-10）：「没有登录账户 / 退出了账号 → 不自动进行任何网络收发」。
+        //   小爱语音 MQTT 是**后台常驻长连接**（订阅 + 30s 心跳），是"自动网络接收"的典型代表 ——
+        //   未登录时**一个线程都不起**（零耗电、零收发）；退出账户时由 WebBridge.logoutAccount() 主动 stop()。
+        //   重新登录后 WebBridge.saveConfig 里的 restart() 会再把它拉起。
+        //   ⚠ 已在跑（running=true）但账号被清时，这里顺手 stop()，确保不会"残留一条长连接"。
+        if (!com.qinl.car.pub.byd.BydLocal.isConfigured()) {
+            if (running) stop()
+            AppLog.add("小爱语音：未登录账户，不启动 MQTT（已停止任何网络收发）")
+            return false
+        }
         val u = uid()
         if (u.isEmpty()) {
             AppLog.add("小爱语音：没填巴法云 UID，不启动 MQTT")
@@ -240,6 +309,7 @@ object BemfaMqtt {
     /** 网络变化 → 关掉当前 socket，让主循环立刻重连（幂等：没连时什么也不做） */
     private fun wakeUp(why: String) {
         val s = activeSock ?: return
+        netWakeAt = System.currentTimeMillis()      // ★ 3.14.168：这种断是正常的，别算进「连上即断」
         AppLog.add("小爱语音：$why → 立即重连 MQTT")
         try { s.close() } catch (_: Throwable) {}
     }
@@ -247,6 +317,7 @@ object BemfaMqtt {
     /** UID 变了要重连（界面改配置后调用） */
     fun restart(ctx: Context) {
         stop()
+        shortLivedRounds = 0      // ★ 3.14.168：用户主动改过配置 ⇒ 重新开始计数（也算给了他一次干净的重试）
         start(ctx)
     }
 
@@ -256,8 +327,14 @@ object BemfaMqtt {
         var backoff = 2_000L
         while (running) {
             var sock: Socket? = null
+            /** ★ 3.14.168：本轮「连上」的时刻（0 = 本轮压根没连上，别算进存活时长）。 */
+            var connAt = 0L
+            var livedMs = 0L
+            // ★ 3.14.168：已经连续多轮「连上即断」⇒ 这一轮的常规状态行静音（汇总由下面打），
+            //   否则就是每 2 秒两行的刷屏。前两轮照实报，方便一眼看出问题起点。
+            val quiet = shortLivedRounds >= 2
             try {
-                setState(false, "正在连接巴法云…")
+                setState(false, "正在连接巴法云…", quiet)
                 sock = Socket()
                 sock.connect(InetSocketAddress(HOST, PORT), 8_000)
                 sock.soTimeout = SO_TIMEOUT_MS
@@ -269,13 +346,33 @@ object BemfaMqtt {
                 val ca = readPacket(inp)
                 if (ca == null || ca.type != 2) throw java.io.IOException("CONNACK 不对：${ca?.type}")
 
-                for (t in TOPIC_ACTIONS.keys) {
+                // ★★★ 3.14.191（2026-10-08，用户「每次都有一个卡片离线」）：**订阅清单要把锁车那条补回来**。
+                //   `TOPIC_ACTIONS` 只有 11 条（`carlock006` 在 3.14.177 为「锁车动作可多选、
+                //   走 `lockChainActs()` 动态生成」被**移出了静态表**），而这里原来只遍历
+                //   `TOPIC_ACTIONS.keys` ⇒ **`carlock006` 从来没被 SUBSCRIBE 过**。
+                //   后果有两层，第二层更严重：
+                //     ① 巴法云/小爱里「锁车」那张卡片**永远显示离线**（订阅状态就是它的在线判据）
+                //        —— 用户报的「每次都有一个卡片离线」就是它，而且是**稳定复现的那一个**；
+                //     ② **小爱说「锁车」时车机侧根本收不到那条 on**（没订阅＝不入站），
+                //        锁车指令整条失效。
+                //   证据：日志里「小爱语音已在线（**12** 个主题）」是 177 以前（含 carlock006），
+                //         「（**11** 个主题）」是 177 以后；且 177+ 的机器**再没有任何**
+                //         `carlock006 收到「on」` 记录（最后一条在 v3.14.174 的 `385CFB036BDF`）。
+                //   ⚠ 动作仍然走 `actsFor()`（锁车那条动态生成），这里只是**订阅**，两件事别混。
+                for (t in TOPIC_ACTIONS.keys + TOPIC_LOCK) {
                     out.write(subscribePacket(t, nextPacketId())); out.flush()
-                    readPacket(inp)        // SUBACK，内容不看（巴法云对每个 filter 都回码）
+                    // ★★★ 3.14.168：**SUBACK 必须核**。
+                    //   原来这里 `readPacket(inp)` 连返回值都不看 —— 订阅阶段连接被对端关掉时
+                    //   （正是「连上即断」的情形），照样往下走 ⇒ `connected = true` +
+                    //   打一条「已在线」= **谎报在线**，用户以为小爱能用，其实一条指令都收不到。
+                    val sa = readPacket(inp)
+                    if (sa == null || sa.type != 9) {
+                        throw java.io.IOException("订阅 $t 未收到 SUBACK（type=${sa?.type}）")
+                    }
                 }
                 connected = true
-                backoff = 2_000L
-                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size} 个主题）")
+                connAt = System.currentTimeMillis()
+                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size + 1} 个主题）", quiet)
 
                 // ★ 3.14.101：连续无回包轮数。收到**任何**报文就清零，
                 //   连续 DEAD_ROUNDS 轮（每轮 SO_TIMEOUT_MS）什么都没有 ⇒ 判定僵尸连接。
@@ -303,19 +400,42 @@ object BemfaMqtt {
                     }
                 }
                 connected = false
-                setState(false, "巴法云断开，准备重连")
+                livedMs = if (connAt > 0L) System.currentTimeMillis() - connAt else 0L
+                setState(false, "巴法云断开，准备重连", quiet)
             } catch (e: InterruptedException) {
                 break
             } catch (t: Throwable) {
                 connected = false
-                setState(false, "巴法云连接失败：${t.message ?: t.javaClass.simpleName}")
+                livedMs = if (connAt > 0L) System.currentTimeMillis() - connAt else 0L
+                setState(false, "巴法云连接失败：${t.message ?: t.javaClass.simpleName}", quiet)
             } finally {
                 if (activeSock === sock) activeSock = null
                 try { sock?.close() } catch (_: Throwable) {}
             }
             if (!running) break
+            // ★★★ 3.14.168：**退避只在"真的稳了"才重置**。
+            //   原来 `backoff = 2_000L` 写在"连上"那一刻 ⇒ 「连上即断」时退避永远回到 2 秒
+            //   ⇒ 每 2 秒一轮的握手风暴（实测 32 轮/64 秒）。现在：
+            //     · 活够 STABLE_ALIVE_MS（真的稳）→ 清零并回到 2 秒；
+            //     · 连上但活不够      → 判为「连上即断」，退避一路涨到 30 秒，
+            //       并在第 1/2 次、之后每 20 次打一条**能指明方向**的诊断。
+            //   ⚠ 「网络变化主动重连」（wakeUp）造成的短断不算 —— 那是我们自己关的。
+            val recentNetWake = netWakeAt > 0L &&
+                System.currentTimeMillis() - netWakeAt < STABLE_ALIVE_MS
+            if (connAt > 0L && livedMs >= STABLE_ALIVE_MS) {
+                shortLivedRounds = 0
+                backoff = 2_000L
+            } else if (connAt > 0L && !recentNetWake) {
+                shortLivedRounds++
+                if (shortLivedRounds == 1 || shortLivedRounds == 2 || shortLivedRounds % 20 == 0) {
+                    AppLog.add("小爱语音：⚠ 连续 $shortLivedRounds 轮「连上即断」（上轮只活了 " +
+                        "${livedMs / 1000}s）—— 巴法云上**同一个私钥只允许一个连接在线**，" +
+                        "后连上的会把先连上的踢掉。请确认**没有别的设备 / 别的 App（含车机端）" +
+                        "在用同一个巴法云私钥**；只保留一处即可恢复。")
+                }
+            }
             try { Thread.sleep(backoff) } catch (_: InterruptedException) { break }
-            backoff = (backoff * 2).coerceAtMost(30_000L)      // 2s → 4s → … → 30s 封顶
+            backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)   // 2s → 4s → … → 30s 封顶
         }
         connected = false
     }
@@ -332,7 +452,8 @@ object BemfaMqtt {
         // ★★★ 3.14.66：**没配置的主题也记一条**。
         //   原来 `?: return` 静默丢掉 —— 万一用户那边小爱/米家的主题名跟我们表里的对不上，
         //   现象就是"喊了没反应、日志里一条都没有"，根本没法排查。现在原文留痕。
-        val acts = TOPIC_ACTIONS[topic]
+        // ★ 3.14.177：走 [actsFor] —— 锁车那条 topic 每次现按界面配置生成，其余查静态表。
+        val acts = actsFor(topic)
         if (acts == null) {
             AppLog.add("小爱语音：收到未配置的主题「$topic」=「$text」，已忽略（主题名对不上？）")
             return
@@ -426,8 +547,16 @@ object BemfaMqtt {
         synchronized(activeChains) { activeChains.remove(key) }
     }
 
-    private fun setState(c: Boolean, note: String) {
+    /**
+     * 连接状态变化。
+     *
+     * ★ 3.14.168：加 [quiet] —— 「连上即断」死循环时**不再每 2 秒刷两行**。
+     *   静音只掐**日志与回调**，[connected] 状态照样如实更新（界面读的是它，不是日志）。
+     *   真正的问题汇总由 [loop] 里那条「⚠ 连续 N 轮『连上即断』」负责，信息不会丢。
+     */
+    private fun setState(c: Boolean, note: String, quiet: Boolean = false) {
         connected = c
+        if (quiet) return
         AppLog.add("小爱语音：$note")
         try { onState?.invoke(c, note) } catch (_: Throwable) {}
     }

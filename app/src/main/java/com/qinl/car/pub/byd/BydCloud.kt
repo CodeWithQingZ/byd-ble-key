@@ -95,6 +95,8 @@ internal object BydCloud {
     const val EP_REALTIME_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
     const val EP_REALTIME_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
+    /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
+    const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"
 
     // ★ 2026-09-30：国内车辆列表（含 empower* 权限字段）。用来核对「填的 VIN 到底在不在
     //   这个账号名下」—— VIN 填错时云端既不报错也不给数，只回一份全 0 空壳，最难排查。
@@ -206,7 +208,10 @@ internal object BydCloud {
         if (config.isChinaRegion) {
             headers["version"] = config.cnAppInnerVersion
             headers["platform"] = "ANDROID"
-            headers["BrandFlag"] = config.brandFlag
+            // ★ 3.15.14（品牌通道自适应）：BrandFlag 头是品牌的 3 个落点之一，
+            //   登录后要跟随服务端下发的品牌键 —— 见 [BrandOverride]。
+            //   ⚠ 登录请求不会走到"有覆盖"的状态：[login] 开头已 reset()。
+            headers["BrandFlag"] = BrandOverride.brandFlag(config)
         }
 
         val text = http.post(config.baseUrl + endpoint, body, headers)
@@ -277,6 +282,9 @@ internal object BydCloud {
         signFields["identifier"] = config.username
         signFields["loginType"] = 0
         signFields["reqTimestamp"] = reqTimestamp
+        // ★ 3.15.14（品牌通道自适应）：**登录请求故意用本地配置品牌**（"1"/王朝网）——
+        //   读接口不受品牌影响，用任何品牌都能登进来；品牌覆盖只作用于**登录之后**的请求。
+        //   （本函数里两处 targetBrand 都是这个口径，别顺手改成 BrandOverride。）
         signFields["targetBrand"] = config.targetBrand
         val sign = BydCrypto.sha1Mixed(
             BydCrypto.buildCnSignString(signFields, BydCrypto.md5Hex(config.password))
@@ -330,9 +338,19 @@ internal object BydCloud {
         val encryToken = BydJson.str(token, "encryToken").ifEmpty { BydJson.str(token, "encryptToken") }
         val superId = BydJson.str(token, "superId")
 
+        // ★★★ 3.15.14（品牌通道自适应，来源：外部《BYD_品牌通道自适应补丁》）：
+        //   `superBindRelationDtoMap` 的 **key 就是品牌数字键**。原来硬用本地配置的
+        //   `targetBrand`（默认 "1" = 王朝网）去取 ⇒ **非王朝网的账号取不到自己那行**
+        //   ⇒ userId 回落 superId ⇒ 控车被云端以 `246 云服务未开通` 拒（症状=能看不能控）。
+        //   现在交给 [BrandOverride.pickBrandValue]：挑出该账号实际所属的品牌键
+        //   （优先 "1"，否则第一个非空键），并**顺带把品牌覆盖生效**，
+        //   使随后的 targetBrand / vehicleBrand / BrandFlag 三处保持一致。
         var brandUserId = ""
         val rel = token["superBindRelationDtoMap"] as? Map<*, *>
-        val entry = rel?.get(targetBrand) as? Map<*, *>
+        val entry = BrandOverride.pickBrandValue(rel) as? Map<*, *>
+        if (entry == null) {
+            AppLog.add("[品牌诊断] 绑定表无可用品牌键 ⇒ 回落本地品牌 targetBrand=$targetBrand")
+        }
         val relUserId = entry?.get("userId")
         if (relUserId != null) brandUserId = relUserId.toString()
 
@@ -355,6 +373,12 @@ internal object BydCloud {
         randomHex: String = randomHex(),
         serviceTimeMs: Long = nowMs,
     ): BydSession {
+        // ★ 3.15.14（品牌通道自适应）：**登录请求一律用本地配置品牌**。
+        //   为什么必须先 reset：品牌覆盖是进程级静态值，上一轮登录（可能是另一个账号 /
+        //   另一辆车）设下的覆盖会残留 ⇒ 登录请求会拿着别人的品牌去签名、打 BrandFlag 头。
+        //   而**读接口只认「账号 + VIN」，不受品牌影响** ⇒ 用本地默认品牌登录总是可行的；
+        //   真正的品牌自适应在**登录响应解析出来之后**才生效（见 [parseCnLoginResponse]）。
+        BrandOverride.reset()
         val outer = buildCnLoginRequest(config, nowMs, randomHex, serviceTimeMs)
         val response = postSecure(http, config, EP_LOGIN, outer)
         return parseCnLoginResponse(response, config.password, config.targetBrand)
@@ -418,8 +442,10 @@ internal object BydCloud {
         signFields["identifierType"] = idType
         signFields["imeiMD5"] = d.imeiMd5
         signFields["reqTimestamp"] = reqTimestamp
-        signFields["targetBrand"] = config.targetBrand
-        signFields["vehicleBrand"] = config.vehicleBrand
+        // ★ 3.15.14（品牌通道自适应）：**登录后**的请求，三个品牌落点跟随服务端下发的品牌键
+        //   （见 [BrandOverride]）。`vehicleBrand` 在**签名串**里，必须与请求体同源，否则签名对不上。
+        signFields["targetBrand"] = BrandOverride.targetBrand(config)
+        signFields["vehicleBrand"] = BrandOverride.vehicleBrand(config)
         if (hasVin) signFields["objective"] = vin
 
         val sign = BydCrypto.sha1Mixed(BydCrypto.buildCnSignString(signFields, signKey))
@@ -437,8 +463,8 @@ internal object BydCloud {
             "reqTimestamp" to reqTimestamp,
             "sign" to sign,
             "softType" to null,
-            "targetBrand" to config.targetBrand,
-            "vehicleBrand" to config.vehicleBrand,
+            "targetBrand" to BrandOverride.targetBrand(config),
+            "vehicleBrand" to BrandOverride.vehicleBrand(config),
             "version" to null,
         )
         outer["ostype"] = d.ostype
@@ -475,6 +501,28 @@ internal object BydCloud {
         //   raw —— 原样返回响应 map（不抛错、不解码），让探针自己读 code/message/respondData。
         forceIdType: Int? = null,
         raw: Boolean = false,
+        // ★★★ 3.14.185：**控车链路专用**标记。
+        //
+        //   为什么必须区分（2026-10-08 定案，日志铁证）：
+        //     官方 `BydCore.buildTokenOuterEnvelope` 的 `identifierType` **只由"inner 里有没有 vin"
+        //     决定**（`int i3 = str != null ? 0 : 2;`）—— 它**没有任何"学习 / 降级 / 记忆"**。
+        //     而 `verifyControlPassword` 的 inner 里一定有 vin ⇒ 官方控车**恒为 identifierType=0**。
+        //
+        //     我们这边却是一个**全局**的 `preferIdentifierType2`（下面 240/224 降级一旦重试成功
+        //     就永久落盘）。它本意是修"非车主账号取不到车况"，但**副作用**是把控车链路也一起
+        //     锁成了 2 —— 于是非车主账号验 PIN 走了一条和官方**完全不同**的路径，云端拿另一个
+        //     身份去比对，回 `code=16 操作密码错误` / `code=3 密码错误`。
+        //
+        //     同一台手机的对照（`unbound-anon0004`）：
+        //       15:28:50  idt=- → `code=0 msg=success`（验 PIN 过，接着 remoteControl 也过）
+        //       20:43:00  idt=2 → `code=16 操作密码错误`
+        //     全库唯一一次云端四联动全 ✓ 的设备（006037688E26）全程 `idt=-`。
+        //
+        //   ⇒ controlPath = true 时：
+        //     · identifierType **按官方口径**（有 vin → 0），**不读 preferIdentifierType2**；
+        //     · **不参与** 240/224 降级重试（也就**不会**置位全局记忆）；
+        //     · 车况链路（车况 / 状态 / 车辆列表）行为**完全不变**。
+        controlPath: Boolean = false,
     ): Any? {
         // ★★★ 2026-09-30：每一趟请求都留痕。以前只抛异常时才知道 code，
         //   正常返回时什么都不记 —— 于是"返回一堆 0"这种**成功但没数据**的情况
@@ -489,10 +537,17 @@ internal object BydCloud {
         //   必须在下面读 preferIdentifierType2 之前 ——
         //   否则重启后第一轮又退回默认档 → 云端回 224 → 卡死（就是"每次都要重新登录"的那个 bug）。
         ensureAccountStateLoaded()
-        val idtUsed = forceIdType ?: (if (preferIdentifierType2) 2 else null)
+        // ★ 3.14.185：控车链路跳过"身份档记忆"，按官方口径（有 vin → 0）。理由见 [controlPath]。
+        val idtUsed = when {
+            forceIdType != null -> forceIdType
+            controlPath -> null
+            preferIdentifierType2 -> 2
+            else -> null
+        }
         tr("→ $endpoint")
         tr("   请求：serial=$ser ts=$nowMs random=${inner["random"]} identifierType=${idtUsed ?: "默认(有VIN→0)"}")
-        AppLog.add("[云] → ${endpoint.substringAfterLast('/')} serial=${ser.take(8)} idt=${idtUsed ?: "-"}")
+        AppLog.add("[云] → ${endpoint.substringAfterLast('/')} serial=${ser.take(8)} idt=${idtUsed ?: "-"}" +
+            if (controlPath) "（控车·官方口径）" else "")
 
         // ★★ 3.14.62 请求量减半（用户「界面从来没能取到过车况」的治理之一）：
         //   原实现每次都是「先发默认 identifierType → 被 240 拒 → 再发一次 2」，
@@ -525,16 +580,47 @@ internal object BydCloud {
         //       （不把"真限流"掩盖成别的码，也不误改判定）；
         //     · 任一情况只要重试成功，就**永久落盘**「本账号需要 identifierType=2」——
         //       这一步才是"再也不用手动重新登录"的根治点。
-        if ((code == "240" || code == "224") && config.isChinaRegion && !preferIdentifierType2) {
+        // ★ 3.14.185：控车链路**不读**身份档记忆（按官方口径发 idt=0）。
+        // ★★★ 3.14.188（2026-10-08 深夜）：但**必须让控车链路也能回落到 2** —— 185 只做了前一半。
+        //
+        //   铁证（`unbound-anon0004`，同一台手机、同一套代码，一天里换过 4 个账号）：
+        //     · 15:28  账号 → 车 PLATE_0001 / 秦L DM-i（imeiMd5 前6 **HASH_C**）
+        //              `idt=-` → verify **`code=0 msg=success`** → remoteControl `code=0`   ✅ **一次就通**
+        //     · 20:42  换成 PLATE_1003 / 秦PLUS EV（imeiMd5 前6 **HASH_B**）
+        //              `idt=2` → `code=16 操作密码错误` → `code=3 还有3次`
+        //              185 把控车改成 `idt=0` 后 → **`code=240 该功能需要车主认证`**（verify + remoteControl 两端都 240）
+        //   ⇒ **这台设备用前一个账号是能控的** ⇒ 不是我们的代码不行；
+        //     后一个账号（**被授权 / 非车主**）在云端要的是 **identifierType=2** 那条身份 ——
+        //     185 按"官方口径"发 0，云端反而判成"你在冒充车主" ⇒ 240。
+        //   ⇒ 所以控车链路在 240/224 时**必须回落到 2 再试一次**。这也正是官方 `BydControl.send()`
+        //     里 `for (EndpointFamily …) { try … } catch { 收集错误、继续 }` 的结构意图：
+        //     **逐个试、别一枪打死**，最后才把各次错误一起抛出来。
+        //
+        //   ⚠ **控车链路降级后不落盘**（`setIdt2Preference(true)` 只对非控车链路执行）：
+        //     否则又会像 185 之前那样把整个会话锁成 2。车况链路本来就靠那条记忆才通，
+        //     但不能让它反过来决定控车。
+        //   ⚠ 控车链路不能用 `!preferIdentifierType2` 当门槛：本账号的车况早就把记忆置位成 true 了
+        //     （车况确实要 2），若照搬旧条件，控车的降级**永远不会触发**。
+        val canRetryIdt2 = if (controlPath) true else !preferIdentifierType2
+        if ((code == "240" || code == "224") && config.isChinaRegion && canRetryIdt2) {
             val from240 = (code == "240")
-            tr("   ⚠ code=$code → 试 identifierType=2 重发（本账号可能是非车主档）")
+            tr("   ⚠ code=$code → 试 identifierType=2 重发（本账号可能是非车主/授权档）")
+            com.qinl.car.pub.AppLog.add(
+                "[云] ⚠ code=$code → 用 identifierType=2 重发一次" +
+                    if (controlPath) "（控车链路：授权账号在云端走的是这条身份）" else ""
+            )
             val retryPair = buildCnTokenOuterEnvelope(config, session, inner, nowMs, 2, serviceTimeMs)
             val retryResponse = postSecure(http, config, endpoint, retryPair.first)
             val retryCode = BydJson.str(retryResponse, "code")
             tr("   重试响应：code=$retryCode msg=${BydJson.str(retryResponse, "message")}")
+            com.qinl.car.pub.AppLog.add(
+                "[云] ↻ idt=2 重发结果：code=$retryCode msg=" +
+                    BydJson.str(retryResponse, "message").ifEmpty { "(无)" }
+            )
             val retryOk = (retryCode == "0" || retryCode in SECURITY_NOTIFY_CODES)
-            if (retryOk) {
-                // ★ 只有重试成功，才能断定"本账号确实需要 identifierType=2" → 永久记住
+            if (retryOk && !controlPath) {
+                // ★ 只有重试成功，才能断定"本账号确实需要 identifierType=2" → 永久记住。
+                //   ⚠ 控车链路**不写**这条记忆（理由见上）。
                 setIdt2Preference(true)
             }
             if (from240 || retryOk) {
@@ -556,8 +642,22 @@ internal object BydCloud {
             //     224 与 "0"/"216"/"271" 并列成「可解密」的码 —— 若 224 真的带了载荷，
             //     我们现在的写法是**在解密之前就抛错、把数据扔了**（可能就是界面取不到车况的真因）。
             //     先把证据记下来，用真实数据定案，绝不盲改判定。
+            // ★★★ 3.14.189（2026-10-08 深夜）补上最后一块：**失败路径也要把密文解出来。**
+            //   上面那条注释自己写着"在解密之前就抛错、把数据扔了"—— 说了两版却一直没做。
+            //   现实代价：控车被拒时日志只有 `respondData=32字符`，**云端到底说了什么永远看不到**，
+            //   只能在"PIN 错 / 身份错 / 通道不对"之间反复猜（用户这几轮就是这么被耗掉的）。
+            //   现在：抛错前解一次，成功就把明文（截断 300 字）写进日志；失败只记异常类型。
+            //   ⚠ 纯核对 —— 解出来的东西**不会**让这次请求变成成功，判定逻辑一个字没动。
+            val decrypted: String? = if (rd.isNotEmpty()) {
+                try {
+                    BydCrypto.aesDecryptUtf8(rd, session.contentKey())
+                } catch (e: Exception) {
+                    "<解密失败：${e.javaClass.simpleName}（说明这段密文不是用本次会话密钥加的）>"
+                }
+            } else null
             AppLog.add("[云] ❌ code=$code msg=${msg.ifEmpty { "(云端未给 message)" }} " +
-                "respondData=${if (rd.isEmpty()) "无" else "${rd.length}字符"}")
+                "respondData=${if (rd.isEmpty()) "无" else "${rd.length}字符"}" +
+                (decrypted?.let { " 明文=${it.replace("\n", " ").take(300)}" } ?: ""))
             tr("   ❌ 抛错 code=$code")
             throw BydException(
                 code, endpoint,
@@ -594,8 +694,15 @@ internal object BydCloud {
         when (data) {
             is Map<*, *> -> {
                 val n = data.size
+                // ★★★ 3.14.173（用户：「云端 / 小爱解锁特别慢，看能不能优化」）：
+                //   加 `controlState` / `res` / `message` —— 这三个是**云端控车执行确认**的状态字段
+                //   （见 [com.qinl.car.pub.byd.BydCar.pollControlResult] 的判定表）。
+                //   以前它们**不在**这个白名单里，于是日志只写「← code=0 4字段」，
+                //   **完全看不出**轮询到底有没有拿到终态 —— 也就没法判断"解锁慢"是
+                //   "车端执行慢"还是"轮询一直空转白等"。加上这三个，下一版就能一眼量出真因。
                 val interesting = listOf("requestSerial", "onlineStatus", "onlineState",
-                    "elecPercent", "powerGear", "time", "enduranceMileage")
+                    "elecPercent", "powerGear", "time", "enduranceMileage",
+                    "controlState", "res", "message")
                     .filter { data.containsKey(it) }
                     .joinToString(" ") { "$it=${data[it]}" }
                 tr("   数据：$n 个字段" + if (interesting.isEmpty()) "" else "  [$interesting]")
@@ -603,7 +710,7 @@ internal object BydCloud {
                     (if (interesting.isEmpty()) "" else " $interesting"))
             }
             is Iterable<*> -> {
-                val n = (data as Iterable<*>).count()
+                val n = data.count()
                 tr("   数据：数组 $n 项")
                 // ★★★ 3.14.80：**非 Map 的响应以前只写 tr()（诊断态才落盘）→ AppLog 里一片空白。**
                 AppLog.add("[云] ← code=$code 数组 ${n}项（非 Map，界面按无数据处理）")
@@ -622,15 +729,40 @@ internal object BydCloud {
                 //
                 //   `decodeRespondData` 对两种情况都返回 null，以前分不开；现在分开写死：
                 //     · respondData 为空   → 云端**确实没给载荷**（code=0 空响应）；
-                //     · respondData 非空   → **解密后为空** ⇒ 会话密钥/身份档漂了（另一类 bug）。
-                val raw = BydJson.str(response, "respondData")
-                val why = if (raw.isEmpty()) {
-                    "云端未给 respondData（code=$code 的空响应）"
-                } else {
-                    "respondData ${raw.length} 字符，但**解密后为空**（会话密钥/identifierType 可能已漂）"
+                //     · respondData 非空   → 解出来是空。
+                //
+                // ★★★ 3.14.183（日志实锤：28 用户 / 191 次）：**上一版这里把第二种写成了
+                //   「会话密钥 / identifierType 可能已漂」，那是误判 —— 现已纠正。**
+                //
+                //   为什么能确定不是会话坏：`BydCrypto.aesDecryptUtf8` 走的是
+                //   `Cipher.doFinal`（官方同名方法也 `throws BadPaddingException`）——
+                //   **密钥错 / 数据坏会抛异常**，根本走不到 `plaintext.isBlank()` 这一行。
+                //   能到这里 ⇒ **解密是成功的** ⇒ 云端确实加密了一个**空载荷**回来。
+                //
+                //   而这在控车链上正是**正常语义**：`/control/` 触发端点本来就回空载荷
+                //   （见 `BydCar` 顶部「受理即成功」那段契约），`remoteControlResult`
+                //   在没有终态时也回空。⇒ 它不是"会话漂了"，不需要用户做任何事。
+                //   （顺带：`AppLog` 里那条 `idt=-` 也不是"身份档为空" —— 它只表示
+                //    本次调用没**显式**传 identifierType，代码里有默认值：有 VIN→0。）
+                //
+                //   现场症状只有两个：① 文案吓人且误导；② **每轮轮询都记一条**刷屏。
+                //   现在：文案改中性 + 同一端点 10 秒内只记第一条（纯日志层，不改行为）。
+                val respondRaw = BydJson.str(response, "respondData")
+                val nowLogMs = System.currentTimeMillis()
+                val quiet = respondRaw.isNotEmpty() && endpoint == lastEmptyPayloadEp &&
+                    nowLogMs - lastEmptyPayloadLogAt < EMPTY_PAYLOAD_LOG_GAP_MS
+                if (!quiet) {
+                    lastEmptyPayloadEp = endpoint
+                    lastEmptyPayloadLogAt = nowLogMs
+                    val why = if (respondRaw.isEmpty()) {
+                        "云端未给 respondData（code=$code 的空响应）"
+                    } else {
+                        "云端回了 ${respondRaw.length} 字符密文，解密后是空载荷" +
+                            "（已受理 / 暂无结果的正常语义，不是会话出错）"
+                    }
+                    AppLog.add("[云] ⚠ code=$code 无数据：$why" +
+                        " msg=${BydJson.str(response, "message").ifEmpty { "(无)" }}")
                 }
-                AppLog.add("[云] ⚠ code=$code 无数据：$why" +
-                    " msg=${BydJson.str(response, "message").ifEmpty { "(无)" }}")
             }
         }
         return data
@@ -654,6 +786,17 @@ internal object BydCloud {
      *   降级逻辑压根不触发）⇒ 用户现象「每次重开 App 都要重新登录一次才看得到车况」。
      *   现在：只在 [ensureAccountStateLoaded] 里从磁盘恢复、只经 [setIdt2Preference] 修改。
      */
+    /**
+     * ★ 3.14.183：「云端回空载荷」这条日志的降噪间隔（按端点）。
+     *   完整推导见 [postTokenJson] 里 `else` 分支那段注释 —— 结论是
+     *   **那不是会话坏了，是控车端点"已受理/暂无结果"的正常语义**，
+     *   但轮询会每轮记一条 ⇒ 只保留同端点的第一条。
+     */
+    private const val EMPTY_PAYLOAD_LOG_GAP_MS = 10_000L
+
+    @Volatile private var lastEmptyPayloadEp = ""
+    @Volatile private var lastEmptyPayloadLogAt = 0L
+
     @Volatile
     var preferIdentifierType2: Boolean = false
         private set
@@ -711,6 +854,9 @@ internal object BydCloud {
     /** 登出 / 换账号时清掉账号级记忆（内存 + 磁盘一起清）。 */
     fun resetAccountScopedState() {
         setIdt2Preference(false)
+        // ★ 3.15.14（品牌通道自适应）：品牌覆盖也要清 —— 它是**上一账号 / 上一辆车**带来的，
+        //   留着会让新账号第一次登录就带着别人的品牌（见 [BrandOverride]）。
+        BrandOverride.reset()
     }
 
     /** 写一行流水（只有诊断期间挂了 [trace] 才有输出，平时零开销） */

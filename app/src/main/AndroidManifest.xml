@@ -29,6 +29,15 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- ★★★ 3.14.196（用户 2026-10-09：「**运动检测要灵敏**」）：
+         **活动识别**权限 —— Android 10(API 29) 起，计步器（TYPE_STEP_DETECTOR）归
+         ACTIVITY_RECOGNITION 管辖，没它拿不到任何步数事件（Android 9 及以下视为已有）。
+
+         它是「运动检测灵敏度」的关键：显著运动（TYPE_SIGNIFICANT_MOTION）要"走好几步 /
+         明显位移"才触发，而计步器**每走一步**报一次 ⇒ 一动就能立刻把扫描拉起来。
+         ⚠ 没给也不影响功能：自动退回显著运动兜底（见 MotionGate 的双源设计）。
+         授予入口：设置 → 保活 →「运动识别」。 -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- ★★★ 2026-10-01（F3 修复）：震动反馈权限。
          前端 app.js 从很早就调 call('haptic', ...)（切页/按下/解锁锁车），
          但原生侧既没有 haptic 方法、清单里也没有 VIBRATE —— 两处都缺，
@@ -75,6 +84,15 @@
            代码救不回来，必须让用户点一下授权。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈后台保活不住，华为用户居多」）：
+         **开机自启**权限。全库此前 grep `BOOT_COMPLETED` = 0 命中 —— 重启手机后
+         没有任何东西能把 App 叫起来，只能等用户自己想到去点开。
+
+         华为 / 荣耀「应用启动管理」里的「允许自启动」开关，管的就是这个权限对应的广播；
+         用户没打开它时，系统**静默不投递**（不是崩溃，是什么都不会发生）。
+         ⇒ 所以本权限必须与 [KeepAliveHelper] 的界面引导**配套**，只加代码不引导 = 白加。 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <!-- ★ 3.14.141：告诉系统「本应用要设置配套设备」—— 官方《配套设备配对》要求声明此 feature，
          否则系统的「允许 BYD 控车访问 BYD BLE3 吗」关联对话框不会出现。 -->
@@ -117,6 +135,20 @@
         <!-- ★ 2026-09-25 删除：BLE 信号侦察页（BleScanActivity）与蓝牙调试页（BleDebugActivity）——
              车机广播带比亚迪私有 UUID，BleScanService 自动认车，无需扫描选设备页。 -->
 
+        <!-- ★★★ 3.14.197（用户 2026-10-09：「APP 结束后台后，通知栏，强制通知 APP 保活状态。
+             如果说他的保活没做到位，就提醒他自己去做保活」）：
+             通知栏「去设置保活」按钮的落点 —— **透明无界面**，只负责跳到系统设置页就立刻结束。
+             · exported=false：只由本 App 的通知 PendingIntent 拉起（不对外开放）；
+             · noHistory/excludeFromRecents：用完即走，不进任务栈、不进最近任务；
+             · 主题用系统自带的 Translucent.NoTitleBar ⇒ 完全不画界面，用户看到的就是
+               "点完直接到了系统设置页"，中间不闪自家画面。 -->
+        <activity
+            android:name=".KeepAliveFixActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- ★ android:stopWithTask="false" 是"划掉后台还能用"的关键。
              默认值是 true —— 用户从最近任务把 App 划掉时，系统会顺手 stopService，
              蓝牙扫描当场停摆，靠近解锁自然失效。改成 false 后服务与任务栈解绑，
@@ -127,21 +159,15 @@
             android:stopWithTask="false"
             android:exported="false" />
 
-        <!-- ★★★ 3.14.160：老钥匙「凭据校验」的**独立进程**入口（官方 BydAutoKey 的
-             NativeProbeService 同款做法，android:process=":probe"）。
-
-             为什么必须独立进程：libJniBtLib.so 是**进程级全局有状态**的黑盒 ——
-             checkIkeyValid / setSocG2 / createKaFrame 都会写跨握手持久的会话态。
-             在主握手进程里跑它 = 污染下一轮（3.14.151 已因此停用进程内诊断）。
-             放到 :probe 里跑，既拿到「本机 uid/pwd 形式到底对不对」的硬结论，
-             又碰不到主进程的 so 会话态。
-
-             主进程握手发出 User/Pwd 帧时触发一次；探测结果直接追加进当天日志文件
-             （filesDir/logs/app-yyyyMMdd.txt），随「上传日志」一并回传。 -->
-        <service
-            android:name=".bluetooth.LegacyProbeService"
-            android:process=":probe"
-            android:exported="false" />
+        <!-- ★ 2026-10-09 废弃清理：此处原注册 `.bluetooth.LegacyProbeService`
+             （3.14.160 老钥匙凭据校验的 :probe 独立进程入口）。
+             ★ 该类在工程里**已不存在**，且触发点也已不在（全工程零引用）——
+             属于删代码时漏删的 Manifest 声明。已删除本条注册。
+             ── 原设计留档（如需恢复）：libJniBtLib.so 是进程级全局有状态的黑盒，
+             checkIkeyValid / setSocG2 / createKaFrame 都会写跨握手持久的会话态，
+             在主握手进程里跑它 = 污染下一轮（3.14.151 因此停用进程内诊断）；
+             故原做法是放到 android:process=":probe" 里跑。
+             完整实现见 F 盘备份 qinl-car-pub-bak-20261009-174243。 -->
 
         <!-- ★★★ 3.14.141：配套设备服务（CompanionDeviceService，Android 12+）。
              声明这个 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求
@@ -177,6 +203,26 @@
         <receiver
             android:name=".ServiceWatchdogReceiver"
             android:exported="false" />
+
+        <!-- ★★★ 3.14.174：**开机自启接收器**（工程里此前从未有过）。
+
+             exported 必须为 true —— 投递方是系统（system_server），不是本应用。
+
+             收到后**不直接** startForegroundService（Android 12+ 从广播起 FGS 必然被拒，
+             3.14.38 已踩过这个坑），而是排「指向服务的闹钟」
+             （`PendingIntent.getForegroundService`，系统豁免路径），见 BootReceiver 注释。
+
+             QUICKBOOT_POWERON 是小米 / HTC 系快速开机用的广播，一并收上。 -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
 
     </application>
 </manifest>
