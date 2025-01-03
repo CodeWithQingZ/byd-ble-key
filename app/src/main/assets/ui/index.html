@@ -527,19 +527,10 @@
              否则 setKV() 找不到 .kv-v 会抛 TypeError（详见 app.js setKV 注释） -->
         <div class="kv" id="keepBattery"><span class="kv-k">电池优化白名单</span><span class="kv-v">--</span></div>
         <div class="kv" id="keepPerm"><span class="kv-k">蓝牙权限</span><span class="kv-v">--</span></div>
-        <!-- ★ 3.14.30：双进程守护（:guard 在岗）—— 「划掉后台也能保护」的关键链路 -->
-        <div class="kv" id="keepGuard"><span class="kv-k">双进程守护</span><span class="kv-v">--</span></div>
-        <!-- ★★★ 2026-10-02（用户：「无障碍也行，能确保后台完全存活就行」）：
-             无障碍保活锚点 —— 由 system_server 亲自 bind，进程优先级高、且**被杀后系统会自动重绑**，
-             是国产 ROM 上目前唯一还稳的进程级保活手段。开了它，"划掉后台"才算真正有底。 -->
-        <div class="kv" id="keepAcc"><span class="kv-k">无障碍保活</span><span class="kv-v">--</span></div>
-        <div class="hint" id="accHint">
-          开启步骤：点下面「<b>开启无障碍保活</b>」→ 在系统页面里找到「<b>后台保活（蓝牙守护）</b>」→ 打开开关。
-          它只用于保持后台运行，<b>不读取屏幕内容、不模拟任何操作</b>。
-        </div>
+        <!-- ★★★ 3.14.125（方案二瘦身）：删除「双进程守护」与「无障碍保活」两行 ——
+             双进程互拉与无障碍锚点已整体移除，保活只保留 CDM（配套设备唤醒）+ 托管扫描 + 开机自启。 -->
         <div class="ble-actions">
-          <button class="btn btn-primary" id="btnAcc">开启无障碍保活</button>
-          <button class="btn btn-ghost" id="btnBattery">申请电池白名单</button>
+          <button class="btn btn-primary" id="btnBattery">申请电池白名单</button>
           <button class="btn btn-ghost" id="btnAutoStart">自启动设置</button>
           <button class="btn btn-ghost" id="btnPerm">申请蓝牙权限</button>
         </div>

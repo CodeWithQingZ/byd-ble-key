@@ -53,12 +53,8 @@ class BydBleSignClient private constructor(private val context: Context) {
          */
         private const val WAKE_LOCK_MS = 90_000L
 
-        // ★★★ 3.14.112：**连接态 RSSI 探测**参数（用户：「熄屏下怎么才能拿到真实信号强度」）。
-        //   建连总超时 2.5s（够涵盖一次 connectGatt + 读 3 拍）；采样 3 拍取中位；
-        //   两拍间隔 150ms（> 一个连接间隔，保证拿到的是新一轮实测值，不是同一拍的缓存）。
-        private const val PROBE_TIMEOUT_MS = 2500L
-        private const val PROBE_SAMPLES = 3
-        private const val PROBE_SAMPLE_GAP_MS = 150L
+        // ★★★ 3.14.125（方案二瘦身）：删除连接态 RSSI 探测常量（PROBE_TIMEOUT_MS / PROBE_SAMPLES /
+        //   PROBE_SAMPLE_GAP_MS）—— 随 probeConnectionRssi 一并移除（判定期零连接后无调用者）。
 
         /**
          * ★★★ 3.14.38：**车控码白名单（动态）**。
@@ -198,16 +194,17 @@ class BydBleSignClient private constructor(private val context: Context) {
          * 根因：Android BLE 栈对**同一台外设**只允许一条 GATT 连接 ——
          *   第二个 `connectGatt` 要么被栈内部串行化、要么直接 `status=133` 失败。
          * 而本 App 有两条路会连**同一台车机**：
-         *   · 后台扫描循环每 `HANDSHAKE_EVERY_N` 轮一次的 `verifyVehicleHandshake`
-         *     （★ 它只喂界面角标，**不参与任何判定**）
+         *   · 首次「认车」的 `verifyVehicleHandshake`（仅在 MAC 未绑定时由 autoLearn 跑一次，属**绑定动作**）
          *   · 用户点控车 / 靠近自动解锁锁车的 `executeSignedCommand`（真正要快的那条）
+         * ★★★ 3.14.124：**判定期的周期性握手已删除**（原每 HANDSHAKE_EVERY_N 轮一次）——
+         *   原则改为「连接只服务动作、判定只靠广播」；本互斥锁保留，仍用于认车与控车之间。
          * 二者并发 ⇒ 控车被迫排在后台握手之后（实测多等 1~2 秒，握手不顺时更久）——
          * 用户看到的就是「蓝牙控制慢」。
          *
          * 规则：
          *   · 控车 [executeSignedCommand] → `withLock`，**优先**且独占，串行排队不抢；
-         *   · 后台验证 [verifyVehicleHandshake] → `tryLock`，**拿不到就直接跳过本轮**，
-         *     绝不排队、绝不占用 —— 跳过零损失。
+         *   · 认车 [verifyVehicleHandshake]（autoLearn 一次性调用）→ `tryLock`，
+         *     **拿不到就直接跳过本轮**，绝不排队、绝不占用 —— 跳过零损失。
          */
         private val gattMutex = Mutex()
 
@@ -518,7 +515,18 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   改为与控车路径**共用** CredentialManager.wantsDk() 同一判据。
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProtoForHandshake = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
-        if (!CredentialManager.wantsDk() && LegacyBleFrames.resolveLogin(context) != null) {
+        // ★★★ 3.14.129（用户 2026-10-04 定案）：**只有「明确是老钥匙车」才走 legacy**
+        //   （判据见 CredentialManager.explicitlyLegacy）。
+        //   旧条件 `!wantsDk()` 在车端协议**未知**时也为 true ⇒ 对 **DK 车**误走 legacy 握手
+        //   ⇒ setBluetoothVersion(1) 污染车机会话 ⇒ 此后 DK 认证帧(2bd8)全被拒。
+        //   实机：19:16 一次误握手 ⇒ 19:17 起认证 40 次 0 成功，**重启 App 无效**，须重扫码恢复。
+        //   协议未知 → 不走 legacy，落到 DK 路径（干净失败，不污染）。
+        val goLegacy = CredentialManager.explicitlyLegacy()
+        if (!goLegacy) {
+            writeDiag("──── 握手验证：非明确 legacy（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）" +
+                "→ 不走老钥匙握手，改走 DK 路径 ────")
+        }
+        if (goLegacy && LegacyBleFrames.resolveLogin(context) != null) {
             writeDiag("──── 握手验证：老钥匙(legacy/CRC) 模式=${protoMode.ifEmpty { "auto" }}" +
                 "（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）────")
             return@withContext legacyHandshakeLocked(targetMac)
@@ -771,74 +779,8 @@ class BydBleSignClient private constructor(private val context: Context) {
         }
     }
 
-    /**
-     * ★★★ 3.14.112：**连接态真实 RSSI 探测**（用户：「熄屏下怎么才能拿到蓝牙钥匙的真实信号强度」）。
-     *
-     * 为什么必须走这一条：
-     *   · 熄屏时唯一活着的通道是**系统托管扫描（offloaded）**，匹配由**蓝牙芯片**完成 ——
-     *     芯片在低功耗态报的 RSSI 严重失真（真机实测 -99 ~ -105 dBm），拿它判阈值必然误判；
-     *   · **连接态 RSSI**（[BluetoothGatt.readRemoteRssi]）是手机上**我们自己的协议栈**
-     *     在已建连接上实测的，熄屏 / Doze 下同样准确 —— 这是唯一能拿到真实信号强度的路。
-     *
-     * 本方法**只连接、读几拍、立即断开，不发任何握手帧**，对车机无副作用。
-     * 与控车握手共用 [gattMutex]，保证「探测」与「握手」串行，避免并发 connectGatt 的 status=133。
-     *
-     * @return 采样取中位后的真实 RSSI（dBm，负数）；连接失败 / 超时 / 无有效样本时返回 null。
-     */
-    @SuppressLint("MissingPermission")
-    suspend fun probeConnectionRssi(targetMac: String, timeoutMs: Long = PROBE_TIMEOUT_MS): Int? =
-        gattMutex.withLock {
-            val dev = try { bluetoothAdapter?.getRemoteDevice(targetMac) } catch (_: Throwable) { null }
-                ?: return@withLock null
-            val samples = CopyOnWriteArrayList<Int>()
-            val done = CompletableDeferred<Unit>()
-            val h = Handler(Looper.getMainLooper())
-            var gattRef: BluetoothGatt? = null
-            val cb = object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                    if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        writeDiag("   · RSSI 探测：已连上车机，读连接态 RSSI…")
-                        try {
-                            g.readRemoteRssi()
-                        } catch (_: Throwable) {
-                            if (!done.isCompleted) done.complete(Unit)
-                        }
-                    } else {
-                        // 断连 / 连接失败：结束探测（已采到的样本照常返回，没有则 null）
-                        if (!done.isCompleted) done.complete(Unit)
-                    }
-                }
-
-                override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
-                    if (status == BluetoothGatt.GATT_SUCCESS && rssi in -127..-1) {
-                        samples.add(rssi)
-                        if (samples.size >= PROBE_SAMPLES) {
-                            if (!done.isCompleted) done.complete(Unit)
-                        } else {
-                            h.postDelayed({ try { g.readRemoteRssi() } catch (_: Throwable) {} }, PROBE_SAMPLE_GAP_MS)
-                        }
-                    } else if (!done.isCompleted) {
-                        done.complete(Unit)
-                    }
-                }
-            }
-            try {
-                gattRef = dev.connectGatt(context, false, cb, BluetoothDevice.TRANSPORT_LE)
-            } catch (t: Throwable) {
-                writeDiag("   ⚠ RSSI 探测：connectGatt 异常 ${t.javaClass.simpleName}: ${t.message}")
-                return@withLock null
-            }
-            try {
-                withTimeoutOrNull(timeoutMs) { done.await() }
-            } catch (_: Throwable) {
-            }
-            try { gattRef?.disconnect() } catch (_: Throwable) {}
-            try { gattRef?.close() } catch (_: Throwable) {}
-            h.removeCallbacksAndMessages(null)
-            val r = if (samples.isEmpty()) null else samples.sorted()[samples.size / 2]
-            writeDiag("   · RSSI 探测完成：samples=$samples → ${r?.let { "$it dBm（中位）" } ?: "无有效值"}")
-            r
-        }
+    // ★★★ 3.14.125（方案二瘦身）：删除已停用的 probeConnectionRssi（连接态 RSSI 探测）——
+    //   3.14.124「判定期零连接」后它已无任何调用者，属死代码。判定期一律走广播 RSSI。
 
     /**
      * 向车机直接下发带数字签名的控制指令。
@@ -896,12 +838,15 @@ class BydBleSignClient private constructor(private val context: Context) {
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
         val carIsDk = carProto.isNotEmpty() && carProto != "0"
-        // ★ 3.14.91：与认车路径共用 CredentialManager.wantsDk() 同一判据（原来这里是单独一份）。
-        val wantDk = CredentialManager.wantsDk()
+        // ★ 3.14.91：与认车路径共用判据（原来这里是单独一份）。
+        // ★★★ 3.14.129：入口从 `!wantsDk()` 改为 `explicitlyLegacy()` —— **协议未知时不再误走 legacy**
+        //   （旧条件在协议未知时为 true ⇒ 对 DK 车走 legacy ⇒ setBluetoothVersion(1) 污染车机会话，
+        //    后果见认车路径同款注释 / 记忆 qinl-dk-legacy-pollution.md）。
+        val goLegacy = CredentialManager.explicitlyLegacy()
         writeDiag("──── 协议选择：车端 authBluetoothProtocol=${carProto.ifEmpty { "(未知)" }} " +
-            "⇒ ${if (carIsDk) "DK 新钥匙" else "老钥匙(legacy/CRC)"}；本机开关=$protoMode → " +
-            "${if (wantDk) "DK" else "legacy"} ────")
-        if (!wantDk && LegacyBleFrames.resolveLogin(context) != null) {
+            "⇒ ${if (carIsDk) "DK 新钥匙" else if (goLegacy) "老钥匙(legacy/CRC)" else "(未知→按DK走)"}；" +
+            "本机开关=$protoMode → ${if (goLegacy) "legacy" else "DK"} ────")
+        if (goLegacy && LegacyBleFrames.resolveLogin(context) != null) {
             return@withContext executeLegacyLocked(targetMac, cmdCode)
         }
 

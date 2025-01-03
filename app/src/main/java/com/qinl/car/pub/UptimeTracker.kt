@@ -35,7 +35,11 @@ object UptimeTracker {
     /** 事件列表最多留多少条 —— 够看近期趋势即可，避免 SP 无限膨胀 */
     private const val EVENT_MAX = 40
 
-    /** 心跳间隔（与 [BleScanService.HEARTBEAT_INTERVAL_MS] 对齐：60 秒） */
+    /**
+     * 心跳间隔基准（3.14.125 前与 BleScanService.HEARTBEAT_INTERVAL_MS 对齐的 60 秒）。
+     * ★ 3.14.125：周期心跳闹钟已随保活三件套移除 —— UptimeTracker.beat() 改由服务被拉起时打点，
+     *   本值仅作为「断档判定」的时间基准保留。
+     */
     private const val HEARTBEAT_MS = 60 * 1000L
 
     /**

@@ -193,6 +193,30 @@ object CredentialManager {
         return carProto.isNotEmpty() && carProto != "0"
     }
 
+    /**
+     * ★★★ 3.14.129（2026-10-04 实机定案）：**是否「明确」是老钥匙车** ——
+     *   只有当本函数为 true 时才允许走 legacy 握手（认车 / 控车两条路都要用）。
+     *
+     * ── 与 [wantsDk] 的区别（关键）──
+     *   `wantsDk()` 在车端协议**未知**时返回 false（=「不是 DK」），但**「不是 DK」≠「明确是 legacy」**。
+     *   旧代码用 `!wantsDk()` 当 legacy 入口 ⇒ 协议未知时对 **DK 车**误走 legacy 握手。
+     *
+     * ── 为什么误走 legacy 是灾难（2026-10-04 实测）──
+     *   legacy 握手会调 `prepareLegacyHandshake()` = `setBluetoothVersion(1)`，把车机会话带进 legacy 态；
+     *   此后车机对 **DK 认证帧(2bd8) 一律不回** —— 误握手一次后认证全失败，**重启 App 无效**，
+     *   只能**重新扫码**恢复。
+     *
+     * ── 判据 ──
+     *   显式开关 "legacy" ⇒ true；显式开关 "dk" ⇒ false；
+     *   否则**车端协议明确为 "0"** ⇒ true；**其余（含未知 / DK）⇒ false**（未知宁可走 DK 干净失败，也不污染）。
+     */
+    fun explicitlyLegacy(): Boolean {
+        val mode = get(BLE_PROTO_MODE).trim()
+        if (mode.equals("legacy", ignoreCase = true)) return true
+        if (mode.equals("dk", ignoreCase = true)) return false
+        return get(BLE_AUTH_PROTO).trim() == "0"
+    }
+
     // ★ 本地化：getServerHost / getServerPort / getServerKey / isServerConfigured 已删除
     //   （服务器整条链路移除，这几个 getter 没有任何调用点了）
 

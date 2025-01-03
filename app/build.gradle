@@ -408,8 +408,15 @@ android {
         //     → 1.6 syn 带身份重试 → 2 getWatchBlueInfo 6 候选（手表域首条优先）。
         //   改的全是「发哪几条、按什么顺序发」——信封层与官方逐字段已全等（见差异表）。
         //   零内置密钥：材料全部运行时会话换取。
-        versionCode 226
-        versionName "3.14.119"
+        // ★★★ 3.14.124~129（同步自用版）：
+        //   124 判定期零连接（去掉 GATT 连接判定）+ 扫描窗口 WakeLock；
+        //   125 方案二瘦身（移除无障碍锚点 + 保活三件套 Guard/Watchdog/WakeProtocol，保活只留 CDM + 托管扫描 + Boot）+ 熄屏降频；
+        //   126 修「解锁/上锁不按阈值」（判定喂的是假 RSSI）+ 动作链互斥；
+        //   127 CDM 命中即信（一票否决误锁）+ CDM 唤醒强制重建扫描注册 + 蓝牙直控失败落台账；
+        //   128 治误判走远 —— 绑定媒体蓝牙时用连接态仲裁（连着=在车里不锁 / 断开=走云端）+ 修 126 回归；
+        //   129 治「蓝牙控制突然全不能用」—— legacy 入口从 !wantsDk() 改为 explicitlyLegacy()。
+        versionCode 231
+        versionName "3.14.129"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

@@ -62,23 +62,23 @@
             REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND 权限，从后台启动服务。"
 
          ⇒ 缺了这三个权限，Android 12+ 上从后台 startForegroundService 一律抛
-           ForegroundServiceStartNotAllowedException —— 双进程互拉 / 心跳闹钟 / 开机广播
-           这些土办法全都会被系统拒绝，这就是「划掉后台就不动作」的架构级根因。
-         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。 -->
+           ForegroundServiceStartNotAllowedException —— 这就是「划掉后台就不动作」的架构级根因。
+         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。
+         ★ 3.14.125（方案二瘦身）：双进程互拉 / 心跳闹钟 / 无障碍锚点已删除，
+           CDM 与「托管扫描（PendingIntent）」一起成为「划掉后台仍能醒来」的主力通道，
+           本组权限因此更加关键。 -->
     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
 
-    <!-- ★ 后台保活三件套（用户 2026-09-18：从最近任务划掉 App 后，靠近解锁不能失效）
+    <!-- ★ 电池优化白名单（用户 2026-09-18：从最近任务划掉 App 后，靠近解锁不能失效）。
          REQUEST_IGNORE_BATTERY_OPTIMIZATIONS：申请电池优化白名单。国产 ROM 一旦把 App 纳入
            省电管控，锁屏几分钟就会把后台服务清掉 —— 这是"划掉后解锁失效"的系统级原因，
            代码救不回来，必须让用户点一下授权。
-         SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM：心跳拉活用。服务被系统杀掉后，靠定时闹钟
-           把它拉回来（详见 ServiceWatchdogReceiver）。Android 12+ 精确闹钟要授权，
-           代码里已做 catch → 回退 setAndAllowWhileIdle，所以即使没授权也能工作。 -->
+         ★ 3.14.125（方案二瘦身）：已删 SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM ——
+           心跳看门狗（ServiceWatchdogReceiver）随保活三件套一并移除；
+           开机自启（BootReceiver）只用 setAndAllowWhileIdle（无需精确闹钟授权）。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <!-- ★ 3.14.44：告诉系统「本应用要设置配套设备」（Associate 系统对话框靠它出现）。
@@ -96,8 +96,7 @@
         <!-- ★★★ 2026-09-25 修正：启动页还原为 MainActivity（完整云控界面）
              —— 3.9.31~3.10.0 期间被改成 BleUnlockTestActivity（蓝牙测试页）当启动页，
                 导致装完一打开就是"蓝牙解锁测试"页，看起来像蓝牙测试版 App。
-                现在恢复成 cloud 主界面（车况面板 + 解锁/锁车/闪灯/寻车/关窗/后备箱/启动/熄火/空调），
-                蓝牙测试页与林枢远控页改为设置页里的入口，不再抢启动页。 -->
+                现在恢复成 cloud 主界面（车况面板 + 解锁/锁车/闪灯/寻车/关窗/后备箱/启动/熄火/空调）。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -145,6 +144,9 @@
                  REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND
                  豁免，可以在后台合法启动 BleScanService 前台服务。
 
+             ★ 3.14.125（方案二瘦身）：双进程互拉 / 心跳闹钟 / 无障碍锚点全部删除后，
+               本服务与「托管扫描（PendingIntent）」一起成为「划掉后台仍能醒来」的两条主力通道。
+
              ⚠ exported 必须为 true —— 调用方是系统（system_server），不是本应用。 -->
         <service
             android:name=".CarCompanionService"
@@ -155,58 +157,10 @@
             </intent-filter>
         </service>
 
-        <!-- ★★★ 2026-10-02：**无障碍保活锚点**（KeepAliveAccessibilityService）。
-             由 system_server 亲自 bind：进程优先级高、被杀后系统自动重绑、开机按启用列表自动重绑
-             —— 是国产 ROM 上目前唯一还稳的进程级保活手段。
-             能力已压到最低（见 res/xml/qinl_accessibility.xml）：只订阅窗口状态变化，
-             不读屏、不模拟操作、不收集任何信息。
-             ⚠ exported=true 是必须的（系统要能 bind 到它），但受 BIND_ACCESSIBILITY_SERVICE
-               权限保护，只有系统能绑得上。 -->
-        <service
-            android:name=".KeepAliveAccessibilityService"
-            android:exported="true"
-            android:label="@string/acc_keepalive_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/qinl_accessibility" />
-        </service>
-
-        <!-- ★★ 3.14.30 双进程互拉守护（用户：「后台划掉它也要能保护」）。
-             跑在 `:guard` 独立进程 —— 与主服务互为"目击证人"：
-             任一方被杀，另一方的 binder 立刻断开，随即把它拉回来（毫秒级，
-             比心跳闹钟的分钟级快得多，也不怕闹钟被 ROM 一起清掉）。
-             ⚠ 同应用跨进程绑定同 UID，exported=false 也绑得上，无需放开导出。 -->
-        <service
-            android:name=".GuardService"
-            android:process=":guard"
-            android:exported="false" />
-
-        <!-- 心跳看门狗：定时闹钟到点后由它把服务拉回来（服务被杀 → 1~5 分钟内自愈） -->
-        <receiver android:name=".ServiceWatchdogReceiver" android:exported="false">
-            <intent-filter>
-                <action android:name="com.qinl.car.pub.HEARTBEAT" />
-            </intent-filter>
-        </receiver>
-
-        <!-- ★★★ 3.14.47：唤醒协议的接收端（配 WakeProtocol / GuardService）。
-             借鉴迪控 keepalive_daemon 的保活设计 —— 把「叫醒主进程」做成一个**带回执的协议**。
-             必须**静态注册**：只有静态注册的 receiver 才由系统保管，
-             本 App 进程即便已被杀掉，系统也会为了投递这条广播把进程拉起来再执行 onReceive
-             —— 这正是"叫醒"能力的来源（动态注册的进程一死就没了，广播会被直接丢弃）。
-             ⚠ 只在本包内投递（发送方用 setPackage），故 exported=false；
-               intent-filter 里写死 action，避免与外部应用互通。 -->
-        <receiver android:name=".WakeRequestReceiver" android:exported="false">
-            <intent-filter>
-                <action android:name="com.qinl.car.pub.action.KEEPALIVE_WAKEUP" />
-            </intent-filter>
-        </receiver>
-
         <!-- MY_PACKAGE_REPLACED：覆盖安装新版本后系统会杀掉旧进程，这里顺手把服务拉回来，
-             否则用户装完新 APK 得手动打开一次 App 才有蓝牙解锁。 -->
+             否则用户装完新 APK 得手动打开一次 App 才有蓝牙解锁。
+             ★ 3.14.125：不再经由 ServiceWatchdogReceiver（已删），
+               BootReceiver 内部直接用 PendingIntent.getForegroundService 排豁免闹钟。 -->
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

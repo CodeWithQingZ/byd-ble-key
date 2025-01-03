@@ -1,10 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">BYD 控车</string>
-
-    <!-- ★★★ 无障碍保活锚点（KeepAliveAccessibilityService）—— 文案直接显示在系统「无障碍」设置页，
-         用户要在这里敢点「开启」，所以必须把"它干什么、不干什么"说清。 -->
-    <string name="acc_keepalive_label">后台保活（蓝牙守护）</string>
-    <string name="acc_keepalive_summary">保持蓝牙守护在后台运行：靠近自动解锁、离开自动落锁</string>
-    <string name="acc_keepalive_desc">开启后，系统会把本 App 的蓝牙守护长期保留在后台——划掉最近任务、息屏之后仍能检测车钥匙靠近与离开。\n\n本服务不读取屏幕内容、不模拟点击、不收集任何信息，只用于保持后台运行。</string>
 </resources>

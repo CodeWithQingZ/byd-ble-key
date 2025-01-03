@@ -1707,26 +1707,10 @@
     setKV('keepBattery', bat ? '已加入白名单' : '未加入（后台可能被杀）', bat ? 'ok' : 'warn');
     var perm = call('hasBlePerm') === '1';
     setKV('keepPerm', perm ? '已授权' : '未授权', perm ? 'ok' : 'danger');
-    // ★ 3.14.30（用户要「后台划掉也能保护」）：把双进程守护的在岗状态显出来 ——
-    //   出问题时能一眼分清是「守护没起来」还是「别的原因」，不用猜。
-    var g;
-    try { g = call('guardAlive') === '1'; } catch (e) { g = false; }
-    setKV('keepGuard', g ? '在岗（划掉后台仍工作）' : '未启动（点下方「自启动设置」并保持守护开启）',
-      g ? 'ok' : 'warn');
-    /* ★★★ 2026-10-02（用户：「无障碍也行，能确保后台完全存活就行」）：
-       无障碍保活锚点 —— 进程被系统长期绑定 + 被杀后系统自动重绑，
-       是国产 ROM 上目前唯一还稳的进程级保活。开启后隐藏引导文案。 */
-    var acc = false;
-    try { acc = call('accAlive') === '1'; } catch (e) { acc = false; }
-    setKV('keepAcc', acc ? '已开启（进程级最稳，划掉后台仍工作）' : '未开启（建议开启）',
-      acc ? 'ok' : 'warn');
-    var ah = $('accHint');
-    if (ah) ah.style.display = acc ? 'none' : '';
+    // ★★★ 3.14.125（方案二瘦身）：删除「双进程守护」（guardAlive）与「无障碍保活」（accAlive）
+    //   两行状态与按钮 —— 双进程互拉与无障碍锚点已整体移除，
+    //   保活只保留 CDM（配套设备唤醒）+ 托管扫描 + 开机自启。
   }
-  $('btnAcc').addEventListener('click', function () {
-    call('openAccessibility');
-    setTimeout(loadKeepAlive, 1500);   /* 用户从系统页回来后再刷一次状态 */
-  });
   $('btnBattery').addEventListener('click', function () { call('requestBattery'); setTimeout(loadKeepAlive, 1200); });
   $('btnAutoStart').addEventListener('click', function () { call('openAutoStart'); });
   $('btnPerm').addEventListener('click', function () { call('requestBlePerm'); setTimeout(loadKeepAlive, 1200); });

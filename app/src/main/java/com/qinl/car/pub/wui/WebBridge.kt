@@ -1950,35 +1950,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun batteryIgnored(): String = jbool(KeepAliveHelper.isBatteryOk(act))
 
-    /**
-     * ★ 3.14.30：双进程守护是否在岗（`:guard` 进程是否活着）。
-     * 用户要「划掉后台也能保护」，界面上得能一眼看出守护链路是否完整 ——
-     * 否则出问题时无法区分"是没保活"还是"是别的原因"。
-     */
-    @JavascriptInterface
-    fun guardAlive(): String = jbool(com.qinl.car.pub.BleScanService.guardBound)
-
-    /**
-     * ★★★ 2026-10-02：无障碍保活锚点是否已开启（用户：「无障碍也行，能确保后台完全存活就行」）。
-     *
-     * 这是目前唯一能让进程被系统**长期绑定**、且被杀后由系统自动重绑的手段 ——
-     * 代价是必须用户在系统设置里手动开一次，所以界面既要显示状态，也要能一键跳到那个页面。
-     */
-    @JavascriptInterface
-    fun accAlive(): String = jbool(KeepAliveHelper.isAccessibilityOn(act))
-
-    @JavascriptInterface
-    fun openAccessibility() {
-        ui.post {
-            try {
-                if (!KeepAliveHelper.openAccessibilitySettings(act)) {
-                    Toast.makeText(
-                        act, "打不开无障碍设置，请到系统设置 → 无障碍里手动开启", Toast.LENGTH_LONG
-                    ).show()
-                }
-            } catch (_: Throwable) {}
-        }
-    }
+    // ★★★ 3.14.125（方案二瘦身）：删除 guardAlive() 与 accAlive()/openAccessibility() ——
+    //   双进程守护（GuardService）与无障碍保活锚点（KeepAliveAccessibilityService）已整体移除。
 
     @JavascriptInterface
     fun requestBattery() {

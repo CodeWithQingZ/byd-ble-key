@@ -39,6 +39,9 @@ class CarCompanionService : CompanionDeviceService() {
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
         val mac = associationInfo.deviceMacAddress?.toString().orEmpty()
         AppLog.add("★ CDM 系统唤醒：车机进入范围 ${AppLog.maskId(mac)} → 凭豁免权拉起蓝牙服务")
+        // ★ 3.14.127：登记「系统级判定：车机在范围」。BleScanService 用它一票否决
+        //   「进程内扫描没收到广播 = 走远」——这是两次「车自己熄火」的根治点（详见那边注释）。
+        BleScanService.markCdmPresent()
         wakeBleService()
     }
 
@@ -46,6 +49,8 @@ class CarCompanionService : CompanionDeviceService() {
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
         val mac = associationInfo.deviceMacAddress?.toString().orEmpty()
         AppLog.add("CDM：车机离开范围 ${AppLog.maskId(mac)}")
+        // ★ 3.14.127：撤销上面的信任 —— 车机真走了，得让 lostLong 正常工作（该锁就锁）。
+        BleScanService.markCdmGone()
     }
 
     /**

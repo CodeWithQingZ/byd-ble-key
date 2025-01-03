@@ -189,7 +189,10 @@ object LegacyBleFrames {
         // ★★★ 3.14.91：与 CredentialManager.wantsDk() **共用同一判据** ——
         //   车端 authBluetoothProtocol 非 0（DK 车）时，老钥匙一律判为"不可用"，
         //   避免界面角标/门控与实际握手走的协议族再次对不上（3.14.79 起的老毛病）。
-        if (CredentialManager.wantsDk()) return false
+        // ★★★ 3.14.129：判据收紧为 `explicitlyLegacy()` —— 与真正的 legacy **入口**对齐：
+        //   协议未知时 legacy 入口已关闭（改走 DK），故此处也必须判"不可用"；
+        //   否则界面角标显示"老钥匙就绪"，用户以为可用、实际却走了 DK 路径。
+        if (!CredentialManager.explicitlyLegacy()) return false
         val mode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val user = CredentialManager.get(CredentialManager.BYD_USERNAME).trim()
         // ★ 3.14.110：扫码下发的 identifier(superId) 也算 uid11 的一个来源，纳入判据。

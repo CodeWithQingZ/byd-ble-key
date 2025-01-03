@@ -156,39 +156,8 @@ object KeepAliveHelper {
         false
     }
 
-    // ── ★★★ 2026-10-02：无障碍保活（进程级最强的一条）──────────────────────
-
-    /**
-     * 无障碍保活锚点是否已开启。
-     *
-     * 为什么单独做一项：它是目前**唯一能让进程被系统长期绑定**的手段 ——
-     *   前台服务会被厂商省电策略冻结；双进程互拉只防 OOM、防不了整包冻结；
-     *   闹钟在 Doze 下最短 9 分钟一次，还可能被 ROM 一起清掉。
-     * 而无障碍服务由 system_server 亲自 bind：优先级高，**被杀后系统还会自动重绑**。
-     *
-     * 代价只有一个：必须用户在系统设置里手动开一次（Android 不允许程序自己开，硬规定）。
-     */
-    fun isAccessibilityOn(ctx: Context): Boolean = KeepAliveAccessibilityService.isEnabled(ctx)
-
-    /**
-     * 跳到本机「无障碍」设置列表页。
-     *
-     * ⚠ 不直接跳本应用的服务详情页：各家无障碍页面的层级/类名差异太大，
-     *   部分 ROM 的详情页 Intent 根本不对外开放，强跳会失败。
-     *   统一打开列表页，再配合界面上的图文指引（"找到『后台保活（蓝牙守护）』→ 打开"）最稳。
-     */
-    fun openAccessibilitySettings(activity: Activity): Boolean {
-        try {
-            activity.startActivity(
-                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-            return true
-        } catch (t: Throwable) {
-            Log.w(TAG, "无障碍列表页打不开，退到应用详情页", t)
-        }
-        return openAppDetails(activity)
-    }
+    // ★★★ 3.14.125（方案二瘦身）：删除无障碍保活段（isAccessibilityOn / openAccessibilitySettings）——
+    //   KeepAliveAccessibilityService 已整体移除，保活只保留 CDM + 托管扫描 + 开机自启。
 
     /**
      * ★★★ 3.14.36：一行人类可读的保活状态（进通知展开视图）。
