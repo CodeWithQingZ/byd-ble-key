@@ -95,6 +95,13 @@ b{font-weight:600}
   transition:border-color .2s;
 }
 .card:hover{border-color:rgba(255,255,255,.1)}
+/* ★★★ 3.15.51（用户 2026-10-11「音效卡片…默认折叠 保活卡片默认折叠」）：
+   可折叠卡片 —— 点标题行切换 .folded；折叠时只留标题 + 右侧箭头。
+   `.fold-head` = 标题把手，`.fold-body` = 要收起的内容。 */
+.card.foldable > .fold-head{cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none}
+.card.foldable > .fold-head::after{content:"▾";opacity:.55;font-size:13px;transition:transform .18s ease}
+.card.foldable.folded > .fold-head::after{transform:rotate(-90deg)}
+.card.foldable.folded > .fold-body{display:none}
 .sec-title{
   font-size:13px;font-weight:600;color:var(--muted);
   margin:18px 6px 10px;letter-spacing:.5px;
@@ -334,11 +341,18 @@ html[data-theme="light"] .ctl[data-act="off"]        .ctl-svg{color:#6A46A8}
 .ac-sub{font-size:12px;color:var(--muted);margin-top:3px}
 
 /* 空调状态：并入 Hero 卡底部的**一行动态文字**（无独立卡片、无圆点图标） */
+/* ★★★ 3.15.51（用户 2026-10-11「首页第一个卡片。左对齐是空调数据。同一行右对齐，
+   加一个充电数据」）：hero 底部这行由"单段空调文字"改为**一行两栏** ——
+   左（#acLiveTxt）空调数据、右（#chgLive）充电数据，两端对齐撑满。 */
 .ac-live{
   margin-top:16px;padding-top:14px;
   border-top:1px solid rgba(255,255,255,.08);
-  font-size:12.5px;color:var(--muted);line-height:1.55;text-align:left;
+  font-size:12.5px;color:var(--muted);line-height:1.55;
+  display:flex;justify-content:space-between;align-items:center;gap:10px;
 }
+.ac-live #acLiveTxt{text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ac-live .ac-chg{text-align:right;white-space:nowrap}
+.ac-live .ac-chg.on{color:var(--ok)}
 html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
 .ac-live.on{color:var(--ok)}
 .ac-live em{font-style:normal;color:var(--sub);font-size:11.5px}
@@ -806,6 +820,28 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   max-height:240px;overflow-y:auto;white-space:pre-wrap;word-break:break-all;
   font-family:ui-monospace,Menlo,"Cascadia Code",monospace;margin:0;
   -webkit-user-select:text;user-select:text;
+}
+/* ★★★ 3.15.61：更新日志卡 = 累计版本历史（新→旧）—— 去掉等宽/pre-wrap，改成排版列表 */
+.log.chg{
+  font-family:inherit;white-space:normal;word-break:normal;
+  max-height:42vh;overflow-y:auto;padding:12px 12px 6px;
+}
+.chg-ver{
+  display:flex;align-items:center;gap:6px;
+  font-size:13px;font-weight:700;color:var(--txt);
+  margin:14px 0 6px;padding-bottom:5px;border-bottom:1px solid var(--line);
+}
+.chg-ver:first-child{margin-top:0}
+.chg-ver .chg-tag{
+  font-size:10px;font-weight:600;color:var(--accent);
+  border:1px solid var(--accent);border-radius:6px;padding:0 5px;line-height:15px;
+}
+.chg-item{
+  position:relative;padding-left:13px;margin-top:3px;
+  font-size:12px;line-height:1.75;color:var(--muted);
+}
+.chg-item::before{
+  content:"·";position:absolute;left:2px;top:0;color:var(--accent);font-weight:700;
 }
 .mini-btn{
   background:var(--card2);border:1px solid var(--line);color:var(--muted);

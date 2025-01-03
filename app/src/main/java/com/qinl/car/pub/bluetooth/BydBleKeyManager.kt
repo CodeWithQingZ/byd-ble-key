@@ -102,7 +102,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
                     .apply()
                 CredentialManager.put(PURGE_FLAG, "1")
                 AppLog.add(
-                    "已清除历史内置/污染钥匙数据（KA ${nKa} 字符 / DK ${nDk} 字符 / spDks ${nSp} 字符" +
+                    "已清除历史内置/污染钥匙数据（KA ${nKa} 字符 / 钥匙 ${nDk} 字符 / spDks ${nSp} 字符" +
                         "；旧 sp 残留 ka ${legacyKa.length} 字符 / cert ${legacyCert.length} 字符 / vin ${legacyVin.length} 字符）" +
                         " → 现在没有蓝牙钥匙，请到「设置」页填好比亚迪账号密码并保存，App 会自动获取钥匙（无需扫码）"
                 )
@@ -198,11 +198,11 @@ class BydBleKeyManager private constructor(private val context: Context) {
             }
             val ok = back.contains(dk)
             AppLog.add(
-                "[扫码] spVehiclieBtDKs 重建：${enc.length} 字符（4 的倍数=${enc.length % 4 == 0}）" +
+                "[扫码] 内置钥匙数据重建：${enc.length} 字符（4 的倍数=${enc.length % 4 == 0}）" +
                     " 往返自检=${if (ok) "通过" else "失败 → " + back.take(120)}"
             )
             // ★ 3.14.73（安全审计）：系统 logcat 也不能留 VIN（adb logcat 可读）
-            Log.i(TAG, "spVehiclieBtDKs 已用真实钥匙重建：vin=${AppLog.maskId(vin)} keyNo=$keyNumber 条目数=${list.length()} 密文长度=${enc.length}（无前缀=${!enc.startsWith("F") && !enc.startsWith("S")}）")
+            Log.i(TAG, "内置钥匙数据已用真实钥匙重建：vin=${AppLog.maskId(vin)} keyNo=$keyNumber 条目数=${list.length()} 密文长度=${enc.length}（无前缀=${!enc.startsWith("F") && !enc.startsWith("S")}）")
             return enc
         }
 
@@ -344,7 +344,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
         if (real.isEmpty()) return ""
         if (isSpDksWellFormed(real)) return real
         AppLog.add(
-            "⚠ spVehiclieBtDKs 是坏件（长度 ${real.length}，非 4 的倍数或带档位前缀）→ 已作废，" +
+            "⚠ 内置钥匙数据是坏件（长度 ${real.length}，非 4 的倍数或带档位前缀）→ 已作废，" +
                 "请到设置页重新保存账号密码以按真实 dk 重建。"
         )
         CredentialManager.put(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "")
@@ -383,7 +383,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
             // 激活：入参必须是 spVehiclieBtDKs 密文（createAuthenticationFrame 的唯一签名）
             val sp = getSpVehiclieBtDKs()
             if (sp.isEmpty()) {
-                onLog("   ✗ 没有可用的 spVehiclieBtDKs（未按真实 dk 组装）→ 跳过激活。请到设置页重新保存账号密码。")
+                onLog("   ✗ 没有可用的内置钥匙数据（未按真实钥匙组装）→ 跳过激活。请到设置页重新保存账号密码。")
                 return false
             }
             val r = BtJniUtils.createAuthenticationFrame(sp)
@@ -393,7 +393,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
                     (if (r != null && r.isNotEmpty()) "：" + r.joinToString("") { "%02x".format(it) }.take(64) else "")
             )
             if (r == null || r.isEmpty()) {
-                onLog("   ✗ so 对这份 spVehiclieBtDKs 返回 0 字节 —— 材料不被接受，认证不会通过。")
+                onLog("   ✗ so 对这份内置钥匙数据返回 0 字节 —— 材料不被接受，认证不会通过。")
                 return false
             }
             true

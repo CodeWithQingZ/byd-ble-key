@@ -215,7 +215,7 @@ object LegacyBleFrames {
             val sid = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID).trim()
             if (sid.length >= 11) {
                 com.qinl.car.pub.AppLog.add(
-                    "老钥匙 uid 退化：手机号/号码候选/账号均缺，暂用 superId 切片 ${sid.substring(0, 11)}（本车实测预期 code=40）")
+                    "蓝牙 uid 退化：手机号/号码候选/账号均缺，暂用 superId 切片 ${sid.substring(0, 11)}（本车实测预期 code=40）")
                 out.add(sid.substring(0, 11))
             }
         }
@@ -281,7 +281,15 @@ object LegacyBleFrames {
         val watchId = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID).trim()
         // ★ 2026-10-07：手机号（shared_bt_phone）= uid11 首选来源，纳入缓存键以免改后不刷新。
         // ★ 3.14.162：并入号码候选 —— BLE_WATCH_PHONE 为空时它是唯一可用来源，必须进缓存键。
-        val phone = watchPhone()
+        // ★★★ 2026-10-11（用户实测铁证）：uid11 判据**必须与 [resolveLogin] 同口径** ——
+        //   原来只认 watchPhone()（= BLE_WATCH_PHONE → 号码候选），**不含登录账号**。
+        //   而"清除数据后主账户登录"根本挖不到车主号：车主本人看自己的车，车辆列表**不带**
+        //   `empowerMobile`（该字段语义是"这车被授权给了谁"）⇒ BLE_WATCH_PHONE 恒空
+        //   ⇒ 这里恒判"未就绪" ⇒ 界面恒显示「蓝牙钥匙缺失」；
+        //   可 resolveLogin() 有账号兜底、照样能控车 ⇒ "能控车却显示缺失"。
+        //   兜底到 BYD_USERNAME 后：主账户 uid11=账号手机号=车主号（正确）；授权账户本来就
+        //   挖得到 empowerMobile（走不到兜底），行为不变。两处口径就此统一。
+        val phone = watchPhone().ifEmpty { user }
         val cands = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE_CANDS, "").trim()
         val pass = CredentialManager.get(CredentialManager.BYD_PASSWORD).trim()
         val bt = CredentialManager.get(CredentialManager.BLE_WATCH_PWD).trim()
@@ -324,7 +332,7 @@ object LegacyBleFrames {
             val sid = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID).trim()
             if (sid.length >= 11) {
                 com.qinl.car.pub.AppLog.add(
-                    "老钥匙 uid 退化：无手机号来源，暂用 superId 切片 ${sid.substring(0, 11)}（本车实测预期 code=40）")
+                    "蓝牙 uid 退化：无手机号来源，暂用 superId 切片 ${sid.substring(0, 11)}（本车实测预期 code=40）")
                 sid.substring(0, 11)
             } else ""
         }

@@ -46,6 +46,100 @@ internal object BydLoginKeyFetch {
         runCatching { prepareLegacyLogin() }
             .getOrElse { "✗ 自动准备异常：" + (it.message ?: it.javaClass.simpleName) }
 
+    // ───────────────────────── 四步登录流程（2026-10-11 用户规格）─────────────────────────
+
+    /** 「登录」四步里一步的结果（供界面逐步渲染）。 */
+    data class LoginStep(val index: Int, val name: String, val ok: Boolean, val msg: String)
+
+    /**
+     * ★★★ 2026-10-11（用户规格）：**点击登录 = 四步串行，全部成功才算登录完成**：
+     *   ① 登录（账号 / 密码 / 控制密码）
+     *   ② 判定账户身份（主账户 / 授权账户）
+     *   ③ 获取车辆 VIN
+     *   ④ 获取蓝牙钥匙
+     *
+     * 每步完成即回调 [onStep]（界面据此把四步一条条点亮）；**任一步失败即中断**
+     * （后一步都以前一步为前提），调用方据返回列表决定是否放行「退出登录」。
+     *
+     * ⚠ 控制密码校验（官方 `verifyControlPassword`）技术上**需要 VIN** ——
+     *   第①步内部先静默取一次 VIN（幂等），第③步只是把它显式列出来。
+     */
+    suspend fun runLoginFlow(onStep: (LoginStep) -> Unit): List<LoginStep> {
+        val out = ArrayList<LoginStep>()
+        fun emit(i: Int, name: String, ok: Boolean, msg: String) {
+            val s = LoginStep(i, name, ok, msg)
+            out.add(s)
+            onStep(s)
+        }
+
+        // ── ① 登录（账号 / 密码 / 控制密码）────────────────────────────────
+        val cfg = BydLocal.config()
+        if (cfg == null) { emit(1, "登录", false, "还没填比亚迪账号 / 密码"); return out }
+        val session = try {
+            BydLocal.clearSession()
+            BydLocal.session(forceRelogin = true)
+        } catch (t: Throwable) {
+            emit(1, "登录", false, "账号或密码错误：" + friendly(t)); return out
+        }
+        val vin0 = try { BydLocal.ensureVin().trim() } catch (_: Throwable) { "" }
+        if (vin0.isEmpty()) {
+            emit(1, "登录", false, "登录成功，但该账号下没取到车辆（未绑定 / 未激活车联网？）"); return out
+        }
+        // 远程控制密码（PIN）——只**探测状态并显示**，不阻断登录。
+        //   ★★★ 2026-10-11（用户实测「PIN 对却报密码错误」）：官方口径是
+        //     `commandPwd = md5Hex(pin)`（`BydCore.verifyControlPassword` BydCore）。
+        //     之前这里把**明文 PIN** 直接塞进 inner 的 commandPwd（buildVerifyPinInner 原样 put），
+        //     云端拿明文去比对已存 PIN ⇒ 必回 code=3「密码错误」——PIN 是对的也报错。
+        //     现改为 [BydCar.commandPwd]（= md5Hex，与控车链路同源）。
+        //   ★「是否开启远程控制验证」：官方**没有**独立查询接口（autokey 全库仅 3 个
+        //     vehicleswitch 端点）——只能**送验一次**看云端回码：
+        //       · 成功（code=0）      ⇒ 已开启，且 PIN 正确；
+        //       · code=3             ⇒ 已开启，但云端认的 PIN 与我们发的 md5 不符（PIN 不对 / 剩余次数见 message）；
+        //       · 240 / 246 / 其它   ⇒ 如实回显原文（授权账户无法校验 / 云服务未开通 …）。
+        //   ⚠ 无论成败**都不阻断登录**：PIN 只在控车时使用，登录 / 看车况 / 取钥匙都不需要它。
+        val pin = CredentialManager.get(CredentialManager.BYD_PIN).trim()
+        val maskedUser = maskPhone(CredentialManager.get(CredentialManager.BYD_USERNAME).trim())
+        val pinStatus: String = if (pin.isEmpty()) {
+            "未设置（或官方主 App 已关闭远程控制密码）"
+        } else {
+            try {
+                BydCar.verifyPin(http, cfg, session, vin0, BydCar.commandPwd(pin) ?: pin)
+                "已开启 · PIN 正确"
+            } catch (t: Throwable) {
+                "校验未通过 —— " + friendly(t)
+            }
+        }
+        emit(1, "登录", true, "账号 / 密码正确（$maskedUser）· 远程控制密码：$pinStatus")
+
+        // ── ② 判定账户身份（主账户 / 授权账户）─────────────────────────────
+        val ownerPhone = try {
+            fetchOwnerPhone(cfg, session, vin0).first
+        } catch (_: Throwable) { "" }
+        emit(2, "账户身份", true,
+            if (ownerPhone.isNotEmpty()) "授权账户（车主号 ${maskPhone(ownerPhone)}）"
+            else "主账户（车主本人）")
+
+        // ── ③ 获取车辆 VIN ─────────────────────────────────────────────────
+        emit(3, "车辆 VIN", vin0.isNotEmpty(), vin0.ifEmpty { "未取到 VIN" })
+
+        // ── ④ 获取蓝牙钥匙 ─────────────────────────────────────────────────
+        val keyMsg = try { prepareLegacyLogin() } catch (t: Throwable) {
+            "✗ 取钥匙异常：" + friendly(t)
+        }
+        val keyOk = keyMsg.trimStart().startsWith("✓") &&
+            com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()
+        emit(4, "蓝牙钥匙", keyOk, keyMsg.lineSequence().firstOrNull()?.trim().orEmpty())
+
+        return out
+    }
+
+    /** 异常 → 给用户看的一句话（带 code）。 */
+    private fun friendly(t: Throwable): String {
+        val e = t as? BydException
+        val msg = e?.message ?: t.message ?: t.javaClass.simpleName
+        return if (e != null && e.code.isNotBlank()) "（code=${e.code}）$msg" else msg
+    }
+
     /** 进程内节流：距上次自动尝试不足 10 分钟就不重跑（服务重启 ⇒ 归零 ⇒ 再试一次，合理）。 */
     @Volatile
     private var lastAutoTryMs = 0L
@@ -94,10 +188,13 @@ internal object BydLoginKeyFetch {
             val now = System.currentTimeMillis()
             if (now - lastAutoTryMs < AUTO_RETRY_GAP_MS) return ""
             lastAutoTryMs = now
-        } else {
-            lastAutoTryMs = System.currentTimeMillis()
         }
-        return autoPrepare()
+        // ★ 3.15.45：**成功才占节流**。原实现无论成败都在跑之前更新 lastAutoTryMs ⇒
+        //   保存账号那次失败后，服务重建（force=false）会被 10 分钟节流挡住、干等 ——
+        //   这正是"登录后钥匙一直下不来"的一环。现在失败（✗）清零，让重建 / 下次保存立刻可重试。
+        val res = autoPrepare()
+        lastAutoTryMs = if (res.startsWith("✓")) System.currentTimeMillis() else 0L
+        return res
     }
 
     // ★ 3.15.24（规格 v2 §3#3）：原 `reconcileProtoMode()`（服务启动时把误写的 "legacy" 清掉）
@@ -112,14 +209,35 @@ internal object BydLoginKeyFetch {
      * @return 可显示给用户的文本（同时也写进 AppLog，随日志上传）。
      */
     suspend fun prepareLegacyLogin(): String {
-        val cfg = BydLocal.config() ?: return "✗ 还没填比亚迪账号 / 密码 —— 先到设置页填好并保存"
+        val cfg = BydLocal.config() ?: run {
+            val t = "✗ 还没填比亚迪账号 / 密码 —— 先到设置页填好并保存"
+            AppLog.add("[蓝牙直连] " + t)
+            return t
+        }
         val session = try {
             BydLocal.session()
         } catch (t: Throwable) {
-            return "✗ 登录失败：${t.javaClass.simpleName}：${t.message ?: ""}"
+            val e = "✗ 登录失败：${t.javaClass.simpleName}：${t.message ?: ""}"
+            AppLog.add("[蓝牙直连] " + e)
+            return e
         }
-        val vin = try { BydLocal.vin().trim() } catch (_: Throwable) { "" }
-        if (vin.isEmpty()) return "✗ 本机还没有 VIN —— 先保存账号并同步一次车况"
+        // ★ 3.15.45：VIN 兜底自拉 —— 不再依赖"车况刷新抢先落盘"。
+        //   保存账号后，取钥匙与车况刷新是**两条并发协程**，取钥匙常抢先读到空 VIN 而**静默失败**
+        //   （实机：U8 v3.15.41 登录成功、VIN 随后下发，却无任何 [蓝牙直连] 日志 ⇒ 卡在此处）。
+        //   现在：VIN 空 → 自己走一次「车辆列表」（与挖车主号同一接口，不多花请求）→ 拿到再继续。
+        var vin = try { BydLocal.vin().trim() } catch (_: Throwable) { "" }
+        if (vin.isEmpty()) {
+            AppLog.add("[蓝牙直连] 本机暂无 VIN → 主动从云端车辆列表拉取一次")
+            vin = try { BydLocal.ensureVin().trim() } catch (t: Throwable) {
+                AppLog.add("[蓝牙直连] 拉取 VIN 异常：" + (t.message ?: t.javaClass.simpleName))
+                ""
+            }
+        }
+        if (vin.isEmpty()) {
+            val t = "✗ 本机还没有 VIN，云端车辆列表也没取到 —— 请确认该账号下已绑定车辆并激活车联网"
+            AppLog.add("[蓝牙直连] " + t)
+            return t
+        }
 
         // ★ ① 先从**账号体系**挖「车机认的手机号」（车主号）。
         //   车机认的 uid11 是"车级车主手机号"，不是"当前登录账号的手机号"（授权账户 code=40 的真因）。
@@ -147,15 +265,20 @@ internal object BydLoginKeyFetch {
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd)
         if (proto.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_AUTH_PROTO, proto)
 
-        // ★ ③ 挖到车主号 ⇒ 接进 uid11 首选（BLE_WATCH_PHONE）+ 并进号码候选。
-        //   挖不到（账号体系不给）⇒ **不动任何键**，沿用原有兜底链（账号手机号 / 已存号码）。
+        // ★★★ ③ uid11 **一律落"车主号"**（用户 2026-10-11 定稿）：
+        //   · **主账户**：登录账号本人就是车主 ⇒ 账号体系**不返回** empowerMobile（挖号必空）
+        //     ⇒ 直接填**登录账号手机号**（=车主号）。
+        //   · **授权账户**：登录账号 ≠ 车主号 ⇒ 填挖到的 `empowerMobile`（=车主号）。
+        //   ⇒ BLE_WATCH_PHONE 恒为"车主号"，与 isLegacyReady()/resolveLogin() 的口径彻底一致，
+        //     不再依赖运行时 ifEmpty 兜底（界面角标 / 握手 / 日志三者同源，杜绝"能控车却显示缺失"）。
         val beforePhone = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE).trim()
-        if (ownerPhone.isNotEmpty()) {
+        val carOwnerPhone = ownerPhone.ifEmpty { CredentialManager.get(CredentialManager.BYD_USERNAME).trim() }
+        if (carOwnerPhone.isNotEmpty()) {
             val existing = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE_CANDS, "").trim()
-            val merged = (listOf(ownerPhone) + existing.split(',').map { it.trim() })
+            val merged = (listOf(carOwnerPhone) + existing.split(',').map { it.trim() })
                 .filter { it.isNotEmpty() }.distinct().joinToString(",")
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, merged)
-            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, ownerPhone)
+            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, carOwnerPhone)
         }
 
         // ★ ④ 车机 MAC —— 云端 `bluetoothMacAddress` 是**官方权威值**（老钥匙车同样返回，实测）。
@@ -176,19 +299,19 @@ internal object BydLoginKeyFetch {
         //   本车 proto=1（DK 车）legacy 连续多轮成功（解锁 405ms、飞行模式 571ms）⇒ 统一 legacy。
         // ★ 3.15.24（规格 v2 §3#2）：**统一走老钥匙** —— 不再按车端协议族分流。
         CredentialManager.put(CredentialManager.BLE_PROTO_MODE, "legacy")
-        val modeNote = "协议=老钥匙 legacy（统一；车端协议族=${proto.ifEmpty { "(未知)" }} 仅记录、不参与分流）"
+        val modeNote = "协议=标准（统一；车端协议族=${proto.ifEmpty { "(未知)" }} 仅记录、不参与分流）"
 
         val masked = maskPhone(CredentialManager.get(CredentialManager.BYD_USERNAME).trim())
         val t = buildString {
             append("✓ 蓝牙直连已就绪（登录直取 · 未扫码）\n")
             append("  uid11 来源：")
             if (ownerPhone.isNotEmpty()) {
-                append("账号体系车主号 ${maskPhone(ownerPhone)}")
+                append("授权账户 → 挖到车主号 ${maskPhone(ownerPhone)}")
                 if (beforePhone.isNotEmpty() && beforePhone != ownerPhone) {
                     append("（原 ${maskPhone(beforePhone)} 已替换）")
                 }
             } else {
-                append("账号手机号 $masked（⚠ 账号体系没挖到车主号，沿用兜底链）")
+                append("主账户 → 登录账号即车主号 $masked")
             }
             append("\n  pwd14 = 云端 blueToothPassword（${pwd.length} hex）")
             append("\n  ").append(modeNote).append(macNote)

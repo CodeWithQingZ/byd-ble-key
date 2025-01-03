@@ -334,6 +334,19 @@ class BleScanService : Service() {
         //   不需要、也不该用时间冷却去拖慢它。
         const val AUTO_ACTION_COOLDOWN_MS = 15000L   // 云端动作冷却 15s（防短时间重复下发）
 
+        // ★★★ 3.15.44（用户：「App 划掉后台拉起后为什么会执行锁车或者解锁动作」）：
+        //   currentState 原是**纯实例变量**（初值 UNKNOWN），服务一旦重建就归零 ——
+        //   重建后第一轮就把「你现在在不在车边」当成一次全新的走近/走远事件动作。
+        //   两道护栏：
+        //     · 【方案 A】把 NEAR/FAR **持久化**，重建时读回（连同写入时刻，太旧则作废）；
+        //     · 【方案 B】重建后 [REBUILD_SILENT_MS] 内**只喂状态机、不执行自动控车**。
+        const val KEY_PROX_STATE = "ble_prox_state"           // 持久化的靠近状态名（NEAR/FAR）
+        const val KEY_PROX_STATE_AT = "ble_prox_state_at"     // 该状态的落盘时刻
+        /** 恢复上限：状态保存超过这么久（服务停机太久）⇒ 视为失效，重置为 UNKNOWN。 */
+        const val PROX_STATE_RESTORE_MAX_MS = 10 * 60 * 1000L
+        /** 服务重建后的自动动作静默期（用户定 3 秒）。 */
+        const val REBUILD_SILENT_MS = 3_000L
+
         var isRunning = false
             private set
 
@@ -1035,6 +1048,11 @@ class BleScanService : Service() {
     private var bluetoothAdapter: BluetoothAdapter? = null
     private var currentState: State = State.UNKNOWN
 
+    /** ★★★ 3.15.44：服务重建后的自动动作静默截止时刻（方案 B）。
+     *  在这之前 [autoAction] 一律直接返回 —— 状态机照常更新，只是不发控车命令。 */
+    @Volatile
+    private var rebuildSilentUntil = 0L
+
     // ★★★ 3.14.111：蓝牙判定层的时间冷却全部移除（用户定案「蓝牙不需要冷却」）。
     //   只留一个「云端动作时间」—— 冷却只对云端兜底生效，蓝牙实时判定不吃冷却。
     private var lastCloudActionAt = 0L  // 上次**云端**动作时间（仅云端兜底冷却用）
@@ -1061,14 +1079,9 @@ class BleScanService : Service() {
     //   3.15.7 删掉、现按要求原样恢复。
     //   · nearStreak ：连续「够近」（**最新样本** ≥ 进入阈值）的轮数，凑满 [CONN_NEAR_CONFIRM] 判靠近；
     //   · farStreak  ：连续「够远」（**中位** ≤ 离开阈值）的轮数，凑满用户设的去抖次数判远离。
-    //   ⚠ 只在**阈值方案**下更新；切换方案时一并清零（见 [proxModeApplied]）。
+    //   ★ 3.15.49：判定方案二选一已取消 ⇒ 不再需要"切方案清零"那套（[proxModeApplied] 已删）。
     private var nearStreak = 0
     private var farStreak = 0
-
-    /** 上一次判定实际用的方案（"threshold"/"trend"，空 = 还没判过）。
-     *  用途：用户在设置页切方案后，把**两套**判定状态全部清零 —— 否则会带着旧方案攒的
-     *  计数/组值继续判（例如从趋势切回阈值时，old 的 trendGroups 还在、阈值侧计数却是陈的）。 */
-    private var proxModeApplied = ""
 
     // ★★★ 3.15.8（趋势判定，见 [evaluateProximity]）：取代 3.15.7 的「1 秒聚合样本」。
     //   · groupAccum  ：当前正在攒的那一组（最多 [TREND_GROUP_SAMPLES]=5 个 200ms 读数）
@@ -1129,6 +1142,13 @@ class BleScanService : Service() {
         //   不清就会出现「新起的服务永不扫描」（比不省电严重得多，等于功能坏了）。
         sleepMode = false
         sleepSinceAt = 0L
+        // ★★★ 3.15.44（用户：「划掉后台拉起后为什么会执行锁车或者解锁动作」）：
+        //   ① 方案 A —— 读回上次的靠近状态，别让重建把「当前在不在车边」抹成 UNKNOWN；
+        //   ② 方案 B —— 无论恢复成败，先开 [REBUILD_SILENT_MS] 静默期，
+        //      这段时间内状态机照常收敛，但不执行任何自动锁车/解锁（见 [autoAction]）。
+        restoreProximityState()
+        rebuildSilentUntil = System.currentTimeMillis() + REBUILD_SILENT_MS
+        log("重建静默期：${REBUILD_SILENT_MS / 1000}s 内不执行自动锁车/解锁（先喂稳状态机）")
         // ★★★ 3.15.1 二次（用户 2026-10-09）：「4 服务被系统拉起。再判断一次运动状态。
         //   如果不是运动状态 30 秒后停止扫描。」⇒ 起来后给 30 秒观察窗，窗内先扫着。
         //   ⚠ 没这个窗会变成"0 秒后停"：进程内的 [MotionGate.lastMotionAt] 初值是 0，
@@ -2076,12 +2096,51 @@ class BleScanService : Service() {
 
     /** 把最新 RSSI/状态即时推给界面（WebBridge → JS onBleState） */
     private fun pushState() {
+        persistProximityState()   // ★ 3.15.44：状态变化即落盘（方案 A）
         for (l in stateListeners) {
             try { l(lastRssi, proximityState, handshakeVerified) } catch (_: Throwable) {}
         }
         // ★ 3.14.31：顺手把前台通知也刷成最新实测值（2 秒节流）。
         //   这样「通知栏/锁屏上信号在跳」本身就是「后台真的在工作」的证据。
         refreshNotification()
+    }
+
+    /**
+     * ★★★ 3.15.44（方案 A）：服务重建时读回上次的靠近状态。
+     *
+     *  · 有记录且未过期（≤ [PROX_STATE_RESTORE_MAX_MS]）⇒ 恢复为 NEAR / FAR；
+     *  · 无记录 / 已过期 / 值非法 ⇒ 保持 UNKNOWN（并打日志说明）。
+     *
+     *  为什么必须做：`currentState` 是实例变量，重建即归 UNKNOWN，
+     *  于是第一轮就把「你现在在不在车边」当成一次**全新的**走近/走远事件 → 误触发。
+     */
+    private fun restoreProximityState() {
+        try {
+            val name = statePrefs.getString(KEY_PROX_STATE, null) ?: return
+            val at = statePrefs.getLong(KEY_PROX_STATE_AT, 0L)
+            val age = System.currentTimeMillis() - at
+            if (at <= 0L || age < 0L || age > PROX_STATE_RESTORE_MAX_MS) {
+                log("靠近状态未恢复（保存于 ${age / 1000}s 前，超过 ${PROX_STATE_RESTORE_MAX_MS / 1000}s）→ 重置为 UNKNOWN")
+                return
+            }
+            currentState = try { State.valueOf(name) } catch (_: Throwable) { return }
+            proximityState = when (currentState) {
+                State.NEAR -> "靠近"
+                State.FAR -> "远离"
+                else -> "未知"
+            }
+            log("靠近状态已恢复：$currentState（保存于 ${age / 1000}s 前）")
+        } catch (_: Throwable) {}
+    }
+
+    /** ★★★ 3.15.44（方案 A）：把当前靠近状态 + 时刻落盘，供服务重建时读回。 */
+    private fun persistProximityState() {
+        try {
+            statePrefs.edit()
+                .putString(KEY_PROX_STATE, currentState.name)
+                .putLong(KEY_PROX_STATE_AT, System.currentTimeMillis())
+                .apply()
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -2111,34 +2170,22 @@ class BleScanService : Service() {
         //   广播那条路在连接建立后必然收不到（车机被连着就不广播，3.14.142 实测 3 分钟零收获），
         //   而连接态 RSSI 是每秒一个值、100% 有效、3 分钟零断开、熄屏也照样读。
         //
-        //   ★★★ 3.15.21（#231，用户 2026-10-10：「把原来的阈值方案还原，两套方案做成按钮切换
-        //     默认阈值方案」）：**本函数同时承载两套判定，按用户选的方案分流** ——
-        //       · [PROX_MODE 阈值方案]（**默认**）= 3.15.6 及以前的「三段迟滞 + 连续确认」，
-        //         参数 = 进入阈值 / 离开阈值 / 去抖次数（次数，3~15，默认 5）；
-        //       · [趋势方案] = 3.15.8+ 的「组 + 滑动窗口 + 变化速率」，参数 = 防抖时长（秒）。
-        //     两套各自完整、互不干扰；共用「取样本 → 对外状态 → 诊断日志」这三段。
+        //   ★★★ 3.15.49（用户 2026-10-11）：判定方案二选一**已取消**。本函数只保留**阈值方案**
+        //     （3.15.6 及以前的「三段迟滞 + 连续确认」，参数 = 进入/离开阈值 + 去抖次数）；
+        //     趋势判定改为叠加在阈值之上的**两个可选开关**（见下方 [unlockTrend] / [leaveTrend]）。
         if (actionBusy) return           // 直控执行中（探针会被控车流程牵连），本轮跳过
 
         val now = System.currentTimeMillis()
 
-        // ══════════ ★★★ 3.15.21（#231）：判定方案（阈值 / 趋势）══════════
-        //   默认 [CredentialManager.PROX_MODE] 未写入 ⇒ "threshold"（阈值方案）。
-        //   切方案时把**两套**判定状态全部清零 —— 否则会带着旧方案攒的计数/组值继续判
-        //   （如从趋势切回阈值时，old 的组值还在窗口里、阈值侧计数却是陈的）。
-        val mode = CredentialManager.proxMode()
-        if (mode != proxModeApplied) {
-            if (proxModeApplied.isNotEmpty()) {
-                log("判定方案切换 ▶ " + (if (mode == "trend") "趋势方案（组+滑动窗口）"
-                                            else "阈值方案（进入/离开阈值 + 去抖次数）")
-                    + "｜判定状态已清零")
-            }
-            proxModeApplied = mode
-            nearStreak = 0; farStreak = 0
-            groupAccum.clear(); trendGroups.clear(); stillGroups = 0
-            connWindow.clear()
-            rssiTrendDir = 0
-        }
-        val trendMode = (mode == "trend")
+        // ══════════ ★★★ 3.15.49（用户 2026-10-11）：趋势判定改为**两个可选开关** ══════════
+        //   阈值方案**永远生效、不可取消**；趋势只作为叠加选项（见下方判定分流）：
+        //     · unlockTrend ⇒ 解锁走**串联**（阈值达标 ∧ 趋势递增）
+        //     · leaveTrend  ⇒ 锁车走**并联**（阈值达标 ∨ 趋势递减）
+        //   默认全关 ⇒ 行为 = 3.15.6 阈值方案（零回归）。开关每轮现读 ⇒ 改了下一轮即生效。
+        //   ⚠ 趋势链（[feedTrend] / [trendGroups] / [rate]）**无条件喂养**、不依赖开关 ——
+        //     开关只在判定时决定"要不要用趋势结果"，所以中途开/关不需要重建窗口。
+        val unlockTrend = CredentialManager.trendUnlock()
+        val leaveTrend = CredentialManager.trendLeave()
 
         // ── 两套参数（各自独立；只读自己那套，另一套仅用于诊断日志展示）─────
         //   阈值方案：进入阈值 / 离开阈值 / 去抖**次数**（3~15，默认 5）
@@ -2161,17 +2208,17 @@ class BleScanService : Service() {
         if (sampleValid) markSeen()
 
         // ★★★ 3.15.8：**有效样本喂进分组链**（无效 / 未连上不喂 —— 用户「远离只做信号 -95 之前的」）。
-        //   ⚠ 不是每轮落一个组：内部每 [TREND_GROUP_SAMPLES]=5 个 200ms 采样才落 1 个组值，
-        //     所以 1 组 = 1 秒；返回值 = 本轮是否**刚落新组**（判定只在这一轮做）。
+        //   ⚠ 不是每轮落一个组：内部每 [TREND_GROUP_SAMPLES]=5 个 200ms 采样才落 1 个组值（1 组 = 1 秒）。
+        //   ★ 3.15.49：趋势不再有独立分支 ⇒ 这里只负责**持续喂养**，结果由下方 [rate]/[trendGroups] 取用。
         //   ⚠ 中断超过 [TREND_STALE_MS] 之后的第一帧：**整条链作废重来** ——
         //     否则断开前攒的老组会混进断开后的新窗口（3.15.7 的"旧值当真判方向"就是这么来的）。
-        val newGroup = if (sampleValid) {
+        if (sampleValid) {
             if (lastSampleAt > 0L && now - lastSampleAt > TREND_STALE_MS) {
                 groupAccum.clear(); trendGroups.clear(); stillGroups = 0
             }
             lastSampleAt = now
             feedTrend(rawConn)
-        } else false
+        }
 
         val med = if (sampleValid) pushConnSample(rawConn) else Int.MIN_VALUE
 
@@ -2185,16 +2232,9 @@ class BleScanService : Service() {
         // ── 趋势（3.15.12 核心量）：组值序列的**最小二乘斜率 = 变化速率**(dB/s)；
         //    组数不够 M 个为 NaN。
         //    窗口越长 ⇒ 斜率估计的方差越小（更稳）、对"刚开始变化"的滞后越大（更慢）。
-        val mGroups = maxGroups()
+        //    ★ 3.15.49：趋势只在两个可选开关打开时作为判据使用（见下方阈值分支）——
+        //      此处**无条件求速率**供其取用，与开关无关（开关改动不影响窗口重建）。
         val rate = trendRate()
-        val trendTxt = when {
-            rate.isNaN() -> "采样中 ${trendGroups.size}/$mGroups 组"
-            rate >= TREND_RATE_HYST_LOCK -> "强递增"
-            rate >= TREND_RATE_MIN -> "递增"
-            rate <= -TREND_RATE_HYST_LOCK -> "强递减"
-            rate <= -TREND_RATE_MIN -> "递减"
-            else -> "无"
-        }
 
         // ── 诊断日志（1 秒一条，这是判读本版的主要窗口）──────────────
         //
@@ -2204,121 +2244,24 @@ class BleScanService : Service() {
             lastProxDiagAt = now
             val aliveTxt = if (GattProbe.lastAliveAt > 0L)
                 "${(now - GattProbe.lastAliveAt) / 1000}s" else "从未"
-            if (trendMode) {
-                log("靠近诊断 方案=趋势｜源=连接｜RSSI=" +
-                    (if (sampleValid) "${rawConn}dBm" else "无") +
-                    "｜组值=${if (trendGroups.isEmpty()) "无" else "${trendGroups.last()}dBm"}" +
-                    "｜趋势=$trendTxt｜速率=${if (rate.isNaN()) "—" else "%.1f".format(rate)}dB/s" +
-                    "｜组 ${trendGroups.size}/$mGroups｜静${stillGroups}组｜状态=$currentState" +
-                    "｜连=${if (connOk) "是" else "否"}｜失联=$aliveTxt(仅参考)" +
-                    "｜屏=${if (isScreenOn()) "亮" else "灭"}" +
-                    "｜组[${trendGroups.joinToString(",")}]")
-            } else {
-                // ★ 3.15.21（#231）：阈值方案的诊断窗口 —— 调参（进入/离开阈值、去抖次数）就看这一行。
-                log("靠近诊断 方案=阈值｜源=连接｜RSSI=" +
-                    (if (sampleValid) "${rawConn}dBm" else "无") +
-                    "｜中位=${if (med != Int.MIN_VALUE) "${med}dBm" else "无"}" +
-                    "｜阈值 进$enterThreshold/离$exitThreshold" +
-                    "｜确认 近$nearStreak/${CONN_NEAR_CONFIRM}(解锁)·远$farStreak/$farConfirm(锁车)" +
-                    "｜状态=$currentState｜连=${if (connOk) "是" else "否"}｜失联=$aliveTxt" +
-                    "｜屏=${if (isScreenOn()) "亮" else "灭"}")
-            }
+            // ★ 3.15.49（用户 2026-10-11）：判定诊断窗口（只剩阈值方案）—— 调参（进入/离开阈值、
+            //   去抖次数）与两个趋势开关的效果都看这一行。趋势开关字段：串=解锁串联 / 并=离开并联。
+            val swTxt = "解锁=" + (if (unlockTrend) "串" else "关") +
+                        " 离开=" + (if (leaveTrend) "并" else "关")
+            log("靠近诊断 方案=阈值｜源=连接｜RSSI=" +
+                (if (sampleValid) "${rawConn}dBm" else "无") +
+                "｜中位=${if (med != Int.MIN_VALUE) "${med}dBm" else "无"}" +
+                "｜阈值 进$enterThreshold/离$exitThreshold" +
+                "｜确认 近$nearStreak·远$farStreak｜趋势 $swTxt" +
+                "｜速率=${if (rate.isNaN()) "—" else "%.1f".format(rate)}dB/s" +
+                "｜状态=$currentState｜连=${if (connOk) "是" else "否"}｜失联=$aliveTxt" +
+                "｜屏=${if (isScreenOn()) "亮" else "灭"}" +
+                (if (rebuildSilentUntil > now) "｜静默剩${(rebuildSilentUntil - now) / 1000}s" else ""))
         }
 
-        // ══════════ ★★★ 3.15.21（#231）：判定分流 ══════════
-        //   trendMode=true → 下面 ①~⑤ 是 3.15.8+ 的**趋势方案**（原样保留）；
-        //   trendMode=false（**默认**）→ 走 else 里从 3.15.6 还原的**阈值方案**。
-        if (trendMode) {
-
-        // ── ①（★ 3.15.7 整块删除）失联超时判走远 ──────────────────────
-        //
-        //   ★★★ 用户 2026-10-09 第 6 条：「远离只做信号 -95 之前的，30 秒这个判定取消」。
-        //
-        //   原判据 = [CONN_LOST_LOCK_MS]（连接态读不到样本满 30 秒 ⇒ 判「人已走远」⇒ 蓝牙锁车）。
-        //   它是「先锁一次再解一次」的元凶，根因是**方向本身不可辨**：断连在弱信号 / 无信号
-        //   环境里既可能是真走远，也可能是整进程被系统冻结、被 ROM 掐掉、或探针重连的正常空档。
-        //   144 的冻结护栏与 181 的「跳过蓝牙直接云端」都只是在打补丁，堵不住全部路径 ——
-        //   现场实证（02:00:00:01:00:01，10-09）：
-        //     29 分钟零日志（整进程停摆）→ 看门狗拉起服务 → 那一轮 [lastTickAt] 是**实例变量、
-        //     重建归 0** ⇒ roundGapMs=200ms ⇒ `thawed` 护栏判定失效 → 直接判「失联 1749s ≥ 30s」
-        //     → 蓝牙锁车 → 1 秒后探针连上 → 判「靠近」→ 解锁。用户看到的就是「先锁一次又解一次」。
-        //
-        //   删除之后：**断连期间不产生任何控车动作**，方向只由 ③ 的 RSSI 趋势给。
-
-        // ── ② 组数不够 M 个 ⇒ **不判定**（用户「不能算作采样数据」）──────────
-        //
-        //   没有足够组就不知道方向；此时**保持当前状态不动**，也不控车。
-        if (!trendReady()) return
-
-        // ── ③ ★★★ 只在**刚落一个新组**的那一轮判 ────────────────────────
-        //
-        //   组是 1 秒一个、而主循环 200ms 一轮 ⇒ 不判这一步的话，同一批组会被重复判 5 次。
-        //   **这正是 3.15.7「确认时间被缩短 5 倍」（标称 3 秒实际 0.6 秒）的根治点**：
-        //   判定单位从此是**组**，不是轮询次数 —— 时间语义与设置页的「秒」直接对齐。
-        if (!newGroup) return
-
-        // ── ④ 静止门控（用户「±2 就是波动」「连续 5 次没有波动，就不能算作采样数据」）──
-        //
-        //   相邻组值差 ≤ [TREND_STILL_STEP] 的组**连续**够 [TREND_STILL_GROUPS] 个 ⇒
-        //   判「人车无相对运动」⇒ 不判方向、不控车（同时把方向置 0，供运动门控停扫描）。
-        //   ★ 这一条同时堵住 3.15.7 的两个现场事故：窗口滑过让判定量从 -29 漂回 +8.9（误解锁）、
-        //     以及人停在车边时噪声把判定量推过阈值（误锁）。
-        if (stillGroups >= TREND_STILL_GROUPS) {
-            rssiTrendDir = 0
-            return
-        }
-
-        // ── ⑤ ★★★ 趋势判定（3.15.12 核心 = **速率**）──────────────────
-        //
-        //   把 [trendGroups] 里的 M 个**组值**做最小二乘拟合，取**斜率**（= 变化速率 dB/s，因为
-        //   1 组恒 = 1 秒）：
-        //         ≥ +[TREND_RATE_MIN] → 递增 ⇒ 靠近（解锁）
-        //         ≤ -[TREND_RATE_MIN] → 递减 ⇒ 远离（锁车）
-        //         其余                 → **人车无相对运动** ⇒ 不判、不控车（用户第 4 条）
-        //
-        //   为什么用斜率而不是「首尾差」：RSSI 单点噪声大，首尾差会被两个野值直接带翻；
-        //   最小二乘看的是**整体走向**，纯噪声窗口斜率≈0。这正是用户说的「整体趋势」。
-        //
-        //   ★ 3.15.12 为什么把 ×(M−1) 去掉（改前叫「等效总变化量」）：乘上 (M−1) 会让
-        //     **窗口越长、阈值越松**（Δ 被放大）⇒ 滑条调大反而更灵敏、更容易误触发，
-        //     「调时间」和「稳数值」两个目的一个都做不到。去掉之后阈值是速率 ⇒ 窗口长度只
-        //     影响**估计的稳定性（越稳）与滞后（越慢）**，两个目的同时成立，见常量区实测表。
-        //
-        //   ★ 迟滞带（两侧**不对称**，见常量区注释与实测）：已判过「远离」之后要走回来，
-        //     需要速率 ≥ +[TREND_RATE_HYST_UNLOCK]（2.5）；已判过「靠近」之后要走开，需要
-        //     速率 ≤ −[TREND_RATE_HYST_LOCK]（5.0）。同一个数值必然一头卡死。
-        val upNeed = if (currentState == State.FAR) TREND_RATE_HYST_UNLOCK else TREND_RATE_MIN
-        val downNeed = if (currentState == State.NEAR) -TREND_RATE_HYST_LOCK else -TREND_RATE_MIN
-        val upFire = rate >= upNeed
-        val downFire = rate <= downNeed
-
-        // 对外方向（1=递增 / −1=递减 / 0=**人车无相对运动**）。运动门控读它决定要不要继续扫。
-        rssiTrendDir = when {
-            rate >= TREND_RATE_MIN -> 1
-            rate <= -TREND_RATE_MIN -> -1
-            else -> 0
-        }
-
-        if (upFire && currentState != State.NEAR) {
-            currentState = State.NEAR
-            proximityState = "靠近"
-            log(">>> 靠近（组值速率 +${"%.1f".format(rate)}dB/s｜${trendGroups.size} 组）→ 蓝牙解锁 <<<")
-            refreshNotification(force = true)
-            pushState()
-            autoAction("unlock")
-            return
-        }
-
-        if (downFire && currentState != State.FAR) {
-            currentState = State.FAR
-            proximityState = "远离"
-            log(">>> 远离（组值速率 ${"%.1f".format(rate)}dB/s｜${trendGroups.size} 组）→ 蓝牙锁车 <<<")
-            refreshNotification(force = true)
-            pushState()
-            autoAction("lock")
-        }
-            return                       // ← 趋势分支到此结束；阈值实现不再走
-        }
+        // ★★★ 3.15.49（用户 2026-10-11）：原「趋势方案」整块（①~⑤：组+滑动窗口+速率判定）已移除
+        //   —— 趋势不再作为与阈值并列的独立方案，改为叠加在阈值之上的**两个可选开关**
+        //   （unlockTrend 串联 / leaveTrend 并联），判定逻辑见下方阈值分支。
 
         // ══════════════════════════════════════════════════════════════════
         //  ★★★ 3.15.21（#231）：**阈值方案**（用户「把原来的阈值方案还原」）
@@ -2386,20 +2329,33 @@ class BleScanService : Service() {
             else -> 0
         }
 
-        if (currentState != State.NEAR && nearStreak >= CONN_NEAR_CONFIRM) {
+        // ★★★ 3.15.49（用户 2026-10-11）：两个可选趋势开关的判据。
+        //   · trendUp   = 递增（rate ≥ +[TREND_RATE_MIN]=2.0 dB/s）
+        //   · trendDown = 强递减（rate ≤ −[TREND_RATE_HYST_LOCK]=5.0 dB/s，与迟滞带一致）
+        //   速率为 NaN（窗口未就绪 / 样本不足）⇒ 视为"趋势暂不可用"，两个条件都不成立。
+        val trendUp = !rate.isNaN() && rate >= TREND_RATE_MIN
+        val trendDown = !rate.isNaN() && rate <= -TREND_RATE_HYST_LOCK
+
+        // ── 解锁：阈值连续确认（必过）**∧**（若开「解锁趋势判定」）趋势递增 —— **串联** ──
+        //   串上趋势后：人在远处、只是转身动了一下（RSSI 无上升趋势，或根本没到进入阈值）⇒ 不解锁。
+        if (currentState != State.NEAR && nearStreak >= CONN_NEAR_CONFIRM && (!unlockTrend || trendUp)) {
             currentState = State.NEAR
             proximityState = "靠近"
-            log(">>> 靠近（连接 RSSI=$rawConn ≥ 进入阈值 $enterThreshold，连续 $nearStreak 轮）→ 蓝牙解锁 <<<")
+            log(">>> 靠近（连接 RSSI=$rawConn ≥ 进入阈值 $enterThreshold，近$nearStreak" +
+                (if (unlockTrend) "｜趋势+${"%.1f".format(rate)}dB/s" else "") + "）→ 蓝牙解锁 <<<")
             refreshNotification(force = true)
             pushState()
             autoAction("unlock")
             return
         }
 
-        if (currentState != State.FAR && farStreak >= farConfirm) {
+        // ── 锁车：阈值连续确认 **∨**（若开「离开趋势判定」）趋势强递减 —— **并联** ──
+        //   并上趋势后：远场梯度平缓、慢速走远时阈值上不去，趋势递减可提前放行，治"走出范围还不锁"。
+        if (currentState != State.FAR && (farStreak >= farConfirm || (leaveTrend && trendDown))) {
             currentState = State.FAR
             proximityState = "远离"
-            log(">>> 远离（连接 RSSI 中位=$med ≤ 离开阈值 $exitThreshold，连续 $farStreak/$farConfirm 轮）→ 蓝牙锁车 <<<")
+            log(">>> 远离（连接 RSSI 中位=$med ≤ 离开阈值 $exitThreshold，远$farStreak/$farConfirm" +
+                (if (leaveTrend && trendDown) "｜趋势${"%.1f".format(rate)}dB/s" else "") + "）→ 蓝牙锁车 <<<")
             refreshNotification(force = true)
             pushState()
             autoAction("lock")
@@ -2694,6 +2650,15 @@ class BleScanService : Service() {
      * 用户指令「蓝牙解锁成功了就别走云端」—— 成功即 return，绝不重复发。
      */
     private fun autoAction(action: String) {
+        // ★★★ 3.15.44（方案 B）：服务刚重建的静默期内**不执行自动控车**。
+        //   状态机此时已把 currentState 收敛到正确档位（见调用点），静默期过后不会补发，
+        //   所以这一刀只吃掉「重建瞬间的误触发」，不影响真正的走近/离开事件。
+        val silentLeft = rebuildSilentUntil - System.currentTimeMillis()
+        if (silentLeft > 0L) {
+            log("自动${if (action == "unlock") "解锁" else "锁车"} → 已抑制：服务刚重建，" +
+                "静默期剩余 ${(silentLeft + 999) / 1000}s（方案 B）")
+            return
+        }
         val isUnlock = action == "unlock"
 
         // 动作链互斥 + 最新意向覆盖（保留：防止重复/并发控车）
@@ -2855,6 +2820,14 @@ class BleScanService : Service() {
             }
             lastCloudActionAt = nowMs
             reportGate(key, bleFailed = mac.isNotEmpty() && keyOk, bleWhy = bleFailWhy)
+
+            // ★★★ 3.15.48（用户 2026-10-11 指令「自动控车整套控制走完 5 秒后云端复核一次，
+            //   只针对未成功的」）：
+            //   能走到这里 = 本次自动控车**没有**被蓝牙确认成功（成功分支已在上面 return@launch）。
+            //   —— 蓝牙"未回执 / 失败 / 不可用"时云端虽已兜底，但云端本身也常拿不到车端终态
+            //   （见 reportGate 注释），所以再给一次**确定性收口**：5 秒后读真车况，
+            //   目标未达成才补发一次（幂等），已达成则不动。成功路径绝不进这里（= 只针对未成功的）。
+            scheduleAutoRecheck(action, isUnlock)
         }
         // 记录本链的 Job 并挂完成回调 —— 只有「自己仍是当前链」时才清方向标记。
         activeActionJob = job
@@ -2862,6 +2835,72 @@ class BleScanService : Service() {
             if (activeActionJob === job) activeActionDir = ""
         }
     }
+
+    /**
+     * ★★★ 3.15.48（用户 2026-10-11 指令）：**自动控车整套走完 5 秒后，云端复核一次，只针对未成功的**。
+     *
+     *   触发：只由 [autoAction] 的"**未成功**"路径调用（蓝牙确认成功会 `return@launch`，永不进这里）。
+     *   流程：延迟 [AUTO_RECHECK_DELAY_MS] → `BydLocal.brief(force=true)` 拉**新鲜**云端车况 →
+     *     · 目标已达成（解锁 → locked=false / 锁车 → locked=true）→ 不动（云端兜底已生效）；
+     *     · 目标未达成 → **云端补发一次**（幂等：解锁 = 单条 unlock；锁车 = 云端锁车链）；
+     *     · 车况判不出（locked 为 null）→ 不动（宁可不补，也不拿缺字段误判）。
+     *
+     *   ⚠ 5 秒是用户指定值；车把状态推上云要 3~6 秒，所以复核**必须** `force=true` 现拉，
+     *     不能读缓存（缓存是控车前的旧状态，会把"其实成了"误判成"没成"）。
+     *   ⚠ 复核补发的两个动作天然幂等（锁/解锁重复发无害），不引入非幂等动作（后备箱/闪灯）。
+     */
+    private fun scheduleAutoRecheck(action: String, isUnlock: Boolean) {
+        val word = if (isUnlock) "解锁" else "锁车"
+        CoroutineScope(Dispatchers.IO).launch {
+            delay(AUTO_RECHECK_DELAY_MS)
+            try {
+                val b = try {
+                    com.qinl.car.pub.byd.BydLocal.brief(force = true)
+                } catch (t: Throwable) {
+                    log("自动复核（$word）：拉车况异常 → " + (t.message ?: t.javaClass.simpleName))
+                    return@launch
+                }
+                val locked = b["locked"] as? Boolean
+                val wantLocked = !isUnlock
+                when {
+                    locked == null -> log("自动复核（$word）：车况没取到门锁态，跳过补发")
+                    locked == wantLocked -> log("自动复核（$word）：车况已达成（locked=$locked），无需补发")
+                    else -> {
+                        // ★★★ 3.15.50（用户 2026-10-11「后备箱开启的状态。不进行锁车指令」）：
+                        //   复核补发锁车**同样**守这条 —— 后备箱开启中就绝不补发（与 CarStateGate 同规则，
+                        //   这里独立判是因为复核用自己的 force 车况、不经过 gate）。
+                        if (!isUnlock && b["trunk_open"] == true) {
+                            log("自动复核（锁车）：后备箱开启中 → 不补发锁车")
+                            return@launch
+                        }
+                        log("自动复核（$word）：车况 locked=$locked ≠ 目标 $wantLocked → 云端补发一次")
+                        if (isUnlock) {
+                            CloudCmdQueue.submit("unlock", emptyMap(), object : CloudCmdQueue.Callback {
+                                override fun onQueued(id: Int, ahead: Int) {}
+                                override fun onRunning(id: Int) {}
+                                override fun onDone(
+                                    id: Int, ok: Boolean, note: String, detail: String,
+                                    cancelled: Boolean, costMs: Long
+                                ) {
+                                    log("自动复核补发解锁 → ${if (ok && !cancelled) "成功" else "失败"}：" +
+                                        detail.ifBlank { note })
+                                }
+                            })
+                        } else {
+                            val oc = CloudLockChain.run { m -> log("自动复核补发锁车：" + m) }
+                            log("自动复核补发锁车 → ${if (oc.keyOk) "成功" else "失败"}：${oc.detail}")
+                            if (oc.keyOk) setLastReportedState("far")
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                log("自动复核异常（$word）：" + (t.message ?: t.javaClass.simpleName))
+            }
+        }
+    }
+
+    /** ★ 3.15.48：自动控车"未成功"后的云端复核延时（用户指定 5 秒）。 */
+    private val AUTO_RECHECK_DELAY_MS = 5_000L
 
     /* ★ 3.15.17（#228，用户 2026-10-10「删除上锁失败警告」）：
        原 3.14.130 的「上锁后 60 秒云端复核 + 没锁上就循环响铃 + 通知栏告警」整条链路已删除

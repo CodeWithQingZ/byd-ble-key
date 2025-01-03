@@ -48,6 +48,90 @@
     var n = Number(v);
     return d === undefined ? String(Math.round(n)) : n.toFixed(d);
   }
+  /* ★ 3.15.54（用户 2026-10-11「改成 时 分，不然太长，第一个卡片会把空调状态折叠」）：
+     首页那条充电时长用**短格式** —— <1 小时只给分钟；≥1 小时给「X 时 Y 分」；整点省略分。
+     （原「X 小时 Y 分钟」太长，右侧不换行会把左边的空调数据挤到折行。） */
+  function fmtDur(min) {
+    var m = Math.round(Number(min));
+    if (!isFinite(m) || m <= 0) return '';
+    if (m < 60) return m + ' 分';
+    var h = Math.floor(m / 60), r = m % 60;
+    return r > 0 ? (h + ' 时 ' + r + ' 分') : (h + ' 时');
+  }
+  /* ★★★ 3.15.61（用户 2026-10-11「以后发布历史更新公告里面。添加进去。累计添加：
+     最上面是最新的。最下面是最旧的。记住」）：
+     更新日志 = **累计版本历史**（离线可查、不依赖网络）。数组顺序即渲染顺序：**新 → 旧**。
+     ⚠ 发版流程（每次必做）：把新版本号那一条插到**数组最前面**（头部），旧的依次往下，其余不动。
+        例如发 3.15.62 时，在最前面插入 { v: '3.15.62', items: [ ... ] }。
+     另外：更新公告只在**发现比本机新的版本**时提示一次，装好之后就不再弹
+     （原生侧 UpdateChecker 记「本版已提示」），用户想回顾就来这张卡看。 */
+  var APP_CHANGELOG = [
+    { v: '3.15.65', items: [
+      '【新增】登录账户失败、蓝牙控车失败 → **自动上传日志**（帮助更快定位问题）。'
+    ]},
+    { v: '3.15.64', items: [
+      '【重要·建议更新】更新检测 / 安装包下载 / 日志上传全部迁到**独立云服务器**（IPv4+IPv6 全覆盖）——彻底解决「部分 WiFi 一直收不到更新、下载失败」的问题，更新更快更稳。'
+    ]},
+    { v: '3.15.63', items: [
+      '【修复·重要】很多用户一直收不到「有新版本」提示 —— 更新检测原来只走家用 IPv6 通道，纯 IPv4 的 WiFi 连不上；现改为走独立的 HTTPS 静态通道（IPv4 全覆盖），更新检测与下载都更稳更快。'
+    ]},
+    { v: '3.15.62', items: [
+      '【新增】主页「后备箱」按钮：支持电动尾门的车型可一键开关——关着显示「开尾箱」、开着显示「关尾箱」，一个按钮管两种动作；非电动尾门车型仍只「开尾箱」。',
+      '【新增】锁车联动恢复「熄火候选」选项（部分车型只有发关空调才能熄火）—— 默认不勾，所有车型都显示。'
+    ]},
+    { v: '3.15.61', items: [
+      '【改进】设置页「更新日志」改为**累计版本历史**：每次更新都记在这里，最新在最上面、最旧在最下面。'
+    ]},
+    { v: '3.15.60', items: [
+      '【修复】车况「车窗」：车机未上报（值 -1）时按「关闭」显示；只有确认开着才显示开启。'
+    ]},
+    { v: '3.15.59', items: [
+      '【修复】车况「车窗」误报「4 扇开启」—— 车机未上报窗户状态时，不再当成开启。'
+    ]},
+    { v: '3.15.58', items: [
+      '【调整】省电提醒精简为一句：「App 在前台最耗电，清理后台最省电」。'
+    ]},
+    { v: '3.15.57', items: [
+      '【新增】设置页加省电提醒红字：前台最耗电、放后台/清理后台最省电。'
+    ]},
+    { v: '3.15.56', items: [
+      '【新增】设置页「更新日志」卡 —— 更新内容随时可查、离线可看。',
+      '【调整】更新提示只提醒一次，装好之后不再反复弹。'
+    ]},
+    { v: '3.15.55', items: [
+      '【重要·用法变了】控车不再需要扫码授权：打开「账户」页，填比亚迪账号 + 登录密码 + 控制密码登录，App 自动识别你的车、自动取蓝牙钥匙。老用户升级后请务必用账号登录一次。',
+      '【修复】部分车「能看不能控」（点控车报 246 云服务未开通）—— 按你当前这辆车自动校正，不再被拒。',
+      '【修复】控制密码误报「密码错误」—— 登录时密码处理方式不对，已修。',
+      '【修复】控车成功 / 失败不进通知栏 —— 通知被系统整条丢弃，已修。',
+      '【修复】蓝牙已连上却显示未连接 / 一直转圈 —— 判定改为看实际连接。',
+      '【修复】App 划掉后台再打开会自己锁车 / 解锁 —— 已修，不再乱动。',
+      '【修复】云端解锁成功却显示失败 —— 状态改为「未确认」，不再冤枉成失败。',
+      '【新增】空调开 / 关改走蓝牙直控（以前只能云端，界面显示蓝牙却控不了）。',
+      '【新增】控车前先看车况：车辆行驶中一律拒绝远程控制；已锁 / 已解锁自动跳过；后备箱开着时不锁车。',
+      '【新增】自动控车走完 5 秒后用云端复核一次（只补没成功的）。',
+      '【新增】登录做成四步可见：①登录账号 ②判定车主/授权账户 ③取车架号 ④取蓝牙钥匙；四步走完按钮才变「退出登录」。',
+      '【新增】一键退出账户：清账号与会话，但不动你的蓝牙钥匙和车机绑定。',
+      '【新增】音效库：内置 45 种合成音效，也支持自定义上传。',
+      '【新增】历史版本回退入口：可下载 3.14.184（扫码授权版）。',
+      '【调整】靠近 / 远离判定升级：阈值方案固定生效，另给「解锁趋势」「离开趋势」两个可选开关。',
+      '【调整】界面重整：底部导航=车辆 / 蓝牙 / 行程 / 账户，设置挪到右上角；纯电车自动隐藏燃油类数据；首页左空调右充电，充电只显示「正在充电 X 时 X 分」或「未充电」。',
+      '【省电·隐私】未登录 / 退出账户后不进行任何联网；上传日志区分机型与车机 MAC，车架号脱敏。',
+      '不强制更新：点「稍后再说」不再打扰，不更新也能继续用。'
+    ]},
+    { v: '3.15.54', items: [
+      '【调整】首页充电条时长改短格式（X 时 X 分），不再挤占左边的空调显示。'
+    ]},
+    { v: '3.15.53', items: [
+      '【调整】剩余充电时长挪到首页充电条上（正在充电 + 时长），车况详情不再单列。'
+    ]},
+    { v: '3.15.52', items: [
+      '【调整】充电显示去冗余：只显示「正在充电 / 未充电」，剩余时间按「X 时 X 分」显示，不再重复。'
+    ]},
+    { v: '3.15.51', items: [
+      '【新增】设置页耗电分析卡；胎压卡移到车辆详情上方；音效卡 / 保活卡默认折叠。',
+      '【调整】首页第一卡左空调右充电；车况 5 秒自动刷新、蓝牙前台 1 秒扫描。'
+    ]}
+  ];
   /* ★ 3.14.171：车型名净化（与原生 BydLocal.cleanModelName **同规则**，这里是显示层兜底）。
      用户 2026-10-07 截图：车名显示成「秦L (HA3HL HA3HK HA3HU)」—— 云端「车辆列表」对部分车
      把**生产型号代码**塞进了 modelName。规则（只做减法）：删掉「括号内无中文且含空格」的括号段
@@ -451,13 +535,20 @@
     var wins = b.windows || [];
     var wKnown = (b.windows_known != null) ? Number(b.windows_known) : wins.length;
     if (wKnown > 0) {
-      var wOpen = wins.filter(function (x) { return x === false; }).length;
+      /* ★★★ 3.15.59（车「PLATE_1004 / 秦L」实测：窗全关却显示「4 扇开启」）：
+         优先用原生给的 `windows_open_n`（只数 2=未关 那几扇）。
+         退回旧算法时只数**明确的 false** —— 原生已把"未上报(-1)"给成 null，
+         所以 `x === false` 再也不会把"没上报"数成"开着"。 */
+      var wOpen = (b.windows_open_n != null)
+        ? Number(b.windows_open_n)
+        : wins.filter(function (x) { return x === false; }).length;
       setKV('kvWindows', wOpen === 0 ? '全部关闭' : (wOpen + ' 扇开启'), wOpen === 0 ? 'ok' : 'warn');
     } else {
       setKV('kvWindows', '--', '');
     }
 
     setKV('kvTrunk', b.trunk_open === true ? '已打开' : '已关闭', b.trunk_open === true ? 'warn' : 'ok');
+    syncTrunkBtn(b);   // ★ 3.15.62：主页后备箱按钮两态（见 syncTrunkBtn 说明）
     // ★ 3.15.30：天窗 / 前备箱 —— 有值才显示，没有整行隐藏。
     var rowSky = $('kvSkylight');
     if (rowSky) {
@@ -485,24 +576,33 @@
     setKV('kvSpeed', b.speed != null ? (fmtNum(b.speed) + ' km/h') : '--', '');
 
     // ★★★ 3.15.30：充电**分档**（而非 Yes/No）—— 区分 充电中 / 已插枪未充 / 未充电 / 未知。
+    // ★★★ 3.15.52（用户 2026-10-11「充电中 / 正在充电 / 充电时间三段堆一行太累赘」）：
+    //   旧写法把「充电中」+ charge_tip（云端 smallUiSmartChargeTips，本身常就是"正在充电中"）
+    //   + 剩余分钟数拼在同一句，加上下面「剩余充电」那行，同一个信息出现了三遍。
+    //   改为两态：充电中=「正在充电」；其余（含已插枪未充）=「未充电」；
+    //   时间只在「剩余充电」那一行显示，状态栏不再拼 tip / 分钟。
     var phase = b.charge_phase || (b.charging === true ? 'charging' : (b.charging === false ? 'off' : 'unknown'));
-    var ct = b.charge_tip || '';
     var cl = Number(b.charge_left_min);
     var chgTxt, chgCls;
-    if (phase === 'charging') {
-      chgTxt = '充电中' + (ct ? ' · ' + ct : '') + (cl > 0 ? ' · 剩 ' + cl + ' 分' : '');
-      chgCls = 'ok';
-    } else if (phase === 'gun') {
-      chgTxt = '已插枪 · 未充电' + (ct ? ' · ' + ct : '');
-      chgCls = '';
-    } else if (phase === 'off') {
-      chgTxt = '未充电' + (ct ? ' · ' + ct : '');
-      chgCls = '';
-    } else {
-      chgTxt = '--'; chgCls = '';
-    }
+    if (phase === 'charging') { chgTxt = '正在充电'; chgCls = 'ok'; }
+    else if (phase === 'off' || phase === 'gun') { chgTxt = '未充电'; chgCls = ''; }
+    else { chgTxt = '--'; chgCls = ''; }
     setKV('kvCharge', chgTxt, chgCls);
-    setKV('kvChargeLeft', (phase === 'charging' && cl > 0) ? (cl + ' 分钟') : '--', '');
+    /* ★★★ 3.15.53（用户 2026-10-11「正在充电，第一个卡片上后面应该跟时间的呀」）：
+       剩余时长改挂到首页「充电」那一条（「正在充电 2 小时 30 分钟」），
+       车况详情里不再单列「剩余充电」一行 —— 同一信息只出现在一个地方。 */
+    var _rowChgLeft = $('kvChargeLeft');
+    if (_rowChgLeft) _rowChgLeft.style.display = 'none';
+    /* ★★★ 3.15.51（用户 2026-10-11「首页第一个卡片。左对齐是空调数据。同一行右对齐，
+       加一个充电数据」）：hero 右下角那颗「充电」；3.15.53 起充电时后面直接跟剩余时长
+       （绿点只在充电中时亮）。未充电 = 「未充电」，不带时间。 */
+    var _chgLive = $('chgLive');
+    if (_chgLive) {
+      var _t = (phase === 'charging' && cl > 0) ? fmtDur(cl) : '';
+      var _chgShow = _t ? ('正在充电 ' + _t) : chgTxt;
+      _chgLive.textContent = (chgTxt === '--') ? '充电 --' : _chgShow;
+      _chgLive.classList.toggle('on', phase === 'charging');
+    }
 
     setKV('kvInTemp', b.in_car_temp != null ? (fmtNum(b.in_car_temp) + ' ℃') : '--', '');
     setKV('kvOutTemp', b.out_car_temp != null ? (fmtNum(b.out_car_temp) + ' ℃') : '--', '');
@@ -683,6 +783,25 @@
   //       「预约时间」= 几点**开始**开（可留空 = 立即开）
   //       「持续时长」= 开起来之后**运行多久**（两种模式都必带）
   var AC_RUN_MIN = 20;
+
+  /* ★★★ 3.15.62（用户 2026-10-11）：「支持电动后备箱的，一个后备箱按钮控制两种动作」。
+     判据：原生能力表（getLatestConfig functionNo 10020003）⇒ 车况字段 power_trunk === true。
+       · 支持电动尾门：按钮文案 / 动作随**后备箱当前状态**两态切换 ——
+           关着 → 「开尾箱」发 trunk_open；开着 → 「关尾箱」发 trunk_close。
+       · 不支持 / 能力未知：维持原样，只发 trunk_open
+           （非电动尾门靠人手动关，不能瞎给一个"关"按钮）。
+     ⚠ 关后备箱只有蓝牙通道（云端无此指令）；没连蓝牙时点"关"会失败，由上层如实提示。 */
+  function syncTrunkBtn(b) {
+    var btn = $('btnTrunk');
+    if (!btn) return;
+    var pt = (b && b.power_trunk === true);
+    var open = (b && b.trunk_open === true);
+    var twoState = pt && open;
+    btn.dataset.act = twoState ? 'trunk_close' : 'trunk_open';
+    var lbl = btn.querySelector('.ctl-t');
+    var txt = twoState ? '关尾箱' : '开尾箱';
+    if (lbl && lbl.textContent !== txt) lbl.textContent = txt;
+  }
 
   function sendCmd(action, args, btn) {
     busy(btn, true);
@@ -1192,28 +1311,23 @@
        公式与 [rulerFill] 同源：-30dBm→0%（近/左）、-100dBm→100%（远/右）。
        ⇒ 进入阈值（默认 -70）落在 57%、离开阈值（默认 -80）落在 71%：**左=进入、右=离开**，语义正确
          （3.14.6 专门修过的"标反"就是这条）。拖动滑条时随下一帧推送实时移动。
-       ⚠ 趋势方案下这两个标记没有意义 ⇒ 显隐交给 [renderProxMode] 统一管（只藏显示、不藏值）。 */
+       ★ 3.15.49：判定方案二选一取消 ⇒ 两标记**恒显示**（阈值永远生效，无需按模式显隐）。 */
     var enM = Number((st.rssiEnter != null) ? st.rssiEnter : -70);
     var exM = Number((st.rssiExit != null) ? st.rssiExit : -80);
     var rmEnter = $('rulerEnter'), rmExit = $('rulerExit');
     if (rmEnter) rmEnter.style.left = Math.max(0, Math.min(100, (-30 - enM) / 70 * 100)) + '%';
     if (rmExit)  rmExit.style.left  = Math.max(0, Math.min(100, (-30 - exM) / 70 * 100)) + '%';
 
-    /* ★★★ 3.15.21（#231，用户 2026-10-10「把原来的阈值方案还原，两套方案做成按钮切换
-       默认阈值方案」）：**判定方案 + 两套参数的回显**。
-         · `st.proxMode`（"threshold" 默认 / "trend"）→ 高亮哪枚 chip + 显示哪一套滑条；
-         · 阈值方案：`st.rssiEnter` / `st.rssiExit` / `st.debounceCount`；
-         · 趋势方案：`st.debounceSecs`。
-       全部走 [setRange]：它内部会跳过「用户正拖着的那一根」（dataset.dragging）——
-       直接 `$('rgEnter').value = ...` 会让手柄在拖动中被原生推来的旧值盖回去（3.14.178 的坑）。
-       ⚠ 3.15.7 曾把「距离尺标记 + 三条阈值滑条」整块删掉，理由是元素一删 `$()` 返回 null、
-         `.style` 立刻抛 TypeError 把 renderBle 后半段打断 —— **现在元素回来了**，
-         所以下面用 [renderProxMode] 统一处理（内部对 null 全做保护），不会再踩那个坑。 */
-    renderProxMode(st.proxMode);
+    /* ★★★ 3.15.49（用户 2026-10-11「两个卡片合二为一」）：判定方案二选一**已取消** ——
+       阈值方案三参数（进入/离开阈值、去抖次数）常显；趋势判定改为两枚可选开关叠加。
+       回显全部走 [setRange]：它内部会跳过「用户正拖着的那一根」（dataset.dragging）——
+       直接 `$('rgEnter').value = ...` 会让手柄在拖动中被原生推来的旧值盖回去（3.14.178 的坑）。 */
     setRange('rgEnter', (st.rssiEnter != null) ? st.rssiEnter : -70, 'lbEnter');
     setRange('rgExit', (st.rssiExit != null) ? st.rssiExit : -80, 'lbExit');
     setRange('rgDeb', (st.debounceCount != null) ? st.debounceCount : 5, 'lbDeb');
-    setRange('rgDebSecs', st.debounceSecs || 5, 'debSecsVal');
+    var swTU = $('swTrendUnlock'), swTL = $('swTrendLeave');
+    if (swTU) swTU.classList.toggle('on', !!st.trendUnlock);
+    if (swTL) swTL.classList.toggle('on', !!st.trendLeave);
 
     $('swNear').classList.toggle('on', !!st.autoNear);
     $('swFar').classList.toggle('on', !!st.autoFar);
@@ -1307,78 +1421,22 @@
      ⚠ 原生 saveConfig 的 `ble_phone` 处理、[LegacyBleFrames] 的 uid 候选链**保持不变** ——
        老用户此前手填过的号码继续生效，只是界面不再提供修改入口。 */
 
-  /* ★★★ 3.15.8 建 / ★★★ 3.15.12 改：设置页「防抖时长（秒）」滑条。
-     语义 = 判定窗口的**组数**（1 组 = 1 秒；**5~10**，默认 5）—— 窗口内组值序列的
-     **变化速率（dB/s）**过阈值才判靠近 / 远离。
-     ★ 3.15.12（用户「第一个是为了调整解锁和上锁的时间。第二个是为了稳数值」）：
-       判定量从「窗口总变化量」改成「速率」⇒ 调大 = 数值更稳 **且** 响应更慢
-       （实测 5→10 秒档的触发延迟 3.3s→7.4s）；下限 2 提到 5（2~4 秒档噪声下会误解锁）。
-     · 长按 0.35s 才能拖（[initRangeLocks] 统一套的）；松手且**真改过**才 `change`；
-     · 落盘走原生 `setDebounceSecs`（原生按原生常量 5~10 夹紧 ⇒ 老用户存的 2~4 自动抬到 5）；
-     · 判定侧每轮现读设置（[BleScanService.maxGroups]）⇒ **不需要重启**，下一轮即生效。
-     三处信息已并入下面那个统一的四滑条 IIFE（rgEnter / rgExit / rgDeb / rgDebSecs）；
-     ★ 3.15.21（#231）：「3.15.7 三条阈值滑条不再回来」的说法**已作废** —— 用户 2026-10-10
-       要求把阈值方案连同那三条滑条一起还原，并设为**默认档**（见 renderProxMode 上方注释）。 */
-  /* ★★★ 3.15.21（#231，用户 2026-10-10「把原来的阈值方案还原，两套方案做成按钮切换
-     默认阈值方案」）：**判定方案切换 + 两套参数滑条**。
-     ── 方案切换（两枚 chip）──
-       [renderProxMode] = 高亮对应 chip + 显示对应那一块（#proxThreshold / #proxTrend）。
-       点 chip → 落盘 `setProxMode`（原生只写一个 key、**不动任何参数** ⇒ 切回来还是原来那一档）。
-     ── 阈值方案三条滑条（3.15.6 及以前原有，3.15.7 删掉，现按要求原样还原）──
+  /* ★★★ 3.15.49（用户 2026-10-11「趋势做成可选、阈值不可取消；两个卡片合二为一；去掉趋势
+     防抖条与所有趋势描述」）：**判定方案二选一已取消** —— 阈值方案三参数常显；趋势判定改为
+     两枚**可选开关**叠加在阈值之上：
+       · 解锁趋势判定（串联）→ `setTrendUnlock`（阈值达标 ∧ 趋势递增，才解锁）；
+       · 离开趋势判定（并联）→ `setTrendLeave`（阈值达标 ∨ 趋势递减，任一成立即锁车）。
+     两开关默认关 ⇒ 行为 = 3.15.6 阈值方案。判定侧每轮现读 ⇒ 改了下一轮即生效、不用重启。
+     ── 阈值三条滑条（长按 0.35s 才能拖；松手且真改过才 change）──
        · 进入阈值 rgEnter（-90~-30，默认 -70）→ `setRssiEnter`
        · 离开阈值 rgExit （-100~-40，默认 -80）→ `setRssiExit`
        · 去抖次数 rgDeb  （3~15，默认 5）      → `setDebounceCount`
-     ── 趋势方案一条滑条（3.15.8+，原样保留）──
-       · 防抖时长 rgDebSecs（5~10 秒，默认 5） → `setDebounceSecs`
-     四根滑条共用同一套「input 刷标签 / change 落盘 + toast」写法；
-     长按 0.35s 才能拖（[initRangeLocks] 统一套的），松手且**真改过**才发 change。
      ⚠ 回显一律走 [setRange]（被 `dataset.dragging` 保护，拖动中不会被推来的旧值盖回）。 */
-  function renderProxMode(mode) {
-    var m = (mode === 'trend') ? 'trend' : 'threshold';
-    $$('#segProx .chip').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.mode === m);
-    });
-    /* ★ 3.15.23（#236，用户 2026-10-10「切换的时候只有一个弹窗，标签上面没有显示它正在使用的是
-       哪个模式」）：标题右侧的**常驻**「当前：xxx」—— 弹窗（toast）一闪就没了，光靠 chip 高亮
-       在户外阳光/低亮度下不够确定，所以再给一处**一眼可见、不会消失**的当前档文字。 */
-    var now = $('proxNow');
-    if (now) now.textContent = '当前：' + (m === 'trend' ? '趋势方案' : '阈值方案');
-    var th = $('proxThreshold'), tr = $('proxTrend');
-    if (th) th.style.display = (m === 'threshold') ? '' : 'none';
-    if (tr) tr.style.display = (m === 'trend') ? '' : 'none';
-    /* ★ 3.15.22（#235）：距离尺上的「进入 / 离开」刻度标记**只属于阈值方案** ——
-       趋势判定没有"阈值"这个概念，切过去时把两个标记一起藏掉（left 值仍由 renderBle 每次更新，
-       切回阈值方案即原样显示，不需要重算）。 */
-    var showMark = (m === 'threshold');
-    ['rulerEnter', 'rulerExit'].forEach(function (id) {
-      var el = $(id);
-      if (el) el.style.display = showMark ? '' : 'none';
-    });
-    /* ★ 3.15.22（#235）：那 36px 上边距是**专为标记文字预留**的（`.ruler-mark` 是 top:-28px 的
-       绝对定位、画在尺条上方）。趋势方案下标记已隐藏 ⇒ 把间距收回 10px，否则尺子上方白留一块。
-       （阈值方案 36px / 趋势方案 10px；与 index.html 里 `.ruler` 的初值一致，无闪烁窗口。） */
-    $$('.ruler').forEach(function (r) {
-      r.style.marginTop = showMark ? '36px' : '10px';
-    });
-  }
-
   (function () {
-    var seg = $('segProx');
-    if (seg) {
-      $$('#segProx .chip').forEach(function (b) {
-        b.addEventListener('click', function () {
-          var m = (b.dataset.mode === 'trend') ? 'trend' : 'threshold';
-          renderProxMode(m);
-          call('setProxMode', m);
-          toast(m === 'trend' ? '已切到趋势方案' : '已切到阈值方案', 'ok');
-        });
-      });
-    }
     /* [元素 id, 标签 id, 桥方法名, 单位后缀] */
-    [['rgEnter',   'lbEnter',    'setRssiEnter',     ' dBm'],
-     ['rgExit',    'lbExit',     'setRssiExit',      ' dBm'],
-     ['rgDeb',     'lbDeb',      'setDebounceCount', ' 次'],
-     ['rgDebSecs', 'debSecsVal', 'setDebounceSecs',  ' 秒']].forEach(function (p) {
+    [['rgEnter', 'lbEnter', 'setRssiEnter',     ' dBm'],
+     ['rgExit',  'lbExit',  'setRssiExit',      ' dBm'],
+     ['rgDeb',   'lbDeb',   'setDebounceCount', ' 次']].forEach(function (p) {
       var inp = $(p[0]);
       if (!inp) return;
       inp.addEventListener('input', function () {
@@ -1387,6 +1445,18 @@
       inp.addEventListener('change', function () {
         call(p[2], inp.value);
         toast('已保存：' + inp.value + p[3], 'ok');
+      });
+    });
+    /* ★ 3.15.49：两个趋势开关（点击切换 + 落盘 + 回显） */
+    [['swTrendUnlock', 'setTrendUnlock', '解锁趋势判定'],
+     ['swTrendLeave',  'setTrendLeave',  '离开趋势判定']].forEach(function (p) {
+      var sw = $(p[0]);
+      if (!sw) return;
+      sw.addEventListener('click', function () {
+        var on = !sw.classList.contains('on');
+        sw.classList.toggle('on', on);
+        call(p[1], on ? '1' : '0');
+        toast(p[2] + (on ? '：已开启' : '：已关闭'), 'ok');
       });
     });
   })();
@@ -1445,11 +1515,13 @@
 
   /* 说明文案 —— 三种状态（全不选 / 部分选 / 全选）共用一份，避免文案漂移。
      （函数声明会提升，renderBle 里可以安全调用到。）
-     ★ 3.14.194：ac_off 已从联动链移除（比亚迪熄火即关空调）；映射留着做防御，
-       万一原生给了老值也不会显示成 undefined。 */
-  var LOCK_STEP_CN = { ac_off: '关空调', off: '熄火', windows: '关车窗' };
-  /* ★ 3.14.194：可选项列表同步去掉 ac_off —— 与原生 LOCK_STEP_ALL 严格一致。 */
-  var LOCK_STEP_OPT = ['off', 'windows'];
+     ★★★ 3.15.62（用户 2026-10-11「部分车型熄火命令执行不了，只有关空调才能熄火 ——
+       恢复关空调那个选项，名称改成熄火候选，默认不勾、所有车型都显示」）：
+       `ac_off` **重新纳入**联动链，显示名 = 「熄火候选」（底层实际下发仍是关空调命令）。
+       位置固定在「熄火」之后、「关车窗」之前 —— 与三通道执行顺序一致。 */
+  var LOCK_STEP_CN = { ac_off: '熄火候选', off: '熄火', windows: '关车窗' };
+  /* ★ 3.15.62：可选项列表加回 ac_off —— 与原生 LOCK_STEP_ALL 严格一致（顺序即执行顺序）。 */
+  var LOCK_STEP_OPT = ['off', 'ac_off', 'windows'];
   function setLockChainHint(steps) {
     var el = $('lockChainHint');
     if (!el) return;
@@ -2032,6 +2104,24 @@
       qw > 0 ? 'warn' : 'ok');
     var v = json(call('version'), {}) || {};
     $('abVersion').textContent = (v.name || '--') + ' (' + (v.code || '--') + ')';
+    /* ★★★ 3.15.61：设置页「更新日志」= **累计版本历史**（数组顺序 = 新→旧）。
+       每版一个标题块 + 条目；当前运行的版本高亮标「当前」。 */
+    (function () {
+      var _cv = $('chgVer'), _cb = $('chgBody');
+      if (_cv) _cv.textContent = (v.name || '--');
+      if (_cb) {
+        var _h = '';
+        (APP_CHANGELOG || []).forEach(function (blk) {
+          if (!blk || !blk.v) return;
+          _h += '<div class="chg-ver">' + blk.v +
+                (blk.v === v.name ? '<span class="chg-tag">当前</span>' : '') + '</div>';
+          (blk.items || []).forEach(function (it) {
+            _h += '<div class="chg-item">' + it + '</div>';
+          });
+        });
+        _cb.innerHTML = _h || '--';
+      }
+    })();
     // ★ 3.15.31：账户页那颗按钮按登录态切「保存账户并测试 / 退出登录」
     try { setAcctBtn(c.cloud_on === '1'); } catch (e) {}
     // ★★★ 3.15.36：按登录态同步云端轮询定时器（未配置比亚迪账号 → 停；已配置 → 起）
@@ -2060,6 +2150,27 @@
     return !!(el && el.dataset.logged === '1');
   }
 
+  /* ★★★ 2026-10-11（用户规格）：「登录」四步可视化 ——
+     ① 登录（账号/密码/控制密码）② 账户身份（主/授权）③ 车辆 VIN ④ 蓝牙钥匙。
+     每步由原生 onLoginStep 推来（index/ok/msg），这里逐条点亮；四步全绿后
+     原生 loginFlow 会把 cloud_on 置 1，按钮随之切「退出登录」。 */
+  var loginStepsData = {};
+  var LOGIN_STEP_NAMES = { 1: '登录', 2: '账户身份', 3: '车辆 VIN', 4: '蓝牙钥匙' };
+  function renderLoginStepsAll() {
+    var box = $('loginSteps'); if (!box) return;
+    box.style.display = '';
+    var html = '';
+    for (var i = 1; i <= 4; i++) {
+      var s = loginStepsData[i];
+      var mark = !s ? '○' : (s.ok ? '✓' : '✗');
+      var cls = !s ? '' : (s.ok ? ' ok' : ' err');
+      var body = s ? (s.msg ? '：' + maskPlate(s.msg) : '') : '（等待中）';
+      html += '<div class="hint' + cls + '" style="margin:2px 0">' +
+        mark + ' ' + i + '. ' + LOGIN_STEP_NAMES[i] + body + '</div>';
+    }
+    box.innerHTML = html;
+  }
+
   $('btnSaveCfg').addEventListener('click', function () {
     var btn = this, hint = $('cfgHint');
     /* ── 已登录 → 退出登录（只清账号凭据，不动蓝牙钥匙）── */
@@ -2076,10 +2187,10 @@
       try { loadBle(); } catch (e) {}
       return;
     }
-    /* ── 未登录 → 保存账户 + 测试连接 ── */
+    /* ── 未登录 → 保存账户 + 走「四步登录」（登录 / 账户身份 / VIN / 蓝牙钥匙）── */
     busy(btn, true);
     hint.className = 'hint';
-    hint.textContent = '正在保存并测试…';
+    hint.textContent = '正在保存账户…';
     var r = json(call('saveConfig', JSON.stringify({
       bemfa: $('cfBemfa').value.trim(),
       // ★ 3.12.3 修：补上比亚迪凭据的保存（原生侧 saveConfig 已支持 byd_user/byd_pass/byd_pin，
@@ -2092,8 +2203,11 @@
       hint.className = 'hint err'; hint.textContent = r.msg || '保存失败';
       busy(btn, false); return;
     }
-    hint.textContent = '已保存到本机，正在直连比亚迪云自检…';
-    call('syncNow');
+    hint.className = 'hint';
+    hint.textContent = '账户已保存，正在登录（四步）…';
+    loginStepsData = {};
+    renderLoginStepsAll();
+    call('loginFlow');
   });
 
   /* ★★★ 3.14.184：控制 PIN 的「显示 / 隐藏」眼睛。
@@ -2347,6 +2461,20 @@
       }
       line.textContent = p.length ? p.join('｜') : '（保活体检暂不可用）';
     }
+
+    /* ★★★ 3.15.51（用户 2026-10-11「设置里面第一卡片做一个详细的耗电分析」）：
+       耗电分析卡（设置页第一张）—— 复用本函数已取到的原生读数，不额外打任何请求。
+       全部取真实事实；取不到的项显示 --（不估算、不编造）。 */
+    setKV('pwUptime', rOk ? ('已连续运行 ' + (rt.uptimeText || '—')) : '后台未保住',
+      rOk ? 'ok' : 'danger');
+    setKV('pwKill', rOk ? '0 次' : (rN + ' 次（24 小时内被系统重建）'), rOk ? 'ok' : 'danger');
+    setKV('pwBattery', bat ? '已加入（后台不易被杀）' : '未加入（后台可能被杀）', bat ? 'ok' : 'warn');
+    setKV('pwPowerSave', rep.powerSave ? rep.powerSave : '--', '');
+    setKV('pwSvcBoot', rep.bootCount ? (rep.bootCount + ' 次') : '--', '');
+    setKV('pwLastStart', rep.lastStartAt
+      ? (fmtTime(rep.lastStartAt) + (rep.lastStartReason ? '（' + rep.lastStartReason + '）' : ''))
+      : '--', '');
+    setKV('pwWake', mOk ? '计步唤醒（灵敏）' : '显著运动（基础档）', mOk ? 'ok' : 'warn');
   }
   $('btnBattery').addEventListener('click', function () { call('requestBattery'); setTimeout(loadKeepAlive, 1200); });
   $('btnPerm').addEventListener('click', function () { call('requestBlePerm'); setTimeout(loadKeepAlive, 1200); });
@@ -2452,6 +2580,20 @@
     $('sheetUpdate').hidden = true;
     toast('已打开下载页；装完覆盖安装即可（同一签名，数据不会丢）');
   });
+
+  /* ★★★ 3.15.55（用户 2026-10-11「加个历史回退 184版本」）：历史版本回退入口。
+     只用系统浏览器打开作者托管的 184 安装包（复用「立即更新」那条 openUpdateUrl，不做静默安装）。
+     ⚠ 安卓不允许用更低 versionCode 覆盖安装 ⇒ 必须"先卸载本 App 再装"，toast 里已提示。 */
+  (function () {
+    var el = $('btnRollback184');
+    if (!el) return;
+    el.addEventListener('click', function () {
+      haptic('light');
+      var u = 'http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN/apk/qinl-car-pub-3.14.184-release.apk';
+      call('openUpdateUrl', u);
+      toast('已打开下载页。装之前请先在系统设置里卸载本 App —— 否则会提示「未安装」。');
+    });
+  })();
 
   // ★ 3.14.6：导出日志按钮已随日志功能一并移除
 
@@ -2643,8 +2785,22 @@
       } else {
         hint.className = 'hint err';
         hint.textContent = '⚠ ' + maskPlate(r.msg || '上传失败');
+        /* ★★★ 2026-10-11（用户规格）：四步没走全 ⇒ 按钮保持「保存账户并测试」 */
+        setAcctBtn(false);
       }
       loadKeepAlive();
+    },
+    /* ★★★ 2026-10-11（用户规格）：四步登录的逐步回执 + 最终回执。
+       onLoginStep → 逐条点亮 #loginSteps；onLoginDone → 解除按钮忙碌态。
+       按钮从「保存账户并测试」切成「退出登录」由随后的 onSync（原生同推）统一处理
+       （判据 = config().cloud_on，即四步全绿的 LOGIN_READY）。 */
+    onLoginStep: function (s) {
+      var r = json(s, {}) || {};
+      if (r.index) loginStepsData[r.index] = r;
+      renderLoginStepsAll();
+    },
+    onLoginDone: function () {
+      busy($('btnSaveCfg'), false);
     },
     /* ★★★ 3.14.177（用户：「诊断这个按钮取消，相关代码已删除」）：
        原 onDiag 回调（把诊断结果写进设置页日志框 #logBox、复位 #btnDiag）整段删除 ——
@@ -3005,6 +3161,17 @@
     showPage('home');
     // ★ 3.14.172：滑动条一律「长按才能拖」（防误触改值，用户反馈预约时间/阈值老被碰到）
     initRangeLocks();
+    /* ★★★ 3.15.51（用户 2026-10-11「音效卡片…默认折叠 保活卡片默认折叠」）：
+       可折叠卡片 —— 点 .fold-head 切换父 .card.foldable 的 .folded（纯显示，不动数据）。
+       委托到 document 上一次绑定，后续动态卡片不用重复挂。 */
+    (function initFoldCards() {
+      document.addEventListener('click', function (e) {
+        var h = (e.target && e.target.closest) ? e.target.closest('.card.foldable > .fold-head') : null;
+        if (!h) return;
+        var c = h.parentNode;
+        if (c && c.classList && c.classList.contains('foldable')) c.classList.toggle('folded');
+      });
+    })();
     // ★★★ 3.15.36（用户 2026-10-10）：「云端功能默认全部禁止…禁止 = 不参加任何耗电活动」。
     //   一次同步桥调用读登录态（config 是本机加密读取，零网络）。
     //   未配置比亚迪账号（默认态）→ 不首刷车况、不注册 5 秒轮询定时器。
@@ -3029,10 +3196,11 @@
     //   未登录时**根本不注册**（不占任何 CPU / 不产生唤醒）—— 这才是"不参加任何耗电活动"。
     syncCloudPoll(cloudCfg);
     // ★ 3.14.14（用户报「UI 刷新太缓慢」）：蓝牙信号/状态改为原生推送（onBleState），
-    //   这里再加一道 2 秒本机轮询兜底（bleState 只读本地静态变量，零开销、零网络）。
+    //   这里再加一道本机轮询兜底（bleState 只读本地静态变量，零开销、零网络）。
+    // ★★★ 3.15.51（用户 2026-10-11「蓝牙前台扫描变成 1 秒一次」）：2 秒 → **1 秒**。
     setInterval(function () {
       try { renderBle(json(call('bleState'), {}) || {}); } catch (e) {}
-    }, 2000);
+    }, 1000);
   })();
 
 })();

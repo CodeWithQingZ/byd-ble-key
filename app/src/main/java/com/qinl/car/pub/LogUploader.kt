@@ -43,7 +43,7 @@ object LogUploader {
     //   · 走作者家里的 IPv6 DDNS + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）；
     //   · **只支持有 IPv6 的手机**（4G/5G 默认有；纯 IPv4 的 WiFi 传不出去）；
     //   · 用户在设置页填了地址 → 优先用用户填的（见 [candidates]）。
-    private const val DEFAULT_LOG_HOST = "http://YOUR_DDNS_DOMAIN:8798/YOUR_UPLOAD_TOKEN"
+    private const val DEFAULT_LOG_HOST = "http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN"
     private const val DEFAULT_LOG_PORT = "8799"
     /** 上次上传成功的那条地址（优先重试） */
     @Volatile private var bestHost: String = ""
@@ -414,6 +414,17 @@ object LogUploader {
     private const val AUTO_PERIOD_MS = 24 * 60 * 60 * 1000L
     private const val KEY_LAST_AUTO = "log_auto_upload_at"
 
+    /**
+     * ★★★ 3.15.65（用户 2026-10-11）：「登录账户 或 蓝牙控车 —— 失败后自动上传日志」。
+     *
+     * 失败触发的自动上传**不能**和 [autoUpload]（定时，全天最多一次）共用那把 24 小时锁 ——
+     * 否则「今天已经传过一次」会把当天的**第 2 类失败**（比如先登录失败、后蓝牙控车失败）整条吞掉，
+     * 用户报障时接收端什么现场都没有。故失败走**独立分组窗口**：同一类失败短时间内只传一次，
+     * 不同类失败互不影响（见 [autoUploadOnFailure]）。
+     */
+    private const val FAIL_MIN_GAP_MS = 3 * 60 * 1000L   // 每类失败 3 分钟内只传一次
+    private const val KEY_FAIL_PREFIX = "log_auto_fail_at_"
+
     @Volatile private var autoScheduled = false
 
     private fun autoPrefs() = try {
@@ -444,6 +455,33 @@ object LogUploader {
             val now = System.currentTimeMillis()
             if (now - p.getLong(KEY_LAST_AUTO, 0L) < AUTO_MIN_GAP_MS) return
             p.edit().putLong(KEY_LAST_AUTO, now).apply()
+            AppLog.add("日志自动上传（$reason）…")
+            exec.execute { flush(upload = true) }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.15.65（用户 2026-10-11）：「登录账户 或 蓝牙控车 —— 失败后自动上传日志」。
+     *
+     * [autoUpload]（定时）全天最多一次；而**失败是即时、低频的事件**，必须现场回传。
+     * 这里对失败**按触发源分组**限频（窗口 [FAIL_MIN_GAP_MS]）：同一类失败短时间内只传一次，
+     * 但**不同类失败互不影响** —— 登录失败 / 蓝牙控车失败 / 云端控车失败 各自独立。
+     *
+     * 约定分组（group 必须是**固定串**，别把随文本变化的内容拼进去，否则限频失效）：
+     *   · "login" —— 登录流程四步任一步失败（WebBridge.loginFlow）
+     *   · "ble"   —— 蓝牙控车链路 / 车机执行失败（BydBleSignClient.fin）
+     *   · "cloud" —— 云端控车未拿到确定成功（WebBridge 解锁分支）
+     *
+     * @param reason 触发原因（写进日志，接收端据此区分是哪条路径）
+     * @param group  限频分组（同组失败共享 [FAIL_MIN_GAP_MS] 窗口）
+     */
+    fun autoUploadOnFailure(reason: String, group: String) {
+        try {
+            val p = autoPrefs() ?: return
+            val now = System.currentTimeMillis()
+            val key = KEY_FAIL_PREFIX + group
+            if (now - p.getLong(key, 0L) < FAIL_MIN_GAP_MS) return
+            p.edit().putLong(key, now).apply()
             AppLog.add("日志自动上传（$reason）…")
             exec.execute { flush(upload = true) }
         } catch (_: Throwable) {}

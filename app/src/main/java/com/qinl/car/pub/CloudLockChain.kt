@@ -84,8 +84,13 @@ object CloudLockChain {
     fun chain(): List<Step> {
         val steps = CredentialManager.lockSteps()
         return buildList {
-            // ★ 3.14.194：`ac_off`（关空调）已移除 —— 熄火即关空调，冗余。
+            // ★★★ 3.15.62（用户 2026-10-11：「部分车型熄火命令执行不了，只有关空调命令才能熄火」
+            //   ⇒ 恢复关空调、名称改「熄火候选」、默认不勾、所有车型都显示）：
+            //   `ac_off` **加回联动词**（顺序 熄火 → 熄火候选 → 关车窗 → 锁车，三通道一致）。
+            //   底层动作仍是关空调（CLOSEAIR）；默认不勾 ⇒ [CredentialManager.lockSteps] 默认值不含它，
+            //   体感与"三联动"时一致。
             if (steps.contains("off")) add(Step("off", "熄火"))
+            if (steps.contains("ac_off")) add(Step("ac_off", "熄火候选"))
             if (steps.contains("windows")) add(Step("windows", "关车窗"))
             add(Step("lock", "锁车"))          // ★ 必选：永远在
         }

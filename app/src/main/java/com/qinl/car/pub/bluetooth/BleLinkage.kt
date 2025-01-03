@@ -103,11 +103,14 @@ object BleLinkage {
     fun lockChain(): List<Step> {
         val steps = CredentialManager.lockSteps()
         return buildList {
-            // ★ 3.14.194：`ac_off`（关空调）已移除 —— 见上方说明（熄火即关空调，冗余）。
+            // ★ 3.14.194：`ac_off`（关空调）曾从链里移除（"熄火即关空调"）。
             // ★ 3.15.11：车**已熄火**时车机对熄火帧(0x09)**零应答**（同会话 0x05/0x0c/0x07 都秒回），
             //   会误报「熄火失败」。这里把熄火标记为「宽容无回执」——只对"未回执行结果"宽容，
             //   连接断开/认证不通/码被拒仍照常报失败（真故障不能被吞）。
             if (steps.contains("off")) codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it, tolerantNoAck = true)) }
+            // ★★★ 3.15.62（用户 2026-10-11「部分车型熄火命令执行不了，只有关空调命令才能熄火」）：
+            //   恢复 `ac_off` 这一步，界面显示名「熄火候选」—— 发的仍是**关空调**蓝牙码（TURN_OFF_AC）。
+            if (steps.contains("ac_off")) codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "熄火候选", it)) }
             if (steps.contains("windows")) codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
             add(Step("lock", "锁车", 0x07))     // ★ 必选：永远在
         }

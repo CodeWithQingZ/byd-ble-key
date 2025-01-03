@@ -94,6 +94,10 @@ internal object BydCloud {
     const val EP_POWER_OFF = "/control/vehicleCommon/remotePowerOff"
     const val EP_REALTIME_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
     const val EP_REALTIME_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
+
+    // ★★★ 3.15.62：车辆「最新功能配置表」—— 拿 functionNo 列表判车型能力
+    //   （如 **10020003 = trunk**，用于判「是否支持电动尾门」）。
+    const val EP_LATEST_CONFIG = "/vehicle/vehicleswitch/getLatestConfig" 
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
     /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
     const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"

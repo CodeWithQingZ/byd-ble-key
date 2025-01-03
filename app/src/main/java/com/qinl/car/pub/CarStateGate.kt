@@ -8,10 +8,15 @@ import org.json.JSONObject
  * 用户原话：「解锁上锁前判定一下。车辆是不是已上锁已解锁？用 1 秒的时间来判定。
  *          超时默认执行。车辆运行中一律不执行任何远程控制命令。」
  *
- * 落地成三条判据（按优先级，命中即返回）：
- *   ① **车辆运行中**（已上电/未熄火）→ **一律拒绝**任何远程控制命令（`Block`）；
+ * 落地成四条判据（按优先级，命中即返回）：
+ *   ① **车辆运行中**（= 有时速，speed > 0）→ **一律拒绝**任何远程控制命令（`Block`）；
+ *      ⚠ 上电（power_gear==3 / engine_on==true）**不算**运行中 —— 见下方字段口径与 3.15.42 说明。
  *   ② `unlock` 且已知「当前已解锁」→ 目标已达成，跳过（`Done`）；
  *   ③ `lock`   且已知「当前已上锁」→ 目标已达成，跳过（`Done`）；
+ *   ④ `lock`   且已知「**后备箱开启中**」→ **拒绝锁车**（`Block`，3.15.50）。
+ *      后备箱开着时锁车可能夹人/夹物、也常锁不上 —— 用户 2026-10-11 指令「后备箱开启的状态不进
+ *      行锁车指令」。后备箱状态**单独记忆**（见 [trunkOpenFresh]），不随 20 秒新鲜窗口一起过期，
+ *      这样"人已走远、车况缓存过期"时仍能挡住锁车。
  *   没有命中（状态未知 / 缓存过期 / 超时）→ **放行**（`Pass`）。
  *
  * ═══ 为什么「1 秒判定」读的是**缓存**，而不是现拉一次车况 ═══════════════════════
@@ -30,9 +35,9 @@ import org.json.JSONObject
  *   换账号 / 换车时由 [WebBridge.resetVehicleCache] 调 [clear] 一并清掉。
  *
  * ═══ 字段口径（都来自 BydLocal.toAppBrief 的归一化 brief）═══════════════════════
- *   · `engine_on`  = true  ⇔ powerGear == 3（PowerGear.ON，已上电）—— 见 BydLocal 定案
- *   · `power_gear` = 3     ⇔ 已上电/运行
- *   · `speed`      > 0     ⇔ 正在行驶（更强的"运行中"证据）
+ *   · `speed`      > 0     ⇔ **正在行驶 —— 3.15.42 起这是"运行中"的唯一判据**
+ *   · `engine_on`  = true  ⇔ powerGear == 3（PowerGear.ON，已上电）—— 仅用于日志诊断，不再参与判定
+ *   · `power_gear` = 3     ⇔ 已上电（**不代表运行中**；停车通电/开空调时会 = 3）
  *   · `locked`     = true  ⇔ 四门门锁全部 == 2（已上锁）；false = 至少一门未锁（未锁/解锁中）
  */
 object CarStateGate {
@@ -55,22 +60,55 @@ object CarStateGate {
      */
     private const val FRESH_MS = 20_000L
 
+    /**
+     * ★ 3.15.50：后备箱状态**记忆窗口** —— 比车况新鲜窗口（[FRESH_MS]=20s）长得多。
+     *   理由：后备箱开/关变化很慢，而"走远锁车"那一刻用户多半不在首页、车况早已停止刷新，
+     *   若按 20 秒新鲜窗口判，几乎每次都判不出 ⇒ 后备箱开着照样锁车，门控等于没有。
+     */
+    private const val TRUNK_MEMO_MS = 15 * 60_000L
+
     @Volatile
     private var briefJson: String = ""
 
     @Volatile
     private var briefAt: Long = 0L
 
+    /** ★ 3.15.50：最近一次已知的「后备箱是否开启」（null = 从未上报过）。 */
+    @Volatile
+    private var trunkOpen: Boolean? = null
+
+    /** ★ 3.15.50：上面这个读数的时间戳（用于 [trunkOpenFresh] 判记忆是否过期）。 */
+    @Volatile
+    private var trunkAt: Long = 0L
+
     /** 车况刷新**成功**时登记（只登记真刷新的；冷启动读盘的旧数据不登记）。 */
     fun record(json: String, atMs: Long) {
         briefJson = json
         briefAt = atMs
+        // ★ 3.15.50：顺带更新后备箱记忆 —— 只在车况**真带了这个字段**时更新（不编）。
+        try {
+            val o = JSONObject(json)
+            if (!o.isNull("trunk_open")) {
+                trunkOpen = o.optBoolean("trunk_open")
+                trunkAt = atMs
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     /** 换账号 / 换车时清空（与 WebBridge.resetVehicleCache 同寿）。 */
     fun clear() {
         briefJson = ""
         briefAt = 0L
+        trunkOpen = null
+        trunkAt = 0L
+    }
+
+    /** 后备箱是否**已知且仍在有效记忆窗口内**开启（null = 判不出 / 过期）。 */
+    private fun trunkOpenFresh(): Boolean? {
+        if (trunkAt <= 0L) return null
+        if (System.currentTimeMillis() - trunkAt > TRUNK_MEMO_MS) return null
+        return trunkOpen
     }
 
     /**
@@ -83,6 +121,20 @@ object CarStateGate {
      */
     fun gate(action: String): Decision {
         val now = System.currentTimeMillis()
+
+        // ★★★ 3.15.50（用户 2026-10-11「后备箱开启的状态。不进行锁车指令」）：
+        //   **后备箱开启中 → 拒绝锁车**。放在最前面 —— 它读的是**独立记忆**（[trunkOpenFresh]，
+        //   15 分钟窗口），**不受**下面 20 秒车况新鲜窗口限制，所以"人已走远、车况早已停刷"时
+        //   照样挡得住。只对 `lock` 生效，其它动作一律不受影响。
+        if (action == "lock") {
+            val trunk = trunkOpenFresh()
+            if (trunk == true) {
+                val why = "后备箱开启中 → 不执行锁车（请先关好后备箱）"
+                AppLog.add("[车况门控] ✗ 拒绝 $action：$why")
+                return Decision.Block(why)
+            }
+        }
+
         // 缓存过期 / 没有 / 时间戳无效 → 判不出 ⇒ 默认放行（= 用户要的「超时默认执行」）
         if (briefJson.isBlank() || briefAt <= 0L || now - briefAt > FRESH_MS) return Decision.Pass
 
@@ -93,13 +145,17 @@ object CarStateGate {
         }
 
         // ① 车辆运行中 → 一律拒绝（最高优先级，对任何 action 都生效）
-        val engineOn = if (o.isNull("engine_on")) null else o.optBoolean("engine_on")
-        val powerGear = if (o.isNull("power_gear")) -1 else o.optInt("power_gear", -1)
+        //   ★ 3.15.42（用户 2026-10-10 指令）：**"运行中"唯一判据 = 有时速（speed > 0）**。
+        //     「上电不能判定为运行中」—— power_gear==3 / engine_on==true 只代表"已上电"，
+        //     停车通电/车里开空调时这两个都会命中；旧版据此把用户上车通电当成"运行中"→
+        //     所有远程控制被全拒，是错的。现在只看车速。
         val speed = if (o.isNull("speed")) 0.0 else o.optDouble("speed", 0.0)
-        if (engineOn == true || powerGear == 3 || speed > 0.0) {
-            val why = "车辆运行中（未熄火/已上电）→ 一律不执行远程控制"
+        if (speed > 0.0) {
+            val engineOn = if (o.isNull("engine_on")) null else o.optBoolean("engine_on")
+            val powerGear = if (o.isNull("power_gear")) -1 else o.optInt("power_gear", -1)
+            val why = "车辆运行中（有时速 $speed km/h）→ 一律不执行远程控制"
             AppLog.add("[车况门控] ✗ 拒绝 $action：$why" +
-                "（engine_on=$engineOn power_gear=$powerGear speed=$speed）")
+                "（speed=$speed engine_on=$engineOn power_gear=$powerGear）")
             return Decision.Block(why)
         }
 

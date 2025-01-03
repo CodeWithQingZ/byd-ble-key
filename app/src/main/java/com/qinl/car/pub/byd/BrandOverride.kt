@@ -155,6 +155,45 @@ object BrandOverride {
         brandName = mapBrandFlag(s)
     }
 
+    /**
+     * ★ 3.15.43：按**车型名**推断品牌键。
+     *
+     * 为什么必须换判据：3.15.41 用「rel 表里第一个 userId 非空的键」，但实机
+     * `superBindRelationDtoMap` 是 **5 个键 userId 全非空**（1:8位 2:8位 3:19位 4:18位 5:19位）
+     * ⇒ 永远取到 `1`（王朝）⇒ **方程豹/仰望/腾势车全被判成王朝 → 控车第一步 246 云服务未开通**。
+     * 车辆列表 `getAllListByUserId` 又**没有** vehicleBrand 字段（实机确认）⇒ 改看车型名。
+     *
+     * 实机样本（2026-10-10 群测）：王朝/海洋车正常，钛3/钛7/仰望U8/腾势N8L 全 246
+     * ⇒ 恰好都是「非王朝/海洋」品牌，与「品牌被判错」完全吻合。
+     *
+     * 只认**高置信关键词**；认不出就**不动**（保持现有覆盖），绝不瞎猜。
+     */
+    fun setBrandOverrideByModel(modelName: String?) {
+        val k = guessBrandKeyByModel(modelName) ?: return
+        if (k == brandKey) return
+        AppLog.add("[品牌诊断] 按车型名判品牌：$brandKey/$brandName → $k/${mapBrandFlag(k)}（车型=${modelName?.trim()}）")
+        brandKey = k
+        brandName = mapBrandFlag(k)
+    }
+
+    /** 车型名 → 品牌键（"1"~"5"）；认不出返回 null。顺序敏感：先专属品牌，后王朝/海洋。 */
+    private fun guessBrandKeyByModel(raw: String?): String? {
+        val m = raw?.trim().orEmpty()
+        if (m.isEmpty()) return null
+        fun has(vararg ks: String) = ks.any { m.contains(it, true) }
+        // 方程豹：钛3 / 钛7 / 豹5 / 豹8
+        if (has("方程豹", "钛3", "钛7", "豹5", "豹8")) return "5"
+        // 仰望：U7 / U8 / U9
+        if (has("仰望", "U7", "U8", "U9")) return "4"
+        // 腾势：D9 / N7 / N8 / N9 / Z9
+        if (has("腾势", "D9", "N7", "N8", "N9", "Z9")) return "3"
+        // 海洋网：宋PLUS 属海洋网（实机 vehicleBasic.vehicleBrand=2 佐证）
+        if (has("海洋", "海豹", "海豚", "海狮", "海鸥", "驱逐舰", "护卫舰", "宋PLUS")) return "2"
+        // 王朝网
+        if (has("王朝", "汉", "唐", "宋", "秦", "元", "夏")) return "1"
+        return null
+    }
+
     /** 数字键 → 品牌英文名；未知键 → 空串（调用方据此回落本地配置）。 */
     fun mapBrandFlag(key: String?): String = when (key) {
         "1" -> "dynasty"       // 王朝网

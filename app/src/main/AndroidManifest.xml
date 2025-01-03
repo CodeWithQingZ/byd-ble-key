@@ -167,7 +167,7 @@
              checkIkeyValid / setSocG2 / createKaFrame 都会写跨握手持久的会话态，
              在主握手进程里跑它 = 污染下一轮（3.14.151 因此停用进程内诊断）；
              故原做法是放到 android:process=":probe" 里跑。
-             完整实现见 F 盘备份 qinl-car-pub-bak-20261009-174243。 -->
+             完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。 -->
 
         <!-- ★★★ 3.14.141：配套设备服务（CompanionDeviceService，Android 12+）。
              声明这个 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求

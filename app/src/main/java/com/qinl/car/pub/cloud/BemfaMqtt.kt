@@ -143,8 +143,10 @@ object BemfaMqtt {
     private fun lockChainActs(): List<Map<String, String>> {
         val steps = CredentialManager.lockSteps()
         return buildList {
-            // ★ 3.14.194：`ac_off`（关空调）已移除 —— 熄火即关空调，冗余。
+            // ★★★ 3.15.62（用户 2026-10-11）：`ac_off` 以「熄火候选」之名**加回**小爱锁车链
+            //   （熄火 → 熄火候选 → 关车窗 → 锁车）。默认不勾 ⇒ 与蓝牙/云端三通道行为一致。
             if (steps.contains("off")) add(mapOf("action" to "off"))
+            if (steps.contains("ac_off")) add(mapOf("action" to "ac_off"))
             if (steps.contains("windows")) add(mapOf("action" to "windows"))
             add(mapOf("action" to "lock"))          // ★ 必选：永远在
         }

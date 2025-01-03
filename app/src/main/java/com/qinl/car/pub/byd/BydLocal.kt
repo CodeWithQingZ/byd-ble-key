@@ -59,6 +59,27 @@ object BydLocal {
         .ifEmpty { CredentialManager.get(CredentialManager.BLE_WATCH_VIN).trim() }
 
     /**
+     * ★ 3.15.45：确保本机有 VIN —— 没有就**当场**登录并从云端车辆列表拉一次并落盘。
+     *
+     *   复用 [withSession] 内已有的「VIN 空 → resolveVinFromCloud 落盘」逻辑，不新写取 VIN 代码。
+     *   取钥匙（BydLoginKeyFetch.prepareLegacyLogin）此前只读 [vin]，而落盘时机被**并发**的车况刷新
+     *   抢先 ⇒ 保存账号后常读到空 VIN 而静默失败。现在由它自己兜底拉取，不再依赖别人先跑。
+     *
+     *   ⚠ 必须在 IO 线程调用（内部走网络，且 [withSession] 有主线程断言）。
+     *   @return 拉取后的 VIN；仍取不到返回 ""（不抛）。
+     */
+    suspend fun ensureVin(): String {
+        val cur = vin()
+        if (cur.isNotEmpty()) return cur
+        return try {
+            withSession { _, _ -> }
+            vin()
+        } catch (_: Throwable) {
+            vin()
+        }
+    }
+
+    /**
      * 凭据是否够用。
      * ★ 3.14.72：**不再要求 VIN** —— VIN 是登录后云端自动下发的，用户无从填写。
      *   有账号 + 密码即可登录；VIN 在首次云会话里由 [ensureVin] 取回。
@@ -351,7 +372,11 @@ object BydLocal {
             val hvac = runCatching { BydCar.fetchHvac(http, cfg, s, v) }.getOrNull()
             // ★ 车牌/车型不在车况里，顺手取一次（带 1 小时缓存，失败静默、绝不拖慢车况）
             runCatching { refreshVehicleInfo(cfg, s, v) }
-            toAppBrief(raw, hvac)
+            // ★★★ 3.15.62：顺带拉一次「车辆能力表」（每 VIN 一次、落盘），供主页后备箱按钮判两态。
+            runCatching { ensureCapabilities(cfg, s, v) }
+            val briefOut = toAppBrief(raw, hvac).toMutableMap()
+            briefOut["power_trunk"] = powerTrunkSupported()
+            briefOut
         }
     }
 
@@ -382,6 +407,98 @@ object BydLocal {
      */
     fun resetAwakeThrottle() {
         lastAwakeAt = 0L
+    }
+
+    // ── 车辆能力（★ 3.15.62：电动尾门）────────────────────────────────────
+    //
+    //   用户 2026-10-11：「拉车况的时候应该能识别这个车辆支不支持电动尾门；支持电动后备箱的，
+    //   一个后备箱按钮控制两种动作」。（⚠ 不是"把熄火按钮换成关后备箱" —— 熄火按钮一字不动。）
+    //
+    //   数据源：`/vehicle/vehicleswitch/getLatestConfig`（与 pybyd 同端点）—— 返回本车
+    //   「最新功能配置表」（cfFixedList，每个节点带 functionNo）。判据：**functionNo 10020003 = trunk**。
+    //   ⇒ 配置表里有它 = 该车后备箱支持电控（可遥控开 / 关）。**每 VIN 只拉一次**（结果落盘），
+    //     不放在车况热路径上反复打云。
+    //
+    //   ⚠ 判据存疑（如实留档，勿删）：pybyd 把 10020003 只标注为「trunk（后备箱）」，未必等价于
+    //     「电动尾门」—— 若实机日志里**所有车都带 10020003**，则此判据不成立，需按
+    //     「[能力] functionNo=…」那行的真实返回另定判据。
+    //   ⚠ 另一硬约束：**关后备箱只有蓝牙通道**（云端无 CLOSETRUNK 指令，见 WebBridge）。
+    //     没连蓝牙时点"关"会失败 —— 如实报错即可，不因此把"关"这一态藏起来。
+    @Volatile private var capPowerTrunk: Boolean? = null
+    @Volatile private var capTrunkVin: String = ""
+
+    /** 车辆是否支持电动尾门（可遥控关闭后备箱）。null = 还没拿到能力表 / 未知。 */
+    fun powerTrunkSupported(): Boolean? {
+        val v = vin()
+        if (v.isBlank()) return null
+        if (capTrunkVin == v) capPowerTrunk?.let { return it }
+        val diskVin = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK_VIN)
+        val diskVal = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK)
+        if (diskVin == v && (diskVal == "1" || diskVal == "0")) {
+            capTrunkVin = v
+            capPowerTrunk = (diskVal == "1")
+            return capPowerTrunk
+        }
+        return null
+    }
+
+    /**
+     * 拉一次「车辆能力表」并落盘（每 VIN 一次）。失败静默 —— 能力拿不到只影响按钮样式，
+     * 绝不能拖垮车况主链路。与 [brief] 同会话（[withSession]）内调用。
+     */
+    private suspend fun ensureCapabilities(cfg: BydConfig, s: BydSession, v: String) {
+        if (v.isBlank()) return
+        if (capTrunkVin == v && capPowerTrunk != null) return
+        val diskVin = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK_VIN)
+        if (diskVin == v) {
+            val diskVal = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK)
+            if (diskVal == "1" || diskVal == "0") {
+                capTrunkVin = v; capPowerTrunk = (diskVal == "1"); return
+            }
+        }
+        val inner = BydCloud.buildCnInnerBase(cfg, System.currentTimeMillis())
+        inner["appConfigVersion"] = "2"
+        inner["terminalType"] = "0"
+        inner["vinList"] = "[\"" + v + "\"]"
+        val res = runCatching {
+            BydCloud.postTokenJson(http, cfg, s, BydCloud.EP_LATEST_CONFIG, inner)
+        }.getOrNull() ?: return
+        val fns = collectFunctionNos(res)
+        if (fns.isEmpty()) {
+            AppLog.add("[能力] 车辆能力表为空 / 取不到 —— 暂不判定电动尾门（下次刷新再试）")
+            return
+        }
+        val has = fns.contains("10020003")
+        capTrunkVin = v
+        capPowerTrunk = has
+        CredentialManager.put(CredentialManager.BYD_CAP_TRUNK_VIN, v)
+        CredentialManager.put(CredentialManager.BYD_CAP_TRUNK, if (has) "1" else "0")
+        AppLog.add("[能力] functionNo 共 ${fns.size} 个：" + fns.sorted().take(40).joinToString(","))
+        AppLog.add(
+            "[能力] 电动尾门(functionNo 10020003)=" + (if (has) "有" else "无") +
+                " ⇒ 主页后备箱按钮" + (if (has) "可开可关（两态）" else "仅可开")
+        )
+    }
+
+    /** 在返回的任意层级里收集全部 functionNo（camelCase / snake_case 都认，不受嵌套层级影响）。 */
+    private fun collectFunctionNos(any: Any?): Set<String> {
+        val out = LinkedHashSet<String>()
+        fun walk(x: Any?, depth: Int) {
+            if (x == null || depth > 8) return
+            when (x) {
+                is Map<*, *> -> for ((k, vv) in x) {
+                    val key = k?.toString()?.lowercase()?.replace("_", "") ?: ""
+                    if (key == "functionno") {
+                        vv?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                    }
+                    walk(vv, depth + 1)
+                }
+                is Iterable<*> -> for (e in x) walk(e, depth + 1)
+                is Array<*> -> for (e in x) walk(e, depth + 1)
+            }
+        }
+        walk(any, 0)
+        return out
     }
 
     // ── 车牌 / 车型（★ 2026-09-30：用户「车牌号没获取到」）────────────────────
@@ -507,10 +624,21 @@ object BydLocal {
         //   （实机「唐 DM-i」该字段=1 佐证），用它校正 [BrandOverride]，
         //   修掉「多品牌账号仅凭 rel 表猜键 ⇒ 腾势车判成仰望」的误判。
         AppLog.add("[品牌诊断] 车辆列表记录键=" + pick.keys.joinToString(",") { it.toString() })
+        // ★ 3.15.43：原来只 dump 键名、判不了品牌；现在把品牌相关字段的**值**也 dump 出来
+        //   （下一轮可据此把品牌判据做得更硬：优先数字字段，其次车型名）。
+        fun topV(k: String): String = (pick[k] as? String)?.trim().orEmpty()
+        AppLog.add("[品牌诊断] 车辆记录值 → userId=" + topV("userId") +
+            " carSeries=" + topV("carSeries") + " cCarType=" + topV("cCarType") +
+            " outModelType=" + topV("outModelType") + " autoStyleName=" + topV("autoStyleName") +
+            " modelName=" + topV("modelName"))
         val vehBrandField = deep("vehicleBrand", "vehicle_brand", "brandFlag", "brandName", "brand_name")
+        val rawModelName = deep("modelName", "displayModelName", "vehicleName", "model", "model_name")
         if (vehBrandField.isNotEmpty()) {
             AppLog.add("[品牌诊断] 当前车品牌字段=$vehBrandField")
             BrandOverride.setBrandOverrideByVehicle(vehBrandField)
+        } else {
+            // 车辆列表**没有** vehicleBrand 字段（实机确认）⇒ 按车型名关键词判品牌（见 BrandOverride）。
+            BrandOverride.setBrandOverrideByModel(rawModelName)
         }
         vehOk = vehPlate.isNotEmpty() || vehModel.isNotEmpty()
         if (vehOk) AppLog.add("车况：车牌/车型已取到（${vehPlate.ifEmpty { "?" }} / ${vehModel.ifEmpty { "?" }}）")
@@ -796,19 +924,40 @@ object BydLocal {
         //
         //   windows_known = 车机**真的上报了**几扇（0~4）。=0 ⇒ 前端显示 "--"，绝不硬报。
         //   前端对没有这个字段的旧版原生做兼容（回退到 wins.length），所以是纯加法、不会倒退。
-        val winKnown = wins.count { it != null }
+        // ★★★ 3.15.59（用户 2026-10-11，车「PLATE_1004 / 秦L」实测）：
+        //   **「未上报(-1)」绝不能算作「已上报」** —— 这是 3.14.175 那个修复漏掉的一半。
+        //
+        //   车窗编码（《比亚迪云端车况字段对照与诊断.md》）：**1 = 已关 / 2 = 未关 / -1 = 未上报**
+        //   （实测同一台车：10-08 有 5 次 leftFrontWindow=-1、10-09 有 1 次 —— 车机掉线/未唤醒时报 -1）。
+        //
+        //   旧写法 `winKnown = wins.count { it != null }`：**-1 不是 null** ⇒ 被当成"已上报"；
+        //   再 `it == 1` ⇒ false ⇒ 前端按 `x === false` 数出 4 ⇒ **界面硬报「4 扇开启」**，
+        //   而车主看着车、窗全是关的 —— 这就是"实际关着却显示开启"。
+        //   （对照：车门开合那行 `openKnown = opens.count { it == 0 || it == 1 }` 一开始就只认 0/1，
+        //    所以车门从没出过这个错；车窗补上同样的口径即可。）
+        // ★★★ 3.15.60（用户 2026-10-11「车窗返回 -1。也认定为关」）：
+        //   **-1 从"未上报"改判「关」** —— 车机未上报窗口时（实测 -1 很常见）实车窗户通常就是关的；
+        //   显示"关"比显示"--"更贴实况（此前 -1 一律 "--"，用户看着像异常）。
+        //   窗口编码（pybyd WindowState）：**1 = 关 / 2 = 开 / -1 = 关**；唯 2 算开；null / 0 仍按"未上报"。
+        //   ⚠ 第三方 autokey 把 0 记作"全开"，但 pybyd 未定义 0、实测 0 仅个位数（疑噪声），**不采信**。
+        val winKnown = wins.count { it == 1 || it == -1 || it == 2 }   // 1=关 / -1=关 / 2=开
         out["windows_known"] = winKnown
-        out["windows_closed"] = if (winKnown > 0) wins.all { it == 1 } else null   // ⚠ 1 = 已关
+        out["windows_open_n"] = wins.count { it == 2 }          // 明确"开着"的窗数（只有 2 算开）
+        out["windows_closed"] = if (winKnown > 0) wins.none { it == 2 } else null   // 已知的都没开 = 已关
         out["doors"] = locks.map { it == 2 }           // ⚠ 这数组是【门锁】，true = 已锁，不是"开着"
         out["door_lock_locked_n"] = locks.count { it == 2 }     // 已锁的门数
         out["door_lock_unlocked_n"] = locks.count { it == 1 }   // 明确"未锁"的门数（0/缺失都算没上报，不算未锁）
-        out["windows"] = wins.map { it == 1 }          // ⚠ 这个数组是【车窗已关】，true = 已关
+        // ⚠ 未上报(-1/0/缺失) 给 **null**（不是 false）—— 前端只数"明确的 false(= 2 未关)"，
+        //   这样"未上报"再也不会被算成"开着"。
+        out["windows"] = wins.map { if (it == 2) false else if (it == 1 || it == -1) true else null }
         // 车门开合（新增）：界面「车门」那一行只认这两个数，不再借用 doors[]。
         out["door_open_n"] = openN            // 开着的门数 0~4
         out["door_open_known"] = openKnown    // 车机真的上报了几扇 0~4；=0 ⇒ 界面整行不显示
         out["trunk_open"] = rawInt("trunkLid") == 1
         out["skylight"] = rawInt("skylight")?.takeIf { it == 1 || it == 2 }?.let { it == 1 }
-        out["forehold"] = rawInt("forehold") == 1
+        // ★ 3.15.59：前备箱同样只认 0(关)/1(开)；未上报(-1/缺失) ⇒ null（界面整行隐藏），
+        //   别把"不知道"渲染成"已关闭"。
+        out["forehold"] = rawInt("forehold")?.takeIf { it == 0 || it == 1 }?.let { it == 1 }
         out["tires"] = listOf(
             rawInt("leftFrontTirepressure"), rawInt("rightFrontTirepressure"),
             rawInt("leftRearTirepressure"), rawInt("rightRearTirepressure")
@@ -1212,7 +1361,7 @@ object BydLocal {
             listOf("battery", "ev_range", "fuel", "fuel_range", "mileage", "hev_mileage",
                 "speed", "tires", "tire_temp", "locked", "doors",
                 "door_lock_locked_n", "door_lock_unlocked_n", "door_open_n", "door_open_known",
-                "windows", "trunk_open",
+                "windows", "windows_known", "windows_open_n", "trunk_open", "skylight", "forehold",
                 "charging", "charge_tip", "charge_left_min", "engine_on", "power_gear",
                 "online", "signal", "air_on", "in_car_temp", "out_car_temp", "ac_set_temp",
                 "ac_wind", "coolant_temp", "consumption", "plate"

@@ -33,6 +33,17 @@ object CredentialManager {
     //
     //   落盘后：命中一次就永久记住，重启第一件事就是读回来，再不用重新登录。
     const val BYD_IDT2 = "byd_identifier_type2"
+
+    // ★★★ 3.15.62：车辆能力（电动尾门）—— getLatestConfig 判定结果，**按 VIN 落盘**
+    //   （每车只拉一次配置表；换车/换账号 VIN 变了才重新判）。值 = "1"(支持) / "0"(不支持)。
+    const val BYD_CAP_TRUNK_VIN = "byd_cap_trunk_vin"
+    const val BYD_CAP_TRUNK = "byd_cap_trunk" 
+
+    // ★★★ 2026-10-11（用户规格）：「登录」= **四步全部走完**才算数：
+    //   ① 登录（账号/密码/控制密码）② 判定账户身份（主/授权）③ 取 VIN ④ 取蓝牙钥匙。
+    //   "1" = 四步全绿 → 界面按钮切成「退出登录」；空 = 未完成 → 按钮仍是「保存账户并测试」。
+    //   由 [WebBridge.loginFlow] 四步跑完时置位；退出账户 / 换账号时清除。
+    const val LOGIN_READY = "login_ready"
     // 巴法云：**只认私钥 UID（32 位，MQTT clientId），不认登录账号密码**
     //   ⚠ UID 等同密钥：不许回显到任何日志 / Toast / 崩溃报告里。
     const val BEMFA_UID = "bemfa_uid"
@@ -132,6 +143,21 @@ object CredentialManager {
     const val PROX_MODE = "prox_mode"
     const val PROX_MODE_THRESHOLD = "threshold"
     const val PROX_MODE_TREND = "trend"
+
+    /**
+     * ★★★ 3.15.49（用户 2026-10-11）：**趋势判定改成两个可选开关**（取代 3.15.21 的"方案二选一"）。
+     *
+     *   阈值方案**永远生效、不可取消**；趋势判定作为**叠加选项**挂在阈值之上：
+     *   · [PROX_TREND_UNLOCK] = 1 ⇒ 解锁走**串联(AND)**：阈值达标 **且** 趋势递增，才判定"靠近"→解锁。
+     *     用途：堵住趋势方案"人还在远处、一回头就被判靠近"的误解锁。
+     *   · [PROX_TREND_LEAVE]  = 1 ⇒ 锁车走**并联(OR)**：阈值达标 **或** 趋势强递减，任一成立即判"远离"→锁车。
+     *     用途：远场 RSSI 梯度平缓、慢速走远时阈值上不去 —— 趋势递减可提前放行，治"快走出范围还不锁"。
+     *
+     * 默认 0（关）⇒ 老用户升级后**行为与 3.15.6 阈值方案完全一致**（零回归）。
+     * 两键各自独立、互不影响；[PROX_MODE] 保留仅为兼容旧配置（判定链已不再读它分流）。
+     */
+    const val PROX_TREND_UNLOCK = "prox_trend_unlock"
+    const val PROX_TREND_LEAVE = "prox_trend_leave"
     // 媒体蓝牙闭环校验总开关（2026-10-04 定案）。1=开，0=关（默认关 —— 设置页那一行手动开）
     const val CAR_BT_SUPPRESS = "car_bt_suppress"
     // ★★★ 2026-10-04（「做成可调的。但是直接不显示界面…连点5次就出现微调界面」）：
@@ -284,6 +310,12 @@ object CredentialManager {
         return if (v == PROX_MODE_TREND) PROX_MODE_TREND else PROX_MODE_THRESHOLD
     }
 
+    /** ★ 3.15.49：解锁趋势判定开关（串联）—— 默认关。见 [PROX_TREND_UNLOCK]。 */
+    fun trendUnlock(): Boolean = get(PROX_TREND_UNLOCK, "0") == "1"
+
+    /** ★ 3.15.49：离开趋势判定开关（并联）—— 默认关。见 [PROX_TREND_LEAVE]。 */
+    fun trendLeave(): Boolean = get(PROX_TREND_LEAVE, "0") == "1"
+
     /**
      * ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
      *   不让用户手动选择」）：**车机蓝牙 MAC 规范化 + 形态校验**。
@@ -319,8 +351,14 @@ object CredentialManager {
      *     · 手动按钮 `ac_off`、小爱卡片 `caracoff006` 照旧，随时能单独关空调；
      *     · 老用户已落盘的 `LOCK_STEPS="ac_off,off,windows"` **无需迁移** ——
      *       [lockSteps] 用本数组做过滤，`ac_off` 不在数组里 ⇒ 自动失效（读时就自愈了）。
+     *
+     *   ★★★ 3.15.62（用户 2026-10-11：「部分车型熄火命令他执行不了，只有关空调命令才能熄火。
+     *     所以恢复了关空调那个选项，名称改成熄火候选。默认不勾，所有车型都显示」）：
+     *     **`ac_off` 重新加回本数组**（顺序 熄火 → 熄火候选 → 关车窗）。
+     *     界面显示名为「熄火候选」，底层动作仍是关空调（CLOSEAIR / TURN_OFF_AC）。
+     *     ⚠ 默认值仍是 `"off,windows"`（不含 ac_off）⇒ **默认不勾**，体感与三联动时一致。
      */
-    val LOCK_STEP_ALL = listOf("off", "windows")
+    val LOCK_STEP_ALL = listOf("off", "ac_off", "windows")
 
     /**
      * ★★★ 3.14.177：当前生效的锁车联动步骤（**不含** lock，lock 恒执行）。

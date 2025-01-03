@@ -49,7 +49,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   会话 G_dh，setSocG2/checkIkeyValid 改会话态），这些态**跨握手持久** ⇒ 诊断一旦
         //   跑过，后续握手会连环失败（10-04 实测：跑过诊断 134 次挂 130 次，没跑过 34 次过 33 次）。
         //   官方 BydAutoKey 用 `:probe` 独立进程（NativeProbeService）隔离正是这个原因。
-        //   完整实现见 F 盘备份 qinl-car-pub-bak-20261009-174243。
+        //   完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。
 
         // ★ 3.8.5：20s → 45s。前置序列本身就是 3 帧×2 遍 = 6 次写，
         //   其中 WakeUp 两遍都不应答、各要等满 FRAME_WAIT_MS(3s)，最坏 18s；
@@ -426,12 +426,11 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   协议未知 → 不走 legacy，落到 DK 路径（干净失败，不污染）。
         val goLegacy = CredentialManager.explicitlyLegacy()
         if (!goLegacy) {
-            writeDiag("──── 握手验证：非明确 legacy（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）" +
-                "→ 不走老钥匙握手，改走 DK 路径 ────")
+            writeDiag("──── 握手验证：改走备用通道（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）────")
         }
         if (goLegacy && LegacyBleFrames.resolveLogin(context) != null) {
-            writeDiag("──── 握手验证：老钥匙(legacy/CRC) 模式=${protoMode.ifEmpty { "auto" }}" +
-                "（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）────")
+            writeDiag("──── 握手验证：蓝牙密钥握手（模式=${if (protoMode.isBlank()) "auto" else "已设置"}" +
+                "，车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）────")
             return@withContext legacyHandshakeLocked(targetMac)
         }
         val adapter = bluetoothAdapter ?: return@withContext Result.failure(Exception("蓝牙不可用"))
@@ -521,7 +520,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                     writeDiag("   ✓ AppRnd[11] 已是 0x00，无需修正")
                     return frame
                 }
-                writeDiag("   ★ 修正 AppRnd[11] 0x%02x → 0x00，重算 CRC8(frame[0:17])".format(frame[11].toInt() and 0xff))
+                writeDiag("   ★ 修正 AppRnd[11] 0x%02x → 0x00，重算校验字节(frame[0:17])".format(frame[11].toInt() and 0xff))
                 val f = frame.copyOf()
                 f[11] = 0x00
                 f[17] = crc8(f, 17).toByte()
@@ -561,7 +560,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             // ★ 3.8.6：前置序列已删除 —— 官方 SDK 注释明确写 createAppRndFrame 是"连接后第一步发出"，
             //   而 3.8.1~3.8.5 实测的三种前置组合（1 帧 / 3 帧 / 3 帧×2 遍）**全部失败**，该方向已证伪。
             //   旧实现（HandshakePreSequence 类）已于 2026-10-09 废弃清理中整块删除
-            //   （完整留档见 F 盘备份 qinl-car-pub-bak-20261009-174243）。
+            //   （完整留档见 本地备份 qinl-car-pub-bak-20261009-174243）。
 
             try {
                 val dev = adapter.getRemoteDevice(targetMac)
@@ -748,8 +747,8 @@ class BydBleSignClient private constructor(private val context: Context) {
         //    后果见认车路径同款注释 / 记忆 qinl-dk-legacy-pollution.md）。
         val goLegacy = CredentialManager.explicitlyLegacy()
         writeDiag("──── 协议选择：车端 authBluetoothProtocol=${carProto.ifEmpty { "(未知)" }} " +
-            "⇒ ${if (carIsDk) "DK 新钥匙" else if (goLegacy) "老钥匙(legacy/CRC)" else "(未知→按DK走)"}；" +
-            "本机开关=$protoMode → ${if (goLegacy) "legacy" else "DK"} ────")
+            "⇒ 本次走${if (goLegacy) "标准" else "备用"}密钥（开关=${if (protoMode.isBlank()) "auto" else "已设置"}）；" +
+            "车端族=${if (carIsDk) "备用" else "标准"} ────")
         if (goLegacy && LegacyBleFrames.resolveLogin(context) != null) {
             return@withContext executeLegacyLocked(targetMac, cmdCode)
         }
@@ -1035,7 +1034,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                     writeDiag("   · 本次实发认证帧来源 = " +
                         (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
                     authFrameBytes = fr
-                    writeUp(fr, "认证帧(DK)")
+                    writeUp(fr, "认证帧")
                     handler.postDelayed({
                         if (!ctrlSent && !gotConfirm) {
                             writeDiag("   · 1.5s 内未收到认证结果帧(2bd8)，兜底：直接发控制帧")
@@ -1456,12 +1455,12 @@ class BydBleSignClient private constructor(private val context: Context) {
      */
     private suspend fun legacyHandshakeLocked(targetMac: String): Result<Boolean> =
         if (legacyRunLocked(targetMac, 0, sendControl = false).isSuccess) Result.success(true)
-        else Result.failure(Exception("老钥匙握手未通过"))
+        else Result.failure(Exception("蓝牙握手未通过"))
 
     @SuppressLint("MissingPermission")
     private suspend fun legacyRunLocked(targetMac: String, cmdCode: Int, sendControl: Boolean): Result<String> = withContext(Dispatchers.IO) {
         val loginC = LegacyBleFrames.resolveLoginCandidates()
-            ?: return@withContext Result.failure(Exception("本机没有蓝牙钥匙材料（未扫码授权，也没手填账号密码），老钥匙链路不可用"))
+            ?: return@withContext Result.failure(Exception("本机没有蓝牙钥匙材料（未扫码授权，也没手填账号密码），蓝牙链路不可用"))
         // ★★★ 3.14.162：**uid 候选序列** —— 认证失败时逐个自动换，不再死磕同一个 uid。
         //   真机复盘（2026-10-07 18:38）：BLE_WATCH_PHONE 为空时 uid11 静默退化成 superId 前 11 位
         //   ⇒ code=40；而「号码候选(BLE_WATCH_PHONE_CANDS)」里就有正确号（13800138000，17:11 实证 code=1）。
@@ -1472,13 +1471,13 @@ class BydBleSignClient private constructor(private val context: Context) {
         var uid11 = uidCands[0]
         val pwdHex = LegacyBleFrames.hexOf(pwd14)
 
-        writeDiag("═══ 老钥匙链路（3.14.110 · 扫码授权即用）═══")
+        writeDiag("═══ 蓝牙控制链路 ═══")
         writeDiag("   · uid11=$uid11（来源：${LegacyBleFrames.uid11Source()}）")
         if (uidCands.size > 1) writeDiag("   · uid 候选序列（${uidCands.size} 个，失败自动换）= ${uidCands.joinToString(" | ")}")
         writeDiag("   · pwd14=${pwdHex.take(6)}…（${pwd14.size}B，来源：${LegacyBleFrames.pwdSource()}）")
         val st = LegacyBleFrames.selfTest()
         writeDiag("   · 帧算法自检：" + (st ?: "通过（与官方 so 自检向量逐项一致）"))
-        if (st != null) return@withContext Result.failure(Exception("老钥匙帧算法自检失败：$st"))
+        if (st != null) return@withContext Result.failure(Exception("蓝牙帧算法自检失败：$st"))
 
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) return@withContext Result.failure(Exception("手机蓝牙未开启"))
@@ -1514,8 +1513,16 @@ class BydBleSignClient private constructor(private val context: Context) {
                 //     接收端一眼能挑出"解锁失败"那批，别的链路失败照旧归"蓝牙链路失败"。
                 //   1 小时内已传过的话内部直接 return，这里多调无妨。
                 if (r.isFailure) {
-                    val tag = if (cmdCode == 0x05) "蓝牙解锁失败" else "蓝牙链路失败"
-                    try { com.qinl.car.pub.LogUploader.autoUpload(tag) } catch (_: Throwable) {}
+                    // ★★★ 3.15.65（用户 2026-10-11）：「蓝牙控车失败 → 自动上传日志」。
+                    //   改走**分类即时上传**（group=ble，3 分钟内同类只传一次）—— 不再受
+                    //   "每天最多一次"那把 24 小时锁拖累（否则当天已传过一次，这里的失败就丢了）。
+                    //   ⚠ 覆盖**全部**蓝牙控车失败（不止解锁）：cmdCode==0x05 单独标「解锁」，
+                    //     其余按车控码标注，接收端一眼能挑出是哪类动作。
+                    val tag = if (cmdCode == 0x05) "蓝牙控车失败（解锁）"
+                              else "蓝牙控车失败（cmd=0x%02x）".format(cmdCode)
+                    try {
+                        com.qinl.car.pub.LogUploader.autoUploadOnFailure(tag, "ble")
+                    } catch (_: Throwable) {}
                 }
                 try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
                 try { gatt?.disconnect() } catch (_: Throwable) {}
@@ -1633,7 +1640,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                 }
                 if (!shapedCipher(uidFr) || !shapedCipher(pwdFr)) {
                     writeDiag("   ✗ 原厂密文帧造不出（uid=${uidFr?.size ?: -1}B / pwd=${pwdFr?.size ?: -1}B，期望 20B 且 5B B5…F5 FA）")
-                    fin(Result.failure(Exception("原厂库未就绪：生成不了密文 User/Pwd 帧（老钥匙认证走不通）")))
+                    fin(Result.failure(Exception("原厂库未就绪：生成不了密文 User/Pwd 帧（蓝牙认证走不通）")))
                     return
                 }
                 writeDiag("   · User/Pwd 帧 = 原厂密文形态 ✅（5B B5 + 16B + F5 FA）")
@@ -1678,14 +1685,14 @@ class BydBleSignClient private constructor(private val context: Context) {
                 }
                 ctrlSends++
                 stage = 3
-                wr(use, (if (shaped) "控制帧(原厂库加密 cmd=0x%02x)" else "控制帧(CRC明文·降级 cmd=0x%02x seq=%d)").format(cmdCode, ctrlSeq))
+                wr(use, (if (shaped) "控制帧(加密 cmd=0x%02x)" else "控制帧(降级 cmd=0x%02x seq=%d)").format(cmdCode, ctrlSeq))
                 ctrlSeq++
             }
 
             /** ★ 3.14.79：认证通过后的分歧点 —— 控车就发控制帧；只做握手验证就直接收工。 */
             fun afterAuth() {
                 if (sendControl) sendCtrl()
-                else { writeDiag("   ✓✓ 老钥匙握手通过（本次只验证、不控车）"); fin(Result.success("握手通过（老钥匙）")) }
+                else { writeDiag("   ✓✓ 蓝牙握手通过（本次只验证、不控车）"); fin(Result.success("握手通过")) }
             }
 
             val ticker = object : Runnable {
@@ -1716,13 +1723,13 @@ class BydBleSignClient private constructor(private val context: Context) {
                         //   ⇒ 结论：握手进程里**一个诊断调用都不许跑**。
                         //   ★ 2026-10-09 废弃清理：`LEGACY_INPROC_DIAG` 开关与 `LegacyBleDiag`
                         //     诊断类已整块删除（该开关自 3.14.151 起恒为 false、从未执行）。
-                        //     完整实现见 F 盘备份 qinl-car-pub-bak-20261009-174243。
+                        //     完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。
                         // ★★★ 3.14.173：stage=3（控制帧已发出去、只是没等到车端回执）改用**中性**措辞 ——
                         //   车机对**幂等**动作（如"前 12 秒刚解锁过、又点启动"）本就不回执，报"失败"是误伤。
                         //   ⚠ 关键字「未回执行结果」必须保留：`BleLinkage.tolerantNoAck` 靠它判「熄火宽容无回执」。
                         fin(Result.failure(Exception(
                             if (stage == 3) "指令已发出，车机未回执行结果（已重发 $maxRetry 次）—— 请确认车辆状态"
-                            else "老钥匙链路失败：$why"
+                            else "蓝牙链路失败：$why"
                         )))
                         return
                     }
@@ -1740,7 +1747,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             // ★ 3.14.82：老钥匙链路总超时单独收紧（原 45s 是 DK 路径的）。
             //   认证不通时不该让用户干等 —— 15s 足够走完 版本→KA→认证→控制 四步。
             val LEGACY_TIMEOUT_MS = 15000L
-            val timeoutRunnable = Runnable { fin(Result.failure(Exception("老钥匙链路超时（${LEGACY_TIMEOUT_MS / 1000}s），诊断已保存"))) }
+            val timeoutRunnable = Runnable { fin(Result.failure(Exception("蓝牙链路超时（${LEGACY_TIMEOUT_MS / 1000}s），诊断已保存"))) }
             h.postDelayed(timeoutRunnable, LEGACY_TIMEOUT_MS)
 
             fun onDown(data: ByteArray) {
@@ -1773,7 +1780,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                         val code = if (pl.size > 2) pl[2].toInt() and 0xFF else -1
                         writeDiag("   · 认证应答 (0x21E2) code=$code" + if (code == 1) "  ⇒ 车机认可我们的 uid/pwd ✅" else "  ⇒ 车机**拒了**：凭据或密文不对")
                         if (code == 1) {
-                            writeDiag("   ✓✓ 老钥匙认证通过")
+                            writeDiag("   ✓✓ 蓝牙认证通过")
                             retry = 0; afterAuth()
                         } else if (uidIdx + 1 < uidCands.size) {
                             // ★★★ 3.14.162：**先换 uid 候选** —— 这是「一次上机就过」的关键。
@@ -1811,11 +1818,11 @@ class BydBleSignClient private constructor(private val context: Context) {
                     0x24 -> {
                         val code = if (pl.size > 3) pl[3].toInt() and 0xFF else -1
                         writeDiag("   ★ 执行结果 (0x24E5) code=$code")
-                        if (code == 1) fin(Result.success("蓝牙直控成功（老钥匙 CRC）")) else fin(Result.failure(Exception("车机拒绝执行，code=$code")))
+                        if (code == 1) fin(Result.success("蓝牙直控成功")) else fin(Result.failure(Exception("车机拒绝执行，code=$code")))
                     }
                     0x3D -> {
                         writeDiag("   ★★ 车机执行确认 3d00")
-                        fin(Result.success("蓝牙直控成功（老钥匙 CRC）"))
+                        fin(Result.success("蓝牙直控成功"))
                     }
                     else -> writeDiag("   · 下行帧 0x%02x（已记录）".format(pl[0].toInt() and 0xFF))
                 }
@@ -1882,7 +1889,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                             g.discoverServices()
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             writeDiag("车机 GATT 断开 (status=$status)")
-                            fin(Result.failure(Exception("连接断开（老钥匙链路）")))
+                            fin(Result.failure(Exception("连接断开（蓝牙链路）")))
                         }
                     }
 
@@ -1894,7 +1901,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                         logServices(g)
                         val ch = pickChannels(g)
                         if (ch == null) {
-                            fin(Result.failure(Exception("无匹配车控通道（老钥匙链路）")))
+                            fin(Result.failure(Exception("无匹配车控通道（蓝牙链路）")))
                             return
                         }
                         writeCh = ch.send
@@ -1919,7 +1926,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                     }
 
                     override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                        writeDiag("<< 2902 写入结果 status=$status —— 开始老钥匙握手（版本帧）")
+                        writeDiag("<< 2902 写入结果 status=$status —— 开始蓝牙握手（版本帧）")
                         sendVersion()
                         h.postDelayed(ticker, STEP_MS)
                     }
