@@ -65,6 +65,11 @@ object CredentialManager {
     const val AI_MODEL = "ai_model"
     const val BLE_TARGET_NAME = "ble_target_name"
     const val BLE_TARGET_MAC = "ble_target_mac"
+    /** ★★★ 3.15.67：车机**真身** MAC（不变的身份）。
+     *  云端 `bluetoothMacAddress` 给的就是它；车机把它写进广播的厂商数据里
+     *  （实测 raw=…07FF D3 54 DA 57 FA AD）。而车机的**广播地址**是随机的、会变的
+     *  ⇒ 认车必须靠真身，连接才用当前活地址（[BLE_TARGET_MAC]）。 */
+    const val BLE_CAR_IDENTITY = "ble_car_identity"
     const val BLE_KA_KEY = "ble_ka_key"
     // ★ 3.8.4：车钥匙密钥的第二别名（用户口语里称 "KD"）。与 KA 同值，
     //   存一份便于后续协议若要用到独立 KD 时直接取，不影响现有链路。

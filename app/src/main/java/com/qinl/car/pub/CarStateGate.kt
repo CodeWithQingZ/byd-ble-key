@@ -58,14 +58,14 @@ object CarStateGate {
      * 缓存可供判定的**新鲜窗口**。超过这个岁数就"判不出"→ 放行（超时默认执行）。
      * 取 20 秒 = 与界面 `STATUS_CACHE_MS` 同口径（界面认为"这段缓存还算新鲜"的标准）。
      */
-    private const val FRESH_MS = 20_000L
+    private val FRESH_MS: Long get() = AdvancedConfig.long("carstate.freshMs")
 
     /**
      * ★ 3.15.50：后备箱状态**记忆窗口** —— 比车况新鲜窗口（[FRESH_MS]=20s）长得多。
      *   理由：后备箱开/关变化很慢，而"走远锁车"那一刻用户多半不在首页、车况早已停止刷新，
      *   若按 20 秒新鲜窗口判，几乎每次都判不出 ⇒ 后备箱开着照样锁车，门控等于没有。
      */
-    private const val TRUNK_MEMO_MS = 15 * 60_000L
+    private val TRUNK_MEMO_MS: Long get() = AdvancedConfig.long("carstate.trunkMemoMs")
 
     @Volatile
     private var briefJson: String = ""

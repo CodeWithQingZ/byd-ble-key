@@ -37,7 +37,7 @@ object LogUploader {
     private const val MAX_BUFFER = 400          // 内存缓冲上限
     private const val FLUSH_INTERVAL_SEC = 30L  // 定时 flush 周期
     private const val FLUSH_THRESHOLD = 40      // 缓冲满这么多条就提前 flush
-    private const val KEEP_DAYS = 7             // 日志文件保留天数
+    private val KEEP_DAYS: Int get() = AdvancedConfig.int("log.keepDays")
 
     // ★ 日志接收地址：**由作者内置**（公版用户的日志传回作者这边）。
     //   · 走作者家里的 IPv6 DDNS + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）；
@@ -220,6 +220,19 @@ object LogUploader {
         return t
     }
 
+    /**
+     * ★★★ 3.15.72（用户：「日志按车牌 + MAC 存」）：车牌 —— 作为**独立字段**上报，
+     * 接收端用它把落盘目录拼成「<车机MAC>-<车牌>」。
+     *
+     *   为什么另开字段、不塞进 [deviceTag]：deviceTag 同时是**每行行首前缀**，
+     *   接收端靠 MAC 格式解析它；行首一旦掺进车牌，前缀解析就会失效。
+     *   车牌由 BydLocal 取到后持久化在 CredentialManager("car_plate")（见 BydLocal.refreshVehicleInfo）。
+     *   取不到（没登录 / 未取到车牌）→ 空串，接收端只用 MAC，与旧行为一致。
+     */
+    private fun plate(): String = try {
+        CredentialManager.get("car_plate").trim()
+    } catch (_: Throwable) { "" }
+
     /** 删掉超过 [KEEP_DAYS] 天的日志文件 */
     private fun sweepOld() {
         try {
@@ -319,6 +332,9 @@ object LogUploader {
                 //   补全"手机信息"（品牌 + 系统），与机型一起作为**区分用户**的设备侧标识；
                 //   车机侧标识仍是上面的 `dev`（车机蓝牙 MAC，无 MAC 时 unbound-AndroidID）。
                 //   ⚠ 手机号 / 车架号等**隐私**一律走 [sanitize] 打码，不外发。
+                // ★★★ 3.15.72（用户：「日志按车牌 + MAC 存」）：车牌作为**独立字段**上报，
+                //   接收端优先用它把目录拼成「<MAC>-<车牌>」—— 凭车牌一眼定位到是哪台车/谁传的。
+                put("plate", plate())
                 put("brand", (android.os.Build.MANUFACTURER ?: "").trim())
                 put(
                     "android",
@@ -407,11 +423,11 @@ object LogUploader {
     // ══════════════════════════════════════════════════════════════════
 
     /** 自动上传最小间隔（24 小时）——防刷：全天最多一次。 */
-    private const val AUTO_MIN_GAP_MS = 24 * 60 * 60 * 1000L
+    private val AUTO_MIN_GAP_MS: Long get() = AdvancedConfig.long("log.autoPeriodMs")
     /** 启动后首次自动上传的延迟（等日志攒内容）。 */
-    private const val AUTO_FIRST_DELAY_MS = 90 * 1000L
+    private val AUTO_FIRST_DELAY_MS: Long get() = AdvancedConfig.long("log.autoFirstDelayMs")
     /** 之后的固定周期（每天一次）。 */
-    private const val AUTO_PERIOD_MS = 24 * 60 * 60 * 1000L
+    private val AUTO_PERIOD_MS: Long get() = AdvancedConfig.long("log.autoPeriodMs")
     private const val KEY_LAST_AUTO = "log_auto_upload_at"
 
     /**

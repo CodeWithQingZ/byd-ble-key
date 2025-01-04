@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger
 object CloudCmdQueue {
 
     /** 每条指令的总时限（含排队等待） */
-    const val TIMEOUT_MS = 30_000L
+    val TIMEOUT_MS: Long get() = AdvancedConfig.long("cloud.timeoutMs")
 
     /**
      * ★ 3.14.101（用户：「巴法云控制延迟好高」）：**排队上限**。
@@ -57,10 +57,10 @@ object CloudCmdQueue {
      *   8 条 ≈ 最坏 8 × 短等待，超过就如实拒绝，不再假装"已受理"。
      *   （正常使用——小爱一次一条链——永远到不了这个上限。）
      */
-    const val MAX_WAITING = 8
+    val MAX_WAITING: Int get() = AdvancedConfig.int("cloud.maxWaiting")
 
     /** 队列排满时的提示文案 */
-    const val BUSY_TEXT = "前面排队太多（已达 $MAX_WAITING 条），这条没有排队 —— 请稍等几秒再试"
+    val BUSY_TEXT: String get() = "前面排队太多（已达 $MAX_WAITING 条），这条没有排队 —— 请稍等几秒再试"
 
     // ── ★ 3.14.104：云端风控保护（**只保护「靠近自动落锁 / 靠近自动解锁」**）──────────
     //
@@ -81,10 +81,10 @@ object CloudCmdQueue {
     //  ⚠ 只拦"短时间内重复"。冷却是自愈的（到点自动放行），不会把功能永久焊死。
 
     /** 同动作的最小下发间隔（仅自动路径） */
-    const val GUARD_MS = 10_000L
+    val GUARD_MS: Long get() = AdvancedConfig.long("cloud.guardMs")
 
     /** 撞上 224/2 之后的冷却时长（仅自动路径） */
-    const val RISK_COOLDOWN_MS = 20_000L
+    val RISK_COOLDOWN_MS: Long get() = AdvancedConfig.long("cloud.riskCooldownMs")
 
     /** 上次提交（= 已决定要打云端）的时刻，按动作记 */
     private val lastSubmitAt = HashMap<String, Long>()

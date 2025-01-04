@@ -312,6 +312,74 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
+     *
+     *   设置页「系统级唤醒（CDM）」→「检查 / 关联」按钮的后端：
+     *     · [companionDiagnose]：只读，把 CDM 的真实状态铺出来（见 [CarCompanion.diagnose]）；
+     *     · [companionAssociateManual]：**手动重来**入口 —— 自动弹框失败满 3 次就永久停手
+     *       （[CarCompanion.canAutoAsk]），用户再也等不到框；这里清零失败计数后强制弹一次，
+     *       并**先让路断连**：车机被我们连着时是不发广播的，系统关联框必然为空
+     *       （2026-10-11 20:30 用户截图的空框就是这么来的）。
+     */
+    fun companionDiagnose(): String = try {
+        CarCompanion.diagnose(this)
+    } catch (t: Throwable) {
+        "诊断异常：" + (t.message ?: t.javaClass.simpleName)
+    }
+
+    fun companionAssociateManual() {
+        try {
+            if (!CarCompanion.isSupported(this)) {
+                toastShort("本机系统不支持配套设备管理（需 Android 8+）"); return
+            }
+            if (!CarCompanion.canObserve()) {
+                toastShort("系统低于 Android 13，不能后台唤醒"); return
+            }
+            // ① 解死锁：把「失败满 3 次」的闸门清零 —— 否则本次会被 canAutoAsk 挡掉。
+            CarCompanion.resetFails(this)
+            // ② 让路：车机被连着 = 不广播 = 系统框空 ⇒ 先断连并压住重连，给它足够时间去广播。
+            //   ★ 3.15.79（用户：「扫描不到任何东西」）：55s → 150s。系统框的扫描列表**填充本身就要
+            //     几秒到几十秒**，再叠加用户找设备/点选的时间；原来 55s 太短，往往**还没列出来就让路
+            //     结束、连接被续回来**（车机一被连上又停播，框里刚出现的东西也会消失）。
+            val _pauseMs = AdvancedConfig.long("cdm.pauseMs")
+            GattProbe.pauseFor(this, _pauseMs)
+            AppLog.add("CDM：手动关联 → 已断开车机让路 ${_pauseMs / 1000}s，弹出系统选择框")
+            toastShort("已断开车机让路，请在系统框里选车机（列表要等几秒才刷出来）")
+            // ③ 兜底：无论用户选了 / 取消 / 划掉，最多 180 秒后一定恢复连接（别让车一直断着）。
+            val h = android.os.Handler(android.os.Looper.getMainLooper())
+            val resume = Runnable {
+                GattProbe.resumeNow()
+                try { GattProbe.ensureStarted(this) } catch (_: Throwable) {}
+            }
+            h.postDelayed(resume, _pauseMs + 30_000L)
+            CarCompanion.associate(
+                this,
+                { m ->
+                    h.removeCallbacks(resume)
+                    AppLog.add("CDM：手动关联成功 → 系统开始替我们盯车机进出（$m）")
+                    toastShort("已关联：系统开始替我们盯车机进出")
+                    resume.run()
+                },
+                { err ->
+                    h.removeCallbacks(resume)
+                    AppLog.add("CDM：手动关联未完成 → $err")
+                    resume.run()
+                }
+            )
+        } catch (t: Throwable) {
+            AppLog.add("CDM：companionAssociateManual 异常 " + (t.message ?: t.javaClass.simpleName))
+            toastShort("发起关联失败：" + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun toastShort(s: String) {
+        try {
+            android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** ★ 3.14.19：把图片选择器的结果转给桥（长按车图换图用），其余交给系统默认处理 */
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

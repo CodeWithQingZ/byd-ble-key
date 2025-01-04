@@ -17,6 +17,15 @@ object BleRuntime {
     /** 离开是否自动锁车 */
     const val AUTO_FAR = "ble_auto_far"
 
+    /**
+     * ★★★ 3.15.73（用户 2026-10-11：「非运动状态下禁止锁车」）：
+     *   开启后，**离开自动锁车**执行前必须过一次运动闸门 —— 最近 1 秒内有运动才锁，
+     *   没有运动（如手机被落在车里、人已走）就挡掉，不锁车。默认**关**（保持原行为）。
+     *   只作用于「自动锁车」；手动点锁车不拦（人要主动锁车时手机常在支架上静止，
+     *   计步器/显著运动都不会触发，拦了会导致「点锁车没反应」）。
+     */
+    const val LOCK_NEED_MOTION = "ble_lock_need_motion"
+
     /** 当前钥匙来源（「内置」/「服务器」），仅用于界面显示 —— 不存密钥本身 */
     const val KEY_SRC = "ble_key_src"
 
@@ -24,4 +33,7 @@ object BleRuntime {
 
     fun autoNear(ctx: Context): Boolean = prefs(ctx).getBoolean(AUTO_NEAR, true)
     fun autoFar(ctx: Context): Boolean = prefs(ctx).getBoolean(AUTO_FAR, true)
+
+    /** ★ 3.15.73：离开自动锁车是否要求「1 秒内有运动」（默认关）。 */
+    fun lockNeedMotion(ctx: Context): Boolean = prefs(ctx).getBoolean(LOCK_NEED_MOTION, false)
 }

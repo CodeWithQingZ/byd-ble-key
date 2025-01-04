@@ -250,6 +250,15 @@ internal object BydLoginKeyFetch {
         val pwd = info?.json?.optString("blueToothPassword")?.trim().orEmpty()
         val macRaw = info?.json?.optString("bluetoothMacAddress")?.trim().orEmpty()
         val proto = info?.json?.optString("authBluetoothProtocol")?.trim().orEmpty()
+        // ★ 2026-10-11（仰望 U8 定位用）：把 watchInfo 的**原始返回**落日志 ——
+        //   「车端协议族」到底云端给的是几、密码给了几位，一眼可见。
+        //   （此前只有结论没有原始值，导致「U8 是 DK 车」这一关键前提反复被误判。）
+        AppLog.add(
+            "[蓝牙直连] watchInfo 原值：authBluetoothProtocol=" + (proto.ifEmpty { "(空/缺字段)" }) +
+                "，blueToothPassword=" + (if (pwd.isEmpty()) "空" else "${pwd.length}字符") +
+                "，bluetoothMacAddress=" + (macRaw.ifEmpty { "空" }) +
+                "，code=" + (info?.code ?: "?")
+        )
 
         // ★ 3.15.24（规格 v2 §3#1）：**整段删除「向云端取 dk」**。
         //   理由：统一走老钥匙后不需要 dk；且 legacy 对 DK 车（proto=1）同样可用（规格 §2 铁证）；
@@ -263,6 +272,7 @@ internal object BydLoginKeyFetch {
         }
 
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd)
+        // 仅在取到值时写入（保留旧值不影响：统一走 legacy 后协议族只作记录，不参与分流）。
         if (proto.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_AUTH_PROTO, proto)
 
         // ★★★ ③ uid11 **一律落"车主号"**（用户 2026-10-11 定稿）：
@@ -291,13 +301,21 @@ internal object BydLoginKeyFetch {
             CredentialManager.put(CredentialManager.BLE_TARGET_MAC, boundMac)
             "，并绑定车机 $boundMac"
         } else ""
+        // ★★★ 3.15.67（仰望 U8「下发的钥匙 MAC 压根不存在」）：把云端这个值同时记成**车机真身**。
+        //   实测：它就是车机广播里那段 6 字节厂商数据（raw=…07FF D3 54 DA 57 FA AD），是**身份**；
+        //   而车机的**广播地址**是随机的、会变的 ⇒ 拿它当连接地址用，永远「找不到车」。
+        //   记成真身后，扫描侧就能靠「广播里的真身」认出本车、并把连接地址跟到当前活地址。
+        if (boundMac.isNotEmpty() &&
+            CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim().isEmpty()
+        ) {
+            CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, boundMac)
+        }
 
-        // ★★★ 3.15.24（规格 v2 §3#2 / §0）：**统一走老钥匙，不再强制/判断协议**。
-        //   历史：3.15.13 强制 legacy，3.15.15 又改成"按车端协议族走"（当时把用户失败
-        //   误判成"legacy 拖累 DK 车"）。规格 §2 已核：那次失败的真因是 **uid11 没挖对**
-        //   （用了授权账号自己的手机号、没挖 `empowerMobile`），**不是 legacy 不行**。
-        //   本车 proto=1（DK 车）legacy 连续多轮成功（解锁 405ms、飞行模式 571ms）⇒ 统一 legacy。
-        // ★ 3.15.24（规格 v2 §3#2）：**统一走老钥匙** —— 不再按车端协议族分流。
+        // ★★★ 3.15.24（规格 v2 §3#2）：**统一走老钥匙** —— 不再按车端协议族分流。
+        //   ★ 2026-10-11 回滚说明：曾试"按车端协议族分流（清掉本键）"，但 DK 车（proto=1）在
+        //     **没有扫码 / 没有 dk 凭据**时会被逼走 DK 链路 ⇒ 认证必失败、**登录直取被废**，
+        //     且新版无扫码入口兜底。⇒ 恢复写死 "legacy"：DK 车同样走 legacy（旧钥匙），
+        //     车端协议族只落日志、不参与分流。
         CredentialManager.put(CredentialManager.BLE_PROTO_MODE, "legacy")
         val modeNote = "协议=标准（统一；车端协议族=${proto.ifEmpty { "(未知)" }} 仅记录、不参与分流）"
 

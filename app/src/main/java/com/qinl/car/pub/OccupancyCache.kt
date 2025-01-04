@@ -24,7 +24,7 @@ object OccupancyCache {
     private var ts: Long = 0L
 
     /** 结果有效期：超过就算「读不到」，避免拿一小时前的旧数据挡锁车 */
-    private const val FRESH_MS = 10 * 60 * 1000L
+    private val FRESH_MS: Long get() = AdvancedConfig.long("occupancy.freshMs")
 
     /** 车况里可能的占用字段名（小写包含匹配；命中且值为真 = 有人） */
     private val OCC_KEY_HINTS = listOf("occup", "person", "incar", "in_car", "有人", "seatstate", "seat_state")

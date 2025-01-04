@@ -617,6 +617,14 @@ object BydLocal {
             return ""
         }
         vehPlate = deep("autoPlate", "plateNo", "plateNumber", "plate", "licensePlate", "auto_plate")
+        // ★★★ 3.15.72（用户：「日志按车牌 + MAC 存」）：车牌**持久化**。
+        //   原来 vehPlate 只是本对象的内存变量 —— 进程一重启就没了，日志上传（LogUploader）
+        //   又在任意时刻跑、读不到它 ⇒ relay 目录名永远只有车机 MAC，凭车牌查不到日志。
+        //   现在落到 CredentialManager("car_plate")：上传时带上，relay 用它拼「<MAC>-<车牌>」目录。
+        //   （BydLocal:1098 的 brief 兜底也读这个键，原来没有写入点、等于永远空 —— 一并补上。）
+        if (vehPlate.isNotEmpty()) try {
+            CredentialManager.put("car_plate", vehPlate)
+        } catch (_: Throwable) {}
         // ★ 3.14.171：云端对部分车会把生产型号代码塞进 modelName（`秦L (HA3HL HA3HK HA3HU)`），
         //   这里统一净化（见 cleanModelName），界面/日志/缓存一起干净。
         vehModel = cleanModelName(deep("modelName", "displayModelName", "vehicleName", "model", "model_name"))

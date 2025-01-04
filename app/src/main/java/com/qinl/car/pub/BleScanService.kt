@@ -132,13 +132,15 @@ class BleScanService : Service() {
         //     标称「3 秒 / 8 秒」实际只有 **0.6 秒 / 1.6 秒** ⇒ 迟滞与慢速通道形同虚设，
         //     实机（用户那台，10-09）出现「锁完 10 秒又解锁」「人在车边(-59)被判远离又锁」。
         //     3.15.8 把判定单位整体换成「组」（1 秒），时间语义与设置页的"秒"直接对齐。
-        const val SCAN_ROUND_MS = 200L   // ★ 3.15.1：判定轮询间隔（0.2s 一轮；用户要求 ≤200ms）
+        // ★★★ 3.15.82（用户「高级设置」）：本块带 AdvancedConfig 的常量 = **现场可调** ——
+        //   改值写进 prefs，下一次读该常量即为新值（多数为每轮现读 ⇒ 无需重启）。
+        val SCAN_ROUND_MS: Long get() = AdvancedConfig.long("scan.roundMs")
 
         // ★★★ 3.15.1 二次（用户 2026-10-09）：「2 如果拿不到运动传感器。就把 200ms 改成 500」。
         //   拿不到运动传感器 ⇒ 运动门控整套失效（[maybeEnterSleep] 直接返回、永不关扫描），
         //   那种机器只能靠**降频**省电：判定轮询与探针采样都降到 500ms。
         //   （不是"不扫"——不扫就永远发现不了车，解锁/锁车全废。）
-        const val SCAN_ROUND_MS_NO_SENSOR = 500L
+        val SCAN_ROUND_MS_NO_SENSOR: Long get() = AdvancedConfig.long("scan.roundMsNoSensor")
 
         // ═══════════════════════════════════════════════════════════════════
         // ★★★ 3.15.33（用户 2026-10-10）：「扫0.5 停3秒测试」
@@ -153,8 +155,8 @@ class BleScanService : Service() {
         // ⚠ 装配要求：[ensureScanAlive] 里三条"按无扫描回调重建扫描"的规则必须跳过 ——
         //   本模式大部分时间窗口外**没有回调**是设计如此，不跳过会被当成"扫描卡住"→ 刷日志风暴。
         // ⚠ 未绑定车机（MAC 空）仍走 2 秒窗口扫（学习/认车阶段），不受此处影响。
-        const val DISCOVER_SCAN_WINDOW_MS = 500L   // 每次窗口扫 0.5 秒
-        const val DISCOVER_SCAN_GAP_MS = 3000L     // 窗口之间停 3 秒
+        val DISCOVER_SCAN_WINDOW_MS: Long get() = AdvancedConfig.long("scan.discoverWindowMs")
+        val DISCOVER_SCAN_GAP_MS: Long get() = AdvancedConfig.long("scan.discoverGapMs")
 
         // ★ 3.14.14 默认阈值改用林枢同款（解锁 -70 / 锁车 -80）：
         //   用户报「走到车跟前不解锁」—— 旧默认 -60 太苛刻，车机广播穿门/口袋普遍在 -65~-75。
@@ -184,7 +186,7 @@ class BleScanService : Service() {
          *     会每 50s 重建一次 ⇒ 耗电上升 + 频繁 startScan（有前台服务的 App 通常不受配额
          *     限制，且实测每次重建都成功，但 MIUI 是否另有卡口未验证）。若日后要省电，可改「两档」。
          */
-        const val SCAN_STALL_MS = 50 * 1000L
+        val SCAN_STALL_MS: Long get() = AdvancedConfig.long("scan.stallMs")
 
         /**
          * ★★ 3.14.34：**扫描注册失败**后的重建节流。
@@ -193,7 +195,7 @@ class BleScanService : Service() {
          * 失败后立刻重建通常就能好（注册超限、蓝牙栈内部错误都是重试可解的），
          * 但必须节流，否则「重建→又失败→再重建」会变成耗电死循环。
          */
-        const val SCAN_REBUILD_MIN_GAP_MS = 20 * 1000L
+        val SCAN_REBUILD_MIN_GAP_MS: Long get() = AdvancedConfig.long("scan.rebuildMinGapMs")
 
         /** ★ 3.14.34：`onScanFailed` 之后多久内仍视为「最近失败过」（用于通知诊断显示）。 */
         const val SCAN_FAIL_GRACE_MS = 60 * 1000L
@@ -242,10 +244,10 @@ class BleScanService : Service() {
          * 原来只有 [SCAN_STALL_MS]（120s）一条兜底，而 30 秒的看门狗要跑四轮才够 120 秒，
          * 对「走到车边要解锁」来说等于白等两分钟。15 秒足够排除「车机 1~2 秒播一次」的抖动。
          */
-        const val SCAN_WARMUP_MS = 15 * 1000L
+        val SCAN_WARMUP_MS: Long get() = AdvancedConfig.long("scan.warmupMs")
 
         /** 同一次进程内「开扫零回调」最多重建几次 —— 防止附近真没设备时无限重建。 */
-        const val WARMUP_REBUILD_MAX = 5
+        val WARMUP_REBUILD_MAX: Int get() = AdvancedConfig.int("scan.warmupRebuildMax")
 
         /**
          * ★★ 3.14.31：前台通知的刷新节流。
@@ -253,7 +255,7 @@ class BleScanService : Service() {
          * 快档 200ms 一轮判定，若每轮都刷新通知会过密 —— 2 秒一次既能让用户
          * 在通知栏/锁屏上看到「信号在跳、状态在动」，开销也可以忽略。
          */
-        const val NOTIF_REFRESH_MS = 2000L
+        val NOTIF_REFRESH_MS: Long get() = AdvancedConfig.long("scan.notifRefreshMs")
 
         /**
          * ★★★ 3.14.197（由实例变量上移而来）：本服务实例的创建时刻。
@@ -282,7 +284,7 @@ class BleScanService : Service() {
          * **进程内就再没有任何东西能发现这件事** —— 除非有一个不依赖扫描协程的计时器。
          * 所以它在主线程上无条件跑，30 秒一轮去捅 `ensureScanAlive()`。
          */
-        const val SCAN_WATCHDOG_MS = 30 * 1000L
+        val SCAN_WATCHDOG_MS: Long get() = AdvancedConfig.long("scan.watchdogMs")
 
         /** 用户是否在界面上主动点了「断开守护」——主动关的不许自动复活 */
         @Volatile
@@ -332,7 +334,7 @@ class BleScanService : Service() {
         //   这个冷却**只作用于云端兜底那一段**（蓝牙失败后才会走到）。
         //   蓝牙是实时判定 + 状态门控（已在「靠近」态就不再触发解锁），
         //   不需要、也不该用时间冷却去拖慢它。
-        const val AUTO_ACTION_COOLDOWN_MS = 15000L   // 云端动作冷却 15s（防短时间重复下发）
+        val AUTO_ACTION_COOLDOWN_MS: Long get() = AdvancedConfig.long("scan.autoActionCooldownMs")
 
         // ★★★ 3.15.44（用户：「App 划掉后台拉起后为什么会执行锁车或者解锁动作」）：
         //   currentState 原是**纯实例变量**（初值 UNKNOWN），服务一旦重建就归零 ——
@@ -360,7 +362,7 @@ class BleScanService : Service() {
          *   拿它当真实值去比阈值，就会出现「最后一次扫到的恰好是极弱帧 ⇒ 直接判远离 ⇒ 触发锁车」。
          *   收紧到 -95：**-96 ~ -99 一律按「没扫到」处理**（不参与阈值判定，也不进界面动画）。
          */
-        const val RSSI_VALID_MIN = -95
+        val RSSI_VALID_MIN: Int get() = AdvancedConfig.int("scan.rssiValidMin")
 
         // ══════════════════════════════════════════════════════════════════
         // ★★★ 3.14.143（用户 2026-10-06：「去掉广播 专注连接 开始做」）
@@ -381,10 +383,10 @@ class BleScanService : Service() {
          *  故意**保持是 6 个样本**：中位数的作用是抗单点野值（穿墙/口袋导致的偶发低 RSSI），
          *  6 个样本里 1~2 个野值不影响中位，所以**按样本数**保留比按时长放大更合适；
          *  顺带让"走远"反应更快（这正是用户要的方向）。 */
-        const val CONN_WINDOW = 6
+        val CONN_WINDOW: Int get() = AdvancedConfig.int("scan.connWindow")
 
         /** 连续 N 轮中位数 ≥ 进入阈值才判「靠近」→ 解锁（每秒 1 轮 ⇒ 约 N 秒）。 */
-        const val CONN_NEAR_CONFIRM = 2
+        val CONN_NEAR_CONFIRM: Int get() = AdvancedConfig.int("scan.connNearConfirm")
 
         /** 连续 N 轮中位数 ≤ 离开阈值才判「远离」→ 锁车（★ 3.15.21 起 N 由用户在设置页定，见下）。
          *  ★ 3.14.145：3 → 6。轮询提到 0.5s/轮后 6 轮仍 = 3 秒，**判锁时间与提速前等价** ——
@@ -403,6 +405,14 @@ class BleScanService : Service() {
         const val DEFAULT_DEBOUNCE_COUNT = 5
         const val MIN_DEBOUNCE_COUNT = 3
         const val MAX_DEBOUNCE_COUNT = 15
+
+        // ══════════ ★★★ 3.15.73（用户 2026-10-11）：自动锁车前的「运动闸门」══════════
+        //   开启「非运动不锁车」后，离开自动锁车前要求**最近 [MOTION_LOCK_WINDOW_MS] 内有过运动**
+        //   （[MotionGate.lastMotionAgoMs]），否则挡掉不锁 —— 治「手机落在车里、人走了却被自动锁车」。
+        /** 运动闸门的观察窗：1 秒内有运动才放行锁车。 */
+        val MOTION_LOCK_WINDOW_MS: Long get() = AdvancedConfig.long("motion.lockWindowMs")
+        /** 被挡掉时记日志/台账的节流间隔（静止时每轮都会挡，不节流会刷爆）。 */
+        const val MOTION_BLOCK_LOG_MS = 10_000L
 
         // ══════════ ★★★ 3.15.8（用户 2026-10-09 定案）：趋势判定 =「组 + 滑动窗口」══════════
         //
@@ -434,7 +444,7 @@ class BleScanService : Service() {
         //    有**连续 8 组 ≤2** 可判「人没动」；原始点噪声更大，±2 会被一直击穿。
 
         /** 一个「组」= 每这么多个 200ms 采样（[TREND_GROUP_SAMPLES] × 200ms = **1 秒**）。 */
-        const val TREND_GROUP_SAMPLES = 5
+        val TREND_GROUP_SAMPLES: Int get() = AdvancedConfig.int("trend.groupSamples")
 
         /** ★★★ 3.15.12（用户 2026-10-09 定案）：「这个滑动条。**第一个是为了调整解锁和上锁的
          *  时间。第二个是为了稳数值。**」—— 这两句就是它的验收标准，下面用**速率判定**同时满足：
@@ -456,16 +466,16 @@ class BleScanService : Service() {
 
         /** 静止判据：相邻**组值**差 ≤ 这个值（dB）⇒ 这一组判「静止」。
          *  用户原话：「±2 就是采样。波动」—— 超过 ±2 才算「在动」。 */
-        const val TREND_STILL_STEP = 2
+        val TREND_STILL_STEP: Int get() = AdvancedConfig.int("trend.stillStep")
 
         /** 连续这么多组都静止 ⇒ 判「人车无相对运动」⇒ 不控车。
          *  用户原话：「如果连续 5 次没有波动，就不能算作采样数据」。 */
-        const val TREND_STILL_GROUPS = 5
+        val TREND_STILL_GROUPS: Int get() = AdvancedConfig.int("trend.stillGroups")
 
         /** 采样中断超过这么久 ⇒ **整条组链作废重来**。
          *  没有它，断开前攒的老组会混进断开后的新窗口 —— 复现 3.15.7 那种
          *  「拿很久以前的旧值当真判方向」（典型：走远断连 → 回来一连上就误判）。 */
-        const val TREND_STALE_MS = 5000L
+        val TREND_STALE_MS: Long get() = AdvancedConfig.long("trend.staleMs")
 
         // ══════════ ★★★ 3.15.12（用户 2026-10-09）：判定量从「总变化量」改成「**速率**」══════════
         //
@@ -488,7 +498,7 @@ class BleScanService : Service() {
         //  对比改前：延迟 3.4~3.8s（几乎不动）、且 M=2/3 时误触 234%/62%。
 
         /** 判定方向所需的**变化速率**下限（dB/s）。= 旧阈值 8.0 ÷ (基准窗口 5 − 1)。 */
-        const val TREND_RATE_MIN = 2.0
+        val TREND_RATE_MIN: Double get() = AdvancedConfig.double("trend.rateMin")
 
         // ── ★★★ 迟滞带：**反向翻转**所需的更大变化（dBm → 3.15.12 起是 dB/s）—— 两侧**不对称** ──
         //
@@ -509,11 +519,11 @@ class BleScanService : Service() {
         //  ★ 这两个值来自**一台车一次现场**，是**可调参数**不是定律；换车型/环境要重新看日志校准。
 
         /** 已在「近处」时，再判**远离**（锁车）所需的反向速率。挡的是走远途中/停稳后的野生负向尖峰。 */
-        const val TREND_RATE_HYST_LOCK = 5.0
+        val TREND_RATE_HYST_LOCK: Double get() = AdvancedConfig.double("trend.hystLock")
 
         /** 已在「远处」时，再判**靠近**（解锁）所需的正向速率。比锁车侧低 —— 走回来的正向
          *  趋势本来就比走远时弱（远场 dB 梯度平缓），门槛给 5.0 会把「真走回来」也卡死。 */
-        const val TREND_RATE_HYST_UNLOCK = 2.5
+        val TREND_RATE_HYST_UNLOCK: Double get() = AdvancedConfig.double("trend.hystUnlock")
 
         /**
          * ★ 连接失联多久 → 判「走远」→ 锁车。
@@ -528,7 +538,7 @@ class BleScanService : Service() {
          * ⚠ 前提是「曾经连上过」（`GattProbe.lastAliveAt > 0`）——
          *   从没连上过（App 刚启动/车不在附近）时**不判**，维持原状态不动。
          */
-        const val CONN_LOST_LOCK_MS = 30 * 1000L
+        val CONN_LOST_LOCK_MS: Long get() = AdvancedConfig.long("scan.connLostLockMs")
 
         /**
          * ★★★ 3.14.144（用户 2026-10-06「我在车里他还反复锁车」）：**防冻结护栏**。
@@ -596,7 +606,7 @@ class BleScanService : Service() {
         private val discoveredCars = LinkedHashMap<String, DiscoveredCar>()
 
         /** 发现表里一项多久算过期（界面只展示这个窗口内的）。 */
-        const val DISCOVERY_TTL_MS = 60 * 1000L
+        val DISCOVERY_TTL_MS: Long get() = AdvancedConfig.long("scan.discoveryTtlMs")
 
         /** 最近一次「扫描附近车机」的时刻（诊断/界面用）。 */
         @Volatile
@@ -666,6 +676,17 @@ class BleScanService : Service() {
          *   这正是用户 2026-10-07 指出的缺陷）。现在**弹框前先问这一句**：
          *   没有车就干脆不弹，把机会留到用户真站在车边的时候。
          */
+        /**
+         * ★ 3.15.80：最后一次收到**任意** BLE 广播距今毫秒（-1 = 从未收到）。
+         *   诊断用 —— 区分「扫描根本没在收信」和「车机不在广播」。
+         */
+        fun lastBroadcastAgoMs(): Long {
+            val t = sLastAnyCbAt
+            return if (t <= 0L) -1L else System.currentTimeMillis() - t
+        }
+
+        @Volatile private var sLastAnyCbAt = 0L
+
         fun hasNearbyCar(): Boolean {
             // 车机正连着 = 人肯定在附近（最直接、且不依赖扫描是否在跑）。
             if (GattProbe.isConnected()) return true
@@ -802,7 +823,32 @@ class BleScanService : Service() {
             CredentialManager.put(CredentialManager.BLE_TARGET_MAC, "")
             CredentialManager.put(CredentialManager.BLE_WATCH_MAC, "")
             CredentialManager.put(CredentialManager.BLE_TARGET_NAME, "")
+            // ★ 3.15.67：**不清真身** —— 真身是「哪台车是我的」（来自登录/云端），
+            //   与「当前连哪个地址」无关；清了反而让换地址的车再也认不回来。
             scanFilterEpoch++
+        }
+
+        /**
+         * ★★★ 3.15.67：车机**换了广播地址** → 把绑定地址跟到当前活地址。
+         *
+         *   触发条件（见 onScanResult）：广播里的「真身」等于我们的车 ⇒ 是同一台车，
+         *   但它当前的广播地址 ≠ 绑定地址（车机用随机地址，换个会话就变）。
+         *   以前这种情况**永远匹配不上**（只按地址比）⇒ 表现为「找不到车 / 走近解锁失效」。
+         *
+         *   真身单独存 [CredentialManager.BLE_CAR_IDENTITY]，所以它下次再换地址也认得出来。
+         *   节流 8 秒：地址变更不该刷屏，也不该反复重挂扫描。
+         */
+        @Volatile
+        private var lastAutoRebindAt = 0L
+        fun rebindToLiveAddress(liveMac: String, identity: String) {
+            val now = System.currentTimeMillis()
+            if (now - lastAutoRebindAt < 8_000L) return
+            lastAutoRebindAt = now
+            val id = CredentialManager.normMac(identity)
+            if (id.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, id)
+            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, liveMac)
+            scanFilterEpoch++
+            AppLog.add("车机蓝牙地址已更新：$liveMac（真身 ${id.ifEmpty { "未知" }} 未变 —— 车机换的是广播地址）")
         }
 
         /** 目标车机 MAC（大写，空串=未绑定）。 */
@@ -939,6 +985,29 @@ class BleScanService : Service() {
             else ContextCompat.checkSelfPermission(
                 ctx, Manifest.permission.ACCESS_BACKGROUND_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
+
+        /**
+         * ★★★ 3.15.81（用户 2026-10-11「在车里一直扫不到」）：**系统「位置信息」总开关**。
+         *
+         * 官方《蓝牙权限》把「配套设备管理（CDM）」写成"不需要位置权限"，但**实测/社区结论相反**：
+         * 只要 App 声明了 `BLUETOOTH_SCAN` 而**没有** `neverForLocation`（本工程 2026-09-22 为修
+         * 小米 HyperOS 权限弹窗 bug 正是这么改的 —— 去掉 neverForLocation、保留 ALL_FINE），
+         * 系统就把 BLE 扫描当「定位能力」管：**系统定位总开关一关，`startScan` 静默零回调**
+         * （不报错、不抛异常），表现和「车不在附近」一模一样。
+         *
+         * 证据链（2026-10-11 查证）：
+         *   · 小米官方 FAQ：「若手动关闭了应用定位权限，可能导致无法自动发现设备」；
+         *   · StackOverflow 原帖结论原文：「即使使用 CompanionDeviceManager，也必须在设备上
+         *     启用位置访问。App 不再需要位置权限，但**必须启用它**。」
+         *   · 真机日志：未认车时走的是**无过滤全量扫描**（`inAppFilters()` 空 MAC 返回 null），
+         *     却「开扫 20s 未收到任何蓝牙广播」—— 周围不可能一台 BLE 设备都没有 ⇒ 系统级零投递。
+         *
+         * 用途：通知栏/状态行/诊断面板据此直接告诉用户"去开定位"，而不是干等。
+         */
+        fun systemLocationOn(ctx: Context): Boolean = try {
+            val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+            lm?.isLocationEnabled == true
+        } catch (_: Throwable) { false }
 
         fun missingPermissions(ctx: Context): List<String> =
             requiredPerms().filter {
@@ -1091,6 +1160,14 @@ class BleScanService : Service() {
     private val groupAccum = ArrayDeque<Int>()
     private val trendGroups = ArrayDeque<Int>()
     private var stillGroups = 0
+
+    /**
+     * ★★★ 3.15.73（用户 2026-10-11「非运动状态下禁止锁车…锁车前必须判断一次运动状态，
+     *   1 秒内有运动就执行，没有就挡掉」）：
+     *   「非运动不锁车」闸门 —— 开启后，**离开自动锁车**被挡掉时给它记一条日志/台账的节流时刻。
+     *   自动锁车的判定每轮都会跑，静止时会被**连续**挡掉；不节流会把日志刷爆。
+     */
+    private var lockMotionBlockLogAt = 0L
 
     /** 上一个**有效**采样的时刻 —— 用来识别"中断太久"（见 [TREND_STALE_MS]）。 */
     private var lastSampleAt = 0L
@@ -1689,6 +1766,43 @@ class BleScanService : Service() {
             "厂商ID过滤=${if (hitMfr) "命中✓" else "未命中✗"} raw=$raw")
     }
 
+    /**
+     * ★★★ 3.15.67（仰望 U8「找不到车」）：**未识别设备的广播采样**。
+     *
+     *   原来「不像 BYD」的设备在 onScanResult 里**直接 return**，一行日志都不留 ——
+     *   U8 若用新广播特征（第二套服务 UUID / 新厂商 ID / 新名字），就永远抓不到证据。
+     *   这里补上：按 MAC 去重（10 分钟一次）+ 全局限频（60 秒一条），把原始广播打出来。
+     *   拿到这条日志 = 知道 U8 到底广播什么 ⇒ 下一版才能精准认它。
+     */
+    private val seenUnknownAt = HashMap<String, Long>()
+    private var lastUnknownDumpAt = 0L
+    private fun dumpUnknownDevice(r: ScanResult) {
+        val now = System.currentTimeMillis()
+        val mac = r.device?.address ?: return
+        if (now - lastUnknownDumpAt < 60_000L) return
+        if (now - (seenUnknownAt[mac] ?: 0L) < 10 * 60_000L) return
+        lastUnknownDumpAt = now
+        seenUnknownAt[mac] = now
+        if (seenUnknownAt.size > 300) seenUnknownAt.clear()
+        val rec = r.scanRecord
+        val uuids = try {
+            rec?.serviceUuids?.joinToString(",") { it.uuid.toString() } ?: ""
+        } catch (_: Throwable) { "" }
+        val mfr = try {
+            val m = rec?.manufacturerSpecificData
+            if (m == null || m.size() == 0) ""
+            else (0 until m.size()).joinToString(",") { i ->
+                "0x%04X".format(m.keyAt(i)) + ":" +
+                    (m.valueAt(i)?.joinToString("") { b -> "%02X".format(b) } ?: "")
+            }
+        } catch (_: Throwable) { "" }
+        val raw = try {
+            rec?.bytes?.joinToString("") { b -> "%02X".format(b) } ?: ""
+        } catch (_: Throwable) { "" }
+        log("未识别设备广播 mac=$mac rssi=${r.rssi} name=${rec?.deviceName ?: r.device?.name ?: ""} " +
+            "uuids=[$uuids] mfr={$mfr} raw=$raw")
+    }
+
     // ★★★ 3.14.136（路 1 验证）：**熄屏/亮屏事件 → 主动重建扫描注册**。
     //   实测（2026-10-05 12:08~12:10）：熄屏后系统把扫描回调整个掐掉，120 秒一条都没有；
     //   而 120 秒后自愈重建 → 立刻恢复 ⇒ 那一刀用「重新注册」来抵消。
@@ -1756,12 +1870,13 @@ class BleScanService : Service() {
         } catch (_: Throwable) { "" }
         if (mac.isEmpty()) return null   // 还没认车 → 无过滤（学习阶段，仅前台使用）
         // ★ 3.14.139：保留 Service-UUID 过滤（可能对熄屏存活有功）；「别的车」由 onScanResult 的 MAC 排他挡住。
+        // ★ 3.15.67：新车机（U8 等）广播的是**第二套服务 UUID**（00003008 系）—— 只挂 42594420
+        //   会把它们整个滤掉（表现就是「找不到车」）⇒ 三组都挂，任一命中即投递（多 filter 之间是「或」）。
+        val S = com.qinl.car.pub.bluetooth.BydBleSignClient
         return listOf(
-            ScanFilter.Builder()
-                .setServiceUuid(
-                    ParcelUuid(com.qinl.car.pub.bluetooth.BydBleSignClient.BYD_CAR_SERVICE_UUID)
-                )
-                .build()
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(S.BYD_CAR_SERVICE_UUID)).build(),
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(S.BYD_SERVICE_UUID_NEW)).build(),
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(S.BYD_SERVICE_UUID_NEW16)).build()
         )
     }
 
@@ -1834,7 +1949,12 @@ class BleScanService : Service() {
         stopContinuousScan(adapter)
         val scanner = adapter.bluetoothLeScanner ?: return
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+            // ★★★ 3.15.80（用户 2026-10-11「没登录还是扫不到」）：**LOW_POWER → BALANCED**。
+            //   根因：0.5s 的短窗口 + LOW_POWER 占空比极低（窗口内有效接收不足 100ms），
+            //   而 BLE 广播间隔本身 1~2s ⇒ 命中率极低（真机日志实证：无过滤扫 20s「未收到任何
+            //   蓝牙广播」= 一条都没命中）。BALANCED 在同样的短窗口内有效接收 ~40% 时间，
+            //   命中率提高一个量级；总占空比仍受短窗口限制（0.5s / 3s），耗电可控。
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .setReportDelay(0)
             .build()
         resetCandidate()
@@ -1966,6 +2086,7 @@ class BleScanService : Service() {
             // ★ 3.14.30：先无条件记账 —— 哪怕这台设备不是我们的车，
             //   它也证明了「扫描器此刻确实在工作」。
             lastAnyCbAt = System.currentTimeMillis()
+            sLastAnyCbAt = lastAnyCbAt   // ★ 3.15.80：镜像到静态量，供 CDM 诊断面板跨实例读取
             // ★ 3.14.34：收到回调 = 扫描注册已经好了，把失败标记清掉。
             lastScanFailCode = 0
             // ★★★ 3.14.36：只要收到过哪怕一条广播，扫描链路就是通的 ⇒
@@ -1977,6 +2098,11 @@ class BleScanService : Service() {
             val mac = device.address ?: ""
 
             val targetMac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "")
+            // ★★★ 3.15.67：车机「真身」——比亚迪车机把自身 6 字节 MAC 写进广播的厂商数据里
+            //   （实测 raw=…07FF D3 54 DA 57 FA AD）。广播**地址**是随机的、会变；真身不变
+            //   ⇒ 它是唯一可靠的身份，云端 bluetoothMacAddress 给的就是它。
+            val advId = com.qinl.car.pub.bluetooth.BydBleSignClient.mfrIdentityMac(result.scanRecord)
+            val identityMac = CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim()
 
             // ★★★ 3.14.164：**手动选择车机** —— 不管有没有绑定过，只要这台像 BYD 车机，
             //   就收进发现表（供界面「扫描附近车机」列表展示，用户自己选要绑哪台）。
@@ -1992,23 +2118,41 @@ class BleScanService : Service() {
             if (looksBydForList) noteDiscovered(mac, name, rssi)
 
             if (targetMac.isNotEmpty()) {
-                val macMatch = mac.equals(targetMac, ignoreCase = true)
-                // ★★★ 3.14.139：**只认本车 MAC**（原先是「MAC 或名字匹配，任一即放行」）。
+                // ★★★ 3.14.139：**只认本车**（原先是「MAC 或名字匹配，任一即放行」）。
                 //   原因：filter 已放宽到比亚迪通用 UUID，附近**别的比亚迪车**（名字同样叫
                 //   `BYD BLE3`）会被一并收进来；名字兜底会把它们**当成本车**写进 RSSI/lastSeenAt
                 //   ⇒ 判定链被污染 ⇒ 车里出现「1 分钟内 8 次锁车又 8 次解锁」的反复横跳
                 //   （2026-10-05 19:01~19:03 实测）。MAC 是本车唯一可靠的身份。
+                // ★★★ 3.15.67：但**车机的广播地址会变**（随机地址），所以身份改按「真身」认：
+                //   地址等于绑定地址  或  广播里的真身等于绑定地址/已记的真身  ⇒ 都是本车。
+                val macMatch = mac.equals(targetMac, ignoreCase = true) ||
+                    (advId.isNotEmpty() && (
+                        advId.equals(targetMac, ignoreCase = true) ||
+                            (identityMac.isNotEmpty() && advId.equals(identityMac, ignoreCase = true))
+                        ))
                 //   ⚠ targetMac 为空（还没认车）时走下面的 looksLikeBydCar + 发现表，不受影响。
                 if (!macMatch) {
                     val n = System.currentTimeMillis()
                     if (n - lastMacMismatchLogAt >= 60_000L) {
                         lastMacMismatchLogAt = n
-                        log("· 已忽略别的比亚迪车广播：实际=$mac（目标=$targetMac）")
+                        log("· 已忽略别的比亚迪车广播：实际=$mac（目标=$targetMac" +
+                            (if (advId.isNotEmpty()) "，其真身=$advId" else "") + "）")
                     }
                     return
                 }
+                // 命中、但当前地址 ≠ 绑定地址 ⇒ 车机换了广播地址：把绑定地址跟到活地址。
+                if (!mac.equals(targetMac, ignoreCase = true) && mac.isNotEmpty()) {
+                    log("✓ 认出本车（真身 ${advId.ifEmpty { identityMac }} 匹配）：广播地址 = $mac → 跟随更新")
+                    rebindToLiveAddress(mac, advId.ifEmpty { identityMac })
+                }
             } else {
-                if (!looksBydForList) return
+                if (!looksBydForList) {
+                    // ★ 3.15.67：未认车时，把「不像 BYD、但信号够强」的设备也采样一次（限频），
+                    //   专为抓 U8 这类**新广播特征**的车机 —— 否则它们连一行证据都不留，
+                    //   "扫不到车"就永远无从定位（原来直接 return）。
+                    if (rssi in -85..-1) dumpUnknownDevice(result)
+                    return
+                }
                 noteCandidate(mac, name, rssi)
             }
 
@@ -2704,6 +2848,37 @@ class BleScanService : Service() {
                 return@launch
             }
 
+            // ★★★ 3.15.73（用户 2026-10-11：「非运动状态下禁止锁车。有些用户手机放在车里、
+            //   人走了，但是有时候会锁车。开启这个选项后，锁车之前必须判断一次运动状态：
+            //   1 秒内有运动就执行，没有运动就挡掉」）：
+            //   自动锁车前的**运动闸门** —— 只作用于「离开自动锁车」，手动锁车不拦
+            //   （人要主动锁车时手机常在支架上静止，计步器/显著运动都不会触发，拦了会变成
+            //   「点锁车没反应」）。取不到运动传感器 ⇒ 闸门不生效、照常锁车（否则会永久锁不了车）。
+            if (!isUnlock && com.qinl.car.pub.wui.BleRuntime.lockNeedMotion(this@BleScanService)) {
+                if (MotionGate.isAvailable()) {
+                    val ago = MotionGate.lastMotionAgoMs()
+                    if (ago < 0L || ago > MOTION_LOCK_WINDOW_MS) {
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lockMotionBlockLogAt > MOTION_BLOCK_LOG_MS) {
+                            lockMotionBlockLogAt = nowMs
+                            val why = if (ago < 0L) "未检测到运动"
+                            else "最近运动在 ${ago}ms 前（>${MOTION_LOCK_WINDOW_MS}ms）"
+                            log("离开自动锁车 → **挡掉**：非运动状态（$why）—— 「非运动不锁车」已开启")
+                            CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
+                                ts = nowMs, action = action,
+                                cn = ActionFeedback.cn(action),
+                                via = "已挡掉·非运动", ok = false,
+                                detail = "非运动不锁车：$why",
+                                costMs = 0L, trigger = trig, rssi = rssiForLog(), phone = phoneSt))
+                        }
+                        return@launch
+                    }
+                    log("离开自动锁车 → 运动闸门通过（最近运动 ${ago}ms 前）")
+                } else {
+                    log("离开自动锁车 → 运动闸门**未生效**：本机无可用运动传感器（照常锁车）")
+                }
+            }
+
             val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
             val keyOk = try {
                 // 老钥匙（账号+密码）可用即视为就绪 —— 自动解锁/锁车不再被 dk 门控挡住。
@@ -3113,6 +3288,10 @@ class BleScanService : Service() {
                 //   startScan 直接抛 SecurityException / onScanFailed，一条回调都没有，
                 //   表现出来和「车不在附近」一模一样。
                 !hasPermissions(this) -> "缺少蓝牙权限"
+                // ★★★ 3.15.81（用户「在车里一直扫不到」）：**系统定位总开关**没开时，
+                //   BLE 扫描静默零回调（见 systemLocationOn 注释）。它比"后台定位"更前置 ——
+                //   总开关一关，前台后台都收不到，所以排在「始终允许」前面先报。
+                !systemLocationOn(this) -> "请打开系统定位"
                 // ★ 3.14.43：后台定位没给「始终允许」→ 切后台/熄屏后系统把扫描结果整个掐掉，
                 //   表现就是「前台正常、一进后台就不动作」。必须在通知里把这事说破。
                 !hasBackgroundLocation(this) -> "请把定位设为「始终允许」"
@@ -3222,6 +3401,9 @@ class BleScanService : Service() {
             //   ⚠ 这一条**覆盖 3.14.194 的"正常就别念"口径** —— 那是当时"文字太多"的诉求；
             //     现在用户明确要求把后台运行状态摊出来，两害相权取其新。
             append('\n').append(runtimeLine())
+            // ★★★ 3.15.71（用户 2026-10-11「写到通知栏上」）：系统级后台常驻（CDM）—— 见 companionLine()
+            val cm = companionLine()
+            if (cm.isNotEmpty()) append('\n').append(cm)
         }
     }
 
@@ -3248,6 +3430,30 @@ class BleScanService : Service() {
             r.stable -> "后台：✓ 已连续运行 " + KeepAliveHelper.humanDuration(r.uptimeMs)
             muted -> "后台：⚠ 今日被系统清理 ${r.launches} 次（提醒已静音）"
             else -> "后台：⚠ 今日被系统清理 ${r.launches} 次 → 点「去设置保活」"
+        }
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /**
+     * ★★★ 3.15.71（用户 2026-10-11：「（CDM 状态）写到通知栏上」）：**系统级后台常驻**一行。
+     *
+     *   原先这个状态只有 [CarCompanion.statusText]，而它**全项目没有调用点** ——
+     *   用户在界面、通知栏里都看不到"划掉后台还能不能被系统唤醒"，只能翻日志。
+     *   这一行把它摊到通知展开视图里，回答「从哪里能看到它有没有连接」。
+     *
+     *   判据：[CarCompanion.isAssociated]（关联过 = 系统已接管该车机的进出观测）。
+     *   未关联时再分「还有没有自动弹框的机会」（[CarCompanion.canAutoAsk]）——
+     *   失败/取消累计到上限后会「停手」，不至于让用户一直等一个不会来的框。
+     */
+    private fun companionLine(): String = try {
+        val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
+        when {
+            !CarCompanion.canObserve() -> "常驻：系统不支持（需 Android 13+）"
+            mac.isBlank() -> "常驻：待认车（先连一次车机）"
+            CarCompanion.isAssociated(this, mac) -> "常驻：✓ 已开启（划掉后台也能被唤醒）"
+            !CarCompanion.canAutoAsk(this) -> "常驻：✗ 未开启（自动弹框已停手）"
+            else -> "常驻：✗ 未开启（走到车旁会自动弹框）"
         }
     } catch (_: Throwable) {
         ""

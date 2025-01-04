@@ -1,5 +1,7 @@
 package com.qinl.car.pub.byd
 
+import com.qinl.car.pub.AdvancedConfig
+
 import kotlinx.coroutines.delay
 import java.util.UUID
 
@@ -30,6 +32,12 @@ internal object BydCar {
         //   保留是为了与 Python 的 CMDS 表一致，`cmdNames()` 里也仍然列出 off。
         "off" to ("VPDREMOTEPOWER" to null),
         "trunk_open" to ("OPENTRUNK" to null),
+        // ★★★ 3.15.69（用户 2026-10-11 拿官方 App 截图纠正："他明显是支持的"）：
+        //   **云端本来就有「关后备箱」** —— 官方 dex 的 RemoteCommand 枚举里
+        //   `CLOSEAIR / CLOSETRUNK / CLOSEWINDOW` 三个相邻（同一枚举、字符串池字母序连排），
+        //   第三方 autokey 也把 `CLOSETRUNK` 当一等动作（BydCommands.CLOSE_TRUNK，蓝牙帧 24=0x18）。
+        //   ⇒ 之前的"云端无此指令"是**我方动作表漏收**，不是云端限制。现已补上。
+        "trunk_close" to ("CLOSETRUNK" to null),
         "booking_air" to ("BOOKINGAIR" to null),
         "BOOKINGAIR" to ("BOOKINGAIR" to null),
     )
@@ -63,7 +71,7 @@ internal object BydCar {
     private const val OFFLINE_VALUE = 2.0
 
     // ── 车况轮询参数（`byd_service.py:317`）─────────────────────────────
-    private const val REALTIME_POLL_TIMES = 10
+    private val REALTIME_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.realtimePollTimes")
 
     /**
      * ★★★ 3.14.68：2000 → **1500**，**对齐现成库 `pybyd_china`**。
@@ -113,7 +121,7 @@ internal object BydCar {
     // ── 为什么用内存 Map 而不是落盘 ──
     //   照官方（官方也是纯内存 `PIN_OK_CACHE`）。TTL 只有 10 分钟，
     //   而"进程被杀 → 缓存丢失"最多让用户多验一次，代价可接受；落盘反而多一处状态要维护。
-    private const val PIN_TTL_MS = 600_000L
+    private val PIN_TTL_MS: Long get() = AdvancedConfig.long("cloud.pinTtlMs")
 
     /** `"<vin>|<md5Hex(pin)>" -> 最近一次校验成功的时刻(ms)`。照官方 `PIN_OK_CACHE`。 */
     private val PIN_OK_CACHE = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -153,9 +161,9 @@ internal object BydCar {
      *   （官方 `poll_attempts=10` 是"云端会给终态"前提下的值；我们这里**实测拿不到**，
      *    照抄 8/10 只会让每一步都白等满 —— 这才是"慢"的根因。）
      */
-    private const val CONTROL_POLL_TIMES = 2
+    private val CONTROL_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.pollTimes")
     /** 轮询间隔：对齐官方 `poll_interval=1.5` 秒。 */
-    private const val CONTROL_POLL_MS = 1_500L
+    private val CONTROL_POLL_MS: Long get() = AdvancedConfig.long("cloud.pollMs")
 
     /**
      * ★ 2026-10-02：轮询**首轮**的等待（比正轮短得多）。

@@ -66,6 +66,40 @@
      另外：更新公告只在**发现比本机新的版本**时提示一次，装好之后就不再弹
      （原生侧 UpdateChecker 记「本版已提示」），用户想回顾就来这张卡看。 */
   var APP_CHANGELOG = [
+    { v: '3.15.83', items: [
+      '【修复】设置页「关于 → 版本」与「更新日志」**冷启动后显示 `--` / 空白**（时好时坏）—— 根因：这两张卡在**设置页**，但填充它们的代码只挂在**账户页**的页面切换回调上；冷启动后直接点右上角 ⚙️ 进设置页（没先去账户页），就一直是占位符。',
+      '现已把「版本号 + 更新日志」的填充逻辑独立出来，**账户页与设置页都会执行** ⇒ 只要打开设置页就必定显示当前版本与累计更新日志。'
+    ]},
+    { v: '3.15.82', items: [
+      '【新增】「**高级设置**」：把 App 里所有**可现场调整**的参数，集中到一个面板里 —— 蓝牙扫描节奏（窗口/间隔/重建阈值）、连接与让路时长、CDM 关联、靠近/远离判定（趋势速率/迟滞）、运动与门控、云端命令超时/重试、日志与上报周期等，**共 49 项**，每项都附**中文说明**（它管什么、调大调小各有什么后果、单位与取值范围）。',
+      '【用法】设置页「关于」卡片**标题连点 5 次**即可打开（隐藏入口，普通使用不会误触）。改动**当下生效、无需重启**；每项右侧「默认」可单独还原，底部「全部恢复默认」一键还原。⚠ 这些是排查/调试用的参数，改错可能让解锁/锁车不灵 —— 不确定就恢复默认。'
+    ]},
+    { v: '3.15.73', items: [
+      '【新增】设置 → 自动化：新增「**非运动不锁车**」开关（默认关）。开启后，**离开自动锁车**前会先判断一次运动状态：**最近 1 秒内有运动**才执行；没有运动（例如手机被落在车里、你已走开）就**挡掉、不锁车**。只作用于自动锁车，手动点锁车不受影响。'
+    ]},
+    { v: '3.15.72', items: [
+      '【优化】问题定位：上传日志会同时带上**车牌**与车机蓝牙标识，方便快速对应到具体车辆（仅在你点「上传日志」时随日志一起发送，不影响任何控车功能）。'
+    ]},
+    { v: '3.15.71', items: [
+      '【修复·重要】**「锁车显示成功、车实际没锁」** —— 蓝牙联动锁车时，偶尔会把**上一步（熄火/关窗）的结果帧**误当成本次锁车成功：App 报「锁车✓」，锁车指令其实**根本没发出去**。现已修正判定：必须确认**本步已发出控制帧、且车机回显的动作码与本次一致**才算成功，否则如实上报、绝不虚报。',
+      '【修复】手动选车（点「重新连接」后在列表里点「选它」）时，若核验未通过，**不再自动撤销**你的选择 —— 车继续绑着，只提示「这台可能用新协议，连不上就重选身边信号最强的那台」。',
+      '【新增】**通知栏**（下拉展开）新增一行「常驻」状态，可直接看到系统级后台常驻（划掉后台也能被唤醒）是否已开启。'
+    ]},
+    { v: '3.15.69', items: [
+      '【修复·重要】**「关后备箱」支持云端下发** —— 之前误判「云端没有关后备箱指令」（只能蓝牙，没连蓝牙就点不了）；核实官方云端本来就有该指令，现已补上：蓝牙不通时自动走云端。'
+    ]},
+    { v: '3.15.68', items: [
+      '【调整】主页「后备箱」按钮恢复为**固定的「开后备箱」**（取消上一个版本的"一个按钮管开/关两态"）。',
+      '【新增】支持**电动尾门**的车型，控车区的「闪灯」按钮会变成**「关后备箱」** —— 一键关尾门；不支持电动尾门的车型，「闪灯」保持闪灯。'
+    ]},
+    { v: '3.15.67', items: [
+      '【修复·重要】部分车型（如仰望 U8）「蓝牙钥匙已就绪、却一直"找不到车"」—— 根因是**车机的蓝牙广播地址会变**（随机地址），而 App 一直在按固定地址找车。现改为按车机广播里的**真身**认车，并把连接地址自动跟随到它当前实际地址。',
+      '【修复·重要】补齐对新车机**第二套蓝牙服务（00003008 系）**的识别：扫描列表、绑定、连接通道都认它。',
+      '【改进】新增**未识别蓝牙设备的广播采样**（限频），遇到"扫不到车"的车型时能留下证据、便于继续定位。'
+    ]},
+    { v: '3.15.66', items: [
+      '【修复·重要】蓝牙控车（近车解锁 / 上锁 / 熄火）偶发失败、要等云端兜底 —— 修复了蓝牙认证的**重试策略**：以前遇到车机不回应时会反复重发「同一帧」，等于白等；现在改为**主动重新握手、取得车机新挑战再认证**，直连成功率更高、更少回落到云端。'
+    ]},
     { v: '3.15.65', items: [
       '【新增】登录账户失败、蓝牙控车失败 → **自动上传日志**（帮助更快定位问题）。'
     ]},
@@ -245,7 +279,9 @@
        · 设置页（顶栏 ⚙️ 进入）：自定义音效 / 自动化 / 自动控车 / 保活。
        各页只加载自己那部分，避免进来就全量读一遍。 */
     try { if (id === 'account') { loadConfig(); loadCmdLog(); cardsInit(); } } catch (e) { warn('loadConfig/loadCmdLog', e); }
-    try { if (id === 'settings') { loadKeepAlive(); loadSounds(); } } catch (e) { warn('loadKeepAlive/loadSounds', e); }
+    /* ★★★ 3.15.83：设置页也要填「关于」版本号 + 「更新日志」——
+       这两张卡在设置页（page-settings），而填充代码原本只挂账户页分支。 */
+    try { if (id === 'settings') { renderAboutChangelog(); loadKeepAlive(); loadSounds(); } } catch (e) { warn('loadKeepAlive/loadSounds', e); }
     // ★★★ 3.15.40：空调预约台账已删 ⇒ 回首页不再读预约记录。
   }
   $$('.nav-item').forEach(function (n) {
@@ -548,7 +584,8 @@
     }
 
     setKV('kvTrunk', b.trunk_open === true ? '已打开' : '已关闭', b.trunk_open === true ? 'warn' : 'ok');
-    syncTrunkBtn(b);   // ★ 3.15.62：主页后备箱按钮两态（见 syncTrunkBtn 说明）
+    syncTrunkBtns(b);   // ★ 3.15.68：后备箱位固定「开后备箱」；支持电动尾门时闪灯位变「关后备箱」
+
     // ★ 3.15.30：天窗 / 前备箱 —— 有值才显示，没有整行隐藏。
     var rowSky = $('kvSkylight');
     if (rowSky) {
@@ -771,7 +808,8 @@
   /* ═══════════ 控车 ═══════════ */
   var ACT_CN = {
     unlock: '解锁', lock: '锁车', flash: '闪灯', findcar: '寻车', find: '寻车',
-    windows: '关车窗', trunk_open: '开后备箱', trunk_close: '关后备箱', start: '启动', off: '熄火',
+    windows: '关车窗', trunk_open: '开后备箱', trunk_close: '关后备箱',
+    start: '启动', off: '熄火',
     ac_off: '关空调', ac_on: '开空调'
   };
 
@@ -784,23 +822,44 @@
   //       「持续时长」= 开起来之后**运行多久**（两种模式都必带）
   var AC_RUN_MIN = 20;
 
-  /* ★★★ 3.15.62（用户 2026-10-11）：「支持电动后备箱的，一个后备箱按钮控制两种动作」。
-     判据：原生能力表（getLatestConfig functionNo 10020003）⇒ 车况字段 power_trunk === true。
-       · 支持电动尾门：按钮文案 / 动作随**后备箱当前状态**两态切换 ——
-           关着 → 「开尾箱」发 trunk_open；开着 → 「关尾箱」发 trunk_close。
-       · 不支持 / 能力未知：维持原样，只发 trunk_open
-           （非电动尾门靠人手动关，不能瞎给一个"关"按钮）。
+  /* ★★★ 3.15.68（用户 2026-10-11）：**取消** 3.15.62 的「一个后备箱按钮开/关两态」。
+     现在的规则：
+       · `#btnTrunk`（后备箱位）—— **固定「开后备箱」**，永远只发 trunk_open，不再随车况变身。
+       · `#btnFlash`（闪灯位）—— 判据同前：原生能力表（getLatestConfig functionNo 10020003）
+            ⇒ 车况字段 power_trunk === true 表示该车支持电动尾门（能关）：
+              支持 → 这一位变成「关后备箱」发 trunk_close；
+              不支持 / 能力未知 → 保持「闪灯」发 flash（非电动尾门靠人手动关，
+              不能瞎给一个"关"按钮；车况没到手时也先按闪灯显示，拿到再切）。
      ⚠ 关后备箱只有蓝牙通道（云端无此指令）；没连蓝牙时点"关"会失败，由上层如实提示。 */
-  function syncTrunkBtn(b) {
-    var btn = $('btnTrunk');
+  // 两个按钮位的 svg 内容（与 index.html 初始值一致，运行期整块换）
+  var SVG_TRUNK_OPEN =
+    '<path d="M3.8 15V11.3l4.4-1.2 2.4-2.7h4.4l5.2 3.5V15z"/>' +
+    '<path d="M6 15a1.9 1.9 0 0 0 3.8 0"/><path d="M14.6 15a1.9 1.9 0 0 0 3.8 0"/>' +
+    '<path d="M18.2 9.3 19.4 7.1 20.9 8.2"/>';
+  var SVG_TRUNK_CLOSE =
+    '<path d="M3.8 15V11.3l4.4-1.2 2.4-2.7h4.4l5.2 3.5V15z"/>' +
+    '<path d="M6 15a1.9 1.9 0 0 0 3.8 0"/><path d="M14.6 15a1.9 1.9 0 0 0 3.8 0"/>' +
+    '<path d="M16.9 7.2 18.6 8.9 20.3 7.2"/>';
+  var SVG_FLASH =
+    '<ellipse cx="7.2" cy="12" rx="3.4" ry="5"/>' +
+    '<path d="M13.4 9.6h4.2"/><path d="M13.4 12h6"/><path d="M13.4 14.4h4.2"/>';
+
+  function setCtl(btn, act, txt, svgInner) {
     if (!btn) return;
-    var pt = (b && b.power_trunk === true);
-    var open = (b && b.trunk_open === true);
-    var twoState = pt && open;
-    btn.dataset.act = twoState ? 'trunk_close' : 'trunk_open';
+    if (btn.dataset.act !== act) btn.dataset.act = act;
     var lbl = btn.querySelector('.ctl-t');
-    var txt = twoState ? '关尾箱' : '开尾箱';
     if (lbl && lbl.textContent !== txt) lbl.textContent = txt;
+    var svg = btn.querySelector('.ctl-svg');
+    if (svg && svgInner && svg.dataset.k !== act) { svg.innerHTML = svgInner; svg.dataset.k = act; }
+  }
+
+  function syncTrunkBtns(b) {
+    var pt = (b && b.power_trunk === true);
+    // 后备箱位：固定「开后备箱」
+    setCtl($('btnTrunk'), 'trunk_open', '开后备箱', SVG_TRUNK_OPEN);
+    // 闪灯位：支持电动尾门 → 「关后备箱」，否则「闪灯」
+    if (pt) setCtl($('btnFlash'), 'trunk_close', '关后备箱', SVG_TRUNK_CLOSE);
+    else setCtl($('btnFlash'), 'flash', '闪灯', SVG_FLASH);
   }
 
   function sendCmd(action, args, btn) {
@@ -1101,11 +1160,31 @@
     '靠近': '已靠近', '远离': '已远离', '未知': '安全区域', '安全区域': '安全区域'
   };
 
-  /* ═══ ★★★ 3.15.13（用户 2026-10-09）：「去掉扫码授权这个按钮。包括出二维码的这个功能。」═══
-     原「扫码授权」前端整块已删除：`wqLines` / `wqLog()` / `openWatchQr()`（出码弹层）
-     + `#btnKeySync` 处理器 + `#btnWqCancel` / `#btnWqRetry` 绑定 + `onWatchQr` 回调。
-     取而代之 = 「蓝牙直连」（`#btnLegacyPrep` → 原生 `legacyPrepare`）：
-     账号登录后本地直连（挖车主手机号 + 云端取蓝牙密码），**不扫码、不出码、不碰 dk**。 */
+  /* ═══ ★★★ 2026-10-11（用户要求「恢复扫码入口」）：扫码授权（App 内闭环）═══
+     3.15.13 删掉的这块已整体恢复：`wqLines` / `wqLog()` / `openWatchQr()`（出码弹层）
+     + `#btnKeySync` 处理器 + `#btnWqCancel` / `#btnWqRetry` 绑定 + `window.Q.onWatchQr` 回调。
+     与「登录直取」并存 —— 它是第二条拿钥匙路径（DK 车 / 挖不到车主号时的兜底）。 */
+  var wqLines = [];
+  function wqLog(msg) {
+    if (!msg) return;
+    wqLines.push(msg);
+    if (wqLines.length > 80) wqLines.shift();
+    var el = $('wqLog'); if (el) el.textContent = wqLines.join('\n');
+  }
+
+  /** 打开授权窗口并开始出码（钥匙从比亚迪官方云端直接取到本机，不经自己的服务器）。 */
+  function openWatchQr() {
+    wqLines = [];
+    var l = $('wqLog'); if (l) l.textContent = '正在出码…';
+    $('wqQrBox').hidden = true;
+    $('wqSteps').hidden = false;
+    $('wqSub').textContent = '正在准备…';
+    var h = $('wqHint');
+    h.className = 'hint';
+    h.textContent = '二维码会自动换新，请勿使用旧截图。';
+    $('sheetWatchQr').hidden = false;
+    try { call('watchQrStart'); } catch (e) { wqLog('启动失败：' + e); }
+  }
 
   /* ★★★ 3.14.180：把最近一次蓝牙状态留一份 —— 给「扫码授权钥匙」按钮判断
      「钥匙到底就绪没有」用（只有"本地还有旧会话"是不够的，见 btnKeySync）。
@@ -1331,6 +1410,9 @@
 
     $('swNear').classList.toggle('on', !!st.autoNear);
     $('swFar').classList.toggle('on', !!st.autoFar);
+    /* ★ 3.15.73（用户「非运动状态下禁止锁车」）：「非运动不锁车」开关回显（字段 lockNeedMotion）。 */
+    var swNM = $('swNeedMotion');
+    if (swNM) swNM.classList.toggle('on', !!st.lockNeedMotion);
     $('swKeeper').classList.toggle('on', !!st.running);
     /* ★★★ 3.14.177：【锁车动作】多选回显（3.14.150 那个单开关 #swLockChain 已换成复选框组）。
        后端 bleStatus 给 `lockSteps` = 逗号分隔的**已选步骤**（不含恒选的 lock），
@@ -1564,12 +1646,67 @@
       call(p[1], on ? '1' : '0');
     });
   });
+  /* ★ 3.15.73（用户「非运动状态下禁止锁车」）：「非运动不锁车」开关（默认关）。
+     开启 = 离开自动锁车前要求 1 秒内有运动，静止则挡掉不锁车；原生侧见 BleRuntime.LOCK_NEED_MOTION。 */
+  var swNM = $('swNeedMotion');
+  if (swNM) swNM.addEventListener('click', function () {
+    var on = !this.classList.contains('on');
+    this.classList.toggle('on', on);
+    haptic(on ? 'light' : 'medium');
+    call('setLockNeedMotion', on ? '1' : '0');
+  });
   $('swKeeper').addEventListener('click', function () {
     var on = !this.classList.contains('on');
     this.classList.toggle('on', on);
     haptic(on ? 'light' : 'medium');
     if (on) call('keeperStart'); else call('keeperStop');
   });
+
+  /* ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
+     系统级唤醒（CDM）面板：只读检查 + 手动重新关联。
+     自动弹框失败满 3 次会永久停手（见 CarCompanion.canAutoAsk），这里是唯一的重来入口。 */
+  (function initCdmSheet() {
+    var open = $('btnCdmDiag');
+    if (!open) return;
+    open.addEventListener('click', function () {
+      $('cdmText').textContent = '读取中…';
+      $('sheetCdm').hidden = false;
+      call('companionDiag');
+    });
+    $('btnCdmClose').addEventListener('click', function () { $('sheetCdm').hidden = true; });
+    $('btnCdmRefresh').addEventListener('click', function () {
+      $('cdmText').textContent = '读取中…';
+      call('companionDiag');
+    });
+    $('btnCdmAssoc').addEventListener('click', function () {
+      $('sheetCdm').hidden = true;   // 先收起本面板，让系统关联框（含让路断连）露出来
+      toast('已断开车机让路，请在系统框里选车机（列表要等几秒才刷出来）');
+      call('companionAssoc');
+    });
+  })();
+
+  /* ★★★ 2026-10-11（用户要求「恢复扫码入口」）：扫码授权按钮绑定。
+     有会话 → 静默刷新（免再扫）；无会话 → 弹授权窗口让用户用官方 App 扫一次。
+     这是「登录直取」之外的第二条拿钥匙路径（DK 车 / 挖不到车主号时的兜底）。 */
+  $('btnKeySync').addEventListener('click', function () {
+    busy(this, true);
+    var self = this;
+    var has = '0';
+    try { has = call('watchHasSession') || '0'; } catch (e) {}
+    if (has === '1') {
+      toast('正在用已授权记录刷新钥匙…');
+      try { call('watchKeyRefresh'); } catch (e) { openWatchQr(); }
+    } else {
+      openWatchQr();
+    }
+    setTimeout(function () { busy(self, false); }, 3000);
+  });
+  $('btnWqCancel').addEventListener('click', function () {
+    try { call('watchQrCancel'); } catch (e) {}
+    $('sheetWatchQr').hidden = true;
+    toast('已取消授权');
+  });
+  $('btnWqRetry').addEventListener('click', function () { openWatchQr(); });
 
   /* ═══════════ 自定义控车音效（★ 3.15.17 / #229）═══════════
      槽位 = 「听感动作组 × 成败」，与原生 ActionFeedback.SOUND_KEYS 一一对应
@@ -2061,6 +2198,36 @@
     }
   }
 
+  /* ★★★ 3.15.83（用户 2026-10-11「为什么这个上面不显示版本号和历史更新日志」）：
+     把「关于」版本号 + 「更新日志」渲染**独立成本函数**。
+     原实现只写在 loadConfig() 里，而 loadConfig() 仅挂在「账户」页切换分支
+     （见下方 showPage 的 id==='account'）；但这两张卡是放在「设置」页
+     ⇒ 冷启动后直接点右上角 ⚙️ 进设置页时，loadConfig() 从没跑过，
+        版本/当前版本/日志正文一直是 HTML 里的占位符 '--'。
+     现改为：账户页、设置页两个分支都调本函数 ⇒ 填充与页面归属解耦。
+     （原封不动搬过来，只加 $() 空值保护，逻辑与 3.15.61 一致。） */
+  function renderAboutChangelog() {
+    var v = json(call('version'), {}) || {};
+    var _av = $('abVersion');
+    if (_av) _av.textContent = (v.name || '--') + ' (' + (v.code || '--') + ')';
+    /* ★★★ 3.15.61：设置页「更新日志」= **累计版本历史**（数组顺序 = 新→旧）。
+       每版一个标题块 + 条目；当前运行的版本高亮标「当前」。 */
+    var _cv = $('chgVer'), _cb = $('chgBody');
+    if (_cv) _cv.textContent = (v.name || '--');
+    if (_cb) {
+      var _h = '';
+      (APP_CHANGELOG || []).forEach(function (blk) {
+        if (!blk || !blk.v) return;
+        _h += '<div class="chg-ver">' + blk.v +
+              (blk.v === v.name ? '<span class="chg-tag">当前</span>' : '') + '</div>';
+        (blk.items || []).forEach(function (it) {
+          _h += '<div class="chg-item">' + it + '</div>';
+        });
+      });
+      _cb.innerHTML = _h || '--';
+    }
+  }
+
   function loadConfig() {
     var c = json(call('config'), {}) || {};
     // ★★★ 2026-09-29 本地化：服务器四项（host/port/key/master）已从界面彻底移除 ——
@@ -2102,26 +2269,7 @@
     var qw = parseInt(c.queue_wait || '0', 10) || 0;
     setKV('cfgQueue', qw > 0 ? ('排队中 ' + qw + ' 条 —— 正在按顺序下发') : '空闲',
       qw > 0 ? 'warn' : 'ok');
-    var v = json(call('version'), {}) || {};
-    $('abVersion').textContent = (v.name || '--') + ' (' + (v.code || '--') + ')';
-    /* ★★★ 3.15.61：设置页「更新日志」= **累计版本历史**（数组顺序 = 新→旧）。
-       每版一个标题块 + 条目；当前运行的版本高亮标「当前」。 */
-    (function () {
-      var _cv = $('chgVer'), _cb = $('chgBody');
-      if (_cv) _cv.textContent = (v.name || '--');
-      if (_cb) {
-        var _h = '';
-        (APP_CHANGELOG || []).forEach(function (blk) {
-          if (!blk || !blk.v) return;
-          _h += '<div class="chg-ver">' + blk.v +
-                (blk.v === v.name ? '<span class="chg-tag">当前</span>' : '') + '</div>';
-          (blk.items || []).forEach(function (it) {
-            _h += '<div class="chg-item">' + it + '</div>';
-          });
-        });
-        _cb.innerHTML = _h || '--';
-      }
-    })();
+    renderAboutChangelog();
     // ★ 3.15.31：账户页那颗按钮按登录态切「保存账户并测试 / 退出登录」
     try { setAcctBtn(c.cloud_on === '1'); } catch (e) {}
     // ★★★ 3.15.36：按登录态同步云端轮询定时器（未配置比亚迪账号 → 停；已配置 → 起）
@@ -2816,12 +2964,24 @@
       setTimeout(loadBle, 800);
     },
     onBleState: function (s) { renderBle(json(s, {}) || {}); },
+
+    /* ★ 3.15.78：CDM 状态检查结果（原生 → 面板纯文本回填） */
+    onCompanionDiag: function (s) {
+      var r = json(s, {}) || {};
+      var el = $('cdmText');
+      if (el) el.textContent = r.text || '（无内容）';
+    },
     /* ★★★ 3.14.169：手动选车机的**核验结果**（原生 bleBind 在后台握手核验后推回来）。
        ok=true  → 已确认「这台就是你钥匙能开的车」；
        ok=false → 不是你的车，**绑定已被自动撤销**（回到选之前的状态）。 */
     onCarBindResult: function (s) {
       var r = json(s, {}) || {};
-      if (r.ok && r.verified === false) {
+      if (r.ok && r.unverified === true) {
+        /* ★ 3.15.70（测试版）：手动选的车**核验没过也保留**（不再撤销）。
+           U8 这类新车机（协议族=DK）legacy 核验恒失败；旧逻辑会撤销 ⇒ 用户“选不上车”。
+           这里只如实提示；连不上就重选身边信号最强那台。 */
+        toast('已选定 —— 没能核验这台（可能用新协议）；要是连不上，就重选你身边信号最强那台');
+      } else if (r.ok && r.verified === false) {
         /* ★ 3.14.169：还没准备好蓝牙钥匙 ⇒ 核验根本做不了，**绑定照常生效、不撤销**
            （否则会误报"不是你的车"，正好踩在用户最反感的"绑错车"上）。
            给恢复路径：到设置页填好账号保存（会自动准备），或点「蓝牙直连 · 一键准备」。 */
@@ -2834,6 +2994,48 @@
       loadBle();
     },
     /* ★ 2026-10-03：onKeySync（登录直下发结果回调）已随链路删除。 */
+    /* ★ 2026-10-11 恢复：扫码授权事件（原生 WatchQrService → 界面）。 */
+    onWatchQr: function (s) {
+      var r = json(s, {}) || {};
+      var ph = r.phase || '';
+      if (ph === 'log' || ph === 'init') {
+        if (r.msg) { wqLog(r.msg); if (ph === 'init') $('wqSub').textContent = r.msg; }
+        return;
+      }
+      if (ph === 'qr') {
+        if (r.qr) { $('wqQrImg').src = 'data:image/png;base64,' + r.qr; $('wqQrBox').hidden = false; }
+        $('wqSub').textContent = r.msg || '请用「比亚迪官方 App」扫码授权';
+        $('wqHint').className = 'hint';
+        $('wqHint').textContent = '第 ' + (r.ver || 1) + ' 张码 · 自动换新，别用旧截图';
+        wqLog('出码成功，等待官方 App 扫码…');
+        return;
+      }
+      if (ph === 'confirm') {
+        $('wqSub').textContent = r.msg || '已确认，正在领取钥匙…';
+        $('wqHint').className = 'hint ok';
+        $('wqHint').textContent = '✅ 官方 App 已确认，正在领取蓝牙钥匙…';
+        return;
+      }
+      if (ph === 'ok' || (ph === '' && r.ok === true)) {
+        var famOk = r.family === 'legacy' ? '老钥匙（legacy）'
+                  : (r.family === 'dk' ? 'DK 新钥匙' : '');
+        $('wqSub').textContent = r.msg || '授权成功';
+        $('wqHint').className = 'hint ok';
+        $('wqHint').textContent = '✅ ' + (r.msg || '授权成功') + (r.dkFp ? '（dk ' + r.dkFp + '）' : '');
+        toast(famOk
+          ? ('授权成功：你的车是「' + famOk + '」，蓝牙已按对应方案配置')
+          : '授权成功，蓝牙钥匙已写入本机', 'ok');
+        setTimeout(function () { $('sheetWatchQr').hidden = true; loadBle(); }, 1800);
+        return;
+      }
+      if (ph === 'fail' || r.ok === false) {
+        $('wqSub').textContent = '授权未完成';
+        $('wqHint').className = 'hint err';
+        $('wqHint').textContent = '✗ ' + (r.msg || '未知原因');
+        wqLog(r.msg || '');
+        return;
+      }
+    },
     // ★ 3.14.14：媒体蓝牙探测已随抑制功能一起移除
     /* ★★★ 3.15.13（用户 2026-10-09：「去掉扫码授权这个按钮。包括出二维码的这个功能。」）：
        原 `onWatchQr`（扫码授权事件回调，处理 phase = log/init/qr/confirm/ok/fail）
@@ -3202,5 +3404,129 @@
       try { renderBle(json(call('bleState'), {}) || {}); } catch (e) {}
     }, 1000);
   })();
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     ★★★ 3.15.82（用户 2026-10-11）：「整一个高级设置。把所有能调的参数放出来，
+     并且附上说明。连点关于 5 次才能调出。」
+       · 入口  = 设置页「关于」卡片标题（#abTitle）**连点 5 次**（隐藏，普通用户不会误入）；
+       · 内容  = 全 App 可调参数，按组折叠；每项 = 名称 + 当前值输入 + 默认值 + 一句话说明；
+       · 落点  = 原生 AdvancedConfig（普通 prefs），**改完即生效**（多数参数每轮现读、无需重启）；
+       · 回显  = 每次打开 / 每次改动后，原生回推全量（onAdvParams）→ 这里整块重渲染，
+                 保证界面上的值必然等于原生正在用的值（不本地缓存、不猜）。
+     ⚠ 参数含义、范围、默认值全部由**原生**下发（AdvancedConfig 的表），前端一个字都不写死 ——
+       以后在 Kotlin 表里加一项，这里**零改动**就能显示、能调。 */
+  var advArmed = false;   // 「全部恢复默认」的二次确认标记
+
+  function advEsc(x) {
+    return String(x == null ? '' : x)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function advOpen() {
+    var sh = $('sheetAdv'); if (!sh) return;
+    sh.hidden = false;
+    $('advBody').innerHTML = '<div class="empty">读取中…</div>';
+    try { call('advParams'); } catch (e) {}
+  }
+
+  function advRender(raw) {
+    var body = $('advBody'); if (!body) return;
+    var r = json(raw, {}) || {};
+    if (r.error || !r.groups) {
+      body.innerHTML = '<div class="empty">读取失败：' + advEsc(r.error || '无数据') + '</div>';
+      return;
+    }
+    var h = '';
+    r.groups.forEach(function (g) {
+      if (!g.items || !g.items.length) return;
+      h += '<div class="card foldable folded adv-group"><div class="sec-inline fold-head">'
+         + advEsc(g.label) + '（' + g.items.length + '）</div><div class="fold-body">';
+      g.items.forEach(function (it) {
+        var isText = (it.kind === 'TEXT');
+        var ctl = isText
+          ? '<input class="adv-input" type="text" value="' + advEsc(it.value) + '" autocomplete="off">'
+          : '<input class="adv-input" type="number" inputmode="decimal"'
+            + ' min="' + advEsc(it.min) + '" max="' + advEsc(it.max) + '"'
+            + (it.step ? ' step="' + advEsc(it.step) + '"' : '')
+            + ' value="' + advEsc(it.value) + '">';
+        h += '<div class="adv-item' + (it.dirty ? ' adv-dirty' : '')
+           + '" data-key="' + advEsc(it.key) + '" data-kind="' + advEsc(it.kind) + '">'
+           + '<div class="adv-top"><span class="adv-label">' + advEsc(it.label) + '</span>'
+           + '<span class="adv-def">默认 ' + advEsc(it.def)
+           + (it.unit ? ' ' + advEsc(it.unit) : '') + '</span></div>'
+           + '<div class="adv-ctl">' + ctl
+           + '<button class="mini-btn adv-reset" type="button">默认</button></div>'
+           + '<div class="adv-desc">' + advEsc(it.desc) + '</div></div>';
+      });
+      h += '</div></div>';
+    });
+    body.innerHTML = h || '<div class="empty">没有可调参数</div>';
+  }
+
+  /* ── 隐藏入口：连点「关于」标题 5 次（两次点击间隔 >1.5 秒则重数）── */
+  (function initAdvEntry() {
+    var el = $('abTitle');
+    if (!el) return;
+    var n = 0, last = 0;
+    el.addEventListener('click', function () {
+      var now = Date.now();
+      if (now - last > 1500) n = 0;
+      last = now; n++;
+      if (n >= 5) {
+        n = 0;
+        try { haptic('medium'); } catch (e) {}
+        toast('⚙️ 已进入高级设置', 'ok');
+        advOpen();
+      }
+    });
+  })();
+
+  /* ── 面板交互：单项改值 / 单项恢复 / 全部恢复 / 关闭 ── */
+  (function initAdvPanel() {
+    var sh = $('sheetAdv');
+    if (!sh) return;
+    sh.addEventListener('click', function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      var rb = t.closest('.adv-reset');
+      if (rb) {
+        var item = rb.closest('.adv-item');
+        if (item) {
+          try { call('advReset', item.getAttribute('data-key')); } catch (e2) {}
+        }
+      }
+    });
+    var body = $('advBody');
+    if (body) body.addEventListener('change', function (e) {
+      var t = e.target;
+      if (!t || !t.classList || !t.classList.contains('adv-input')) return;
+      var item = t.closest('.adv-item'); if (!item) return;
+      var key = item.getAttribute('data-key');
+      var v = (t.value || '').trim();
+      if (v === '') return;   // 空值不提交（别把数字清成空）
+      var lbl = item.querySelector('.adv-label');
+      try { call('advSet', key, v); } catch (e2) {}
+      toast('已保存：' + (lbl ? lbl.textContent : key), 'ok');
+    });
+    var closeBtn = $('btnAdvClose');
+    if (closeBtn) closeBtn.addEventListener('click', function () { sh.hidden = true; });
+    var rAll = $('btnAdvResetAll');
+    if (rAll) rAll.addEventListener('click', function () {
+      var btn = this;
+      if (!advArmed) {
+        advArmed = true;
+        btn.textContent = '再点一次确认全部恢复';
+        setTimeout(function () { advArmed = false; btn.textContent = '全部恢复默认'; }, 3000);
+        return;
+      }
+      advArmed = false; btn.textContent = '全部恢复默认';
+      try { call('advResetAll'); } catch (e) {}
+      toast('已全部恢复默认', 'ok');
+    });
+  })();
+
+  /* 原生 → JS 回调：全量参数（打开面板 / 每次改动后都会来一次） */
+  if (window.Q) window.Q.onAdvParams = function (s) { advRender(s); };
 
 })();

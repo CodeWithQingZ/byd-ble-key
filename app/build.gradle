@@ -1455,8 +1455,8 @@ android {
         //   3.15.65（2026-10-11）：① 登录失败 / ② 蓝牙控车失败 → **自动上传日志**。
         //   两类失败都改走**分类短窗口**即时上传（LogUploader.autoUploadOnFailure，3 分钟/类），
         //   不再受"每天最多一次"的 24h 锁拖累；登录失败还会先**把失败步骤写进日志**再上传。
-        versionCode 366
-        versionName "3.15.65"
+        versionCode 384
+        versionName "3.15.83"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

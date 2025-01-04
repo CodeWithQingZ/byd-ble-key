@@ -47,6 +47,12 @@ class QinlApp : Application() {
             // Keystore 初始化失败也要让 App 起来，否则连看崩溃日志的机会都没有
             e.printStackTrace()
         }
+        // ★★★ 3.15.82：高级设置的参数门面。越早 init 越好 —— 各模块的常量 getter
+        //   任何时刻都可能被读，ctx 未就绪时 getter 会静默回落默认值（不会崩）。
+        try {
+            AdvancedConfig.init(this)
+        } catch (_: Throwable) {
+        }
         // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
         //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
         //   用户要日志是为了排障，能力保留、落点换成本机。

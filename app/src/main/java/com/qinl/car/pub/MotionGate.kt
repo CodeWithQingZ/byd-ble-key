@@ -42,7 +42,7 @@ object MotionGate {
      * ★ 3.14.196：运动新鲜度窗口 = **运动停止判定阈值**（30 秒）。
      *   用户原话：「运动停止，30 秒后自动关闭扫描」。
      */
-    const val FRESH_MS = 30_000L
+    val FRESH_MS: Long get() = AdvancedConfig.long("motion.freshMs")
 
     private var started = false
 

@@ -15,7 +15,7 @@ import java.util.*
  */
 object AppLog {
 
-    private const val MAX_LINES = 500
+    private val MAX_LINES: Int get() = AdvancedConfig.int("log.maxLines")
 
     /**
      * ★ 3.14.168：**单行字符上限**。

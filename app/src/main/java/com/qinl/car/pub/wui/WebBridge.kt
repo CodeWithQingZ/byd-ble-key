@@ -27,6 +27,8 @@ import com.qinl.car.pub.byd.BydException
 import com.qinl.car.pub.byd.BydLocal
 import com.qinl.car.pub.cloud.BemfaCards
 import com.qinl.car.pub.cloud.BemfaMqtt
+import com.qinl.car.pub.cloud.WatchChan
+import com.qinl.car.pub.cloud.WatchQrService
 import com.qinl.car.pub.byd.BydLoginKeyFetch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1852,7 +1854,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   ③ **锁车走联动链**：熄火 → 关窗 → 锁车（与服务器 qinl_actions 同序），
             //      不再是单发一个 0x07。用户问「为什么我的只是上锁」就是这里。见 BleLinkage。
             //
-            //   ⚠ trunk_close（关尾箱）云端无对应指令 → 纯蓝牙，失败如实报（保持原逻辑）。
+            //   ⚠ ★ 3.15.69 更正：关尾箱**云端有 CLOSETRUNK**（见 BydCar.CMDS 注释），
+            //     不再"只能蓝牙"——蓝牙失败照常回落云端。
             val bleCode: Int? = when (action) {
                 "unlock" -> BLE_CMD_UNLOCK                    // 0x05 已真机标定
                 "lock" -> BLE_CMD_LOCK                        // 0x07 已真机标定
@@ -1879,7 +1882,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 "ac_off" -> nativeCode("TURN_OFF_AC")
                 else -> null
             }
-            val bleFallback = action != "trunk_close"   // 关尾箱没有远程通道
+            // ★★★ 3.15.69：官方云端确有 CLOSETRUNK（官方 RemoteCommand 枚举 + autokey 互证）
+            //   ⇒ 关尾箱不再"只能蓝牙"，**所有动作**蓝牙失败后都允许回落云端
+            //   （下面 `if (!bleFallback)` 那段"无远程通道"分支随之不再触发，保留仅作历史注释）。
+            val bleFallback = true
 
             val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
             val keyOk = try {
@@ -2367,8 +2373,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             nativeLog("⚠ 车机地址不合法，已忽略：$mac")
             return
         }
-        val prevMac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
-        val prevName = CredentialManager.get(CredentialManager.BLE_TARGET_NAME).trim()
+        // ★★★ 3.15.70（测试版）：不再需要 prevMac/prevName —— 手动选的车核验没过**不再撤销**（见下）。
         com.qinl.car.pub.BleScanService.bindCar(m, name)
         try { push("onBleState", bleState()) } catch (_: Throwable) {}
 
@@ -2406,17 +2411,15 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 AppLog.add("✔ 车机核验通过：$m 就是本车钥匙能开的车机")
                 try { push("onCarBindResult", "{\"ok\":true,\"mac\":\"$m\"}") } catch (_: Throwable) {}
             } else {
-                // ★ 不是本车 ⇒ **撤销这次选择**，恢复到选之前的绑定（原来是空的就回到「未绑定」）。
-                if (prevMac.isEmpty()) {
-                    com.qinl.car.pub.BleScanService.unbindCar()
-                } else {
-                    com.qinl.car.pub.BleScanService.bindCar(prevMac, prevName)
-                }
-                AppLog.add(
-                    "✗ 车机核验未通过：$m 不是本车（钥匙握手失败）→ 已撤销这次选择" +
-                        if (prevMac.isEmpty()) "（回到未绑定）" else "（恢复原绑定 $prevMac）"
-                )
-                try { push("onCarBindResult", "{\"ok\":false,\"mac\":\"$m\"}") } catch (_: Throwable) {}
+                // ★★★ 3.15.70（测试版，用户 2026-10-11）：**手动选的车，核验没过不再撤销**。
+                //   用户点「选它」= 明确指认了这台车。旧逻辑核验失败就撤销 ⇒ 对"核验必然失败"的
+                //   车（如 U8 新车机：协议族=DK、legacy 握手恒回 code=40）表现为**用户根本选不上车**。
+                //   现在保留用户选择，核验结论只作提示（前端 onCarBindResult 的 unverified 分支）。
+                //   同时清掉「真身」—— 云端下发的真身可能**不唯一**（实测一堆邻居设备带同一 6 字节），
+                //   留着会让扫描回调按真身把目标带到别的设备上（表现为"MAC 一直变"）；手动选=锁定这个地址。
+                CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, "")
+                AppLog.add("✗ 车机核验未通过：$m（钥匙握手失败）→ **保留你的选择**（这台可能用新协议；连不上就重选身边信号最强的那台）")
+                try { push("onCarBindResult", "{\"ok\":true,\"verified\":false,\"unverified\":true,\"mac\":\"$m\"}") } catch (_: Throwable) {}
             }
         }, "car-bind-verify").start()
     }
@@ -2549,6 +2552,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             put("sound", com.qinl.car.pub.ActionFeedback.soundEnabled(act))
             put("autoNear", rt.getBoolean(BleRuntime.AUTO_NEAR, true))
             put("autoFar", rt.getBoolean(BleRuntime.AUTO_FAR, true))
+            // ★ 3.15.73（用户：「非运动状态下禁止锁车」）：「自动化」卡片「非运动不锁车」开关回显。
+            put("lockNeedMotion", BleRuntime.lockNeedMotion(act))
             // ★ 3.14.150 / 3.14.177：锁车联动配置（界面「自动化」卡片回显用）。
             //   `lockChain`（布尔）保留 —— 老版本前端还在读它，语义 = 有没有联动步骤；
             //   `lockSteps`（逗号分隔字符串）是 3.14.177 起的新字段，多选界面按它回显。
@@ -2583,6 +2588,77 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             com.qinl.car.pub.BleScanService.stop(act)
             ui.postDelayed({ push("onBleState", bleState()) }, 500)
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
+     *   设置页「系统级唤醒（CDM）」→「检查」：把 CDM 真实状态回推给面板。
+     *   （只读，不改任何状态。）
+     */
+    @JavascriptInterface
+    fun companionDiag() {
+        val txt = try {
+            (act as? com.qinl.car.pub.MainActivity)?.companionDiagnose() ?: "（当前界面读不到 MainActivity）"
+        } catch (t: Throwable) {
+            "读取失败：" + (t.message ?: t.javaClass.simpleName)
+        }
+        push("onCompanionDiag", JSONObject().put("text", txt).toString())
+    }
+
+    /**
+     * ★ 3.15.78：CDM 手动（重新）关联 —— 解「失败满 3 次」死锁 + 断开车机让路 + 弹系统选择框。
+     *   走 MainActivity 是因为必须由 Activity 发起（系统规定必须弹用户确认框）。
+     */
+    @JavascriptInterface
+    fun companionAssoc() {
+        ui.post { (act as? com.qinl.car.pub.MainActivity)?.companionAssociateManual() }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.15.82（用户 2026-10-11：「整一个高级设置。把所有能调的参数放出来，
+    //   并且附上说明。连点关于 5 次才能调出。」）
+    //
+    //   全 App 里那些原本写死在代码里的可调参数（扫描窗口 / 超时 / 重试 / 周期 / 阈值 …）
+    //   的集中读写口。参数表与读写逻辑都在 [com.qinl.car.pub.AdvancedConfig]；
+    //   这里只做「导给前端 / 收前端的改」两件事。
+    //   前端入口 = 设置页「关于」卡片标题**连点 5 次**（见 app.js initAdvEntry）。
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 把所有参数（分组 + 每项的当前值/默认值/范围/说明）导给前端。
+     * 前端每次打开面板、每次改动后都会重新拉一次（保证回显与原生一致）。
+     */
+    @JavascriptInterface
+    fun advParams() {
+        try {
+            push("onAdvParams", com.qinl.car.pub.AdvancedConfig.dump())
+        } catch (t: Throwable) {
+            push("onAdvParams", "{\"error\":\"" + (t.message ?: "dump failed") + "\"}")
+        }
+    }
+
+    /** 改一个参数并回推最新全量（越界的数值由原生按表里的 min/max 夹取）。 */
+    @JavascriptInterface
+    fun advSet(key: String, value: String) {
+        val ok = com.qinl.car.pub.AdvancedConfig.set(key, value)
+        nativeLog(if (ok) "高级设置：$key = $value" else "高级设置：拒绝写入 $key = $value（未知键或非法值）")
+        advParams()
+    }
+
+    /** 单个参数恢复默认（删键 → 常量 getter 自动回落到代码里的原值）。 */
+    @JavascriptInterface
+    fun advReset(key: String) {
+        com.qinl.car.pub.AdvancedConfig.reset(key)
+        nativeLog("高级设置：已恢复默认 $key")
+        advParams()
+    }
+
+    /** 全部恢复默认。 */
+    @JavascriptInterface
+    fun advResetAll() {
+        com.qinl.car.pub.AdvancedConfig.resetAll()
+        nativeLog("高级设置：已全部恢复默认")
+        advParams()
     }
 
     /**
@@ -2683,6 +2759,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setAutoFar(v: String) {
         act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean(BleRuntime.AUTO_FAR, v == "1").apply()
+    }
+
+    /**
+     * ★ 3.15.73（用户 2026-10-11：「非运动状态下禁止锁车…锁车之前必须判断一次运动状态。
+     *   如果 1 秒内有运动就执行。如果没有运动就挡掉」）：「非运动不锁车」开关。
+     *
+     * 落点 [BleRuntime.LOCK_NEED_MOTION]，由 [com.qinl.car.pub.BleScanService] 的
+     * **自动锁车**分支读取（见那里的运动闸门）—— 只拦「离开自动锁车」，手动锁车不拦。
+     */
+    @JavascriptInterface
+    fun setLockNeedMotion(v: String) {
+        act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(BleRuntime.LOCK_NEED_MOTION, v == "1").apply()
     }
 
     /**
@@ -2874,11 +2963,78 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     //   「蓝牙码表相关的代码删了吧，没用。」（前端按钮 btnBleCodes / 面板 bleCodes 同步移除）
 
     // ═══════════════════════════════════════════════════════════════════════
+    // ★★★ 扫码授权（App 内闭环，全本地跑，只跟比亚迪官方云端通信）★★★
+    //   用户 2026-09-26：「搭载到 apk 里面。用户点开始连接的时候会出一个授权的窗口
+    //   让用户自己授权。整个蓝牙数据不走云端。」—— 这里就是那个窗口的后端。
+    //   ★ 2026-10-11（用户要求「恢复扫码入口」）：3.15.13 删掉的扫码链路已整体恢复
+    //     （后端 `WatchQrService` / `WatchApiClient` + 前端 `openWatchQr` 弹层 + 本类下面
+    //     6 个桥方法）。它是「登录直取」之外的**第二条拿钥匙路径** ——
+    //     DK 车 / 登录直取挖不到车主号时的兜底。
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /** 点「开始连接」→ 拉起授权窗口 + 开始出码轮询。 */
+    @JavascriptInterface
+    fun watchQrStart() {
+        WatchQrService.onEvent = { json -> push("onWatchQr", json) }
+        push("onWatchQr", JSONObject().put("phase", "init").put("msg", "正在准备…").toString())
+        try {
+            WatchQrService.start(act.applicationContext)
+        } catch (t: Throwable) {
+            push(
+                "onWatchQr",
+                JSONObject().put("phase", "fail").put("msg", "启动失败：" + (t.message ?: "")).toString()
+            )
+        }
+    }
+
+    /** 用户关掉授权窗口 → 停止出码轮询。 */
+    @JavascriptInterface
+    fun watchQrCancel() {
+        try { WatchQrService.cancel() } catch (_: Throwable) {}
+    }
+
+    /** 授权流程是否在跑（界面重进时恢复状态用）。 */
+    @JavascriptInterface
+    fun watchQrBusy(): String = jbool(WatchQrService.isRunning())
+
+    /** 本机是否已有扫码会话（有 → 可以静默刷新，不必再弹窗）。 */
+    @JavascriptInterface
+    fun watchHasSession(): String = jbool(WatchQrService.hasSession())
+
+    /** 静默刷新钥匙（用已托管会话直接拉 dk，不弹窗、不扫码）。 */
+    @JavascriptInterface
+    fun watchKeyRefresh() {
+        scope.launch {
+            val out = JSONObject()
+            try {
+                val r = WatchQrService.refreshSilently(act.applicationContext)
+                out.put("ok", r.first)
+                out.put("msg", r.second)
+                out.put("silent", true)
+                if (r.first) out.put("dkFp", "-")
+            } catch (t: Throwable) {
+                out.put("ok", false)
+                out.put("msg", FriendlyError.fromException(t))
+                out.put("silent", true)
+            }
+            push("onWatchQr", out.toString())
+        }
+    }
+
+    /** 加密通道自检（诊断用；返回 "OK" 表示与服务器实测向量逐字一致）。 */
+    @JavascriptInterface
+    fun chanSelftest(): String = try {
+        WatchChan.init(act.applicationContext)
+        val e = WatchChan.selftest(act.applicationContext)
+        if (e.isEmpty()) "OK" else e
+    } catch (t: Throwable) {
+        "异常：" + (t.message ?: t.javaClass.simpleName)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // ★★★ 登录直连蓝牙控车（**不扫码**）★★★
-    //   2026-10-09（用户）：「去掉扫码授权这个按钮，包括出二维码的这个功能。」
-    //   ⇒ 原「扫码授权（手表域出码）」整条链路已删除：`WatchQrService` / `WatchApiClient`
-    //     两个类 + 前端入口（按钮 / 弹层 / onWatchQr 回调）+ 本类 7 个 watchQr* 桥方法。
-    //   取而代之 = `BydLoginKeyFetch.prepareLegacyLogin()`（见下）：
+    //   （原 2026-10-09 删除说明；2026-10-11 上文扫码入口已恢复，两条路径并存。）
+    //   本路径 = `BydLoginKeyFetch.prepareLegacyLogin()`（见下）：
     //     账号登录 → 挖车主手机号（车辆列表 empowerMobile）+ 云端取 blueToothPassword
     //     → 走 legacy 直控。**不扫码、不碰 dk**。
     //   （依据：2026-10-09 交接文档 §1~§5；实机飞行模式纯蓝牙解锁 571ms 成功，

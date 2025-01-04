@@ -97,7 +97,7 @@ object GattProbe {
     }
 
     /** 断开后的重连尝试间隔（★ 3.14.146：10s → 2s；断开那一刻另有 RECONNECT_FAST_MS 的立即重连）。 */
-    private const val RECONNECT_MS = 2_000L
+    private val RECONNECT_MS: Long get() = AdvancedConfig.long("gatt.reconnectMs")
 
     // ═══════════════════════════════════════════════════════════════════════
     // ★★★ 3.15.2-dc1 **直连试验**（用户 2026-10-09：「这个不要扫描不行吗？检测到车机直接连接。
@@ -118,7 +118,7 @@ object GattProbe {
     private const val AUTO_CONNECT = true
 
     /** autoConnect 挂载超过这么久还没连上 ⇒ 重建客户端重新挂一次（不手动 connect）。 */
-    private const val AUTO_REBUILD_MS = 90_000L
+    private val AUTO_REBUILD_MS: Long get() = AdvancedConfig.long("gatt.autoRebuildMs")
 
     /** 「无效 RSSI」日志限频（避免一秒一条刷屏）。 */
     private const val INVALID_LOG_MS = 5_000L
@@ -145,16 +145,16 @@ object GattProbe {
      *   离 24 秒只剩 4 秒余量 —— 实测 17:38:04 就是这么断的（心跳累计 41 次里失败 4 次）。
      *   改成 6 秒，漏一次也只有 12 秒，安全余量翻倍。
      */
-    private const val ALIVE_POLL_MS = 6_000L
+    private val ALIVE_POLL_MS: Long get() = AdvancedConfig.long("gatt.alivePollMs")
 
     /** ★ 3.14.146：心跳失败后的**立即补发**延迟（不等下一个 6 秒周期，越早补越安全）。 */
     private const val ALIVE_RETRY_MS = 1_500L
 
     /** ★ 3.14.146：连续补发上限（连补两次仍不通，就交给断开通知走重连）。 */
-    private const val ALIVE_RETRY_MAX = 2
+    private val ALIVE_RETRY_MAX: Int get() = AdvancedConfig.int("gatt.aliveRetryMax")
 
     /** ★ 3.14.146：断链后的**立即重连**延迟（原来要等 reconnectLoop 的一整个周期，实测白等 5 秒）。 */
-    private const val RECONNECT_FAST_MS = 300L
+    private val RECONNECT_FAST_MS: Long get() = AdvancedConfig.long("gatt.reconnectFastMs")
 
     /**
      * ★★★ 3.15.25（用户 2026-10-10：「蓝牙断开了，它还是显示蓝牙优先」）：**活性新鲜度阈值**。
@@ -181,7 +181,7 @@ object GattProbe {
      *   ⚠ 不破坏判定链：这只让「亮屏 + 假活」这一种情形翻假。真断开有回调（[connected]=false，
      *     原本就返回 false）、真连着 lastAliveAt 每 ≤200ms 刷新（恒新鲜，不受影响）。
      */
-    private const val LINK_STALE_SCREEN_ON_MS = 5_000L
+    private val LINK_STALE_SCREEN_ON_MS: Long get() = AdvancedConfig.long("gatt.linkStaleMs")
 
     /** Generic Access 服务（蓝牙规范强制，每个设备都有）。 */
     private val UUID_GENERIC_ACCESS: UUID = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
@@ -194,6 +194,16 @@ object GattProbe {
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var appCtx: Context? = null
     @Volatile private var mac: String = ""
+
+    /**
+     * ★★★ 3.15.78（用户 2026-10-11）：**CDM 让路窗口**。
+     *
+     *   系统「配套设备」关联框要自己去扫广播，而 **BLE 设备被连上之后就不再发广播** ⇒
+     *   只要我们这边连着车机，系统框里就永远一个设备都没有（用户 20:30 截图实证）。
+     *   所以手动关联前先 [pauseFor] 断连并压住自动重连，让车机恢复广播；
+     *   关联结束后由调用方 [resumeNow] 解除。窗口过期后即使没人解除，也会自动恢复重连。
+     */
+    @Volatile private var pauseUntilMs = 0L
 
     /** 车机的"设备名"特征句柄，服务发现后填上；为空时心跳退化成重发服务发现。 */
     @Volatile private var nameChar: BluetoothGattCharacteristic? = null
@@ -283,12 +293,38 @@ object GattProbe {
      */
     fun ensureStarted(ctx: Context) {
         if (enabled) return
+        // ★ 3.15.78：CDM 让路窗口内不自动拉起（否则扫描回调会立刻把连接续回来，车机又不广播了）。
+        if (System.currentTimeMillis() < pauseUntilMs) return
         start(ctx)
+    }
+
+    /**
+     * ★ 3.15.78：断开连接并压住自动重连 [ms] 毫秒 —— 专为「系统 CDM 关联框扫不到车机」让路。
+     *   （车机一旦被连上就不发广播；让路期间它才会重新广播，系统框里才列得出来。）
+     */
+    fun pauseFor(ctx: Context, ms: Long) {
+        pauseUntilMs = System.currentTimeMillis() + ms
+        stop()
+        AppLog.add("[GATT探针] ⏸ 让路 ${ms / 1000}s：已断开车机、暂停自动重连（供系统 CDM 关联框扫到）")
+        try { appCtx = ctx.applicationContext } catch (_: Throwable) {}
+    }
+
+    /** 当前是否处于让路窗口内。 */
+    fun isPaused(): Boolean = System.currentTimeMillis() < pauseUntilMs
+
+    /** 提前结束让路窗口（关联结束后调用；之后 [ensureStarted] 会按需把连接续回来）。 */
+    fun resumeNow() {
+        if (pauseUntilMs == 0L) return
+        pauseUntilMs = 0L
+        AppLog.add("[GATT探针] ▶ 让路结束：恢复连接（下轮扫描回调会重新拉起）")
     }
 
     @SuppressLint("MissingPermission")
     fun start(ctx: Context) {
         if (enabled) return
+        // ★ 3.15.79：CDM 让路窗口内**任何路径**都不许把连接拉回来 —— ensureStarted 已挡一道，
+        //   这里对直接调 start() 的路径再兜一层（防让路期间扫描回调绕开 ensureStarted 直接启动）。
+        if (System.currentTimeMillis() < pauseUntilMs) return
         val c = ctx.applicationContext
         appCtx = c
 

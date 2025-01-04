@@ -70,8 +70,19 @@ import java.util.regex.Pattern
  */
 object CarCompanion {
 
-    /** 车机 BLE 广播名（BydBleSignClient 实测：device name = "BYD BLE3"） */
-    private const val CAR_NAME_PATTERN = "BYD BLE3"
+    /**
+     * 车机 BLE 广播名的匹配正则（CDM 的 `setNamePattern`）。
+     *
+     * ★★★ 3.15.79（用户 2026-10-11「刚加的按钮扫描不到任何东西」）：**必须放宽**。
+     *   `BluetoothLeDeviceFilter.setNamePattern` 用的是 `Matcher.matches()` = **全匹配**，
+     *   写死 `"BYD BLE3"` 只能匹配名字**正好等于**它的设备 —— 只要广播名带一点点后缀 /
+     *   下划线 / 车型不同（U8 是 `BYD_BLE5`、部分车机是 `BYD BLE3-xxxx`），就**一个都列不出来**
+     *   （现象正是"框弹出来但空"）。
+     *   改用「含 BYD + 含 BLE、忽略大小写」的宽松式：覆盖 `BYD BLE3` / `BYD_BLE5` / 各种后缀。
+     *   代价：框里可能同时列出附近**别的**比亚迪设备 —— 用户在**自己车边**选，靠名字+信号强度
+     *   能分辨（系统框本来就会标出每个设备的名称与 RSSI）。
+     */
+    val CAR_NAME_PATTERN: String get() = AdvancedConfig.text("cdm.namePattern")
 
     private const val PREFS = "qinl_companion"
     private const val KEY_MAC = "assoc_mac"
@@ -231,7 +242,7 @@ object CarCompanion {
     // ══════════════════════════════════════════════════════════════════════
 
     private const val KEY_FAILS = "assoc_fails"
-    private const val MAX_AUTO_FAILS = 3
+    private val MAX_AUTO_FAILS: Int get() = AdvancedConfig.int("cdm.maxAutoFails")
 
     /** 关联失败/取消的累计次数（跨重启，落盘）。 */
     fun failCount(ctx: Context): Int = try {
@@ -481,5 +492,109 @@ object CarCompanion {
             failCount(ctx) >= MAX_AUTO_FAILS -> "未开启（自动尝试 $MAX_AUTO_FAILS 次未成功，已停手）"
             else -> "待开启（走到车旁会自动弹系统选择框）"
         }
+    }
+
+    /**
+     * ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
+     *
+     *   设置页「系统级唤醒（CDM）」的手动检查入口 —— 把下面这些一次铺开，
+     *   省得再靠"弹框成了没有"来猜：
+     *     · 系统/ROM 到底支不支持、版本够不够（<13 根本不能后台唤醒）；
+     *     · 目标车机 MAC 拿到了没有（没拿到 = 连一次车才会写入 `BLE_TARGET_MAC`）；
+     *     · 系统关联表里有没有这台车（部分 ROM 会漏报，故另有本地标记兜底）；
+     *     · 自动弹框资格 —— **这是"再也不弹了"的元凶**：失败累计到 [MAX_AUTO_FAILS]
+     *       就永久停手（用户不在车边点几次取消就会踩到），需要手动重来；
+     *     · **当前是否正连着车机** —— 已连接 ⇒ 车机不发广播 ⇒ 系统关联框必然为空
+     *       （CDM 让路的必要性就写在这行上）。
+     *
+     * @return 多行纯文本（前端直接铺在面板里，不做结构化解析）。
+     */
+    fun diagnose(ctx: Context): String {
+        val sb = StringBuilder()
+        sb.append("系统支持 CDM：").append(if (isSupported(ctx)) "是" else "否（需 Android 8+）").append('\n')
+        sb.append("系统版本：Android ").append(Build.VERSION.SDK_INT)
+            .append(if (canObserve()) "（≥13，可后台唤醒）" else "（<13，不能后台唤醒）").append('\n')
+
+        val target = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
+        sb.append("目标车机 MAC：").append(target.ifEmpty { "（还没有 · 先连一次车）" }).append('\n')
+
+        val assoc = associations(ctx)
+        sb.append("系统关联表：").append(assoc.size).append(" 条")
+        if (assoc.isNotEmpty()) sb.append("　").append(assoc.joinToString(" / ") { AppLog.maskId(it) })
+        sb.append('\n')
+
+        val localMac = savedMac(ctx)
+        sb.append("本地记录 MAC：").append(localMac.ifEmpty { "（无）" }).append('\n')
+        sb.append("本地关联标记：").append(if (localAssocOk(ctx)) "有" else "无").append('\n')
+
+        sb.append("自动弹框：").append(
+            when {
+                everAsked(ctx) -> "已成功关联过（不再自动弹）"
+                failCount(ctx) >= MAX_AUTO_FAILS ->
+                    "已失败 ${failCount(ctx)} 次 → 已停手（必须手动重来）"
+                else -> "可自动弹（已失败 ${failCount(ctx)}/$MAX_AUTO_FAILS 次）"
+            }
+        ).append('\n')
+
+        val key = target.ifBlank { localMac }
+        sb.append("该车机已关联：").append(
+            when {
+                key.isBlank() -> "—（MAC 未知，无法判断）"
+                isAssociated(ctx, key) -> "是"
+                else -> "否"
+            }
+        ).append('\n')
+
+        sb.append("附近有车：").append(if (BleScanService.hasNearbyCar()) "是" else "否").append('\n')
+        sb.append("扫描过滤器：").append(CAR_NAME_PATTERN).append('\n')
+        sb.append("车机连接：").append(
+            if (GattProbe.isConnected()) "已连接（⚠ 系统框扫不到，需先让路断连）" else "未连接"
+        ).append('\n')
+        sb.append("CDM 让路：").append(
+            if (GattProbe.isPaused()) "进行中（车机已断开、暂停重连；系统框此时才扫得到）" else "未让路"
+        ).append('\n')
+
+        // ★ 3.15.80（用户「没登录还是扫不到」）：蓝牙扫描**到底有没有在收信** ——
+        //   直接区分「扫描根本没工作」和「车机不在广播」，是这次排障的关键可观测点。
+        val ago = BleScanService.lastBroadcastAgoMs()
+        sb.append("扫描收信：").append(
+            when {
+                ago < 0L -> "从未收到过蓝牙广播（⚠ 扫描被系统限制 / 附近无任何 BLE 设备）"
+                ago < 15_000L -> "正常（最近 ${ago / 1000}s 前还收到）"
+                else -> "已停 ${ago / 1000}s（⚠ 扫描疑似被系统掐掉，会自动重建）"
+            }
+        ).append('\n')
+
+        val locOn = try {
+            val lm = ctx.getSystemService(android.content.Context.LOCATION_SERVICE) as? android.location.LocationManager
+            lm?.isLocationEnabled == true
+        } catch (_: Throwable) { false }
+        sb.append("位置服务开关：").append(
+            if (locOn) "开" else "关（⚠ 多数机型要求它开启，否则 BLE 扫描收不到任何广播）"
+        ).append('\n')
+
+        // ★★★ 3.15.81（用户 2026-10-11「在车里一直扫不到」）：
+        //   查资料锤定 —— 只要 App 声明了 BLUETOOTH_SCAN 而**没有** neverForLocation
+        //   （本工程 2026-09-22 为修小米 HyperOS 权限弹窗 bug 正是这么改的），
+        //   系统就把 BLE 扫描当「定位能力」管：系统定位总开关一关、或缺权限时，
+        //   startScan **静默零回调**（不报错、不抛异常），表现和「车不在附近」一模一样。
+        //   ⇒ 这里把「附近的设备权限 / 定位权限 / 位置服务」三态摊开，并直接给结论。
+        val scanPerm = ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED
+        val locPerm = ctx.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        sb.append("附近的设备权限：").append(if (scanPerm) "已允许" else "未允许 ⚠").append('\n')
+        sb.append("定位权限：").append(if (locPerm) "已允许" else "未允许 ⚠").append('\n')
+
+        val verdict = when {
+            !scanPerm -> "❌ 缺「附近的设备」权限 → 应用信息 → 权限 → 附近的设备 打开"
+            Build.VERSION.SDK_INT >= 31 && !locPerm ->
+                "❌ 缺「位置信息」权限 → 应用信息 → 权限 → 位置 打开"
+            !locOn -> "❌ 系统「位置信息」总开关关着 → 下拉通知栏点开「定位」（小米必开）"
+            ago < 0L -> "⚠ 一条广播都没收到；上面若都正常 ＝ 系统限流或周围真无 BLE"
+            else -> "✅ 扫描在收信；若仍找不到车机 ＝ 车机当时没在广播"
+        }
+        sb.append("诊断结论：").append(verdict)
+        return sb.toString()
     }
 }

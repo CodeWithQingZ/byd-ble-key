@@ -98,10 +98,23 @@ b{font-weight:600}
 /* ★★★ 3.15.51（用户 2026-10-11「音效卡片…默认折叠 保活卡片默认折叠」）：
    可折叠卡片 —— 点标题行切换 .folded；折叠时只留标题 + 右侧箭头。
    `.fold-head` = 标题把手，`.fold-body` = 要收起的内容。 */
-.card.foldable > .fold-head{cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none}
-.card.foldable > .fold-head::after{content:"▾";opacity:.55;font-size:13px;transition:transform .18s ease}
+.card.foldable > .fold-head{
+  cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none;
+  /* ★ 3.15.79（用户：「设置里面的卡片很难点开」）：标题行本来只有一行文字那么高、热区太小、
+     点了也没反馈。这里用「负 margin 抵消 padding」把可点区域撑大到整行（仍落在卡片内，
+     不改视觉排版），再补 tap 高亮 + 去掉移动端点击延迟。 */
+  padding:12px 12px;margin:-12px -12px 12px;border-radius:12px;
+  -webkit-tap-highlight-color:rgba(120,170,255,.20);touch-action:manipulation;
+  transition:background .12s ease;
+}
+.card.foldable > .fold-head:active{background:rgba(255,255,255,.07)}
+.card.foldable > .fold-head::after{content:"▾";opacity:.55;font-size:14px;transition:transform .18s ease}
 .card.foldable.folded > .fold-head::after{transform:rotate(-90deg)}
 .card.foldable.folded > .fold-body{display:none}
+/* ★ 3.15.80（用户：「标签页关闭的时候，它的高度只能是一行文字」）：折叠态去掉卡片内边距，
+   卡片高度 = 一行标题；标题行自带 padding 撑出可点区域与圆角。 */
+.card.foldable.folded{padding:0}
+.card.foldable.folded > .fold-head{margin:0;padding:16px;border-radius:var(--radius)}
 .sec-title{
   font-size:13px;font-weight:600;color:var(--muted);
   margin:18px 6px 10px;letter-spacing:.5px;
@@ -953,9 +966,22 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .sheet-sub{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.6;min-height:38px}
 .sheet-actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
 
-/* ★★★ 3.15.13（用户：「去掉扫码授权…包括出二维码的这个功能。」）：
-   原「扫码授权弹层」样式（`.wq-qrbox` / `.wq-steps` / `.wq-step`）已随弹层一起删除。
-   同理 `.qr-box`（852-858，二维码白底容器）也一并移除 —— 全工程零引用。 */
+/* ★★★ 3.15.77（2026-10-11）：扫码授权弹层样式**恢复**（3.15.76 恢复弹层时漏了这里，
+   导致 `<img>` 无约束、二维码撑满卡片）。尺寸较 3.14.x 原版（76vw/320px）收紧一档，
+   避免手机上一屏塞不下 —— 不影响官方 App 识别（≥240px 足够）。 */
+.wq-qrbox{
+  background:#fff;border-radius:14px;padding:12px;margin:14px auto 8px;
+  width:min(62vw,240px);box-shadow:0 6px 24px rgba(0,0,0,.4);
+}
+.wq-qrbox img{display:block;width:100%;height:auto;image-rendering:pixelated}
+.wq-steps{margin:14px 0 6px;display:flex;flex-direction:column;gap:10px}
+.wq-step{display:flex;align-items:flex-start;gap:10px;font-size:13.5px;line-height:1.6;color:var(--txt)}
+.wq-step i{
+  flex:0 0 22px;height:22px;border-radius:50%;background:var(--accent);color:#fff;
+  font-style:normal;font-size:12px;font-weight:700;display:flex;align-items:center;
+  justify-content:center;margin-top:2px;
+}
+.wq-step b{color:var(--accent)}
 
 /* Toast 提示（底部居中，带动画） */
 .toast{
@@ -1244,3 +1270,25 @@ body.ble-live .ble-badge{
    优先级：#id.class 高于 .hero-metric / .grid2，稳定覆盖。 */
 #heroMetric.ev{grid-template-columns:repeat(2,1fr)}
 #tripStats.ev{grid-template-columns:repeat(3,1fr)}
+
+/* ══════════════════════════════════════════════════════════════
+   ★★★ 3.15.82（用户 2026-10-11）：「高级设置」面板
+   一组可调参数 = 名称 + 当前值输入 + 默认值 + 一句话说明。
+   复用现有 .card/.foldable/.sheet 结构，只补「参数行」这一层。
+   ══════════════════════════════════════════════════════════════ */
+.adv-group{margin-bottom:10px}
+.adv-item{padding:12px 0;border-bottom:1px solid var(--line)}
+.adv-item:last-of-type{border-bottom:none}
+.adv-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.adv-label{font-size:14px;font-weight:600;color:var(--txt)}
+.adv-dirty .adv-label{color:var(--accent)}   /* 被改过的参数：名称高亮 */
+.adv-def{font-size:11.5px;color:var(--sub);flex:none;white-space:nowrap}
+.adv-ctl{display:flex;align-items:center;gap:10px;margin-top:8px}
+.adv-input{
+  flex:1;min-width:0;background:var(--bg2);border:1px solid var(--line);
+  border-radius:var(--radius-xs);padding:10px 12px;color:var(--txt);
+  font-size:14px;font-family:inherit;outline:none;
+  -webkit-user-select:text;user-select:text;transition:border-color .15s;
+}
+.adv-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+.adv-desc{font-size:12px;color:var(--muted);line-height:1.6;margin-top:7px}

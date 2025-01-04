@@ -135,6 +135,20 @@ class BydBleSignClient private constructor(private val context: Context) {
         val BYD_RECV_CHAR_UUID: UUID = UUID.fromString("42590003-4155-544F-E0A9-E50E24DCCA9E")
         const val BYD_MANUFACTURER_ID = 0x3494
 
+        /**
+         * ★★★ 3.15.67（2026-10-11，仰望 U8「扫不到车」）：
+         *   **新车机（U8 等）的第二套服务 UUID** —— 官方 autokey `BydBle` 里写死：
+         *     `SERVICE_UUID    = "00003008-427D-EE7D-6974-7DC1FA381C07"`
+         *     `SERVICE_UUID_16 = "00003008-0000-1000-8000-00805F9B34FB"`
+         *   而它的广播/老协议 UUID（`ADV_SERVICE_UUID`）才是我们原先唯一认识的 `42594420-…`。
+         *
+         *   ⇒ U8 这类车若广播的是 `00003008` 系，**官方认得（classify 命中 "uuid128"/"uuid16"）、我们不认**
+         *     → 进不了「扫描附近车机」列表、也匹配不到 GATT 服务 → 表现就是「蓝牙钥匙有、但找不到车」。
+         *   本版补齐：扫描识别 + 服务通道匹配都认这两套。
+         */
+        val BYD_SERVICE_UUID_NEW: UUID = UUID.fromString("00003008-427D-EE7D-6974-7DC1FA381C07")
+        val BYD_SERVICE_UUID_NEW16: UUID = UUID.fromString("00003008-0000-1000-8000-00805F9B34FB")
+
         // ═══════════════════════════════════════════════════════════════
         // ★★★ 3.9.17 方向纠正 ★★★
         //   3.9.0 写的"上行 a5 5a / 下行 5a a5"是**完全反的**，这是几十版全部失败的根因。
@@ -197,9 +211,47 @@ class BydBleSignClient private constructor(private val context: Context) {
         /** 依据广播内容判断一台设备是否像比亚迪车机钥匙（服务 UUID / 厂商 ID / 名字 三选一） */
         fun looksLikeBydCar(name: String?, serviceUuids: Collection<UUID>?, mfrIds: Collection<Int>?): Boolean {
             if (serviceUuids?.any { it == BYD_CAR_SERVICE_UUID } == true) return true
+            // ★ 3.15.67：新车机（U8 等）的第二套服务 UUID。
+            if (serviceUuids?.any { it == BYD_SERVICE_UUID_NEW || it == BYD_SERVICE_UUID_NEW16 } == true) return true
             if (mfrIds?.contains(BYD_MANUFACTURER_ID) == true) return true
             val n = (name ?: "").uppercase()
             return n.contains("BYD") || n.contains("BLE3")
+        }
+
+        /**
+         * ★★★ 3.15.67（仰望 U8「下发的钥匙 MAC 压根不存在」）：
+         *   **从广播里取车机的「真身」MAC**。
+         *
+         *   实测（U8，2026-10-11 13:32 云端日志 `车机广播采样`）：
+         *     raw = 020106 1106 9ECADC240EE5A9E04F54554120445942 07 FF D3 54 DA 57 FA AD 00…
+         *     即：BYD 广播服务 `42594420-…` + 厂商数据 6 字节 = `D3 54 DA 57 FA AD`。
+         *   Android 会把厂商数据解析成「companyId = 前 2 字节小端（0x54D3）」+「payload = 后 4 字节」，
+         *   所以这里把 keyAt(i) 还原成前 2 字节、再拼上 4 字节 payload，合成 6 字节 MAC。
+         *
+         *   ⇒ 车机的**广播地址**是随机的、每次会变（实测同一真身出现过
+         *     `02:00:00:00:00:26` / `02:00:00:00:00:27` 两个地址），但这段「真身」不变；
+         *     云端下发的 `bluetoothMacAddress` 正是这个真身。
+         *     **以前把它当「连接地址」用 ⇒ 永远找不到车**（用户原话：「压根就不存在」）。
+         *
+         *   只认携带 BYD 广播服务 UUID 的广播，避免误读别家厂商数据。取不到返回 ""。
+         */
+        fun mfrIdentityMac(rec: android.bluetooth.le.ScanRecord?): String {
+            if (rec == null) return ""
+            val hasBydSvc = rec.serviceUuids?.any { it.uuid == BYD_CAR_SERVICE_UUID } == true
+            if (!hasBydSvc) return ""
+            val m = rec.manufacturerSpecificData ?: return ""
+            for (i in 0 until m.size()) {
+                val v = m.valueAt(i) ?: continue
+                if (v.size != 4) continue      // 2(companyId) + 4(payload) = 6 字节 = 一个 MAC
+                val key = m.keyAt(i)
+                val b = byteArrayOf(
+                    (key and 0xFF).toByte(), ((key shr 8) and 0xFF).toByte(),
+                    v[0], v[1], v[2], v[3]
+                )
+                if (b.all { it == 0.toByte() }) continue
+                return b.joinToString(":") { "%02X".format(it) }
+            }
+            return ""
         }
 
         /**
@@ -311,9 +363,12 @@ class BydBleSignClient private constructor(private val context: Context) {
         val sdkRecv = normUuid(runCatching { BtJniUtils.getReceiveCharacteristicUUID() }.getOrNull())
             .ifBlank { normUuid(BYD_RECV_CHAR_UUID.toString()) }
         val bydSvc = normUuid(BYD_CAR_SERVICE_UUID.toString())
+        // ★ 3.15.67：新车机（U8 等）的第二套服务 UUID（官方 autokey SERVICE_UUID）。
+        val bydSvcNew = normUuid(BYD_SERVICE_UUID_NEW.toString())
+        val bydSvcNew16 = normUuid(BYD_SERVICE_UUID_NEW16.toString())
         writeDiag("── 通道匹配依据 ──")
         writeDiag("native SVC=${sdkSvc.ifBlank { "<空>" }} SEND=${sdkSend.ifBlank { "<空>" }} RECV=${sdkRecv.ifBlank { "<空>" }}")
-        writeDiag("内置 BYD 广播 SVC=$bydSvc")
+        writeDiag("内置 BYD 广播 SVC=$bydSvc / 新车机 SVC=$bydSvcNew(+$bydSvcNew16)")
 
         fun matchSvc(vararg keys: String): BluetoothGattService? {
             val ks = keys.filter { it.isNotBlank() }
@@ -324,7 +379,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             }
         }
 
-        var service = matchSvc(sdkSvc, bydSvc)
+        var service = matchSvc(sdkSvc, bydSvc, bydSvcNew, bydSvcNew16)
         var how = if (service != null) "UUID 精确匹配" else null
 
         if (service == null) {
@@ -1370,11 +1425,16 @@ class BydBleSignClient private constructor(private val context: Context) {
                             val result = if (data.size > 5) data[5].toInt() and 0xff else -1
                             writeDiag("   · 车控结果帧 24%02x：指令回显=0x%02x 执行结果=%d（1=成功）"
                                 .format(data[3].toInt() and 0xff, echo, result))
-                            if (result == 1 && !gotConfirm) {
+                            if (result == 1 && !gotConfirm && ctrlSent) {
                                 gotConfirm = true
                                 isHandshakeDone = true
                                 handler.removeCallbacks(timeoutRunnable)
                                 finishOnce(Result.success("车机执行成功（0x24xx result=1，指令=0x%02x）".format(echo)))
+                            } else if (result == 1 && !ctrlSent) {
+                                // ★★★ 3.15.71（用户 2026-10-11）：与 legacy 路径同因 —— 本会话尚未发出控制帧时
+                                //   收到的 24E5 result=1 是**上一步残留 / 订阅 notify 时的 replay**，
+                                //   只记录、不结束（对齐上方 3d00 分支 3.14.144 的 `if (ctrlSent)` 判据）。
+                                writeDiag("   · 车控结果帧 24%02x result=1 但本会话尚未发出控制帧 → 仅记录，不结束（上一步残留/订阅重放）".format(data[3].toInt() and 0xff))
                             }
                             return
                         }
@@ -1737,7 +1797,26 @@ class BydBleSignClient private constructor(private val context: Context) {
                     when (stage) {
                         0 -> { writeDiag("   · ${STEP_MS}ms 未见版本应答，重发版本帧（$retry/$maxRetry）"); sendVersion() }
                         1 -> { writeDiag("   · 未见 KA 应答，重发 KA 帧（$retry/$maxRetry）"); sendKa() }
-                        2 -> { writeDiag("   · 未见认证应答，重发 UserId/Pwd 帧（$retry/$maxRetry）"); sendUidPwd() }
+                        2 -> {
+                            // ★★★ 3.15.66（2026-10-11）：「认证帧无应答」不再重发**同一对**密文帧。
+                            //
+                            //   证据 = 0060379E8E2F（纯电秦L EV，正常车主/正常凭据）全天 6 成 6 败：
+                            //     · 成功序列：UserId/Pwd 帧发出去车机不回 → 重发后车机回的**不是 0x21 认证应答，
+                            //       而是全新的 0x20（KA 应答）** → 代码 feedKa(新 g2) → sendUidPwd() 用**新挑战**
+                            //       重出密文帧 ⇒ 0x21 code=1 通过。
+                            //     · 失败序列：连发 4 次**字节完全相同**的密文帧（native 对固定会话态是确定性的，
+                            //       同 g2 ⇒ 同帧）→ 车机一个包都不回 ⇒ 耗尽重试、转云端。
+                            //   ⇒ 车机对「重复密文帧」大概率去重/不理；要它动，必须给它一个新挑战。
+                            //   故无应答一律改走「重发 KA 帧取新挑战」，与 3.14.160 的 code≠1 分支同构。
+                            if (kaReask < maxRetry) {
+                                kaReask++
+                                writeDiag("   · 未见认证应答 → 重发 KA 帧取车机新挑战（第 $kaReask 次，$retry/$maxRetry）")
+                                sendKa()
+                            } else {
+                                writeDiag("   · 未见认证应答（新挑战已用尽），重发 UserId/Pwd 帧（$retry/$maxRetry）")
+                                sendUidPwd()
+                            }
+                        }
                         else -> { writeDiag("   · 未见执行结果，重发控制帧（$retry/$maxRetry）"); sendCtrl() }
                     }
                     h.postDelayed(this, STEP_MS)
@@ -1816,13 +1895,42 @@ class BydBleSignClient private constructor(private val context: Context) {
                         else if (stage == 2) writeDiag("   ✗ 认证被拒（2bd8=0x%02x）⇒ 凭据/密文不被车机接受".format(flag))
                     }
                     0x24 -> {
+                        // ★★★ 3.15.71（用户 2026-10-11，用户反馈「锁车报成功、但车实际没锁」）：
+                        //   判定**必须**加两道校验，否则上一步的结果帧会被当成本次动作成功。
+                        //
+                        //   实测 60EFAB265C7B 18:11:09：锁车那轮刚写完 2902 订阅 notify（stage 还停在 0）、
+                        //   一帧控制帧都没发，就收到上一步（熄火 cmd=0x09）的结果帧 `A55A24E5 09 01`
+                        //   ⇒ 旧代码只看「帧=0x24 且 code=1」⇒ finishOnce(success) ⇒
+                        //     锁车帧从未发出、车没锁，却给用户报「锁车✓」。
+                        //   成因：每一步动作都重开独立 GATT 链路，Android 在**订阅 notify 那一刻**
+                        //   会把该特征上一次的值 replay 一次（与 DK 路径 3.14.144 同因，那里用 ctrlSent 兜）。
+                        //   对照正常车 70AC08EC1AAA 14:01:40：关窗 `>> cmd=0x0C` → 回 24E5 **0C** 01；
+                        //     锁车 `>> cmd=0x07` → 回 24E5 **07** 01 —— 回显与动作码一一对应。
+                        //   ⚠ 与 3d00 不同：0x24 的第 3 字节是「指令回显」= 我方发出的 cmd
+                        //     （官方实测 phone-20261002.log 13:36:48：发 0x05 回 05）⇒ 可硬校验；
+                        //     3d00 的 action 是车机语义码（熄火发 09 回 0b，见 1393 注释）⇒ 不可校验。
+                        //   宁可如实报「未回执行结果」，也绝不把上一步的帧当本步成功。
+                        val echo = if (pl.size > 2) pl[2].toInt() and 0xFF else -1
                         val code = if (pl.size > 3) pl[3].toInt() and 0xFF else -1
-                        writeDiag("   ★ 执行结果 (0x24E5) code=$code")
-                        if (code == 1) fin(Result.success("蓝牙直控成功")) else fin(Result.failure(Exception("车机拒绝执行，code=$code")))
+                        if (stage < 3) {
+                            writeDiag("   · 收到执行结果 0x24E5（指令回显=0x%02x）但本轮尚未发出控制帧 ⇒ 判定为上一步残留/订阅重放帧，忽略".format(echo))
+                        } else if (echo != (cmdCode and 0xFF)) {
+                            writeDiag("   · 收到执行结果 0x24E5（指令回显=0x%02x ≠ 本次动作 0x%02x）⇒ 非本动作结果，忽略".format(echo, cmdCode))
+                        } else {
+                            writeDiag("   ★ 执行结果 (0x24E5) code=$code（指令回显=0x%02x = 本次动作 ✓）".format(echo))
+                            if (code == 1) fin(Result.success("蓝牙直控成功")) else fin(Result.failure(Exception("车机拒绝执行，code=$code")))
+                        }
                     }
                     0x3D -> {
-                        writeDiag("   ★★ 车机执行确认 3d00")
-                        fin(Result.success("蓝牙直控成功"))
+                        // ★ 3.15.71：同上 —— 未发控制帧时收到的 3d00 也是上一步残留/订阅重放
+                        //   （对齐 DK 路径 :1395 的 `if (ctrlSent)` 判据）。⚠ 3d00 的 action 不可与
+                        //   cmd 比对（1393 注释：熄火发 0x09、车机回 0x0b），故这里只查「有没有发过帧」。
+                        if (stage < 3) {
+                            writeDiag("   · 收到 3d00 但本轮尚未发出控制帧 ⇒ 判定为上一步残留/订阅重放帧，忽略")
+                        } else {
+                            writeDiag("   ★★ 车机执行确认 3d00")
+                            fin(Result.success("蓝牙直控成功"))
+                        }
                     }
                     else -> writeDiag("   · 下行帧 0x%02x（已记录）".format(pl[0].toInt() and 0xFF))
                 }
@@ -2150,11 +2258,16 @@ class BydBleSignClient private constructor(private val context: Context) {
                         // ★ 修复旧版空串 contains 陷阱（srv 为空时 contains("") 恒真 → 误报 ✅）
                         val srvNorm = normUuid(srv)
                         val bydNorm = normUuid(BYD_CAR_SERVICE_UUID.toString())
+                        val newNorm = normUuid(BYD_SERVICE_UUID_NEW.toString())
+                        val newNorm16 = normUuid(BYD_SERVICE_UUID_NEW16.toString())
                         val hitSdk = srvNorm.isNotBlank() && gatt.services.any { normUuid(it.uuid.toString()) == srvNorm }
-                        val hitByd = gatt.services.any { normUuid(it.uuid.toString()) == bydNorm }
+                        val hitByd = gatt.services.any {
+                            val u = normUuid(it.uuid.toString())
+                            u == bydNorm || u == newNorm || u == newNorm16
+                        }
                         if (hitSdk) writeDiag("✅ 车机包含 native 期望的车控服务")
-                        else if (hitByd) writeDiag("✅ 车机包含【内置 BYD 广播服务 $BYD_CAR_SERVICE_UUID】")
-                        else writeDiag("⚠ native 期望服务未命中，且车机不含内置 BYD 广播服务——请把上面的全部 SVC/CHR UUID 发给开发者定位")
+                        else if (hitByd) writeDiag("✅ 车机包含【内置 BYD 车控服务（老 $BYD_CAR_SERVICE_UUID / 新 $BYD_SERVICE_UUID_NEW）】")
+                        else writeDiag("⚠ native 期望服务未命中，且车机不含内置 BYD 车控服务——请把上面的全部 SVC/CHR UUID 发给开发者定位")
                         finish(Result.success(Unit))
                     }
                 }, BluetoothDevice.TRANSPORT_LE)
