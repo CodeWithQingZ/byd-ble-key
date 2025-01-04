@@ -12,6 +12,9 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -72,6 +75,13 @@ class BleScanService : Service() {
         // ★ 3.14.30：渠道升到 v2 —— 为了让「锁屏可见」一定生效（见 createNotificationChannel）。
         const val CHANNEL_ID = "qinl_ble_service_v2"
         const val NOTIFICATION_ID = 1
+
+        /** ★★★ 3.14.130（用户 2026-10-04 需求）：锁车告警 —— 独立通知 id，别覆盖前台服务通知。 */
+        const val ALARM_NOTIFICATION_ID = 2
+        /** ★★★ 3.14.130：锁车告警专用渠道（HIGH：锁屏可见、可悬浮；声音另由 MediaPlayer 循环播）。 */
+        const val ALARM_CHANNEL_ID = "qinl_lock_alarm"
+        /** ★★★ 3.14.130：通知栏「停止告警」按钮的 action（回到本服务 onStartCommand）。 */
+        const val ACTION_STOP_LOCK_ALARM = "com.qinl.car.pub.STOP_LOCK_ALARM"
         const val SCAN_INTERVAL = 3000L  // 扫描间隔 3 秒（旧固定档，仅作兜底保留）
         const val SCAN_DURATION = 2000L  // 每次扫 2 秒
 
@@ -540,6 +550,14 @@ class BleScanService : Service() {
     //     云端已下的命令撤不回，但至少不再继续执行到「锁车」那一步。
     @Volatile private var activeActionJob: Job? = null
     @Volatile private var activeActionDir: String = ""
+
+    // ★★★ 3.14.130（用户 2026-10-04 需求）上锁后云端校验 + 持续告警：
+    //   · lockVerifyJob ：上锁命令发出后 60s 的「车到底锁上没有」云端复核任务；
+    //   · lockRetryJob  ：媒体蓝牙仲裁「暂不锁」后的 60s 复查（人真走了就补锁）；
+    //   · alarmPlayer   ：告警铃声（MediaPlayer 循环）；非空 = 告警中。
+    private var lockVerifyJob: Job? = null
+    private var lockRetryJob: Job? = null
+    private var alarmPlayer: MediaPlayer? = null
     // ★ 3.14.27：lastSeenAt 已上移到 companion object（WebBridge 也要读），此处不再重复声明。
 
     enum class State { NEAR, FAR, UNKNOWN }
@@ -678,6 +696,15 @@ class BleScanService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // ★★★ 3.14.130：通知栏「停止告警」按钮 → 停铃声 + 撤通知。
+        if (intent?.action == ACTION_STOP_LOCK_ALARM) {
+            log("收到「停止告警」→ 停止铃声与通知")
+            // 告警本就由本服务在响；若进程刚被重建，先满足「getForegroundService 5s 进前台」的契约。
+            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            stopLockAlarm()
+            if (!isRunning) stopSelf()
+            return START_STICKY
+        }
         val isHosted = intent?.action == ACTION_HOSTED_SCAN
         // ★ 3.14.44：系统「配套设备」通道的唤醒。它和托管扫描一样属于
         //   「我们被系统从死里拉起来了」，补齐动作也一致；区别是它**没有扫描结果 extras**，
@@ -1579,11 +1606,24 @@ class BleScanService : Service() {
          * 记下来 → [ensureScanAlive] 见到失败会**立即**重建，不等 120 秒。
          */
         override fun onScanFailed(errorCode: Int) {
+            // ★★★ 3.14.131：errorCode==1（SCAN_FAILED_ALREADY_STARTED，"已有相同注册"）
+            //   **不是失败** —— 它恰恰说明我们想要的注册**已经生效**（系统按 callback 对象 +
+            //   filter/settings 判重，回这个码即"你要的那份已经在跑了"）。
+            //   真因链：probeRealRssi→quickScanRssi 曾复用本回调做短扫；持续扫描在跑时
+            //   用同一实例再 startScan 相同 filter ⇒ 系统回本码；旧逻辑把它当失败
+            //   ⇒ ensureScanAlive() 立即 restartScanning()，反把**工作着的扫描停掉**
+            //   ⇒ 通知一直「注册未生效（正在自动重建）」无限循环。
+            //   （3.14.131 已把短扫隔离到独立 probeScanCallback，本码正常不会再出现；
+            //     万一某些 ROM 仍投递，也必须当正常，绝不触发重建。）
+            if (errorCode == 1) {
+                scanRegistered = true
+                log("ℹ 蓝牙扫描已是相同注册（errorCode=1）→ 视为正常，不重建")
+                return
+            }
             lastScanFailCode = errorCode
             lastScanFailAt = System.currentTimeMillis()
             lastAnyCbAt = 0L
             val why = when (errorCode) {
-                1 -> "已有相同注册"
                 2 -> "注册超限（系统同时只允许 5 个扫描）或权限不足"
                 3 -> "蓝牙栈内部错误"
                 4 -> "硬件不支持该扫描参数"
@@ -1595,6 +1635,35 @@ class BleScanService : Service() {
     }
 
     /**
+     * ★★★ 3.14.131：**短扫/探测专用的独立回调**（与主扫描 `scanCallback` 彻底隔离）。
+     *
+     *   为什么必须独立（这是「扫描：注册未生效（正在自动重建）」死循环的根因）：
+     *   `probeRealRssi → quickScanRssi` 原来复用**持续扫描同一个** `scanCallback` 实例做短扫。
+     *   持续扫描在跑时（continuous=true），用同一实例 + 相同 filter/settings 再 `startScan`
+     *   ⇒ 系统回 `onScanFailed(SCAN_FAILED_ALREADY_STARTED=1)`；且短扫结尾的
+     *   `stopScan(scanCallback)` 会把**持续扫描**一起停掉，但 `continuous` 标志没清
+     *   ⇒ `ensureContinuousScan` 见 continuous==true 直接 return ⇒ 进程内扫描**永久失能**。
+     *   独立实例后：短扫只 stop 自己，主扫描（无论是窗口扫还是持续扫）完全不受影响；
+     *   也不会再触发 errorCode=1。探测失败就返回 [RSSI_INVALID]，由调用方走兜底。
+     */
+    @Volatile private var probeScanCallback: ScanCallback = buildProbeScanCallback()
+    private var probeFound = false
+    private var probeRssi = RSSI_INVALID
+
+    private fun buildProbeScanCallback(): ScanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            // filter 已挂目标 MAC（inAppFilters）；这里只认有效 RSSI，不碰主回调的
+            // targetFound/targetRssi（避免与持续扫描的 onScanResult 争同一份状态）。
+            val r = result.rssi
+            if (r in -127..-1) { probeRssi = r; probeFound = true }
+        }
+        override fun onScanFailed(errorCode: Int) {
+            // 短扫失败无妨：主扫描不受影响，本轮探测拿不到真值 → 调用方走兜底，不重建。
+            log("· 短扫注册失败（errorCode=$errorCode）→ 本轮探测走兜底")
+        }
+    }
+
+    /**
      * 短扫一次 BLE，拿真实广播 RSSI。
      * @param windowMs 扫描窗口：快档 150ms / 中档 600ms / 慢档 1200ms（由 [quickWindowFor] 给）。
      *                 窗口越短 → 采样越快，但单轮命中率越低；快档靠高频重复弥补。
@@ -1602,18 +1671,20 @@ class BleScanService : Service() {
      */
     private fun quickScanRssi(adapter: BluetoothAdapter, windowMs: Long = QUICK_SCAN_MS): Int {
         val scanner = adapter.bluetoothLeScanner ?: return RSSI_INVALID
-        targetFound = false
+        // ★ 3.14.131：改用独立 probeScanCallback —— 绝不复用/停掉主扫描的 scanCallback。
+        probeFound = false
+        probeRssi = RSSI_INVALID
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .setReportDelay(0)
             .build()
         return try {
-            scanner.startScan(inAppFilters(), settings, scanCallback)   // ★ 3.14.43 挂 MAC 过滤
+            scanner.startScan(inAppFilters(), settings, probeScanCallback)   // ★ 3.14.43 挂 MAC 过滤
             Thread.sleep(windowMs)
-            try { scanner.stopScan(scanCallback) } catch (_: Exception) {}
-            if (targetFound) targetRssi else RSSI_INVALID
+            try { scanner.stopScan(probeScanCallback) } catch (_: Exception) {}
+            if (probeFound) probeRssi else RSSI_INVALID
         } catch (_: Exception) {
-            try { scanner.stopScan(scanCallback) } catch (_: Exception) {}
+            try { scanner.stopScan(probeScanCallback) } catch (_: Exception) {}
             RSSI_INVALID
         }
     }
@@ -1936,16 +2007,28 @@ class BleScanService : Service() {
             //   · 媒体蓝牙断开 → 人已离开 → 跳过蓝牙尝试，**直接走云端上锁**。
             val mediaBtBound = CarBtSuppressor.enabled() && CarBtSuppressor.carMac().isNotEmpty()
             val mediaBtArbitrate = !isUnlock && mediaBtBound
-            if (mediaBtArbitrate && CarBtSuppressor.isConnectedToCar()) {
-                log("媒体蓝牙仍连着（判定人在车内）→ 放弃本次自动锁车")
-                ActionFeedback.report(this@BleScanService, "lock", false, "已拦截", "媒体蓝牙在连，判定人在车内")
+            // ★★★ 3.14.130（用户 2026-10-04 实机定案）：判据**必须加上 CDM** ——
+            //   「媒体蓝牙连着」只说明「手机还在车机经典蓝牙覆盖范围内」，**不等于人在车里**。
+            //   2026-10-04 21:39 实测：人已走远（BLE 广播消失 14s、CDM 21:39:13 已报「离开范围」、
+            //   -83dBm），但 A2DP 仍连着 ⇒ 旧判据（只看连接态）判「人在车内」→ 放弃锁车 →
+            //   状态机已进 FAR ⇒ **永不补锁**（且 21:40~21:49 一直 FAR 也没再触发）。
+            //   更糟的死循环：没锁 → 车机不断电 → 媒体蓝牙一直连着 → 永远判「人在车里」。
+            //   ⇒ 只有「媒体蓝牙连着 **且** CDM（系统配套设备）报车机在范围」两个**独立系统**
+            //     都指向车内，才判「人在车里」。任一说人不在 ⇒ 照常走云端上锁。
+            val nowForCdm = System.currentTimeMillis()
+            val cdmSaysNearNow = cdmPresentAt > 0L && (nowForCdm - cdmPresentAt) <= CDM_PRESENCE_TRUST_MS
+            if (mediaBtArbitrate && CarBtSuppressor.isConnectedToCar() && cdmSaysNearNow) {
+                log("媒体蓝牙连着 + CDM 报车机在范围（判定人在车内）→ 本次不锁车")
+                ActionFeedback.report(this@BleScanService, "lock", false, "已拦截", "CDM+媒体蓝牙判定在车内")
                 CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                     ts = System.currentTimeMillis(), action = "lock",
                     cn = ActionFeedback.cn("lock"), via = "媒体蓝牙仲裁",
-                    ok = true, detail = "媒体蓝牙仍连着，判定人在车内，不上锁",
+                    ok = true, detail = "CDM + 媒体蓝牙均判定人在车内，暂不上锁",
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trig, rssi = rssiForLog(), phone = phoneSt))
                 setLastReportedState("near")
+                // ★ 3.14.130：不永久封死 —— 60s 后复查，人真走了（CDM 离开 / 媒体蓝牙断开）就补锁。
+                scheduleLockRetry()
                 return@launch
             }
 
@@ -2044,7 +2127,11 @@ class BleScanService : Service() {
                     setLastReportedState(if (isUnlock) "near" else "far")
                     // ★ 2026-10-04：蓝牙**上锁**成功 → 启动媒体蓝牙闭环校验（没断开就重发上锁）。
                     //   解锁**不做**闭环校验（用户定案：媒体蓝牙只做解锁抑制，不能当解锁回执）。
-                    if (!isUnlock) mediaBtLockVerify(mac)
+                    if (!isUnlock) {
+                        mediaBtLockVerify(mac)
+                        // ★ 3.14.130：蓝牙上锁成功同样走「锁后云端校验」（60s 后复核，没锁上就告警）。
+                        scheduleLockVerify()
+                    }
                     return@launch
                 }
                 log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙直控失败：" +
@@ -2157,6 +2244,165 @@ class BleScanService : Service() {
         }
     }
 
+    // ═══════════ ★★★ 3.14.130（用户 2026-10-04 需求）上锁后云端校验 + 持续告警 ═══════════
+    //
+    // 用户原话：「上锁完成后，云端一定要检查。除非车机不在线。只要车机在线，发出命令，
+    //   1 分钟后检查一下。如果发现没有上锁成功，就发出持续的警告声，通知栏可以点击停止警告。」
+    //
+    // 两个 60s 定时任务：
+    //   · [scheduleLockRetry]  —— 媒体蓝牙仲裁「暂不锁」后的复查（人真走了就补锁）；
+    //   · [scheduleLockVerify] —— 上锁命令发出后的云端复核（没锁上就持续告警）。
+    // 车况取不到（车机离线 / 网络不通）→ 按用户「除非车机不在线」**跳过**，不误告警。
+
+    /** 上锁后云端复核延迟（用户定：1 分钟）。 */
+    private val lockVerifyDelayMs = 60_000L
+
+    /** 仲裁「暂不锁」后的复查延迟。 */
+    private val lockRetryDelayMs = 60_000L
+
+    /**
+     * ★★★ 3.14.130：媒体蓝牙仲裁「暂不锁」后的延迟复查。
+     *
+     * 背景（2026-10-04 21:39 实测）：仲裁把一次「远离锁车」一票否决后，状态机已进 FAR，
+     *   若那次判定其实错了（媒体蓝牙连着 ≠ 人在车里），就**永远不会再补锁**。
+     * 所以 60s 后复查一次，只要「不再指向车内」就补一次云端四联动。
+     */
+    private fun scheduleLockRetry() {
+        try { lockRetryJob?.cancel() } catch (_: Throwable) {}
+        lockRetryJob = CoroutineScope(Dispatchers.IO).launch {
+            delay(lockRetryDelayMs)
+            val nowMs = System.currentTimeMillis()
+            val cdmNear = cdmPresentAt > 0L && (nowMs - cdmPresentAt) <= CDM_PRESENCE_TRUST_MS
+            val btNear = CarBtSuppressor.enabled() && CarBtSuppressor.isConnectedToCar()
+            if (cdmNear && btNear) {
+                log("锁车复查：仍判定人在车内（CDM 在范围 + 媒体蓝牙连着）→ 不补锁")
+                return@launch
+            }
+            if (currentState != State.FAR) {
+                log("锁车复查：当前状态已不是远离（$proximityState）→ 不补锁")
+                return@launch
+            }
+            log("锁车复查：人已离开（CDM/媒体蓝牙均不指向车内）→ 补发云端锁车")
+            val t0 = System.currentTimeMillis()
+            val oc = com.qinl.car.pub.CloudLockChain.run { m -> log("锁车复查联动：" + m) }
+            log("锁车复查 → ${if (oc.keyOk) "成功" else "失败"}：${oc.detail}")
+            if (oc.keyOk) setLastReportedState("far")
+            CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = "lock",
+                cn = ActionFeedback.cn("lock"), via = "锁车复查",
+                ok = oc.keyOk, detail = oc.detail,
+                costMs = System.currentTimeMillis() - t0,
+                trigger = "自动·离开·复查", rssi = rssiForLog(),
+                phone = CmdLogStore.phoneState(this@BleScanService)))
+            ActionFeedback.report(this@BleScanService, "lock", oc.keyOk, "锁车复查", oc.detail)
+            // ★ 补锁后同样进入「锁后云端校验」—— 没锁上一样要告警。
+            scheduleLockVerify()
+        }
+    }
+
+    /**
+     * ★★★ 3.14.130（用户需求）：**上锁命令发出后 60s 云端复核**。
+     *
+     * 车机在线（`BydLocal.brief()` 能解出 `locked`）且**没锁上** → 持续告警；
+     * 已锁 → 收工；取不到车况（车机离线 / 网络不通）→ 按用户「除非车机不在线」跳过。
+     */
+    fun scheduleLockVerify() {
+        try { lockVerifyJob?.cancel() } catch (_: Throwable) {}
+        lockVerifyJob = CoroutineScope(Dispatchers.IO).launch {
+            delay(lockVerifyDelayMs)
+            when (val locked = queryLockedFromCloud()) {
+                null -> log("锁后校验：车况取不到（车机可能离线 / 网络不通）→ 不告警")
+                true -> {
+                    log("锁后校验：车已锁 ✓")
+                    stopLockAlarm()
+                }
+                false -> {
+                    log("锁后校验：⚠ 车仍未锁！→ 持续告警（通知栏可停）")
+                    startLockAlarm()
+                }
+            }
+        }
+    }
+
+    /** 云端查「车是否已锁」：true/false = 车机在线且拿到状态；null = 取不到（离线 / 异常）。 */
+    private suspend fun queryLockedFromCloud(): Boolean? = try {
+        val st = com.qinl.car.pub.byd.BydLocal.brief(force = true)
+        st["locked"] as? Boolean
+    } catch (t: Throwable) {
+        log("锁后校验取车况异常：${t.message ?: t.javaClass.simpleName}")
+        null
+    }
+
+    /** 起告警：循环铃声 + 通知栏「停止告警」（已在告警则不重复起）。 */
+    private fun startLockAlarm() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(ALARM_NOTIFICATION_ID, buildLockAlarmNotification())
+        } catch (t: Throwable) {
+            log("告警通知发送失败：${t.message ?: t.javaClass.simpleName}")
+        }
+        if (alarmPlayer == null) {
+            try {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                if (uri != null) {
+                    alarmPlayer = MediaPlayer().apply {
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ALARM)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        )
+                        setDataSource(this@BleScanService, uri)
+                        isLooping = true
+                        prepare()
+                        start()
+                    }
+                    log("告警铃声已开始（循环）")
+                }
+            } catch (t: Throwable) {
+                log("告警铃声播放失败：${t.message ?: t.javaClass.simpleName}")
+                alarmPlayer = null
+            }
+        }
+    }
+
+    /** 停告警：停铃声 + 撤通知。 */
+    private fun stopLockAlarm() {
+        try { alarmPlayer?.stop() } catch (_: Throwable) {}
+        try { alarmPlayer?.release() } catch (_: Throwable) {}
+        alarmPlayer = null
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(ALARM_NOTIFICATION_ID)
+        } catch (_: Throwable) {}
+    }
+
+    /** 告警通知：点「停止告警」回到本服务的 [ACTION_STOP_LOCK_ALARM]。 */
+    private fun buildLockAlarmNotification(): Notification {
+        val i = Intent(this, BleScanService::class.java).setAction(ACTION_STOP_LOCK_ALARM)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val stopPi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, 2, i, flags)
+        } else {
+            PendingIntent.getService(this, 2, i, flags)
+        }
+        return NotificationCompat.Builder(this, ALARM_CHANNEL_ID)
+            .setContentTitle("⚠ 车没锁上")
+            .setContentText("云端复核发现车辆仍未上锁，请检查。点「停止告警」可关闭。")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                "云端复核（上锁后 60 秒）发现车辆仍未上锁。\n" +
+                "请手动确认车门是否锁好。\n点「停止告警」可关闭铃声与通知。"))
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .addAction(0, "停止告警", stopPi)
+            .build()
+    }
+
     private fun lastReportedState(): String =
         try {
             statePrefs.getString(KEY_LAST_REPORTED_STATE, "") ?: ""
@@ -2212,6 +2458,8 @@ class BleScanService : Service() {
             val good = oc.keyOk
             val d = oc.detail
             log("自动锁车 → ${if (good) "成功" else "失败"}：$d")
+            // ★ 3.14.130：无论四联动整体成败都安排「锁后云端校验」—— 失败更可能真没锁上，更需要告警。
+            scheduleLockVerify()
             // ★ 锁车**确认成功**才记「已锁」—— 免得没锁上却把状态记成 far，下次走远被静默跳过。
             if (good) {
                 setLastReportedState("far")
@@ -2490,6 +2738,19 @@ class BleScanService : Service() {
                 setSound(null, null)
             }
             nm.createNotificationChannel(channel)
+
+            // ★★★ 3.14.130：锁车告警渠道 —— HIGH（锁屏可见 + 可悬浮）。
+            //   铃声**不用**渠道自带 sound（那样只在发通知时响一次），改由 MediaPlayer 循环播。
+            val alarm = NotificationChannel(
+                ALARM_CHANNEL_ID, "锁车告警",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "自动上锁后云端复核未锁上时的持续告警"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setShowBadge(true)
+                enableVibration(true)
+            }
+            nm.createNotificationChannel(alarm)
         }
     }
 

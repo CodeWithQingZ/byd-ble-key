@@ -415,8 +415,16 @@ android {
         //   127 CDM 命中即信（一票否决误锁）+ CDM 唤醒强制重建扫描注册 + 蓝牙直控失败落台账；
         //   128 治误判走远 —— 绑定媒体蓝牙时用连接态仲裁（连着=在车里不锁 / 断开=走云端）+ 修 126 回归；
         //   129 治「蓝牙控制突然全不能用」—— legacy 入口从 !wantsDk() 改为 explicitlyLegacy()。
-        versionCode 231
-        versionName "3.14.129"
+        // ★★★ 3.14.130~131（同步自用版）：
+        //   130 治「走远了却不上锁」—— 媒体蓝牙仲裁判据加 CDM（连着 **且** CDM 报车机在范围才判在车内）
+        //       + 仲裁「暂不锁」后 60s 复查（人真走了补云端锁车）；
+        //       新增「上锁后 60s 云端校验」：车机在线且没锁上 → 循环告警声 + 通知栏「停止告警」，
+        //       车机离线/取不到车况则跳过（不误告警）。新增独立渠道 qinl_lock_alarm。
+        //   131 治「扫描：注册未生效（正在自动重建）」死循环 —— 托管命中短扫隔离到独立
+        //       probeScanCallback（不再复用/停掉持续扫描的主回调）；onScanFailed(errorCode=1
+        //       SCAN_FAILED_ALREADY_STARTED「已有相同注册」) 视为正常，不再误触发重建。
+        versionCode 233
+        versionName "3.14.131"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {
