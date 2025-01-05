@@ -2737,7 +2737,7 @@
     if (!el) return;
     el.addEventListener('click', function () {
       haptic('light');
-      var u = 'http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN/apk/qinl-car-pub-3.14.184-release.apk';
+      var u = 'http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN/apk/qinl-car-pub-3.14.184-release.apk';
       call('openUpdateUrl', u);
       toast('已打开下载页。装之前请先在系统设置里卸载本 App —— 否则会提示「未安装」。');
     });

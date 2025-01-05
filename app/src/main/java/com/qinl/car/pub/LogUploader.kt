@@ -43,7 +43,7 @@ object LogUploader {
     //   · 走作者家里的 IPv6 DDNS + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）；
     //   · **只支持有 IPv6 的手机**（4G/5G 默认有；纯 IPv4 的 WiFi 传不出去）；
     //   · 用户在设置页填了地址 → 优先用用户填的（见 [candidates]）。
-    private const val DEFAULT_LOG_HOST = "http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN"
+    private const val DEFAULT_LOG_HOST = "http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN"
     private const val DEFAULT_LOG_PORT = "8799"
     /** 上次上传成功的那条地址（优先重试） */
     @Volatile private var bestHost: String = ""
