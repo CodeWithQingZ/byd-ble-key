@@ -13,7 +13,6 @@ import android.widget.Toast
 import com.qinl.car.pub.AcBookingStore
 import com.qinl.car.pub.ActionFeedback
 import com.qinl.car.pub.AppLog
-import com.qinl.car.pub.CarBtSuppressor
 import com.qinl.car.pub.CloudCmdQueue
 import com.qinl.car.pub.CmdLogStore
 import com.qinl.car.pub.CredentialManager
@@ -21,7 +20,6 @@ import com.qinl.car.pub.FriendlyError
 import com.qinl.car.pub.KeepAliveHelper
 import com.qinl.car.pub.LogUploader
 import com.qinl.car.pub.OccupancyCache
-import com.qinl.car.pub.UptimeTracker
 import com.qinl.car.pub.bluetooth.BydBleSignClient
 import com.qinl.car.pub.bluetooth.BydBleKeyManager
 import com.qinl.car.pub.bluetooth.BydNativeBtBridge
@@ -279,8 +277,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   以前队列排成什么样界面完全看不见 —— 用户只知道"慢"，不知道在等前面 5 条。
             put("queue_wait", CloudCmdQueue.waitingCount().toString())
             put("queue_busy", if (CloudCmdQueue.busy()) "1" else "0")
-            // ★ 公开发布版：日志只存本机，不上传任何地方
-            put("log_note", "仅保存在本机（保留 7 天）")
+            // ★ 公版：日志接收地址（默认空 = 不上传）+ 最近一次上传结果
+            put("log_host", LogUploader.logHost())
+            put("log_port", LogUploader.logPort())
+            put("log_note", LogUploader.lastNote())
         }.toString()
     } catch (_: Throwable) {
         // ★ JavaBridge 线程抛异常 = 进程崩溃。读配置失败时给空对象（界面显示为空，但不闪退）
@@ -346,7 +346,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 }
                 CredentialManager.put(CredentialManager.BYD_VIN, newVin)
             }
-            // ★ 公开发布版：不提供日志上传地址配置（日志只存本机）
+            // ★ 公版：日志接收地址（留空 = 不上传，只存本机）
+            if (o.has("log_host")) CredentialManager.put(CredentialManager.LOG_HOST, o.optString("log_host").trim())
+            if (o.has("log_port")) CredentialManager.put(CredentialManager.LOG_PORT, o.optString("log_port").trim())
 
             // ★★ 2026-09-26 加固①：**回读校验**。
             //   加密存储若不可用（Keystore 失效 → CredentialManager 进降级只读），
@@ -1100,9 +1102,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /**
      * 读出本机运行日志（给设置页「读取 / 复制」用）。
      *
-     * ★ 本地化：以前日志是批量 POST 到服务器 /applog；服务器没了之后改成
-     *   落在 App 私有目录，排障时用户在界面上复制出来发给我，效果一样，
-     *   而且日志**完全不出手机**（比上云更符合"不经过第三方"）。
+     * ★ 本地化：日志落在 App 私有目录；默认**完全不出手机**，
+     *   只有用户在设置页点「上传日志」时才发出去一次（见 [logUploadNow]）。
      */
     @JavascriptInterface
     fun logs(maxLines: String): String = try {
@@ -1112,9 +1113,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         ""
     }
 
-    // ★ 公开发布版：**不提供「上传日志」能力** —— 日志只写在本机、不离开手机。
-    //   （自用版此处有 logUploadNow()，依赖 LogUploader.uploadNow；公开版已把日志上传
-    //     整条链路移除，故这里同步删除，界面也无对应入口。）
+    /**
+     * ★ 公版：设置页「上传日志」按钮 —— **用户手动**触发一次上传（全 App 唯一的网络出口）。
+     *   上传结果会在设置页那行小字里显示（成功 / 失败原因 / 未填地址）。
+     */
+    @JavascriptInterface
+    fun logUploadNow() {
+        try { com.qinl.car.pub.LogUploader.uploadNow() } catch (_: Throwable) {}
+    }
 
     /**
      * ★★ 一键诊断：把「为什么车况取不到」的**真实链路数据**摊开给用户看。
@@ -1557,6 +1563,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ───────────────────────── 蓝牙 ─────────────────────────
 
+    // ★★★ 2026-10-03（用户：「登录账号就不用直接下发，我们直接扫码就行了」）：
+    //   原「登录直下发」整条链路已删除 —— doSyncBleKey / syncBleKey / keySync /
+    //   BleKeyServerSync / BydLocal.bleKey 全部移除。
+    //   理由：登录直查主域给的 dk 车机一律回 2bd8 0x60 拒（10-01 全天实测），
+    //   还会覆盖掉扫码那把好钥匙。**蓝牙钥匙的唯一来源 = 扫码授权（WatchQrService）**。
+
     @JavascriptInterface
     fun bleState(): String = try {
         val rt = act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
@@ -1636,54 +1648,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }.toString()
     }
 
-    /**
-     * ★★★ 3.14.44：「配套设备（后台常驻）」通道状态。
-     *
-     * 这条通道是 Android 12+ 上「划掉后台也能被唤醒」的**唯一正道**
-     * （Google 官方豁免条件：CompanionDeviceManager +
-     *  REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND）。
-     * 界面靠它显示「后台常驻：已开启 / 待开启」，并在未关联时引导用户点一次。
-     *
-     * ⚠ 单独开一个方法而不并进 bleState()：bleState 被界面高频轮询，
-     *   而这里查关联状态要走系统 IPC（CompanionDeviceManager），不能挂在热路径上。
-     */
-    @JavascriptInterface
-    fun companionStatus(): String = try {
-        JSONObject().apply {
-            put("supported", com.qinl.car.pub.CarCompanion.isSupported(act))
-            put("canObserve", com.qinl.car.pub.CarCompanion.canObserve())
-            val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
-            put("mac", mac)
-            put("associated", mac.isNotEmpty() && com.qinl.car.pub.CarCompanion.isAssociated(act, mac))
-            put("text", com.qinl.car.pub.CarCompanion.statusText(act))
-        }.toString()
-    } catch (_: Throwable) {
-        JSONObject().put("supported", false).put("associated", false).put("text", "读取失败").toString()
-    }
-
-    /** ★ 3.14.44：手动发起一次「关联车机」（设置页「开启后台常驻」按钮）。 */
-    @JavascriptInterface
-    fun companionAssociate() {
-        try {
-            val a = act as? com.qinl.car.pub.MainActivity
-            if (a == null) {
-                push("onCompanion", JSONObject().put("ok", false).put("msg", "当前页面无法触发").toString())
-                return
-            }
-            a.runOnUiThread {
-                try {
-                    // ★ 3.14.114：手动点击 → force=true，无视「已询问过」门控，必定重新弹框。
-                    a.ensureCompanion(force = true)
-                    ui.postDelayed({ push("onCompanion", companionStatus()) }, 1200)
-                } catch (t: Throwable) {
-                    push("onCompanion", JSONObject().put("ok", false).put("msg", t.message ?: "失败").toString())
-                }
-            }
-        } catch (t: Throwable) {
-            push("onCompanion", JSONObject().put("ok", false).put("msg", t.message ?: "失败").toString())
-        }
-    }
-
     /** 后台守护开/关（走近解锁依赖它） */
     @JavascriptInterface
     fun keeperStart() {
@@ -1721,73 +1685,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setAutoFar(v: String) {
         act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean(BleRuntime.AUTO_FAR, v == "1").apply()
-    }
-
-    // ═════════ 媒体蓝牙闭环校验（2026-10-04 定案恢复并改造）═════════
-    //   设置页只有一行「媒体蓝牙抑制」开关；
-    //   开关打开后才出现「车机媒体蓝牙」绑定区；开关**连点 5 次**才出现微调面板。
-    //   三个行为由 BleScanService 消费：解锁后校验回连 / 锁车后校验断开 / 已连则不重复解锁。
-
-    /** 一次性拿全部状态：开关 / 已绑 MAC+名称 / 当前是否连着 / 微调三项 */
-    @JavascriptInterface
-    fun carBtState(): String = try {
-        CarBtSuppressor.init(act)
-        org.json.JSONObject()
-            .put("enabled", jbool(CarBtSuppressor.enabled()))
-            .put("mac", CarBtSuppressor.carMac())
-            .put("name", CarBtSuppressor.boundName())
-            .put("connected", jbool(CarBtSuppressor.isConnectedToCar()))
-            .put("retry", CarBtSuppressor.retryMax())
-            .put("interval", (CarBtSuppressor.retryIntervalMs() / 1000).toInt())
-            .put("channel", CarBtSuppressor.channel())
-            .toString()
-    } catch (_: Throwable) {
-        org.json.JSONObject().toString()
-    }
-
-    @JavascriptInterface
-    fun setCarBtSuppress(v: String) {
-        CredentialManager.putInt(CredentialManager.CAR_BT_SUPPRESS, if (v == "1") 1 else 0)
-        nativeLog("媒体蓝牙闭环校验已" + (if (v == "1") "开启" else "关闭"))
-    }
-
-    /** 绑定界面用：手机已配对的经典蓝牙设备 [{name, mac, bound, connected}] */
-    @JavascriptInterface
-    fun carBtPaired(): String = try {
-        CarBtSuppressor.init(act)
-        CarBtSuppressor.pairedDevicesJson()
-    } catch (_: Throwable) {
-        "[]"
-    }
-
-    @JavascriptInterface
-    fun carBtBind(mac: String, name: String) {
-        CarBtSuppressor.init(act)
-        val m = mac.trim().uppercase()
-        CredentialManager.put(CredentialManager.CAR_BT_MAC, m)
-        CredentialManager.put(CredentialManager.CAR_BT_NAME, name.trim())
-        nativeLog("车机媒体蓝牙已绑定：$name ($m)")
-    }
-
-    @JavascriptInterface
-    fun carBtClear() {
-        CredentialManager.put(CredentialManager.CAR_BT_MAC, "")
-        CredentialManager.put(CredentialManager.CAR_BT_NAME, "")
-        nativeLog("车机媒体蓝牙绑定已清除")
-    }
-
-    @JavascriptInterface
-    fun setCarBtTune(retry: String, interval: String, channel: String) {
-        retry.trim().toIntOrNull()?.let {
-            CredentialManager.putInt(CredentialManager.CAR_BT_RETRY_MAX, it.coerceIn(0, 30))
-        }
-        interval.trim().toIntOrNull()?.let {
-            CredentialManager.putInt(CredentialManager.CAR_BT_RETRY_MS, it.coerceIn(1, 30) * 1000)
-        }
-        if (channel == "ble" || channel == "cloud") {
-            CredentialManager.put(CredentialManager.CAR_BT_CHANNEL, channel)
-        }
-        nativeLog("媒体蓝牙微调已保存（上限=$retry 间隔=${interval}s 通道=$channel）")
     }
 
     /** 音效开关（主页右上角 🔊/🔇） */
@@ -1962,37 +1859,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 KeepAliveHelper.requestIgnoreBatteryOptimizations(act)
             } catch (_: Throwable) {}
         }
-    }
-
-    @JavascriptInterface
-    fun openAutoStart() {
-        ui.post {
-            try {
-                if (!KeepAliveHelper.openAutoStartSettings(act)) {
-                    Toast.makeText(act, "这台机型没有自启动设置页，请到系统设置里手动开启", Toast.LENGTH_LONG).show()
-                }
-            } catch (_: Throwable) {}
-        }
-    }
-
-    /**
-     * ★ 2026-09-29（用户决定「全部本地化、砍掉服务器」）：保活在线率统计。
-     *
-     * 为什么必须摊到界面上：MQTT 搬进 App 后，小爱语音的可用性完全取决于这个数字。
-     * 拿真实在线率说话，而不是靠嘴保证「一定能一直活着」。
-     * 返回 [UptimeTracker.stats] 的 JSON（含 ratePct / deaths / breaks24h / lastBreakAt）。
-     */
-    @JavascriptInterface
-    fun keepAliveStats(): String = try {
-        UptimeTracker.stats(act).toString()
-    } catch (t: Throwable) {
-        JSONObject().put("ok", false).put("err", t.message ?: "stats failed").toString()
-    }
-
-    /** 清空保活统计（调试 ROM 设置后想看干净数据时用） */
-    @JavascriptInterface
-    fun resetKeepAliveStats() {
-        try { UptimeTracker.reset(act) } catch (_: Throwable) {}
     }
 
     @JavascriptInterface

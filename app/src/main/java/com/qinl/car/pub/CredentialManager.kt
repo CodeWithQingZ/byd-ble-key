@@ -37,6 +37,11 @@ object CredentialManager {
     //   ⚠ UID 等同密钥：不许回显到任何日志 / Toast / 崩溃报告里。
     const val BEMFA_UID = "bemfa_uid"
 
+    // ★ 日志接收地址（公开版**默认留空** ⇒ 不上传，只写本机文件；由用户在设置页填）。
+    //   ⚠ 公开发布版不内置任何开发者的私有地址 —— 留空时 [LogUploader] 绝不联网。
+    const val LOG_HOST = "log_host"
+    const val LOG_PORT = "log_port"
+
     // ★ 2026-09-26：设备指纹（JSON 字符串，见 [DeviceFingerprint]）。
     //   比亚迪按「设备」识别账号，指纹必须跨重启稳定 —— 服务器 /dev/shm 一清空就丢，
     //   而 pybyd_china 会回退到 imei_md5 全 0 的假值，导致登录被拒（code=2）。

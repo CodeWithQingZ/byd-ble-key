@@ -116,7 +116,7 @@
     var tt = $('tbTitle'); if (tt && TITLES[id]) tt.textContent = TITLES[id][0];
     try { if (id === 'ble') loadBle(); } catch (e) { warn('loadBle', e); }
     try { if (id === 'trips') renderTrips(); } catch (e) { warn('renderTrips', e); }
-    try { if (id === 'settings') { loadConfig(); loadKeepAlive(); loadCmdLog(); cardsInit(); renderBtSup(); } } catch (e) { warn('loadConfig/loadKeepAlive', e); }
+    try { if (id === 'settings') { loadConfig(); loadKeepAlive(); loadCmdLog(); cardsInit(); } } catch (e) { warn('loadConfig/loadKeepAlive', e); }
     // ★ 2026-09-29：每次回首页都重读一次空调预约台账（可能刚撤销/删除过）
     try { if (id === 'home') loadAcBooks(); } catch (e) { warn('loadAcBooks', e); }
   }
@@ -927,76 +927,17 @@
     var st = json(call('bleState'), {}) || {};
     renderBle(st);
     renderSound(st);
-    loadCompanion();
-    renderUptime();          // ★ 2026-09-29：保活在线率（每次进蓝牙页刷新一次）
   }
 
   /* ★ 2026-10-03：「零扫码同步」入口已删除 —— 蓝牙钥匙唯一来源 = 扫码授权。
      与之配套的渲染函数、点击绑定、结果回调一并不再存在。 */
 
-  /* ★ 2026-09-29（用户决定「全部本地化、砍掉服务器」）：
-     后台在线率 —— 把 MQTT 搬进 App 之后，小爱语音能不能叫动，全看这个数字。
-     数据来自原生 UptimeTracker：每次进程重建时结算上一段会话的断档时长，
-     不是估算、不是理论值。点一下刷新，数字一直低就说明这台 ROM 掐得狠。 */
-  function renderUptime() {
-    var el = $('uptimeTxt');
-    if (!el) return;
-    var st = json(call('keepAliveStats'), {}) || {};
-    if (!st || st.ok !== true) {
-      el.textContent = '暂无数据';
-      el.className = 'kv-v';
-      return;
-    }
-    var rate = (typeof st.ratePct === 'number') ? st.ratePct : 100;
-    var txt = rate.toFixed(2) + '%';
-    if (st.breaks24h > 0) txt += ' · 近24h断 ' + st.breaks24h + ' 次';
-    el.textContent = txt;
-    el.className = 'kv-v ' + (rate >= 99 ? 'ok' : 'danger');
-    var downMin = Math.round((st.downMs || 0) / 60000);
-    el.title = '累计被杀 ' + (st.deaths || 0) + ' 次 · 累计断档 ' + downMin + ' 分钟'
-      + (st.lastBreakAt ? ' · 上次断档 ' + new Date(st.lastBreakAt).toLocaleString() : '')
-      + '\n点一下刷新；长按可重置统计';
-  }
-
-  /* ★★★ 3.14.44（用户：「你蓝牙扫描的方式压根就不支持息屏/后台/划掉后台」
-     「你先去找文档怎么让蓝牙扫描和解锁在后台中运行、划掉 app 也能继续运行」）：
-
-     系统级「后台常驻」—— CompanionDeviceManager（配套设备）。
-     它不是普通的保活开关，而是**把车机交给 Android 系统去盯**：
-       · 点一次 → 系统弹确认框让用户选中车机 → 建立「关联」；
-       · 关联成功后调 startObservingDevicePresence(车机MAC)，此后**由系统自己扫描**；
-       · 车机进入 BLE 范围 → 系统直接 bind 我们的 CarCompanionService 把 App 唤醒
-         （App 已被划掉、进程不在，照样被唤醒），同时提升进程优先级；
-       · 并且凭 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND 豁免，
-         可以在后台**合法**启动蓝牙前台服务（Android 12+ 唯一允许的后台启动通道）。
-
-     状态来自原生 AndroidBridge.companionStatus()，点击由 companionAssociate() 触发。 */
-  function loadCompanion() {
-    var el = $('companionTxt');
-    if (!el) return;
-    // 点击绑定在初始化区（见文件后段），这里只负责刷状态。
-    renderCompanion(json(call('companionStatus'), {}) || {});
-  }
-
-  /* 渲染「后台常驻」状态。
-     拆成独立函数是因为有两条路要共用同一段渲染：
-       · 拉取：loadCompanion() 主动调 AndroidBridge.companionStatus()
-       · 推送：原生关联成功后 push('onCompanion', …) → window.Q.onCompanion() */
-  function renderCompanion(st) {
-    var el = $('companionTxt');
-    if (!el) return;
-    var on = st.associated === true;
-    el.textContent = st.text || (on ? '已开启' : '待开启');
-    el.className = 'kv-v ' + (on ? 'ok' : 'danger');
-    el.title = on
-      ? 'Android 系统正在后台盯着车机，划掉 App 也能被唤醒'
-      : '点击开启（会弹一次系统确认框，选车机即可）';
-  }
 
   function renderBle(st) {
     // ★★ 3.14.27（用户：「我连接了蓝牙，他那个『立即连接』是不是应该显示『已连接』」）：
     //   「已连接」看的是**本机蓝牙到底有没有连上钥匙**（原生给的 st.connected =
-    //   守护在跑 且 (扫到广播 or GATT 握手通过)），与「靠近/远离」判定彻底解耦 ——
+    //   守护在跑 且 扫到本车广播），与「靠近/远离」判定彻底解耦 ——
+    //   ★ 3.14.124：判定期已无 GATT 握手，通道判据只认广播（handshake 字段现 = 广播新鲜度）。
     //   人在车里但还没越进入阈值时，蓝牙明明连上了，旧逻辑却因 state!=='near' 显示「立即连接」。
     //   老版本 APK 没有 connected 字段 → 退回旧的 state==='near'，两代都兼容。
     var connected = (st.connected === true) ||
@@ -1049,8 +990,8 @@
     //      动画于是跟着一闪一灭。现在优先吃原生给的**去极值平均** st.rssiAvg（稳得多）。
     //   ② 着色/填充原先全挂在 CSS 的 .ble-ring.on（仅「已连接」）下 ⇒ 没连上就整圈全灰。
     //      现在只要有有效信号就加 .sig，与连接状态解耦（见 styles.css）。
-    //   ★ 2026-09-26 起 RSSI 是真扫出来的；若只是 GATT 握手通过，仍标注「握手验证」，
-    //     不让 -55 这个兜底估值冒充实测强度。
+    //   ★ 3.14.124 起：RSSI 只来自**广播**（判定期已无 GATT 探测/握手兜底），
+    //     不再存在「-55 兜底估值」，故不再需要「握手验证」标注（见下方 bleRssi）。
     var _avg = (st.rssiAvg != null) ? Number(st.rssiAvg) : NaN;
     var _rv = !isNaN(_avg) ? _avg : ((st.rssi != null) ? Number(st.rssi) : -100);
     var _hasSig = _rv > -100;                 /* 有效信号；-100 = 本轮没扫到 */
@@ -1076,8 +1017,10 @@
        信号跳变时能看见液面「涨/退」的过程。 */
     ring.style.setProperty('--ble-sweep', Math.round(_sig * 360) + 'deg');
     ring.style.setProperty('--ble-lvl',   Math.round(_sig * 100) + '%');
+    /* ★ 3.14.124：去掉「（握手验证）」标注 —— 判定与展示已全走广播 RSSI，
+       不再存在「没扫到广播、只有 GATT 握手兜底估值」那种状态（handshake 字段现=广播新鲜度）。 */
     $('bleRssi').textContent = _hasSig
-      ? (Math.round(_rv) + ' dBm' + (st.handshake === true && Math.round(_rv) === -55 ? '（握手验证）' : ''))
+      ? (Math.round(_rv) + ' dBm')
       : '-- dBm';
     // ★ 3.14.28：处于「中间段」（进入阈值与离开阈值之间）时**不做任何动作** ——
     //   把这件事显式标在状态文字上，避免"看起来没反应"被误以为卡死。
@@ -1169,51 +1112,9 @@
     }
   })();
 
-  /* ★★★ 3.14.44：后台常驻（系统级唤醒）入口的点击绑定。
-     放在初始化区、而不是 loadCompanion() 里 —— 后者只在「切到蓝牙页」时才被调用，
-     万一用户没切页就点，按钮不会有反应。这里绑定一次，全局有效。 */
-  (function () {
-    var ct = $('companionTxt');
-    if (!ct) return;
-    ct.addEventListener('click', function () {
-      toast('正在请求系统「后台常驻」…');
-      call('companionAssociate');
-      setTimeout(loadCompanion, 1500);
-      setTimeout(loadCompanion, 5000);
-    });
-  })();
 
   /* ★ 2026-10-03：蓝牙钥匙「零扫码同步」入口已删除（登录直下发整条链路移除）。 */
 
-  /* ★ 2026-09-29：后台在线率 —— 点一下刷新，长按 800ms 重置统计。
-     绑在初始化区（理由同 companionTxt）—— 不依赖用户先切到蓝牙页。 */
-  (function () {
-    var ut = $('uptimeTxt');
-    if (!ut) return;
-    var holdTimer = null, longFired = false;
-    ut.style.cursor = 'pointer';
-    ut.addEventListener('click', function () {
-      if (longFired) { longFired = false; return; }   // 长按已处理过，吞掉随后那次 click
-      renderUptime();
-      toast('已刷新后台在线率');
-    });
-    var startHold = function () {
-      longFired = false;
-      holdTimer = setTimeout(function () {
-        longFired = true;
-        call('resetKeepAliveStats');
-        toast('在线率统计已清零，从现在重新计时');
-        setTimeout(renderUptime, 300);
-      }, 800);
-    };
-    var cancelHold = function () { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
-    ut.addEventListener('touchstart', startHold, { passive: true });
-    ut.addEventListener('touchend', cancelHold);
-    ut.addEventListener('touchcancel', cancelHold);
-    ut.addEventListener('mousedown', startHold);
-    ut.addEventListener('mouseup', cancelHold);
-    ut.addEventListener('mouseleave', cancelHold);
-  })();
 
   // $('btnBleUnlock').addEventListener('click', function () {
   //   busy(this, true); toast('蓝牙解锁中…'); call('bleUnlock');
@@ -1428,8 +1329,10 @@
     $('cfPass').value = c.byd_pass || '';
     $('cfPin').value = c.byd_pin || '';
     // ★ 3.14.72：车辆 VIN 输入框已删除 —— 登录后云端自动下发，界面不再回显/保存。
-    // 公开发布版：日志只存本机，不上传任何地方
-    setKV('kvLogUp', c.log_note || '仅保存在本机（保留 7 天）', 'ok');
+    // ★ 公版：日志接收地址（默认空 = 不上传）+ 最近一次上传结果
+    if ($('cfLogHost')) $('cfLogHost').value = c.log_host || '';
+    if ($('cfLogPort')) $('cfLogPort').value = c.log_port || '';
+    setKV('kvLogUp', c.log_note || '尚未上传', (c.log_note || '').indexOf('已上传') === 0 ? 'ok' : '');
     // 两条实时状态：云直连有没有会话 / 小爱语音 MQTT 在不在
     setKV('cfgCloud', c.cloud_on === '1' ? '已登录' : '未登录（填好后保存即会自动登录）',
       c.cloud_on === '1' ? 'ok' : 'warn');
@@ -1446,124 +1349,6 @@
     applyTheme(saved || 'system');
   }
 
-  /* ═══════════ 媒体蓝牙闭环校验（隐藏式设置）═══════════
-     ★★★ 2026-10-04（「做成可调的。但是直接不显示界面。做一个抑制开关。开关打开之后就出现
-       多媒体蓝牙的绑定界面。这个开关连点5次。就出现微调界面。这样就能保证用户不误触发操作。」）
-       界面只露一行开关；开关打开 → 出现「车机媒体蓝牙」绑定区；
-       开关连点 5 次（2.5 秒内）→ 唤出/收起微调面板。
-     连点 5 次时前 4 次会瞬时切换开关，检测到第 5 次时把开关**复位回连点前的状态**，
-     保证「连点」只用于唤面板，不改变开关本身。
-     ★ 2026-10-04 修正（用户）：「解锁就解锁一次就行，媒体蓝牙只能做解锁的抑制，不能用作回执。
-       落锁没啥问题。」→ 解锁侧**不重发**（只做「人在车内 ⇒ 不重复解锁」的抑制）；
-       重发仅用于**上锁**闭环。 */
-  var btTaps = [], btBaseOn = false, BT_SUP_TAPS = 5, BT_SUP_WINDOW = 2500;
-
-  function renderBtSup() {
-    var s = json(call('carBtState'), {}) || {};
-    var on = s.enabled === '1';
-    var sw = $('swBtSup'); if (sw) sw.classList.toggle('on', on);
-    if ($('tagBtSup')) $('tagBtSup').textContent = on ? '已开启' : '已关闭';
-    if ($('btSupHint')) $('btSupHint').textContent = on
-      ? '已在车内（车机媒体蓝牙已连）时不再重复解锁；锁车后车机媒体蓝牙若未断开会重发上锁。解锁只发一次、不做重发。需先在下面绑定车机媒体蓝牙。'
-      : '开启后：用「车机媒体蓝牙」的连接态做判定 —— 已连=人在车内不重复解锁；锁车后未断开=重发上锁。';
-    if ($('btSupBind')) $('btSupBind').hidden = !on;
-    if ($('btSupBound')) $('btSupBound').textContent = s.mac ? ((s.name || '(未命名)') + ' · ' + s.mac) : '未绑定';
-    setKV('btSupConn', !s.mac ? '未绑定' : (s.connected === '1' ? '已连接' : '未连接'),
-      s.connected === '1' ? 'ok' : '');
-    if ($('btTuneRetry')) $('btTuneRetry').value = (s.retry == null ? 5 : s.retry);
-    if ($('btTuneInterval')) $('btTuneInterval').value = (s.interval == null ? 3 : s.interval);
-    $$('#btTuneChan .chip').forEach(function (c) { c.classList.toggle('active', c.dataset.v === (s.channel || 'ble')); });
-    renderBtList();
-  }
-
-  function renderBtList() {
-    var box = $('btSupList'); if (!box) return;
-    var arr = json(call('carBtPaired'), []) || [];
-    if (!arr.length) {
-      box.innerHTML = '<div class="hint">没读到已配对设备。请先到系统蓝牙里把手机与车机配成「媒体音频（A2DP）」，再回来点。</div>';
-      return;
-    }
-    box.innerHTML = '';
-    arr.forEach(function (d) {
-      var row = document.createElement('div');
-      row.className = 'bt-item' + (d.bound ? ' bound' : '');
-      row.innerHTML = '<span class="bt-name">' + (d.name || '(未命名)') + (d.bound ? ' · 已绑定' : '') +
-        (d.connected ? ' <em>已连接</em>' : '') + '</span><span class="bt-mac">' + d.mac + '</span>';
-      row.addEventListener('click', function () {
-        call('carBtBind', d.mac, d.name || '');
-        toast('已绑定：' + (d.name || d.mac), 'ok');
-        renderBtSup();
-      });
-      box.appendChild(row);
-    });
-  }
-
-  if ($('rowBtSup')) {
-    $('rowBtSup').addEventListener('click', function () {
-      haptic('light');
-      var now = Date.now();
-      btTaps = btTaps.filter(function (t) { return now - t < BT_SUP_WINDOW; });
-      if (btTaps.length === 0) btBaseOn = $('swBtSup').classList.contains('on');
-      btTaps.push(now);
-      if (btTaps.length >= BT_SUP_TAPS) {
-        btTaps = [];
-        // 连点 5 次：先把开关复位回连点前的状态（连点不改变开关），再唤出/收起微调面板
-        $('swBtSup').classList.toggle('on', btBaseOn);
-        call('setCarBtSuppress', btBaseOn ? '1' : '0');
-        var t = $('btSupTune');
-        t.hidden = !t.hidden;
-        haptic('medium');
-        toast(t.hidden ? '微调已收起' : '微调面板已打开', 'ok');
-        renderBtSup();
-        return;
-      }
-      // 普通单击：切换开关
-      var on = !$('swBtSup').classList.contains('on');
-      $('swBtSup').classList.toggle('on', on);
-      haptic(on ? 'light' : 'medium');
-      call('setCarBtSuppress', on ? '1' : '0');
-      if (!on && $('btSupTune')) $('btSupTune').hidden = true;
-      renderBtSup();
-    });
-  }
-  if ($('btnBtSupPick')) {
-    $('btnBtSupPick').addEventListener('click', function () {
-      var box = $('btSupList');
-      box.hidden = !box.hidden;
-      if (!box.hidden) renderBtList();
-    });
-  }
-  if ($('btnBtSupClear')) {
-    $('btnBtSupClear').addEventListener('click', function () {
-      call('carBtClear');
-      if ($('btSupList')) $('btSupList').hidden = true;
-      toast('已清除车机媒体蓝牙绑定');
-      renderBtSup();
-    });
-  }
-  if ($('btTuneChan')) {
-    $$('#btTuneChan .chip').forEach(function (c) {
-      c.addEventListener('click', function () {
-        $$('#btTuneChan .chip').forEach(function (x) { x.classList.remove('active'); });
-        c.classList.add('active');
-      });
-    });
-  }
-  if ($('btnBtTuneSave')) {
-    $('btnBtTuneSave').addEventListener('click', function () {
-      var ac = $('btTuneChan') ? $('btTuneChan').querySelector('.chip.active') : null;
-      var ch = ac ? ac.dataset.v : 'ble';
-      call('setCarBtTune', $('btTuneRetry').value.trim(), $('btTuneInterval').value.trim(), ch);
-      if ($('btTuneHint')) { $('btTuneHint').className = 'hint ok'; $('btTuneHint').textContent = '已保存。'; }
-      toast('微调已保存', 'ok');
-      renderBtSup();
-    });
-  }
-  if ($('btnBtTuneClose')) {
-    $('btnBtTuneClose').addEventListener('click', function () {
-      if ($('btSupTune')) $('btSupTune').hidden = true;
-    });
-  }
 
   $('btnSaveCfg').addEventListener('click', function () {
     var btn = this, hint = $('cfgHint');
@@ -1576,7 +1361,10 @@
       //   落盘前由 CredentialManager 做 AES 加密，绝不写明文）。
       byd_user: $('cfUser').value.trim(),
       byd_pass: $('cfPass').value.trim(),
-      byd_pin: $('cfPin').value.trim()
+      byd_pin: $('cfPin').value.trim(),
+      // ★ 公版：日志接收地址（留空 = 不上传，只存本机）
+      log_host: $('cfLogHost') ? $('cfLogHost').value.trim() : '',
+      log_port: $('cfLogPort') ? $('cfLogPort').value.trim() : ''
     })), {}) || {};
     if (r.ok === false) {
       hint.className = 'hint err'; hint.textContent = r.msg || '保存失败';
@@ -1702,17 +1490,23 @@
     } catch (e) {}
     toast('复制失败，请长按选中后手动复制');
   });
+  /* ★ 公版：手动上传日志 —— 全 App 唯一的网络出口，用户不点就永远不发。 */
+  if ($('btnLogUp')) $('btnLogUp').addEventListener('click', function () {
+    try { call('logUploadNow'); } catch (e) {}
+    toast('已提交上传，结果看上面那行');
+    setTimeout(loadConfig, 1500);   // 回读上传结果
+  });
+
   function loadKeepAlive() {
     var bat = call('batteryIgnored') === '1';
     setKV('keepBattery', bat ? '已加入白名单' : '未加入（后台可能被杀）', bat ? 'ok' : 'warn');
     var perm = call('hasBlePerm') === '1';
     setKV('keepPerm', perm ? '已授权' : '未授权', perm ? 'ok' : 'danger');
     // ★★★ 3.14.125（方案二瘦身）：删除「双进程守护」（guardAlive）与「无障碍保活」（accAlive）
-    //   两行状态与按钮 —— 双进程互拉与无障碍锚点已整体移除，
+    //   两行状态与 btnAcc 按钮 —— GuardService / KeepAliveAccessibilityService 已整体移除，
     //   保活只保留 CDM（配套设备唤醒）+ 托管扫描 + 开机自启。
   }
   $('btnBattery').addEventListener('click', function () { call('requestBattery'); setTimeout(loadKeepAlive, 1200); });
-  $('btnAutoStart').addEventListener('click', function () { call('openAutoStart'); });
   $('btnPerm').addEventListener('click', function () { call('requestBlePerm'); setTimeout(loadKeepAlive, 1200); });
 
   $$('#chipTheme .chip').forEach(function (c) {
@@ -1882,8 +1676,6 @@
       setTimeout(loadBle, 800);
     },
     onBleState: function (s) { renderBle(json(s, {}) || {}); },
-    /* ★ 3.14.44：原生把「后台常驻」状态推过来（关联成功后立即刷新，不用等下一次轮询） */
-    onCompanion: function (s) { renderCompanion(json(s, {}) || {}); },
     /* ★ 2026-10-03：onKeySync（登录直下发结果回调）已随链路删除。 */
     // ★ 3.14.14：媒体蓝牙探测已随抑制功能一起移除
     /* ★ 3.14.0 扫码授权事件（原生 WatchQrService → 界面）；3.14.96 恢复 */

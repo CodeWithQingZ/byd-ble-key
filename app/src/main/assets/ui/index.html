@@ -380,23 +380,8 @@
         <div class="kv switch-row"><span class="kv-k">后台守护运行</span>
           <span class="switch" id="swKeeper"><i></i></span></div>
 
-        <!-- ★★★ 3.14.44（用户：「你蓝牙扫描的方式压根就不支持息屏 / 后台 / 划掉后台」）：
-             系统级「后台常驻」。点一次 → 弹一次系统确认框选中车机 → 之后由 **Android 系统
-             自己**盯着车机 MAC 扫描；划掉 App、息屏、后台，车机一靠近就把 App 唤醒，
-             并允许在后台合法启动蓝牙前台服务。
-             这是 Google 官方给「外部设备自动重连」场景的**唯一**后台存活通道
-             （CompanionDeviceManager + REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND）。
-             点这一行即可开启，状态实时显示在右侧。 -->
-        <div class="kv switch-row"><span class="kv-k">后台常驻（系统级唤醒）</span>
-          <span class="kv-v" id="companionTxt">检测中…</span></div>
-        <!-- ★ 2026-10-03：「蓝牙钥匙（零扫码同步）」入口已删除 —— 登录直下发整条链路移除，
-             蓝牙钥匙唯一来源 = 扫码授权（上方「🔑 扫码授权钥匙」按钮）。 -->
-        <!-- ★ 2026-09-29：保活在线率 —— 决定「MQTT 搬进 App 后小爱还能不能叫动」的关键指标 -->
-        <div class="kv switch-row"><span class="kv-k">后台在线率</span>
-          <span class="kv-v" id="uptimeTxt">检测中…</span></div>
       </div>
 
-      <!-- ★ 3.14.14：媒体蓝牙抑制已移除（媒体不再参与控车决策） -->
 
       <!-- 阈值 -->
       <div class="card">
@@ -489,7 +474,7 @@
            选上就行，选完之后显示正在建立或者是已开启状态；关闭一次再重新点开就重新建立一次，
            重新建立时卡片名称不能变，不然还得去小爱自定义训练里重新配置」）：
            勾选 → 一键在巴法云账号里建卡 → 米家加「巴法」平台即可同步出卡片。
-           卡名固定（原生 BemfaCards.ALL，与 动作表 的 CARD_NAMES 逐字一致）；
+           卡名固定（原生 BemfaCards.ALL，与 cloud/qinl_actions.py 的 CARD_NAMES 逐字一致）；
            云端已存在的卡一律跳过不覆盖 —— 所以小爱训练里的绑定永远不会失效。 -->
       <div class="card" id="cardCards">
         <div class="sec-inline">小爱卡片<span class="chan-tag" id="tagCards">未开启</span></div>
@@ -507,17 +492,24 @@
         <div class="hint" id="cardsHint">填好上面的巴法云 UID 并保存后，点「刷新状态」。</div>
       </div>
 
-      <!-- 日志只存在手机本机（保留 7 天），**不上传任何服务器**。
-           遇到问题点「读取」再「复制全部」，把内容发给开发者即可。 -->
+      <!-- ★ 公版（2026-10-06）：日志**不再自动上传** —— 平时只写本机文件，
+           发不发、什么时候发，由用户点「上传日志」那一下自己决定。
+           发出的日志每条都带**设备标识**（车机蓝牙 MAC），用来区分是哪台车传的。 -->
       <div class="card">
         <div class="sec-inline">运行日志</div>
-        <div class="hint">日志只保存在手机本机（保留 7 天），<b>不会上传到任何服务器</b>。
-          遇到问题点「读取」再「复制全部」，把内容发给开发者即可。</div>
-        <div class="kv" id="kvLogUp"><span class="kv-k">日志存储</span><span class="kv-v">--</span></div>
+        <div class="hint">日志只保存在手机本机（保留 7 天），<b>不会自动上传</b>。<br>
+          需要作者帮你看问题时，点下面的「上传日志」就会发到作者那边 —— 发出的日志会带上<b>你这台车的蓝牙标识</b>，用来区分是谁传的。<br>
+          <span style="opacity:.75">（手机用 4G/5G 流量时可用；<b>纯 IPv4 的老 WiFi 可能发不出去</b>，换成流量再点一次。）</span></div>
+        <div class="kv" id="kvLogUp"><span class="kv-k">日志上传</span><span class="kv-v">--</span></div>
+        <div class="fld-row" style="display:flex;gap:8px">
+          <label class="fld" style="flex:2"><span>接收地址 / URL（留空 = 用内置）</span><input id="cfLogHost" placeholder="内置作者地址（留空即用），也可填你自己的" autocomplete="off" spellcheck="false"></label>
+          <label class="fld" style="flex:1"><span>端口</span><input id="cfLogPort" placeholder="8799" inputmode="numeric" autocomplete="off"></label>
+        </div>
         <textarea id="logBox" class="logbox" readonly rows="6" placeholder="点「读取」载入最近日志"></textarea>
         <div class="ble-actions" style="margin-top:10px">
           <button class="btn btn-ghost" id="btnLogRead">读取</button>
           <button class="btn btn-ghost" id="btnLogCopy">复制全部</button>
+          <button class="btn btn-primary" id="btnLogUp">上传日志</button>
         </div>
       </div>
 
@@ -527,58 +519,12 @@
              否则 setKV() 找不到 .kv-v 会抛 TypeError（详见 app.js setKV 注释） -->
         <div class="kv" id="keepBattery"><span class="kv-k">电池优化白名单</span><span class="kv-v">--</span></div>
         <div class="kv" id="keepPerm"><span class="kv-k">蓝牙权限</span><span class="kv-v">--</span></div>
-        <!-- ★★★ 3.14.125（方案二瘦身）：删除「双进程守护」与「无障碍保活」两行 ——
-             双进程互拉与无障碍锚点已整体移除，保活只保留 CDM（配套设备唤醒）+ 托管扫描 + 开机自启。 -->
         <div class="ble-actions">
           <button class="btn btn-primary" id="btnBattery">申请电池白名单</button>
-          <button class="btn btn-ghost" id="btnAutoStart">自启动设置</button>
           <button class="btn btn-ghost" id="btnPerm">申请蓝牙权限</button>
         </div>
       </div>
 
-      <!-- ★★★ 2026-10-04（「做成可调的。但是直接不显示界面。做一个抑制开关。开关打开之后就出现
-           多媒体蓝牙的绑定界面。这个开关连点5次。就出现微调界面。这样就能保证用户不误触发操作。」）：
-           媒体蓝牙 —— **隐藏式设置**：
-             · 普通用户只看得到一行开关；
-             · 开关打开后才出现「车机媒体蓝牙」绑定区（选已配对设备）；
-             · 开关**连点 5 次**才唤出微调面板（上锁重试上限 / 间隔 / 通道）。
-           ★ 修正（用户）：「解锁就解锁一次就行，媒体蓝牙只能做解锁的抑制，不能用作回执。落锁没啥问题。」
-             → 解锁**只发一次**，媒体蓝牙只当「人在车内 ⇒ 不重复解锁」的抑制；重发仅用于**上锁**闭环。 -->
-      <div class="card" id="cardBtSup">
-        <div class="sec-inline">媒体蓝牙<span class="chan-tag ghost" id="tagBtSup">--</span></div>
-        <div class="kv switch-row" id="rowBtSup">
-          <span class="kv-k">媒体蓝牙抑制</span>
-          <span class="switch" id="swBtSup"><i></i></span>
-        </div>
-        <div class="hint" id="btSupHint"></div>
-
-        <!-- 绑定区：开关打开才显示 -->
-        <div id="btSupBind" hidden>
-          <div class="kv"><span class="kv-k">已绑定车机</span><span class="kv-v" id="btSupBound">未绑定</span></div>
-          <div class="kv"><span class="kv-k">当前连接</span><span class="kv-v" id="btSupConn">--</span></div>
-          <div class="ble-actions" style="margin-top:10px">
-            <button class="btn btn-ghost" id="btnBtSupPick">选择车机媒体蓝牙</button>
-            <button class="btn btn-ghost" id="btnBtSupClear">清除绑定</button>
-          </div>
-          <div id="btSupList" class="bt-list" hidden></div>
-        </div>
-
-        <!-- 微调区：开关连点 5 次才显示 -->
-        <div id="btSupTune" hidden>
-          <div class="hint">以下仅作用于「上锁」闭环（解锁只发一次、不做重发）。</div>
-          <div class="fld"><span>上锁重试上限</span><input id="btTuneRetry" inputmode="numeric" placeholder="5"></div>
-          <div class="fld"><span>上锁间隔(秒)</span><input id="btTuneInterval" inputmode="numeric" placeholder="3"></div>
-          <div class="chips" id="btTuneChan">
-            <button class="chip" data-v="ble">仅蓝牙</button>
-            <button class="chip" data-v="cloud">蓝牙优先·云端兜底</button>
-          </div>
-          <div class="ble-actions" style="margin-top:10px">
-            <button class="btn btn-primary" id="btnBtTuneSave">保存微调</button>
-            <button class="btn btn-ghost" id="btnBtTuneClose">收起微调</button>
-          </div>
-          <div class="hint" id="btTuneHint"></div>
-        </div>
-      </div>
 
       <!-- ★★ 2026-09-29（用户：「添加app控制日志」）：
            控制台账 —— 每一次控车（蓝牙 / 云端）都记一行：几点、干了什么、
@@ -615,7 +561,7 @@
       <div class="card">
         <div class="sec-inline">关于</div>
         <div class="kv"><span class="kv-k">版本</span><span class="kv-v" id="abVersion">--</span></div>
-        <div class="kv"><span class="kv-k">性质</span><span class="kv-v">公益免费版</span></div>
+        <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
         <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">lele</span></div>
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
         <div class="about-author">
@@ -625,7 +571,8 @@
              蓝牙钥匙等敏感信息，全部只保存在<b>你自己的手机</b>上（加密存储），
              <b>不经过任何服务器、任何第三方</b>：App 直接跟比亚迪官方云端通信。
              代码干什么、数据去哪，全部清清楚楚。</p>
-          <p>如果它帮到了你，欢迎分享给身边的朋友。</p>
+          <p>如果它帮到了你，欢迎分享给身边的朋友。有问题或建议随时联系我：
+             <b>your@email.com</b></p>
         </div>
       </div>
     </section>
@@ -707,21 +654,18 @@
       </div></div>
       <div class="t-step"><div class="t-num">2</div><div>
         <b>小爱语音（可选）</b>
-        <p>想用<b>手机上的小爱同学</b>喊一嗓子控车（手机自带的小爱，不是小爱音箱），到设置页填<b>巴法云 UID</b>（32 位私钥）并保存，状态会显示「已在线」。不填就完全不启用，一点电都不耗。</p>
-        <p>然后在设置页「<b>小爱卡片</b>」里点「刷新状态」→ 勾选要用的功能卡 →「开启所选」，App 会直接在你巴法云账号里建好这些设备；再到 <b>米家 → 我的 → 其他平台设备 → 添加「巴法」</b>，卡片就同步出来了。<b>卡名固定不变</b>，别改（改了小爱自定义训练里的绑定就全废）。</p>
-        <div class="t-pic">🎙️ 巴法云 UID → 小爱卡片「开启所选」→ 米家加「巴法」</div>
+        <p>想用小爱音箱喊一嗓子控车，到设置页填巴法云 UID（32 位私钥），保存后自动连上，状态会显示「已在线」。不填就完全不启用，一点电都不耗。</p>
+        <div class="t-pic">🎙️ 巴法云 UID → 小爱语音 已在线</div>
       </div></div>
       <div class="t-step"><div class="t-num">3</div><div>
-        <b>蓝牙钥匙 + 后台守护（蓝牙页）</b>
-        <p>先点「<b>🔑 扫码授权钥匙</b>」：手机上打开<b>比亚迪官方 App</b>，用它的「扫一扫」扫本页弹出的码，并在官方 App 里点<b>确认授权</b>，钥匙就自动写入本机（不用手抄任何东西）。</p>
-        <p>再打开「<b>走近自动解锁</b>」「<b>离开自动锁车</b>」「<b>后台守护运行</b>」三个开关，第一次会要「附近的设备」权限。之后人靠近车门自动解锁、走远自动锁车+熄火+关窗。</p>
-        <div class="t-pic">🔑 官方 App 扫码授权 → 三个开关打开 → 🚶 靠近解锁 / 走远锁车</div>
+        <b>启动蓝牙守护（蓝牙页）</b>
+        <p>打开「后台守护运行」，第一次会要「附近的设备」权限。之后人靠近车门自动解锁、走远自动锁车+熄火+关窗。</p>
+        <div class="t-pic">🚶 靠近 → 🔓 解锁　　🚶 走远 → 🔒 锁车</div>
       </div></div>
       <div class="t-step"><div class="t-num">4</div><div>
         <b>远程控车（车辆页）</b>
-        <p>解锁 / 锁车 / 开尾箱 / 关车窗 / 闪灯 / 寻车 / 启动 / 熄火，外加<b>远程空调</b>：设温度（16~30℃）→ 选持续时长（10~25 分）→ 点「开启空调」；左边「预约时间」拖到某个时刻就是到点自动开。车机在线毫秒级执行，不在线自动走云端（10~30 秒）。</p>
-        <p><b>风量在比亚迪协议里不可远程设置</b> —— 那根滑条只记在本机供你自己看，不影响车机实际风量。</p>
-        <div class="t-pic">❄️ 设温度 → 选持续时长 → 开启空调（风量只记本机）</div>
+        <p>解锁/锁车/后备箱/关窗/闪灯/寻车/启动/熄火 + 远程空调（温度/时长/风量）。车机在线毫秒级执行，不在线自动走云端（10~30 秒）。</p>
+        <div class="t-pic">❄️ 设温度 → 选时长风量 → 开启空调</div>
       </div></div>
       <div class="t-step"><div class="t-num">5</div><div>
         <b>操作反馈与音效</b>
@@ -735,8 +679,7 @@
       </div></div>
       <div class="t-step"><div class="t-num">7</div><div>
         <b>遇到问题？</b>
-        <p>到蓝牙页点「立即连接」重新连一次；还不行就等一分钟再试（车机单会话偶尔要重试）。车况取不到时，到设置页点「🔍 诊断」，它会把这整条链路的真实返回摊开。</p>
-        <p>要发给作者看：设置页「运行日志」点「读取」→「复制全部」，连同问题一起发到 <b>your@email.com</b>。</p>
+        <p>到蓝牙页点「立即连接」重新连一次；还不行就等一分钟再试（车机单会话偶尔要重试）。</p>
       </div></div>
     </div>
     <div class="sheet-actions">

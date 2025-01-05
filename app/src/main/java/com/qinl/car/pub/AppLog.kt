@@ -64,8 +64,8 @@ object AppLog {
     /**
      * ★ 3.14.73（安全审计 run-1）：**标识符进日志前必须过这一道**。
      *
-     * 背景：日志会被 [LogUploader] 以**明文 HTTP** 上传到电脑端 /log，还会被
-     * [CrashHandler] 内嵌进崩溃记录并落盘。而 VIN / 车机蓝牙 MAC / 手表 uid /
+     * 背景：日志会被 [LogUploader] 写进本机文件，用户手动上传时以**明文 HTTP** 发出；
+     * 还会被 [CrashHandler] 内嵌进崩溃记录并落盘。而 VIN / 车机蓝牙 MAC / 手表 uid /
      * 蓝牙钥匙 dk 都是能把「这台设备」关联到「哪辆车、哪个车主」的标识符 ——
      * 一旦进了日志，就等于明文外发（审计记录的 confirmed #2）。
      *
@@ -73,6 +73,9 @@ object AppLog {
      *
      * ⚠ 只脱敏**进日志**的那一份。界面/回执该显示完整值就显示完整值 ——
      *   那是用户自己的屏幕，不是外发通道。
+     *
+     * ★ 唯一例外：日志**行首的设备标识**（[LogUploader.deviceTag]）有意用完整的
+     *   车机蓝牙 MAC —— 那是给接收端区分"哪台车传的"用的，是开发者明确要求的。
      */
     fun maskId(s: String?): String {
         val v = s?.trim().orEmpty()

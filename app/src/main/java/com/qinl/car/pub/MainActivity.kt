@@ -40,7 +40,11 @@ class MainActivity : AppCompatActivity() {
     private var bridge: WebBridge? = null
     private var launcher: androidx.activity.result.ActivityResultLauncher<Array<String>>? = null
 
-    /** ★ 3.14.44：配套设备关联的系统选择框（CompanionDeviceManager 要求必须由用户手动确认） */
+    /**
+     * ★★★ 3.14.141（用户：「做一版 CDM 和 GATT 的版本」）：CDM 关联的系统选择框。
+     *   用 ActivityResultLauncher 而不是 startIntentSenderForResult，是为了不占用
+     *   onActivityResult（那条链路已被 WebBridge 的图片选择器占了）。
+     */
     private var cdmPickLauncher: androidx.activity.result.ActivityResultLauncher<
         androidx.activity.result.IntentSenderRequest>? = null
 
@@ -58,9 +62,7 @@ class MainActivity : AppCompatActivity() {
             maybeRequestBgLocation()
         }
 
-        // ★★★ 3.14.44：配套设备关联选择框。
-        //   用 ActivityResultLauncher 而不是 startIntentSenderForResult，
-        //   是为了不占用 onActivityResult（那条链路已被 WebBridge 的图片选择器占用）。
+        // ★★★ 3.14.141：CDM 关联选择框的 launcher（见字段注释）。
         cdmPickLauncher = registerForActivityResult(
             ActivityResultContracts.StartIntentSenderForResult()
         ) { r ->
@@ -148,23 +150,28 @@ class MainActivity : AppCompatActivity() {
             if (!isFinishing && !isDestroyed) autoGrantAutoUnlockPermissions()
         }, 700)
 
-        // ★★★ 3.14.44：权限框弹完后，再弹「关联车机」（系统对话框不能叠着弹）。
-        //   关联成功一次即永久生效 —— 之后由**系统**替我们盯着车机 MAC，
-        //   划掉 App、息屏、后台，车机一进范围就会把 App 唤醒并提权。
-        //   这是 Android 12+ 官方唯一允许的后台启动前台服务通道。
+        // ★★★ 3.14.141（CDM 探针）：权限框弹完后，再弹「关联车机」——系统对话框不能叠着弹。
+        //   关联成功一次即永久生效：之后由**系统**替我们盯着车机 MAC，
+        //   车机一进范围就把 App 唤醒（划掉后台、息屏都算）。
         web.postDelayed({
             if (!isFinishing && !isDestroyed) ensureCompanion()
         }, 3500)
+
+        // ★★★ 3.14.141（GATT 探针）：App 起来后也主动尝试启动一次。
+        //   另一处启动点在 BleScanService 扫到车机时（那里才拿得到 MAC），两处都是幂等的。
+        web.postDelayed({
+            if (!isFinishing && !isDestroyed) GattProbe.ensureStarted(this)
+        }, 6000)
 
         // ★★★ 2026-10-03：启动自动同步蓝牙钥匙已删除（登录直下发整条链路移除）。
         //   蓝牙钥匙唯一来源 = 扫码授权，不再在启动时用账号态去直查主域。
     }
 
     /**
-     * ★★★ 3.14.44（用户：「你扫描的方式压根就不支持息屏 / 后台 / 划掉后台」）★★★
+     * ★★★ 3.14.141（用户：「做一版 CDM 和 GATT 的版本」）★★★
      *
-     * 确保「配套设备（CompanionDeviceManager）」通道就绪。这是 Google 官方
-     * 给「车机 / 手表」这类外部设备场景的**唯一**后台存活正道：
+     * 确保 CDM（配套设备）通道就绪。这是 Google 官方给「车机 / 手表」这类外部设备场景的
+     * **唯一**后台存活正道（3.14.44 引入 → 3.14.132 瘦身删掉 → 本版恢复）。
      *
      *   · 官方《Restrictions on starting a foreground service from the background》豁免清单：
      *       "Your app uses the Companion Device Manager and declares the
@@ -174,8 +181,9 @@ class MainActivity : AppCompatActivity() {
      *       "The app will be kept alive for as long as the device is nearby.
      *        If the app is not running at the time device gets connected, the app will be woken up."
      *
-     * 三步走：已关联 → 只补一次观察注册；未关联 → 弹一次系统对话框让用户选中车机。
-     * 幂等，重复调用无副作用。
+     * 三步走：已关联 → 只补一次观察注册；未关联 → 弹一次系统对话框让用户选中车机。幂等，重复调用无副作用。
+     *
+     * ⚠ 本版 CDM 只做「观测 + 唤醒」，**不参与任何判定**（按用户「先不加判断」的要求）。
      */
     fun ensureCompanion(force: Boolean = false) {
         try {
@@ -184,37 +192,35 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             if (!CarCompanion.canObserve()) {
-                AppLog.add("CDM：系统低于 Android 12，没有 CompanionDeviceService；后台唤醒只能靠托管扫描")
+                AppLog.add("CDM：系统低于 Android 13，没有配套设备观察能力")
                 return
             }
             val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
             if (mac.isNotEmpty() && CarCompanion.isAssociated(this, mac)) {
-                // 已关联：只需要确保观察注册还在（系统重启/用户撤销后可能丢）
+                // 已关联：只需要确保观察注册还在（系统重启 / 用户撤销后可能丢）
                 CarCompanion.startObserving(this, mac)
                 return
             }
-            // ★★★ 3.14.45（用户：「每次 app 打开就会弹一个寻找中的界面……每次都要点」）：
-            //   已经自动问过一次 → 永不自动弹框。根因是小米 HyperOS 的 myAssociations 漏报
-            //   已关联的 BLE 设备，导致 isAssociated 每次判 false、每次开 App 都弹。
-            //   这里用本地「已询问」标记兜住：最多骚扰一次，之后由用户自行决定是否手动重开。
-            // ★ 3.14.114（用户：「点了没反应」）：手动点击必须能重新弹框 ——
-            //   force=true 时无视 everAsked 门控。那道闸只该拦「自动弹框」，不该拦用户主动点。
+            // ★ 3.14.45：已经自动问过一次 → 永不自动弹框。
+            //   根因：小米 HyperOS 的 myAssociations 会漏报已关联的 BLE 设备，
+            //   导致 isAssociated 每次判 false、每次开 App 都弹框。
+            //   force=true 时无视这道闸（留给用户主动重开）。
             if (!force && CarCompanion.everAsked(this)) {
-                AppLog.add("CDM：已询问过关联，跳过自动弹框（需要时可在蓝牙页手动重开）")
+                AppLog.add("CDM：已询问过关联，跳过自动弹框")
                 return
             }
-            // 未关联：必须在界面可见时才能弹系统对话框
             AppLog.add(
-                "CDM：尚未关联车机" + (if (mac.isEmpty()) "（车机 MAC 还没拿到，先连一次车）" else "（$mac）") +
+                "CDM：尚未关联车机" +
+                    (if (mac.isEmpty()) "（车机 MAC 还没拿到，先连一次车）" else "（$mac）") +
                     "，弹系统对话框请求关联"
             )
             CarCompanion.associate(
                 this,
                 { m ->
-                    AppLog.add("CDM：关联完成 → 后台常驻已开启（$m），划掉 App 也能被系统唤醒")
+                    AppLog.add("CDM：关联完成 → 系统开始替我们盯车机进出（$m）")
                     try {
                         android.widget.Toast.makeText(
-                            this, "已开启后台常驻：划掉 App 也能自动解锁", android.widget.Toast.LENGTH_LONG
+                            this, "已关联车机：系统开始替我们盯它进出", android.widget.Toast.LENGTH_LONG
                         ).show()
                     } catch (_: Throwable) {}
                 },

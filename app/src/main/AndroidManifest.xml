@@ -28,7 +28,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- ★★★ 2026-10-01（F3 修复）：震动反馈权限。
          前端 app.js 从很早就调 call('haptic', ...)（切页/按下/解锁锁车），
@@ -47,42 +46,38 @@
          ★ 这是"息屏也能解锁上锁"的硬前提，缺它后面所有保活都白做。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- ★★★ 3.14.44（用户：「你扫描的方式压根就不支持息屏 / 后台 / 划掉后台」）★★★
-         接入 CompanionDeviceManager —— Google 官方给「外部设备自动重连」场景的
-         **唯一**后台存活正道，也是 Android 12+ 后台启动前台服务的官方豁免条件。
+    <!-- ★★★ 3.14.141（用户 2026-10-05：「做一版 CDM 和 GATT 的版本」）★★★
+         恢复 3.14.44 引入、3.14.132 瘦身时删掉的 CDM 三件套权限。
 
-         官方《Restrictions on starting a foreground service from the background》豁免清单原文：
+         为什么必须有（官方《Restrictions on starting a foreground service from the background》
+         豁免清单原文）：
            "Your app uses the Companion Device Manager and declares the
             REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND permission or the
             REQUEST_COMPANION_RUN_IN_BACKGROUND permission.
-            **Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND.**"
+            Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND."
+         ⇒ 这是 Android 12+ **唯一官方允许**的「从后台启动前台服务」通道；
+           缺了它，后台 startForegroundService 一律抛 ForegroundServiceStartNotAllowedException。
 
-         官方《在后台通信》「保持连接」一节给车机/手表这类场景的方案原文：
-           "使用 CompanionDeviceService 和 REQUEST_COMPANION_RUN_IN_BACKGROUND 或
-            REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND 权限，从后台启动服务。"
+         REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE：允许调 startObservingDevicePresence，
+           让**系统自己去盯**车机 MAC —— 车机一进范围就把 App 唤醒（我们进程死没死都不影响）。
+           这就是「CDM」和「自己扫广播」的本质区别：**干活的人从我们换成了系统**。
 
-         ⇒ 缺了这三个权限，Android 12+ 上从后台 startForegroundService 一律抛
-           ForegroundServiceStartNotAllowedException —— 这就是「划掉后台就不动作」的架构级根因。
-         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。
-         ★ 3.14.125（方案二瘦身）：双进程互拉 / 心跳闹钟 / 无障碍锚点已删除，
-           CDM 与「托管扫描（PendingIntent）」一起成为「划掉后台仍能醒来」的主力通道，
-           本组权限因此更加关键。 -->
+         ⚠ 本版是纯探针：CDM 只用来观测 + 唤醒，不参与任何判定。
+         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。 -->
     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
 
+
     <!-- ★ 电池优化白名单（用户 2026-09-18：从最近任务划掉 App 后，靠近解锁不能失效）。
          REQUEST_IGNORE_BATTERY_OPTIMIZATIONS：申请电池优化白名单。国产 ROM 一旦把 App 纳入
            省电管控，锁屏几分钟就会把后台服务清掉 —— 这是"划掉后解锁失效"的系统级原因，
-           代码救不回来，必须让用户点一下授权。
-         ★ 3.14.125（方案二瘦身）：已删 SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM ——
-           心跳看门狗（ServiceWatchdogReceiver）随保活三件套一并移除；
-           开机自启（BootReceiver）只用 setAndAllowWhileIdle（无需精确闹钟授权）。 -->
+           代码救不回来，必须让用户点一下授权。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-    <!-- ★ 3.14.44：告诉系统「本应用要设置配套设备」（Associate 系统对话框靠它出现）。
-         官方《配套设备配对》要求声明此 feature。 -->
+    <!-- ★ 3.14.141：告诉系统「本应用要设置配套设备」—— 官方《配套设备配对》要求声明此 feature，
+         否则系统的「允许 BYD 控车访问 BYD BLE3 吗」关联对话框不会出现。 -->
     <uses-feature android:name="android.software.companion_device_setup" />
 
     <application
@@ -132,20 +127,16 @@
             android:stopWithTask="false"
             android:exported="false" />
 
-        <!-- ★★★ 3.14.44：配套设备服务（CompanionDeviceService，Android 12+）。
-             声明 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求
-             （AOSP CompanionDeviceService 类注释指定，缺一系统就不 bind）。
+        <!-- ★★★ 3.14.141：配套设备服务（CompanionDeviceService，Android 12+）。
+             声明这个 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求
+             （AOSP CompanionDeviceService 类注释指定，缺一 system_server 就不 bind）。
 
              它换来的能力：
                · 车机进入 BLE 范围时，**系统**直接 bind 本服务并把 App 唤醒
                  （App 已被划掉、进程不在，照样被唤醒）；
                · 被 bind 期间进程优先级提升，低内存杀手不优先杀；
-               · 凭 Manifest 里的
-                 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND
-                 豁免，可以在后台合法启动 BleScanService 前台服务。
-
-             ★ 3.14.125（方案二瘦身）：双进程互拉 / 心跳闹钟 / 无障碍锚点全部删除后，
-               本服务与「托管扫描（PendingIntent）」一起成为「划掉后台仍能醒来」的两条主力通道。
+               · 凭 Manifest 里 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND
+                 的豁免，可以在后台合法启动 BleScanService 前台服务。
 
              ⚠ exported 必须为 true —— 调用方是系统（system_server），不是本应用。 -->
         <service
@@ -157,15 +148,5 @@
             </intent-filter>
         </service>
 
-        <!-- MY_PACKAGE_REPLACED：覆盖安装新版本后系统会杀掉旧进程，这里顺手把服务拉回来，
-             否则用户装完新 APK 得手动打开一次 App 才有蓝牙解锁。
-             ★ 3.14.125：不再经由 ServiceWatchdogReceiver（已删），
-               BootReceiver 内部直接用 PendingIntent.getForegroundService 排豁免闹钟。 -->
-        <receiver android:name=".BootReceiver" android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
     </application>
 </manifest>

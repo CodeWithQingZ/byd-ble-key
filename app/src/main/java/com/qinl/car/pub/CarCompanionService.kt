@@ -35,22 +35,34 @@ import androidx.core.content.ContextCompat
 @RequiresApi(Build.VERSION_CODES.S)
 class CarCompanionService : CompanionDeviceService() {
 
-    /** 车机进入 BLE 范围（系统唤醒了我们） */
+    /**
+     * 车机进入 BLE 范围 —— 系统把我们唤醒了。
+     *
+     * ★★★ 3.14.141（用户：「做一版 CDM 和 GATT 的版本」）：本版是**纯探针**，
+     *   这里只记日志 + 拉起服务，**不做任何判定**
+     *   （3.14.127 那句「CDM 命中即信、一票否决误锁」属于判定逻辑，
+     *    按用户「先不加判断」的要求本版不启用）。
+     *
+     *   判读重点：这条日志**在息屏时来不来** —— 来，就说明「让系统替我们盯车」这条路走得通。
+     */
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
         val mac = associationInfo.deviceMacAddress?.toString().orEmpty()
-        AppLog.add("★ CDM 系统唤醒：车机进入范围 ${AppLog.maskId(mac)} → 凭豁免权拉起蓝牙服务")
-        // ★ 3.14.127：登记「系统级判定：车机在范围」。BleScanService 用它一票否决
-        //   「进程内扫描没收到广播 = 走远」——这是两次「车自己熄火」的根治点（详见那边注释）。
-        BleScanService.markCdmPresent()
+        AppLog.add("[CDM探针] ★ 设备出现（系统级）：${AppLog.maskId(mac)}｜屏=" + screenWord())
         wakeBleService()
     }
 
-    /** 车机离开 BLE 范围 */
+    /** 车机离开 BLE 范围 —— 系统告诉我们它走了。 */
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
         val mac = associationInfo.deviceMacAddress?.toString().orEmpty()
-        AppLog.add("CDM：车机离开范围 ${AppLog.maskId(mac)}")
-        // ★ 3.14.127：撤销上面的信任 —— 车机真走了，得让 lostLong 正常工作（该锁就锁）。
-        BleScanService.markCdmGone()
+        AppLog.add("[CDM探针] ✗ 设备消失（系统级）：${AppLog.maskId(mac)}｜屏=" + screenWord())
+    }
+
+    /** 当前屏幕是否亮着 —— 「熄屏时 CDM 还灵不灵」是本次测试的核心，必须记进日志。 */
+    private fun screenWord(): String = try {
+        val pm = getSystemService(POWER_SERVICE) as? android.os.PowerManager
+        if (pm?.isInteractive == true) "亮" else "灭"
+    } catch (_: Throwable) {
+        "?"
     }
 
     /**

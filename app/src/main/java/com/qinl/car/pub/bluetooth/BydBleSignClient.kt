@@ -1413,13 +1413,33 @@ class BydBleSignClient private constructor(private val context: Context) {
                         }
 
                         // 车机回 3d00 = 执行确认，data[5] 是动作码（解锁 0x01 / 闭锁 0x03）
+                        //
+                        // ★★★ 3.14.144（用户 2026-10-06「自动锁车报成功车没锁」）：
+                        //   **必须等本会话真的发出过控制帧**才认这个确认。
+                        //
+                        //   实测 phone-20261006.log 12:50:10 / 13:43:30：车机在我们刚写完 2902
+                        //   描述符、**握手都还没开始**时，就会先推一个 3d00 过来（上一步的残留，
+                        //   或订阅时的主动上报）。旧代码照单全收当作「执行确认」⇒ finishOnce(success)
+                        //   ⇒ 立刻 disconnect ⇒ onDescriptorWrite 回调被取消 ⇒ sendAppRnd / 认证 /
+                        //   控制帧**一帧都没发出去**，而上层已经记成「完成」。
+                        //   12:50:10 那条链的 熄火 / 关车窗 / 锁车 三步全被这么吃掉（全天只发出 1 帧
+                        //   控制帧 = 关空调 0x08），车根本没锁；13:43:30 又吃掉 熄火 / 关车窗 两步。
+                        //   ⇒ 未发控制帧时只记录、**不结束**，让握手继续走完。
+                        //
+                        //   （**不要**加 action == cmdCode 的校验：10-03 实测熄火发出 0x09、车机回
+                        //     0x0b，两者本来就不相等，硬校验会把本来正常的成功也判死。）
                         if (data[2] == 0x3d.toByte() && data[3] == 0x00.toByte()) {
                             val action = if (data.size > 5) data[5].toInt() and 0xff else -1
-                            writeDiag("   ★★ 车机执行确认 3d00，action=0x%02x".format(action))
-                            gotConfirm = true
-                            isHandshakeDone = true
-                            handler.removeCallbacks(timeoutRunnable)
-                            finishOnce(Result.success("车机已确认执行，action=0x%02x".format(action)))
+                            if (ctrlSent) {
+                                writeDiag("   ★★ 车机执行确认 3d00，action=0x%02x".format(action))
+                                gotConfirm = true
+                                isHandshakeDone = true
+                                handler.removeCallbacks(timeoutRunnable)
+                                finishOnce(Result.success("车机已确认执行，action=0x%02x".format(action)))
+                            } else {
+                                writeDiag("   · 车机推送 3d00（action=0x%02x）但本会话尚未发出控制帧" +
+                                    " → 仅记录，不结束（继续握手）".format(action))
+                            }
                             return
                         }
 
