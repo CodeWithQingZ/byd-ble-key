@@ -144,21 +144,23 @@ object LogUploader {
             }
         }
         if (snapshot.isEmpty()) return
+        // ★ 统一生成「带前缀」的行：`[时间] [设备标识] 内容`。
+        //   ⚠ **写盘和上传必须用同一份** —— 否则上传上去的行就没有设备标识，
+        //   接收端分不清是哪台车（2026-10-06 实测：全落到 unknown/ 目录，等于白收）。
+        val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+        val tag = "[" + deviceTag() + "] "
+        val tagged = snapshot.map { "[$ts] $tag$it" }
         // 只有真要上传时，才进"待上传"队列（上传成功才清，失败留着下次再传，不丢）。
         if (upload) {
             synchronized(upBuf) {
-                upBuf.addAll(snapshot)
+                upBuf.addAll(tagged)
                 while (upBuf.size > MAX_BUFFER) upBuf.removeAt(0)
             }
         }
         try {
             val f = todayFile()
             if (f != null) {
-                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-                // ★ 每行都打上**设备标识**（车机蓝牙 MAC）—— 上传后接收端把所有用户的日志
-                //   落在同一处，没有这个前缀就分不清是谁传的。没认车之前用 Android ID 兜底。
-                val tag = "[" + deviceTag() + "] "
-                f.appendText(snapshot.joinToString("\n") { "[$ts] $tag$it" } + "\n", Charsets.UTF_8)
+                f.appendText(tagged.joinToString("\n") + "\n", Charsets.UTF_8)
                 sweepOld()
             }
         } catch (_: Throwable) {
