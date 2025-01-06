@@ -49,7 +49,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   会话 G_dh，setSocG2/checkIkeyValid 改会话态），这些态**跨握手持久** ⇒ 诊断一旦
         //   跑过，后续握手会连环失败（10-04 实测：跑过诊断 134 次挂 130 次，没跑过 34 次过 33 次）。
         //   官方 BydAutoKey 用 `:probe` 独立进程（NativeProbeService）隔离正是这个原因。
-        //   完整实现见 F 盘备份 qinl-car-pub-next-bak-20261009-174243。
+        //   完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。
 
         // ★ 3.8.5：20s → 45s。前置序列本身就是 3 帧×2 遍 = 6 次写，
         //   其中 WakeUp 两遍都不应答、各要等满 FRAME_WAIT_MS(3s)，最坏 18s；
@@ -615,7 +615,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             // ★ 3.8.6：前置序列已删除 —— 官方 SDK 注释明确写 createAppRndFrame 是"连接后第一步发出"，
             //   而 3.8.1~3.8.5 实测的三种前置组合（1 帧 / 3 帧 / 3 帧×2 遍）**全部失败**，该方向已证伪。
             //   旧实现（HandshakePreSequence 类）已于 2026-10-09 废弃清理中整块删除
-            //   （完整留档见 F 盘备份 qinl-car-pub-next-bak-20261009-174243）。
+            //   （完整留档见 本地备份 qinl-car-pub-bak-20261009-174243）。
 
             try {
                 val dev = adapter.getRemoteDevice(targetMac)
@@ -1783,7 +1783,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                         //   ⇒ 结论：握手进程里**一个诊断调用都不许跑**。
                         //   ★ 2026-10-09 废弃清理：`LEGACY_INPROC_DIAG` 开关与 `LegacyBleDiag`
                         //     诊断类已整块删除（该开关自 3.14.151 起恒为 false、从未执行）。
-                        //     完整实现见 F 盘备份 qinl-car-pub-next-bak-20261009-174243。
+                        //     完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。
                         // ★★★ 3.14.173：stage=3（控制帧已发出去、只是没等到车端回执）改用**中性**措辞 ——
                         //   车机对**幂等**动作（如"前 12 秒刚解锁过、又点启动"）本就不回执，报"失败"是误伤。
                         //   ⚠ 关键字「未回执行结果」必须保留：`BleLinkage.tolerantNoAck` 靠它判「熄火宽容无回执」。

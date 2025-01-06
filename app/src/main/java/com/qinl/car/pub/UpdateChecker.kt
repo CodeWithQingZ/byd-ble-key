@@ -116,7 +116,7 @@ object UpdateChecker {
      *       3.15.64 定为云服务器（与日志同源），走 /update 路由。
      * 地址固定写死；若拉不到，再回退日志地址派生地址。
      */
-    private const val UPDATE_BASE = "http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN"
+    private const val UPDATE_BASE = "http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN"
 
     /** 依次尝试的清单地址：云服务器（主）→ 日志地址派生（备） */
     private fun updateUrls(): List<String> {
