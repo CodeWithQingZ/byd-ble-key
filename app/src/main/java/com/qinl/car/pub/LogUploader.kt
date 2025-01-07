@@ -143,7 +143,12 @@ object LogUploader {
                 out
             }
         }
-        if (snapshot.isEmpty()) return
+        if (snapshot.isEmpty()) {
+            // ★ 缓冲空也要能上传 —— uploadPending() 读的是**日志文件**，不依赖缓冲。
+            //   （旧写法这里直接 return，用户恰好在 30s flush 之后点「上传日志」就毫无反应。）
+            if (upload) uploadPending()
+            return
+        }
         // ★ 统一生成「带前缀」的行：`[时间] [设备标识] 内容`。
         //   ⚠ **写盘和上传必须用同一份** —— 否则上传上去的行就没有设备标识，
         //   接收端分不清是哪台车（2026-10-06 实测：全落到 unknown/ 目录，等于白收）。
@@ -220,12 +225,19 @@ object LogUploader {
      * ⚠ 本方法在单线程执行器上跑（flush 里调用），绝不能放主线程。
      */
     private fun uploadPending() {
-        val lines = synchronized(upBuf) {
-            if (upBuf.isEmpty()) return
-            ArrayList(upBuf)
+        // ★★★ 2026-10-06 修：上传内容 = **本机日志文件的尾部**，不是易失的内存缓冲。
+        //   旧实现发 upBuf（= 点按钮前那 30 秒的行 —— flush 每 30s 就把缓冲清空一次），
+        //   实测「19:50 蓝牙失败 → 19:54 点上传」传上来的只有 19:54 的靠近诊断，
+        //   失败过程一行都看不到（实机踩到，白跑一轮）。
+        //   改读文件：readRecent(600) 覆盖最近数百行，含 [蓝牙] 握手/认证细节。
+        val lines = try {
+            readRecent(600).split("\n").filter { it.isNotBlank() }
+        } catch (_: Throwable) { emptyList() }
+        if (lines.isEmpty()) {
+            lastUploadNote = "本机暂无日志可上传"
+            return
         }
-        // 地址列表恒非空（内置了作者地址）；万一为空就什么都不发、队列也**不清**，
-        // 用户填好地址再点一次「上传日志」，这批会一起发出去。
+        // 地址列表恒非空（内置了作者地址）；万一为空就什么都不发。
         val hosts = candidates()
         if (hosts.isEmpty()) {
             lastUploadNote = "未填写接收地址 —— 请先在上方填写地址，再点「上传日志」"

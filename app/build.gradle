@@ -435,8 +435,11 @@ android {
         //     按车机 MAC 分目录、保留 30 天）；用户在设置页填了地址就用用户填的。
         //   ★ 147 修「上传的日志没带设备标识」：flush() 把「[时间] [车机MAC] 内容」这一份
         //     **同时**用于写盘与上传（此前上传的是原始行 ⇒ 接收端全落 unknown/，等于白收）。
-        versionCode 249
-        versionName "3.14.147"
+        //   ★ 148 修「上传抓不到失败过程」：uploadPending() 改读**日志文件尾部**（readRecent(600)），
+        //     不再发那 30 秒的内存缓冲（实测 19:50 失败 → 19:54 上传，过程全丢）；
+        //     且缓冲为空时点「上传日志」也会真的上传（旧写法会直接 return 毫无反应）。
+        versionCode 250
+        versionName "3.14.148"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {
