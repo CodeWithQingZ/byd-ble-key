@@ -98,6 +98,8 @@ object AdvancedConfig {
         Param("scan.connLostLockMs", "scan", "断连判锁宽限", "曾经连上过、但失联超过这么久 → 判「人走远」→ 锁车。用来区分「真走远」和「偶尔一次重连」。", Kind.LONG, "30000", "ms", "3000", "600000", "1000"),
         Param("scan.connWindow", "scan", "中位窗样本数", "连接态 RSSI 的中位数窗口长度（抗单点野值：穿墙/口袋导致的偶发低值）。", Kind.INT, "6", "个", "1", "20", "1"),
         Param("scan.connNearConfirm", "scan", "解锁确认轮数", "连续这么多轮中位数达标才判「靠近」→ 解锁。调大＝更稳但解锁更慢。", Kind.INT, "2", "轮", "1", "10", "1"),
+        Param("scan.macFilter", "scan", "已认车用MAC过滤", "开启后：当车机用**静态广播地址**（实测广播地址==绑定地址）时，进程内扫描改用「按设备地址(MAC)」单条过滤（入口就干净、不会收进附近别的比亚迪车）；随机地址车型自动回退到服务UUID过滤。", Kind.BOOL, "1"),
+        Param("scan.mfrFilter", "scan", "随机地址用真身过滤", "开启后：当车机用**随机广播地址**（BLE3/U8 等）且已认到「真身 MAC」时，进程内扫描改用「按厂商数据真身」单条过滤——车多场景也只回调本车，不再收附近别的比亚迪车（解决「车多扫描慢」）。ROM 不支持时自动回退服务UUID过滤。", Kind.BOOL, "1"),
 
         // ── 连接与让路（GattProbe / MainActivity）──────────────────────────
         Param("gatt.reconnectMs", "link", "GATT 重连间隔", "断开后隔多久尝试重连。调大＝更省电、恢复慢。", Kind.LONG, "2000", "ms", "200", "60000", "100"),
@@ -121,6 +123,14 @@ object AdvancedConfig {
         Param("trend.hystLock", "trend", "锁车迟滞速率", "已在近处时，再判「远离→锁车」所需的反向速率。挡的是走远途中的野生负向尖峰。", Kind.DOUBLE, "5.0", "dB/s", "0.1", "50", "0.1"),
         Param("trend.hystUnlock", "trend", "解锁迟滞速率", "已在远处时，再判「靠近→解锁」所需的正向速率。比锁车侧低（走回来时信号梯度本就平缓）。", Kind.DOUBLE, "2.5", "dB/s", "0.1", "50", "0.1"),
 
+        // ── RSSI 净化与自适应迟滞（ProximityRssiFilter，参考咚咚钥匙判定引擎）──
+        Param("prox.emaAlpha", "trend", "EMA 平滑系数", "RSSI 指数平滑系数（咚咚 0.2）。调小＝更平滑更稳但更滞后；调大＝更跟手但更抖。", Kind.DOUBLE, "0.2", "", "0.02", "1", "0.02"),
+        Param("prox.regWindow", "trend", "回归窗口点数", "线性回归外推用的最近样本数（咚咚 12）。外推预测「当前时刻」的 RSSI，补偿采集延迟。", Kind.INT, "12", "点", "3", "30", "1"),
+        Param("prox.outlierDb", "trend", "野值剔除门限", "实测值与回归预测值相差超过这么多 dB 就判为野值（咚咚 8dB），用降 alpha 阻尼。", Kind.INT, "8", "dB", "2", "30", "1"),
+        Param("prox.maxReject", "trend", "连续野值上限", "连续这么多次被判野值后，强制接受并清空回归窗口（咚咚 3 次，防真实突变被一直当噪声压住）。", Kind.INT, "3", "次", "1", "20", "1"),
+        Param("prox.hystOffsetMax", "trend", "动态偏移上限", "自适应迟滞偏移的绝对值上限（咚咚 15dB）。弱边界成功动作后按阈值边界调整、再缓慢衰减回零。", Kind.INT, "15", "dB", "0", "40", "1"),
+        Param("prox.hystDecaySec", "trend", "偏移衰减周期", "动态偏移每隔这么久衰减 1dB 直至归零（咚咚 ≈60s）。", Kind.INT, "60", "s", "5", "600", "5"),
+
         // ── 运动与门控（MotionGate / CarStateGate / OccupancyCache）────────
         Param("motion.lockWindowMs", "gate", "自动锁车运动窗", "开「非运动不锁车」后，自动锁车前要求「最近这么久内有运动」，否则挡掉不锁。", Kind.LONG, "1000", "ms", "200", "30000", "100"),
         Param("motion.freshMs", "gate", "运动停止判定", "停止运动满这么久 ⇒ 判「已静止」（用于停扫描省电/锁车闸门）。", Kind.LONG, "30000", "ms", "3000", "600000", "1000"),
@@ -142,7 +152,8 @@ object AdvancedConfig {
         Param("log.keepDays", "log", "日志保留天数", "本机日志文件保留多少天（超期自动清理）。", Kind.INT, "7", "天", "1", "90", "1"),
         Param("log.maxLines", "log", "内存日志行数", "内存里保留的最近日志行数（导出/上传的内容窗口）。", Kind.INT, "500", "行", "100", "20000", "100"),
         Param("log.autoPeriodMs", "log", "自动上传周期", "后台自动上传运行日志的周期（默认 24 小时）。", Kind.LONG, "86400000", "ms", "600000", "604800000", "60000"),
-        Param("log.autoFirstDelayMs", "log", "首次上传延迟", "启动后多久做第一次自动上传。", Kind.LONG, "90000", "ms", "5000", "900000", "5000")
+        Param("log.autoFirstDelayMs", "log", "首次上传延迟", "启动后多久做第一次自动上传。", Kind.LONG, "90000", "ms", "5000", "900000", "5000"),
+        Param("notify.mediaStyle", "notify", "通知改媒体形态", "开启后：常驻通知变成「媒体控制卡片」形态，锁屏直接露出 解锁/上锁/后备箱/自动化 四颗大按钮（部分国产 ROM 后台保活不住时，媒体会话能多拿一层 Doze 豁免）。默认关。⚠ 会顶掉原通知的多行状态仪表盘，且系统媒体面板会把它当「在播放」，介意别开。", Kind.BOOL, "0")
     )
 
     private val INDEX: Map<String, Param> = PARAMS.associateBy { it.key }

@@ -61,6 +61,13 @@ object BemfaMqtt {
     private const val DEBOUNCE_MS = 2_000L
 
     /**
+     * ★ 3.15.86（用户 2026-10-12「巴法云后台存活时卡片离线」）：**单条补订 SUBSCRIBE 最多等多久 SUBACK**。
+     *   后台 Doze 重连时，初次订阅可能有个别主题 SUBACK 超时 → 该卡片离线。
+     *   主循环心跳期会自动补订；一条补订超过这个时长没等到 SUBACK 就算丢包、放回待订下次再试。
+     */
+    private const val RESUB_TIMEOUT_MS = 10_000L
+
+    /**
      * ★★★ 3.14.168：**连接"活过这么久"才算真的稳**，否则视为「连上即断」。
      *
      *   2026-10-07 用户日志（`FC6EBABF3D64` v3.14.165）实证：21:23:53~21:24:32 出现
@@ -212,6 +219,17 @@ object BemfaMqtt {
     private var netCb: android.net.ConnectivityManager.NetworkCallback? = null
     @Volatile private var appCtx: Context? = null
 
+    /**
+     * ★ 3.15.86（用户「巴法云后台存活时卡片离线」的治本）：**连接存活期间持 PARTIAL_WAKE_LOCK**。
+     *
+     *   根因：Doze 冻结 CPU 时，socket 的 `read()` 超时（SO_TIMEOUT=15s）会一起被拉长到几分钟，
+     *   PINGREQ 停摆 ⇒ broker 端按 30s keepalive 超时踢线 ⇒ 卡片全部离线；而 App 端 socket 没报错，
+     *   `connected` 还停在 true（日志停在「已在线」）—— 就是"后台明明活着、卡片却离线"。
+     *   前台服务的 CPU 豁免不是绝对的，只有 WakeLock 能让心跳线程在 Doze 下也准时醒。
+     *   ⚠ 只在「连接 + 订阅 + 心跳」全程持有；断开（finally / stop）即释放，退避 sleep 期间不持锁。
+     */
+    @Volatile private var wakeLock: android.os.PowerManager.WakeLock? = null
+
     fun isRunning(): Boolean = running
     fun isConnected(): Boolean = connected
 
@@ -263,11 +281,37 @@ object BemfaMqtt {
         running = false
         connected = false
         unregisterNetwork()
+        releaseWakeLock()
         // ★ 3.14.101：光 interrupt 打不断阻塞中的 socket read —— 必须先关掉 socket，
         //   否则 stop 之后线程还挂在 read() 上，重连要等它自己超时（最长 45 秒）。
         try { activeSock?.close() } catch (_: Throwable) {}
         try { thread?.interrupt() } catch (_: Throwable) {}
         thread = null
+    }
+
+    /** 连接存活期间持锁（防 Doze 冻结心跳）；失败只记日志、不打断连接。 */
+    private fun acquireWakeLock() {
+        try {
+            val w = wakeLock
+            if (w == null) {
+                val ctx = appCtx ?: return
+                val pm = ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                wakeLock = pm.newWakeLock(
+                    android.os.PowerManager.PARTIAL_WAKE_LOCK, "qinl:BemfaMqtt"
+                ).apply { setReferenceCounted(false) }
+            }
+            if (!wakeLock!!.isHeld) wakeLock!!.acquire()
+        } catch (t: Throwable) {
+            AppLog.add("小爱语音：申请 WakeLock 失败（${t.javaClass.simpleName}）—— 后台心跳可能被 Doze 冻结")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            val w = wakeLock ?: return
+            if (w.isHeld) w.release()
+        } catch (_: Throwable) {
+        }
     }
 
     /**
@@ -348,6 +392,10 @@ object BemfaMqtt {
                 val ca = readPacket(inp)
                 if (ca == null || ca.type != 2) throw java.io.IOException("CONNACK 不对：${ca?.type}")
 
+                // ★ 3.15.86：连上后立即持 WakeLock —— 订阅 + 心跳全程护住，
+                //   否则 Doze 冻结会让 SUBACK 超时（卡片离线）与 PINGREQ 停摆（broker 踢线）。
+                acquireWakeLock()
+
                 // ★★★ 3.14.191（2026-10-08，用户「每次都有一个卡片离线」）：**订阅清单要把锁车那条补回来**。
                 //   `TOPIC_ACTIONS` 只有 11 条（`carlock006` 在 3.14.177 为「锁车动作可多选、
                 //   走 `lockChainActs()` 动态生成」被**移出了静态表**），而这里原来只遍历
@@ -361,25 +409,66 @@ object BemfaMqtt {
                 //         「（**11** 个主题）」是 177 以后；且 177+ 的机器**再没有任何**
                 //         `carlock006 收到「on」` 记录（最后一条在 v3.14.174 的 `385CFB036BDF`）。
                 //   ⚠ 动作仍然走 `actsFor()`（锁车那条动态生成），这里只是**订阅**，两件事别混。
-                for (t in TOPIC_ACTIONS.keys + TOPIC_LOCK) {
-                    out.write(subscribePacket(t, nextPacketId())); out.flush()
-                    // ★★★ 3.14.168：**SUBACK 必须核**。
-                    //   原来这里 `readPacket(inp)` 连返回值都不看 —— 订阅阶段连接被对端关掉时
-                    //   （正是「连上即断」的情形），照样往下走 ⇒ `connected = true` +
-                    //   打一条「已在线」= **谎报在线**，用户以为小爱能用，其实一条指令都收不到。
-                    val sa = readPacket(inp)
-                    if (sa == null || sa.type != 9) {
-                        throw java.io.IOException("订阅 $t 未收到 SUBACK（type=${sa?.type}）")
+                // ★★★ 3.15.84（用户 2026-10-12「小爱语音反复 SUBACK 未收到、小爱离线」）：
+                //   **单个主题的 SUBACK 迟到/丢失，不再拖垮整条连接。**
+                //   旧行为：任一主题 15s 内没回 SUBACK（或订阅期间对端插了个 PUBLISH 让 type≠9）
+                //   ⇒ 抛异常 ⇒ 整条连接作废 ⇒ 重连 ⇒ 再订阅又可能同样失败（退避一路涨到 30s）。
+                //   现象 = 日志反复「订阅 carstart006 未收到 SUBACK」+ 小爱离线。
+                //   新行为：① 逐主题订阅，**容忍订阅期间插入的 PUBLISH/PINGRESP**（读到就正常处理 / 忽略，
+                //           只有真正 SO_TIMEOUT 才算该主题失败）；② 失败**重试 1 次**；
+                //           ③ 单主题仍失败 ⇒ **如实记录该卡片离线、继续订阅其余主题**；
+                //           ④ 只有**一个主题都没订上**才抛异常重连。
+                //   ⚠ 底线不变（3.14.168）：**如实报在线数，绝不谎报**。
+                val topics = TOPIC_ACTIONS.keys + TOPIC_LOCK
+                val okTopics = mutableListOf<String>()
+                for (t in topics) {
+                    var subOk = false
+                    for (attempt in 1..2) {
+                        if (!running) break
+                        out.write(subscribePacket(t, nextPacketId())); out.flush()
+                        // 等这条的 SUBACK。期间对端可能插 PUBLISH（并发到达的指令）/ PINGRESP ——
+                        // 一并处理，只有 SO_TIMEOUT_MS 内什么都没等到才算这次订阅失败。
+                        while (running) {
+                            val p = try { readPacket(inp) } catch (_: java.net.SocketTimeoutException) { break }
+                            if (p == null) throw java.io.IOException("订阅阶段对端关闭了连接")
+                            when (p.type) {
+                                9 -> { subOk = true }                    // SUBACK
+                                3 -> handlePublish(p.body, p.qos, out)   // 订阅期间到达的指令，照常处理
+                                13 -> {}                                 // PINGRESP
+                                14 -> throw java.io.IOException("订阅阶段对端发来 DISCONNECT")
+                                else -> {}                               // 其余忽略
+                            }
+                            if (subOk) break
+                        }
+                        if (subOk) break
+                        AppLog.add("小爱语音：订阅 $t 第 $attempt 次未收到 SUBACK，重试…")
                     }
+                    if (subOk) okTopics.add(t)
+                    else AppLog.add("小爱语音：⚠ 主题「$t」订阅失败（该卡片会显示离线，其余主题不受影响）")
+                }
+                if (okTopics.isEmpty()) {
+                    throw java.io.IOException("所有主题都未收到 SUBACK（${topics.size} 个）")
+                }
+                if (okTopics.size < topics.size) {
+                    AppLog.add("小爱语音：⚠ 有主题订阅失败（在线 ${okTopics.size}/${topics.size}）：" +
+                        "未订上的 " + topics.filter { it !in okTopics }.joinToString("、"))
                 }
                 connected = true
                 connAt = System.currentTimeMillis()
-                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size + 1} 个主题）", quiet)
+                setState(true, "小爱语音已在线（${okTopics.size}/${topics.size} 个主题）", quiet)
+
+                // ★ 3.15.86：初次没订上的主题，连接稳定后由主循环自动补订（治「后台重连时部分卡片离线」）。
+                val pendingResub = topics.filter { it !in okTopics }.toMutableList()
 
                 // ★ 3.14.101：连续无回包轮数。收到**任何**报文就清零，
                 //   连续 DEAD_ROUNDS 轮（每轮 SO_TIMEOUT_MS）什么都没有 ⇒ 判定僵尸连接。
                 var silent = 0
+                // ★ 3.15.86：补订状态 —— 一次只补订一个主题，等它的 SUBACK 确认成功再订下一个。
+                var resubTopic: String? = null
+                var resubPid = 0
+                var resubAt = 0L
                 while (running) {
+                    val readStartAt = System.currentTimeMillis()
                     val p = try {
                         readPacket(inp)
                     } catch (e: java.net.SocketTimeoutException) {
@@ -390,6 +479,29 @@ object BemfaMqtt {
                             throw java.io.IOException("心跳 ${silent} 轮无任何回包，判定连接已死")
                         }
                         out.write(byteArrayOf(0xC0.toByte(), 0x00)); out.flush()   // PINGREQ
+                        val nowMs = System.currentTimeMillis()
+                        // ★ 3.15.86 冻结自检：本轮 read 超时的**实际耗时**远超 SO_TIMEOUT(15s)
+                        //   ⇒ 系统冻结了 CPU（WakeLock 没保住 / ROM 强杀 Doze），broker 大概率已按
+                        //   30s keepalive 踢线（卡片已离线）。继续傻等只会让 App 端自欺「还在线」，
+                        //   主动断掉重连才是正解。
+                        if (nowMs - readStartAt >= KEEPALIVE_SEC * 1500L) {
+                            throw java.io.IOException(
+                                "心跳被系统冻结 ${(nowMs - readStartAt) / 1000}s（正常 15s）→ 主动重连"
+                            )
+                        }
+                        // 上一条补订等了 RESUB_TIMEOUT_MS 还没等到 SUBACK ⇒ 视为丢包，放回待订
+                        if (resubTopic != null && nowMs - resubAt >= RESUB_TIMEOUT_MS) {
+                            resubTopic = null
+                        }
+                        // 补订：心跳间隙把没订上的主题重新订上（订阅失败 = 卡片离线，必须拉回来）
+                        if (pendingResub.isNotEmpty() && resubTopic == null) {
+                            resubAt = nowMs
+                            val t = pendingResub.first()
+                            resubTopic = t
+                            resubPid = nextPacketId()
+                            out.write(subscribePacket(t, resubPid)); out.flush()
+                            AppLog.add("小爱语音：补订主题「$t」（初次订阅未成功）")
+                        }
                         continue
                     }
                     if (p == null) break                       // 连接被对端关了
@@ -397,6 +509,22 @@ object BemfaMqtt {
                     when (p.type) {
                         3 -> handlePublish(p.body, p.qos, out)  // PUBLISH
                         13 -> {}                               // PINGRESP
+                        9 -> {                                 // ★ 3.15.86：SUBACK（补订的确认）
+                            val rt = resubTopic
+                            if (rt != null && p.body.size >= 2) {
+                                val pid = ((p.body[0].toInt() and 0xff) shl 8) or (p.body[1].toInt() and 0xff)
+                                if (pid == resubPid) {
+                                    val rc = if (p.body.size >= 3) (p.body[2].toInt() and 0xff) else 0
+                                    resubTopic = null
+                                    pendingResub.remove(rt)
+                                    if (rc == 0x80) {
+                                        AppLog.add("小爱语音：补订主题「$rt」被云端拒绝(0x80)，放弃")
+                                    } else {
+                                        AppLog.add("小爱语音：补订主题「$rt」成功，卡片恢复在线")
+                                    }
+                                }
+                            }
+                        }
                         14 -> { running = false }              // DISCONNECT
                         else -> {}                             // 4=PUBACK 等，无需处理
                     }
@@ -411,6 +539,7 @@ object BemfaMqtt {
                 livedMs = if (connAt > 0L) System.currentTimeMillis() - connAt else 0L
                 setState(false, "巴法云连接失败：${t.message ?: t.javaClass.simpleName}", quiet)
             } finally {
+                releaseWakeLock()
                 if (activeSock === sock) activeSock = null
                 try { sock?.close() } catch (_: Throwable) {}
             }

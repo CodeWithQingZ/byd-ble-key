@@ -95,9 +95,16 @@ internal object BydCloud {
     const val EP_REALTIME_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
     const val EP_REALTIME_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
 
-    // ★★★ 3.15.62：车辆「最新功能配置表」—— 拿 functionNo 列表判车型能力
+    // ★★★ 3.15.62 建 / 3.15.84 修正：车辆「最新功能配置表」—— 拿 functionNo 列表判车型能力
     //   （如 **10020003 = trunk**，用于判「是否支持电动尾门」）。
-    const val EP_LATEST_CONFIG = "/vehicle/vehicleswitch/getLatestConfig" 
+    //
+    //   ⚠ 3.15.84 修正（2026-10-12 官方 APK 实证）：旧值 `/vehicle/vehicleswitch/getLatestConfig`
+    //     来自 pybyd 参考实现，**官方 App 里没有这个路径** —— 本机官方 `_byd.apk` 的 dex 中，
+    //     `getLatestConfig` 只出现在 **`app/config/getLatestConfig`**（retrofit 注解路径）
+    //     与 `VehicleRequest$finishGetVehicle$3$getLatestConfig$1`（取车流程里的调用点）。
+    //     旧路径实测（00603768508A-PLATE_1005 / v3.15.72）**15 次调用 0 次成功**，
+    //     异常被静默吞掉 ⇒ 能力永远判不出 ⇒ 「闪灯」永远不变「关后备箱」。
+    const val EP_LATEST_CONFIG = "/app/config/getLatestConfig"
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
     /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
     const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"
@@ -218,7 +225,18 @@ internal object BydCloud {
             headers["BrandFlag"] = BrandOverride.brandFlag(config)
         }
 
-        val text = http.post(config.baseUrl + endpoint, body, headers)
+        // ★★★ 3.15.84（2026-10-12 实机定案）：**请求层失败以前完全不留痕**。
+        //   这里是 HTTP 非 200 / 网络异常的抛出点；上层（如 `BydLocal.ensureCapabilities`）
+        //   用 `runCatching{}.getOrNull() ?: return` 一吞，日志里就只剩一条
+        //   `[云] → getLatestConfig`，之后什么都没有 —— 实机 15 次调用 0 条响应、
+        //   0 条错误，排查彻底无门。现在先记一条（含 HTTP 状态与云端响应片段）再抛。
+        val text = try {
+            http.post(config.baseUrl + endpoint, body, headers)
+        } catch (e: Throwable) {
+            AppLog.add("[云] ⛔ ${endpoint.substringAfterLast('/')} 请求层失败：" +
+                e.javaClass.simpleName + "：" + (e.message ?: "(无 message)"))
+            throw e
+        }
 
         val root = BydJson.parse(text) as? Map<*, *>
             ?: throw BydException("bad_json", endpoint, "响应不是 JSON 对象：${text.take(120)}")
@@ -694,7 +712,14 @@ internal object BydCloud {
             )
         }
 
-        val data = decodeRespondData(response, pair.second)
+        // ★ 3.15.84：载荷解密/解析异常也必须留痕 —— 以前直接冒泡，上层 runCatching 一吞就没了。
+        val data = try {
+            decodeRespondData(response, pair.second)
+        } catch (e: Throwable) {
+            AppLog.add("[云] ❌ ${endpoint.substringAfterLast('/')} 载荷解密/解析失败：" +
+                e.javaClass.simpleName + "：" + (e.message ?: "(无 message)"))
+            throw e
+        }
         when (data) {
             is Map<*, *> -> {
                 val n = data.size

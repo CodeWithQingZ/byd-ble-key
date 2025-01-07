@@ -394,20 +394,16 @@
         </div>
       </div>
 
-      <!-- ★★★ 3.14.169 建 / 3.15.13 改：**车机绑定 = 登录直连自动绑（云端权威值）+ 点重连可重选（重选要核验）**
-           （用户 2026-10-07：「直接绑定这个 mac 地址。不让用户手动选择。全是问题。」
-            → 随后又补：「点重新连接的时候，让用户再选一次呀。并且 mac 地址要和用户的车辆一样。」）
-           两条合起来的形态：
-             · **默认不用管** —— 「蓝牙直连 · 一键准备」时，云端返回的车机地址
-               （`bluetoothMacAddress`，官方权威值）会**自动绑定**；
-             · **点圆环「重新连接」= 重新扫描 + 可重选**（换车 / 绑错了的自救入口）；
-             · **选中后 App 会握手核验**，不是你的车就**自动撤销**并提示 ⇒
-               「绑定的 MAC 一定等于你车上的那台」。 -->
+      <!-- ★★★ 2026-10-12（用户要求「不能让用户手动选择蓝牙地址，跟老版本一样自动选」）：
+           撤销 3.14.164 的「手动选车机」入口 —— 车机地址一律**由蓝牙钥匙自动带下来**：
+             · 走「登录直取」⇒ 用云端返回的 bluetoothMacAddress（云端权威值）自动绑定；
+             · 走「扫码授权」⇒ 用扫码拿到的车机地址自动绑定；
+             · 两者都没有时，扫到车机并**握手验证通过**（密码学互证是本车）也会自动绑定。
+           用户不再需要（也不能）在列表里点选。 -->
       <div class="card">
         <div class="sec-inline">车机</div>
         <div class="kv"><span class="kv-k">当前车机</span><span class="kv-v" id="carBound">未绑定</span></div>
-        <div class="hint" id="carHint">登录比亚迪账号后会自动绑定你的车（用云端返回的车机地址），平时不用管。想换车或绑错了：点上面圆环的「<b>重新连接</b>」→ 站到车旁（1~2 米）→ 在列表里选一台（App 会核验是不是你的车）。</div>
-        <div id="carList" class="car-list" style="display:none"></div>
+        <div class="hint" id="carHint">车机会自动绑定你的车（用蓝牙钥匙带下来的车机地址），不需要手动选择。</div>
       </div>
 
       <!-- ★ 3.14.21：原页尾的「立即连接 / 断开」两个大按钮已**整块移入上方圆环内**
@@ -540,6 +536,14 @@
                 未登录 = 「保存账户并测试」；已登录 = 「退出登录」。并排的 #btnLogout 已删除。
              （退出态走原生 logoutAccount：只清账号凭据，**蓝牙钥匙保留**，退出后照样蓝牙控车。
               3.15.14 起的"退出账户"按钮、3.15.28 的两按钮布局，均随本次单按钮化一并作废。） -->
+        <!-- ★★★ 2026-10-12（用户要求）：登录时是否**自动获取蓝牙钥匙**。
+             默认勾选 ⇒ 与旧版一致（登录后自动取钥匙，四步全绿）；
+             取消勾选 ⇒ 只登录账户（前三步），蓝牙钥匙改到「蓝牙」页点「扫码授权钥匙」获取。
+             勾选态随 saveConfig 落盘（原生 login_get_ble_key），登录流程第④步据此决定是否取钥匙。 -->
+        <label class="hint" style="display:flex;align-items:center;gap:8px;margin:8px 0;cursor:pointer">
+          <input type="checkbox" id="cfGetKey" checked style="width:auto;flex:none;margin:0">
+          <span>登录时获取蓝牙钥匙（不勾选则只登录账户，钥匙用「扫码授权钥匙」获取）</span>
+        </label>
         <div class="cfg-actions">
           <button class="btn btn-primary" id="btnSaveCfg">保存账户并测试</button>
         </div>
@@ -799,6 +803,12 @@
         <div class="kv switch-row"><span class="kv-k">系统级唤醒（CDM）<br>
           <span style="font-size:12px;color:var(--muted)">App 被划掉也能靠车机靠近唤醒</span></span>
           <button class="btn btn-ghost" id="btnCdmDiag" style="width:auto;padding:8px 14px;font-size:13px">检查 / 关联</button></div>
+        <!-- ★★★ 3.15.88（用户 2026-10-12）：「部分用户后台保活不下来，让这些用户可以选择去测试」。
+             通知改媒体形态：开启后常驻通知变成媒体控制卡片（锁屏直接露大按钮），MediaSession
+             能多拿一层 Doze 豁免。默认关 —— 只有保活不住的机器才建议开。 -->
+        <div class="kv switch-row"><span class="kv-k">通知改媒体形态<br>
+          <span style="font-size:12px;color:var(--muted)">保活不住时开：锁屏变媒体卡片（多一层 Doze 豁免）</span></span>
+          <span class="switch" id="swMediaStyle"><i></i></span></div>
         <div class="hint" id="keepReport"></div>
         </div><!-- /fold-body -->
       </div>
@@ -822,7 +832,7 @@
         </div>
         <div class="hint" id="updateHint">启动时自动检查一次；有新版本会在这里和通知里提示（<b>不强制更新</b>）。</div>
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
-        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
+        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">用户</span></div>
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
         <!-- ★★★ 3.14.177（用户 2026-10-08：「关于作者这个标签页设置成一个按钮。
              点击关于作者之后再弹出下面整个一长串的这些文字」）：

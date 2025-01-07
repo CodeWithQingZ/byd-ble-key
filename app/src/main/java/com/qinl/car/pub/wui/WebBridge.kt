@@ -11,6 +11,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
 import com.qinl.car.pub.AcBookingStore
+import com.qinl.car.pub.AdvancedConfig
 import com.qinl.car.pub.ActionFeedback
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CloudCmdQueue
@@ -533,6 +534,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★ 公版：日志接收地址（默认空 = 不上传）+ 最近一次上传结果
             // ★★★ 3.14.167：老钥匙手机号（uid11 首选来源）—— 云端不给 `shared_bt_phone` 时，用户可手填兜底。
             put("ble_phone", CredentialManager.get(CredentialManager.BLE_WATCH_PHONE))
+            // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」勾选态（空 / 其它 = 勾选）。
+            put("login_get_key", CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY))
             put("log_host", LogUploader.logHost())
             put("log_port", LogUploader.logPort())
             put("log_note", LogUploader.lastNote())
@@ -551,6 +554,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             var accountChanged = false
             // ★★★ 2026-09-29 本地化：host / port / key / master 四项不再保存（服务器已移除）
             if (o.has("bemfa")) CredentialManager.put(CredentialManager.BEMFA_UID, o.optString("bemfa").trim())
+            // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」勾选态 ——
+            //   '1' = 勾选（默认，登录后自动取钥匙）；'0' = 取消（只登录账户，钥匙改走「扫码授权」）。
+            if (o.has("get_key")) {
+                CredentialManager.put(
+                    CredentialManager.LOGIN_GET_BLE_KEY,
+                    if (o.optString("get_key").trim() == "1") "1" else "0"
+                )
+            }
             // ★★★ 3.14.69：**只有真正换账号**才清「本账号走 identifierType=2」的记忆。
             //   不同账号的车主认证权限不同 —— 车主账号若被硬锁成 2 会直接卡死，
             //   所以换账号必须清；但改日志地址 / 改 PIN / 重填同一个账号都**不该**清
@@ -600,7 +611,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   （实机 19:38:37 那次就是；19:38:43 手动挖到 empowerMobile 后立刻 21E2 code=1）。
             //   「手动能通」≠「真能用」—— 用户装完 App 走近车机，必须自己就能连上。
             //   性质：成功只落日志、失败不打扰用户、每次保存都会重试（force=true 跳过节流）。
-            if (o.has("byd_user") || o.has("byd_pass")) {
+            // ★★★ 2026-10-12（用户要求）：**只有勾选了「登录时获取蓝牙钥匙」才自动备料**；
+            //   取消勾选的用户走扫码授权，这条自动链一个字节都不该动钥匙。
+            val autoGetKey = CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY, "").trim() != "0"
+            if ((o.has("byd_user") || o.has("byd_pass")) && autoGetKey) {
                 scope.launch {
                     try {
                         withContext(Dispatchers.IO) { BydLoginKeyFetch.autoPrepareThrottled(force = true) }
@@ -2332,105 +2346,16 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ───────────────────────── 蓝牙 ─────────────────────────
 
-    // ══════════════════════════════════════════════════════════════════
-    // ★★★ 3.14.164 手动选择车机
-    //   （用户 2026-10-07：「能不能出一个手动选择蓝牙？新老用户都不自动绑定。手动选择。
-    //     好多用户反馈。选错车了。」）
-    //
-    //   旧行为：autoLearn 扫到「信号最强的疑似 BYD 车机」→ 握手通过就**自动写死** MAC。
-    //           附近常有别的 BYD 车（广播 UUID 通用、名字也叫 BYD BLE3）⇒ 先扫到谁就绑谁
-    //           ⇒ 用户报「选错车了」「连不到蓝牙」。
-    //   新行为：扫描列出附近**所有** BYD 车机（界面按信号排序），**由用户点选**要绑哪台。
-    //           已绑定的老用户**保留原 MAC 不动** —— 这次改动只做加法，不制造"永不可用"。
-    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 2026-10-12（用户要求「不让用户手动选择蓝牙地址，跟老版本一样自动选」）：
+    //   原 3.14.164 的「扫描附近车机 → 用户点选 → bleBind 核验」三个桥方法
+    //   （bleDiscover / bleCars / bleBind）**整体删除** —— 车机地址改由蓝牙钥匙自动带下来：
+    //     · 登录直取 ⇒ 云端返回的 bluetoothMacAddress（见 BydLoginKeyFetch.prepareLegacyLogin）；
+    //     · 扫码授权 ⇒ 扫码返回的车机地址（见 WatchQrService）；
+    //     · 都无 ⇒ BleScanService.autoLearn 扫到 + 握手验证通过即自动绑定。
+    //   用户不再需要、也无法手动选车机。
 
-    /** 点「扫描附近车机」：清空发现表并确保扫描在跑（界面随后轮询 [bleCars]）。 */
-    @JavascriptInterface
-    fun bleDiscover() {
-        com.qinl.car.pub.BleScanService.startCarDiscovery(act)
-        nativeLog("开始扫描附近车机…")
-    }
-
-    /** 取「附近车机」列表 JSON（界面每 1.5 秒轮询一次，直到用户选定或超时）。 */
-    @JavascriptInterface
-    fun bleCars(): String = com.qinl.car.pub.BleScanService.carDiscoveryJson()
-
-    /**
-     * 用户点选了某台车机 → **绑定它，并在后台核验"是不是本车"**（★ 3.14.169）。
-     *
-     * 用户 2026-10-07：「点重新连接的时候，让用户再选一次呀。**并且 mac 地址要和用户的车辆一样**。」
-     * ⇒ 手动选择保留（点圆环即扫描），但**选了不等于绑上** —— 必须过"钥匙 ↔ 车机握手"这道核验。
-     *
-     * ⚠ 核验为什么必须异步：`verifyVehicleHandshake` 要建 GATT 连接 + 走完整握手（几秒）。
-     *   在 `@JavascriptInterface` 里同步 `runBlocking` 会**卡死 WebView 的 JS 线程**
-     *   ⇒ 整个界面转不动。所以采用「**先绑（用户立刻可用）+ 后台线程核验 + 不是本车就自动撤销**」：
-     *   结果通过 `onCarBindResult` 推回界面。
-     */
-    @JavascriptInterface
-    fun bleBind(mac: String, name: String) {
-        val m = CredentialManager.normMac(mac)
-        if (m.isEmpty()) {
-            nativeLog("⚠ 车机地址不合法，已忽略：$mac")
-            return
-        }
-        // ★★★ 3.15.70（测试版）：不再需要 prevMac/prevName —— 手动选的车核验没过**不再撤销**（见下）。
-        com.qinl.car.pub.BleScanService.bindCar(m, name)
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-
-        // ★★★ 3.14.169：**没有钥匙材料就别做核验** —— 核验要靠"钥匙 ↔ 车机握手"，
-        //   没扫码授权时必然失败 ⇒ 会把这个选择**撤销掉**，还会弹出"不是你的车"
-        //   （正好是用户最反感的误报）⇒ 用户"选不了车"。
-        //   规则（同 [feedback-missing-precondition]）：**缺前置条件不要"不干活"** ——
-        //   绑定照常生效，只是如实告诉用户"暂时无法核验"，并给出恢复路径（扫码）。
-        val keyMgr = com.qinl.car.pub.bluetooth.BydBleKeyManager.getInstance(act)
-        val canVerify = try {
-            keyMgr.isKeyReady || com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!canVerify) {
-            nativeLog("已选定车机：${name.ifBlank { "BYD 车机" }}（$m）—— 尚未准备好蓝牙钥匙，暂时无法核验")
-            AppLog.add("车机绑定：尚无钥匙材料 → **跳过核验**（绑定已生效，但无法确认是不是你的车；到设置页填好账号保存、或点「蓝牙直连 · 一键准备」后即可自动核验）")
-            try {
-                push("onCarBindResult", "{\"ok\":true,\"verified\":false,\"mac\":\"$m\"}")
-            } catch (_: Throwable) {}
-            return
-        }
-
-        nativeLog("已选定车机：${name.ifBlank { "BYD 车机" }}（$m）→ 正在核验是不是你的车…")
-        Thread({
-            val ok = try {
-                kotlinx.coroutines.runBlocking {
-                    com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(act)
-                        .verifyVehicleHandshake(m)
-                }.getOrDefault(false)
-            } catch (_: Throwable) {
-                false
-            }
-            if (ok) {
-                AppLog.add("✔ 车机核验通过：$m 就是本车钥匙能开的车机")
-                try { push("onCarBindResult", "{\"ok\":true,\"mac\":\"$m\"}") } catch (_: Throwable) {}
-            } else {
-                // ★★★ 3.15.70（测试版，用户 2026-10-11）：**手动选的车，核验没过不再撤销**。
-                //   用户点「选它」= 明确指认了这台车。旧逻辑核验失败就撤销 ⇒ 对"核验必然失败"的
-                //   车（如 U8 新车机：协议族=DK、legacy 握手恒回 code=40）表现为**用户根本选不上车**。
-                //   现在保留用户选择，核验结论只作提示（前端 onCarBindResult 的 unverified 分支）。
-                //   同时清掉「真身」—— 云端下发的真身可能**不唯一**（实测一堆邻居设备带同一 6 字节），
-                //   留着会让扫描回调按真身把目标带到别的设备上（表现为"MAC 一直变"）；手动选=锁定这个地址。
-                CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, "")
-                AppLog.add("✗ 车机核验未通过：$m（钥匙握手失败）→ **保留你的选择**（这台可能用新协议；连不上就重选身边信号最强的那台）")
-                try { push("onCarBindResult", "{\"ok\":true,\"verified\":false,\"unverified\":true,\"mac\":\"$m\"}") } catch (_: Throwable) {}
-            }
-        }, "car-bind-verify").start()
-    }
-
-    /** 解绑当前车机（只清目标 MAC，不动钥匙材料 —— 钥匙只由登录直连/换账号管）。 */
-    @JavascriptInterface
-    fun bleUnbind() {
-        com.qinl.car.pub.BleScanService.unbindCar()
-        nativeLog("已解绑车机 —— 请重新点选你的车")
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-    }
+    // ★★★ 2026-10-12（用户要求）：原 bleUnbind()（界面「解绑车机」）一并删除 —— 前端无入口，
+    //   车机绑定由蓝牙钥匙全自动管理，不提供手动解绑。
 
     // ★★★ 2026-10-03 建 / 3.15.13 改：原「登录直下发」整条链路已删除 ——
     //   doSyncBleKey / syncBleKey / keySync / BleKeyServerSync / BydLocal.bleKey 全部移除。
@@ -2560,6 +2485,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   两者**同源**（都由 CredentialManager.lockSteps() 推导），不会互相打架。
             put("lockChain", CredentialManager.lockChainEnabled())
             put("lockSteps", CredentialManager.lockSteps().joinToString(","))
+            // ★★★ 3.15.88（用户）：通知「媒体形态」开关回显（字段 media_style，'1'=开，默认关）。
+            put("media_style", if (AdvancedConfig.bool("notify.mediaStyle")) "1" else "0")
             // ★ 3.15.17（#228）：原界面回显字段 lockAlarmSound 已删除（锁车告警整条链路移除）。
         }.toString()
     } catch (_: Throwable) {
@@ -2772,6 +2699,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setLockNeedMotion(v: String) {
         act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean(BleRuntime.LOCK_NEED_MOTION, v == "1").apply()
+    }
+
+    /**
+     * ★★★ 3.15.88（用户 2026-10-12：「部分用户后台保活不下来，让他们可选去测试」）：
+     *   通知「媒体形态」开关 —— 开启后常驻通知变成媒体控制卡片（锁屏大按钮 + MediaSession
+     *   多一层 Doze 豁免）。落点 [AdvancedConfig.notify.mediaStyle]，由 BleScanService.buildNotification
+     *   读取；切完立即让前台服务刷一次通知（渠道/样式当场生效）。
+     */
+    @JavascriptInterface
+    fun setMediaStyle(v: String) {
+        AdvancedConfig.set("notify.mediaStyle", if (v == "1") "1" else "0")
+        nativeLog("通知媒体形态：" + (if (v == "1") "开" else "关"))
+        try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
     }
 
     /**
@@ -3048,6 +2988,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      */
     @JavascriptInterface
     fun legacyPrepare() {
+        // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」**未勾选** ⇒ 本自动兜底准备
+        //   **静默跳过**（否则用户每次点「立即连接」都会被弹一条取钥匙提示）。钥匙改由用户在
+        //   「蓝牙」页点「扫码授权钥匙」获取。
+        if (CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY, "").trim() == "0") {
+            AppLog.add("[蓝牙直连] 已关闭「登录时获取蓝牙钥匙」→ 跳过自动准备（钥匙请用「扫码授权钥匙」获取）")
+            return
+        }
         scope.launch {
             val msg = try {
                 withContext(Dispatchers.IO) { BydLoginKeyFetch.prepareLegacyLogin() }

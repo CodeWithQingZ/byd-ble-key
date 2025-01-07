@@ -66,6 +66,9 @@ class BleScanService : Service() {
 
         // ★ 3.14.30：渠道升到 v2 —— 为了让「锁屏可见」一定生效（见 createNotificationChannel）。
         const val CHANNEL_ID = "qinl_ble_service_v2"
+        // ★ 3.15.88：媒体形态用的渠道（DEFAULT 级，锁屏才露媒体按钮）。渠道 immutable，
+        //   所以与普通形态（v2/LOW）各用一个 id，开关切换时删旧建新。
+        const val CHANNEL_ID_MEDIA = "qinl_ble_service_v3"
         const val NOTIFICATION_ID = 1
 
         /* ★ 3.15.17（#228，用户 2026-10-10「删除上锁失败警告」）：
@@ -99,6 +102,34 @@ class BleScanService : Service() {
          *   ⚠ 本版是**纯探针版**：收到后只记日志，不做任何判定、不改任何状态。
          */
         const val ACTION_CDM_WAKE = "com.qinl.car.pub.CDM_WAKE"
+
+        /**
+         * ★★★ 3.15.88：切「通知媒体形态」开关后，让前台服务立刻按新开关重刷通知
+         *   （渠道 immutable ⇒ 必须删旧建新，走 onStartCommand 里 goForeground 这一条）。
+         *   由 [com.qinl.car.pub.wui.WebBridge.setMediaStyle] 通过 [requestNotifyRefresh] 触发。
+         */
+        const val ACTION_NOTIFY_REFRESH = "com.qinl.car.pub.NOTIFY_REFRESH"
+
+        /** 服务持有的 Application Context（onCreate 赋值），供静态方法 [requestNotifyRefresh] 用。 */
+        @Volatile
+        private var appCtx: android.content.Context? = null
+
+        /**
+         * ★★★ 3.15.88：从任意线程请求前台服务刷新一次通知。
+         *   实现 = 给运行中的服务补一个 [ACTION_NOTIFY_REFRESH] 的 startService：
+         *   onStartCommand 里处理该 action 走 goForeground（重建渠道 + 重发通知），
+         *   媒体形态开关当场生效。服务没在跑时静默忽略（下次 onCreate 自会按新开关建）。
+         */
+        fun requestNotifyRefresh() {
+            val ctx = appCtx ?: return
+            try {
+                ctx.startService(
+                    android.content.Intent(ctx, BleScanService::class.java)
+                        .setAction(ACTION_NOTIFY_REFRESH)
+                )
+            } catch (_: Throwable) {
+            }
+        }
 
         /**
          * ★★★ 3.14.149：心跳周期（60s，沿用 3.14.125 删除前的原值）。
@@ -163,6 +194,20 @@ class BleScanService : Service() {
         //   已存过自定义值的用户不受影响（只有从未设置时才用默认值）。
         const val DEFAULT_RSSI_ENTER = -70
         const val DEFAULT_RSSI_EXIT = -80
+
+        /**
+         * ★★★ 3.15.84（用户 2026-10-12「PLATE_1004 蓝牙联动白等 19.3s」）：
+         * **走远锁车时「蓝牙还能不能干活」的连接 RSSI 下限**。
+         *
+         * 依据：该车 08:41 走远锁车，连接 RSSI 中位 **-91 dBm**，探针刚秒连上、
+         * 5 秒后整条 ACL 就断（连一次心跳都没成功：0/0）⇒ 蓝牙直控只会白等一次超时
+         * （熄火帧 + 必选锁车帧各超时一次 = 19.3s），而**同一时刻云端 4.4s 就锁上了**。
+         * ⇒ 连接信号弱于本值时判定「蓝牙无望」，直接走云端（前提：云端账号可用，见 [skipBleFar]）。
+         *
+         * ⚠ -85 比锁车线（默认 -80/-77）更低，只吃掉「已经弱到必失败」的极端段；
+         *   正常在车边走动（-40~-75）不受影响。
+         */
+        const val BLE_USABLE_MIN = -85
 
         const val RSSI_INVALID = 100          // 哨兵：> 0 = 本轮没扫到真实广播
 
@@ -363,6 +408,44 @@ class BleScanService : Service() {
          *   收紧到 -95：**-96 ~ -99 一律按「没扫到」处理**（不参与阈值判定，也不进界面动画）。
          */
         val RSSI_VALID_MIN: Int get() = AdvancedConfig.int("scan.rssiValidMin")
+
+        /**
+         * ★★★ 3.15.85（P3）：**已认车且车机用静态广播地址**（实测广播地址 == 绑定地址）时，
+         * 进程内扫描改用「按设备地址(MAC)」单条过滤 —— 入口就干净（命中即回调，
+         * 不会收进附近别的比亚迪车），无需再靠 onScanResult 排他。
+         *
+         * ⚠ 随机广播地址的车机**不能**用 MAC 过滤（会一条都扫不到）⇒ 由 onScanResult
+         * 观察「广播地址是否 == 绑定地址」自适应切换；一旦启用后长时间无回调，
+         * [ensureScanAlive] 会回退（见该处注释）。
+         */
+        @Volatile
+        var macFilterUsable: Boolean = false
+            private set
+
+        /** ★ 3.15.85：切换 MAC 过滤可用性；**返回是否真的翻转了**（调用方据此决定要不要重挂扫描）。 */
+        fun setMacFilterUsable(usable: Boolean): Boolean {
+            if (usable == macFilterUsable) return false
+            macFilterUsable = usable
+            return true
+        }
+
+        /**
+         * ★★★ 3.15.87（用户「多车场景扫描慢一定要解决」）：**随机地址车型按「真身」做硬件过滤**。
+         *
+         * 随机地址车型（BLE3）不能用 MAC filter（地址会变），但它的 6 字节「真身」稳定写进
+         * 广播厂商数据 ⇒ 可用 [BydBleSignClient.buildIdentityFilter] 做精确过滤，入口同样干净。
+         * 若 ROM/芯片不支持 manufacturerData 过滤（表现为挂上后无回调），[ensureScanAlive] 会回退。
+         */
+        @Volatile
+        var identityFilterUsable: Boolean = false
+            private set
+
+        /** 切换「真身过滤」可用性；返回是否真的翻转了（调用方据此决定要不要重挂扫描）。 */
+        fun setIdentityFilterUsable(usable: Boolean): Boolean {
+            if (usable == identityFilterUsable) return false
+            identityFilterUsable = usable
+            return true
+        }
 
         // ══════════════════════════════════════════════════════════════════
         // ★★★ 3.14.143（用户 2026-10-06：「去掉广播 专注连接 开始做」）
@@ -577,19 +660,13 @@ class BleScanService : Service() {
         fun markSeen() { lastSeenAt = System.currentTimeMillis() }
 
         // ══════════════════════════════════════════════════════════════════
-        // ★★★ 3.14.164（用户 2026-10-07：「能不能出一个手动选择蓝牙？新老用户都不自动
-        //   绑定。手动选择。好多用户反馈。选错车了。」）
+        // ★★★ 2026-10-12（用户要求「不让用户手动选择蓝牙地址，跟老版本一样自动选」）：
+        //   撤销 3.14.164 的「发现表 + 用户点选」手动选择链路。
+        //   车机地址只由蓝牙钥匙自动带下来（登录直取 = 云端 bluetoothMacAddress；
+        //   扫码授权 = 扫码返回地址；都无时由 [autoLearn] 握手验证通过自动绑）。
         //
-        //   背景：老版本靠 [autoLearn] 扫到"疑似比亚迪车机"就**自动写死** BLE_TARGET_MAC。
-        //   问题是附近常有**别的比亚迪车**（广播 Service UUID 是通用的，名字也都叫
-        //   `BYD BLE3`），一旦先扫到别人的车就会绑错 ⇒ 用户报「选错车了」「连不上蓝牙」。
-        //
-        //   定案：**不再自动绑定**。扫描过程中把所有"像比亚迪车机"的设备收进下面这张
-        //   发现表，由用户在 App 蓝牙页**自己点选**要绑的那台（界面按信号强弱排序 ——
-        //   站在自己车旁信号最强的那台一般就是它）。
-        //
-        //   ⚠ 只做加法：**已经绑好的老用户不动**（BLE_TARGET_MAC 保留原值），
-        //     绝不因为这次改动把现有可用状态清掉（见 [bindCar] 的注释）。
+        //   发现表 [discoveredCars] 仍保留：被 [hasNearbyCar]（CDM 关联框弹不弹）用来做
+        //   「附近有没有车机」的存在性判断，不再面向"让用户点选"。
         // ══════════════════════════════════════════════════════════════════
 
         /** 一条「附近车机」采样。 */
@@ -597,21 +674,14 @@ class BleScanService : Service() {
             val mac: String,
             val name: String,
             val rssi: Int,
-            val at: Long,
-            /** 是否已通过数字加签握手证明"是本车钥匙"（界面上优先建议选它）。 */
-            val verified: Boolean
+            val at: Long
         )
 
-        /** 附近车机发现表（key = MAC 大写）。扫描回调持续写入；[carDiscoveryJson] 按信号降序读。 */
+        /** 附近车机发现表（key = MAC 大写）。扫描回调持续写入；仅用于 [hasNearbyCar] 的存在性判断。 */
         private val discoveredCars = LinkedHashMap<String, DiscoveredCar>()
 
-        /** 发现表里一项多久算过期（界面只展示这个窗口内的）。 */
+        /** 发现表里一项多久算过期。 */
         val DISCOVERY_TTL_MS: Long get() = AdvancedConfig.long("scan.discoveryTtlMs")
-
-        /** 最近一次「扫描附近车机」的时刻（诊断/界面用）。 */
-        @Volatile
-        var discoveryStartedAt: Long = 0L
-            private set
 
         /**
          * 扫描"挂载代次"：绑/解绑后 +1，扫描主循环发现代次变了就重挂一次扫描
@@ -624,7 +694,7 @@ class BleScanService : Service() {
         /**
          * ★ 3.14.169 建 / 3.15.13 改：**外部改了 [CredentialManager.BLE_TARGET_MAC] 之后，让扫描 filter 重挂**。
          *   登录直连备料（[com.qinl.car.pub.byd.BydLoginKeyFetch]）在**服务之外**写 MAC，
-         *   原来只有 [bindCar]/[unbindCar] 会 `++` ⇒ 自动绑定/重绑的新 MAC 要等下一轮才发现。
+         *   原来只有 [bindCar] 会 `++` ⇒ 自动绑定/重绑的新 MAC 要等下一轮才发现。
          */
         fun bumpScanFilterEpoch() { scanFilterEpoch++ }
 
@@ -714,8 +784,7 @@ class BleScanService : Service() {
                     mac = key,
                     name = name.ifBlank { old?.name ?: "BYD 车机" },
                     rssi = if (rssi in RSSI_VALID_MIN..-1) rssi else (old?.rssi ?: RSSI_INVALID),
-                    at = System.currentTimeMillis(),
-                    verified = old?.verified ?: false
+                    at = System.currentTimeMillis()
                 )
                 // 只留最近活跃的 12 台，防止表无限涨（按 at 淘汰最旧的）
                 while (discoveredCars.size > 12) {
@@ -724,80 +793,17 @@ class BleScanService : Service() {
             }
         }
 
-        /** 标记某台车机「握手验证通过」（[autoLearn] 的识别结果写回表里）。 */
-        fun markDiscoveredVerified(mac: String) {
-            if (mac.isBlank()) return
-            val key = mac.uppercase()
-            // ★ 3.14.164：验证结果单独存 [verifiedMacs] —— 用户点「重新扫描」会清空发现表，
-            //   但"这台是本人钥匙能开的车"这个结论不该被清掉（清了还得再握一次手）。
-            synchronized(verifiedMacs) { verifiedMacs.add(key) }
-            synchronized(discoveredCars) {
-                val old = discoveredCars[key]
-                discoveredCars[key] = DiscoveredCar(
-                    mac = key,
-                    name = old?.name ?: "BYD 车机",
-                    rssi = old?.rssi ?: RSSI_INVALID,
-                    at = System.currentTimeMillis(),
-                    verified = true
-                )
-            }
-        }
-
-        /** 「已验证是本车钥匙」的车机 MAC 集合（独立于发现表，清列表不会丢）。 */
-        private val verifiedMacs = LinkedHashSet<String>()
-
-        /** 该 MAC 是否已验证过是本车钥匙。 */
-        fun isVerifiedMac(mac: String): Boolean =
-            if (mac.isBlank()) false else synchronized(verifiedMacs) { verifiedMacs.contains(mac.uppercase()) }
-
-        /**
-         * 用户点「扫描附近车机」：清空旧表、记下开始时刻，并**顺手拉起服务**确保扫描在跑。
-         * 不阻塞、不等结果 —— 界面自行轮询 [carDiscoveryJson]。
-         */
-        fun startCarDiscovery(ctx: Context) {
-            synchronized(discoveredCars) { discoveredCars.clear() }
-            discoveryStartedAt = System.currentTimeMillis()
-            // ★ 3.14.193：省电休眠中 → 用户要"扫描附近车机"，先把扫描叫回来（否则列表恒空）。
-            if (sleepMode) requestWake("扫描附近车机")
-            // 未绑定时本就无过滤扫描；已绑定时主循环走"持续扫描"（UUID 过滤是比亚迪通用，
-            // 别的 BYD 车照样进得来）⇒ 两种状态都能收集。这里只保证服务活着。
-            try {
-                if (!isRunning) {
-                    val it = Intent(ctx, BleScanService::class.java)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(it)
-                    else ctx.startService(it)
-                } else {
-                    // 已在跑也要重挂一次（可能正处在"连接态停扫"）—— 让发现表能拿到新广播
-                    scanFilterEpoch++
-                }
-            } catch (_: Throwable) {}
-        }
-
-        /** 发现表 → JSON 数组（按信号从强到弱，过期的丢掉）。 */
-        fun carDiscoveryJson(): String {
-            val now = System.currentTimeMillis()
-            val rows = synchronized(discoveredCars) {
-                discoveredCars.values.filter { now - it.at <= DISCOVERY_TTL_MS }.sortedByDescending { it.rssi }
-            }
-            val sb = StringBuilder("[")
-            rows.forEachIndexed { i, c ->
-                if (i > 0) sb.append(',')
-                sb.append("{\"mac\":\"").append(c.mac)
-                    .append("\",\"name\":\"").append(c.name.replace("\"", "'"))
-                    .append("\",\"rssi\":").append(c.rssi)
-                    .append(",\"verified\":").append(if (isVerifiedMac(c.mac)) "true" else "false")
-                    .append(",\"ageMs\":").append(now - c.at)
-                    .append('}')
-            }
-            return sb.append(']').toString()
-        }
+        // ★★★ 2026-10-12（用户要求「不让用户手动选择蓝牙地址」）：原「手动选车机」相关的
+        //   markDiscoveredVerified / verifiedMacs / isVerifiedMac / startCarDiscovery /
+        //   carDiscoveryJson（发现表 → JSON 供界面点选）**整体删除**。
+        //   发现表本身保留给 [hasNearbyCar] 做「附近有没有车机」的存在性判断。
 
         /**
          * 写下目标 MAC（绑定）。调用方：
          *  · ★ 3.14.169 起**主路径 = 云端直绑**（登录直连备料时用云端返回的
          *    `bluetoothMacAddress` 写，见 `BydLoginKeyFetch.prepareLegacyLogin`）；
-         *    ★ 3.15.13：原扫码链路已删除，这条改成由登录直连承担。
-         *  · 这里现在只服务 [autoLearn] 的**握手验证通过**兜底。
+         *  · 兜底 = [autoLearn] 扫到车机 + 握手验证通过**自动绑定**（本函数）。
+         * 用户不再手动选择（3.14.164 的手动点选入口已随 2026-10-12 用户要求删除）。
          * 写完后 `scanFilterEpoch++` 触发扫描重挂（filter 与判定分支都要按新 MAC 走）。
          */
         fun bindCar(mac: String, name: String) {
@@ -818,15 +824,8 @@ class BleScanService : Service() {
             AppLog.add("已绑定车机：$nm（$m）")
         }
 
-        /** 用户点「解绑」：清掉目标 MAC（不碰钥匙材料 —— 那只由登录直连/换账号管）。 */
-        fun unbindCar() {
-            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, "")
-            CredentialManager.put(CredentialManager.BLE_WATCH_MAC, "")
-            CredentialManager.put(CredentialManager.BLE_TARGET_NAME, "")
-            // ★ 3.15.67：**不清真身** —— 真身是「哪台车是我的」（来自登录/云端），
-            //   与「当前连哪个地址」无关；清了反而让换地址的车再也认不回来。
-            scanFilterEpoch++
-        }
+        // ★★★ 2026-10-12（用户要求）：原 unbindCar()（界面「解绑」）已删除 —— 前端已无入口
+        //   （bleUnbind 桥一并移除）。车机绑定由蓝牙钥匙全自动管理，不提供手动解绑。
 
         /**
          * ★★★ 3.15.67：车机**换了广播地址** → 把绑定地址跟到当前活地址。
@@ -847,6 +846,10 @@ class BleScanService : Service() {
             val id = CredentialManager.normMac(identity)
             if (id.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, id)
             CredentialManager.put(CredentialManager.BLE_TARGET_MAC, liveMac)
+            // ★★★ 3.15.87：认到真身 ⇒ 启用「按真身做厂商数据过滤」（随机地址车型车多场景也入口干净）。
+            if (id.isNotEmpty() && setIdentityFilterUsable(AdvancedConfig.bool("scan.mfrFilter"))) {
+                AppLog.add("✓ 认到真身 $id → 进程内扫描改用真身过滤（随机地址车型车多场景不再慢）")
+            }
             scanFilterEpoch++
             AppLog.add("车机蓝牙地址已更新：$liveMac（真身 ${id.ifEmpty { "未知" }} 未变 —— 车机换的是广播地址）")
         }
@@ -1144,6 +1147,11 @@ class BleScanService : Service() {
     //     趋势方案下它仍只作诊断显示（`中位=xx dBm`）—— 同一条窗口，两种用法。
     private val connWindow = ArrayDeque<Int>()
 
+    // ★★★ 3.15.85（用户 2026-10-12：「参考咚咚钥匙的过滤，非常稳定」）——
+    //   **RSSI 净化 + 自适应迟滞**（详见 [ProximityRssiFilter]）：回归外推 + 连续野值阻尼 + 自适应偏移。
+    //   判定输入从「原始连接值 / 中位数」升级为「净化后的 EMA」，抗抖与抗突变都更强。
+    private val rssiFilter = ProximityRssiFilter()
+
     // ★★★ 3.15.21（#231，用户「把原来的阈值方案还原」）：**阈值方案的连续确认计数**，
     //   3.15.7 删掉、现按要求原样恢复。
     //   · nearStreak ：连续「够近」（**最新样本** ≥ 进入阈值）的轮数，凑满 [CONN_NEAR_CONFIRM] 判靠近；
@@ -1214,6 +1222,7 @@ class BleScanService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        appCtx = applicationContext
         // ★★★ 3.14.193：服务每次创建 = **无条件退出省电休眠**（三条铁底之一）。
         //   [sleepMode] 是进程内静态量：服务实例被销毁后又被拉起时它会残留 ——
         //   不清就会出现「新起的服务永不扫描」（比不省电严重得多，等于功能坏了）。
@@ -1242,6 +1251,10 @@ class BleScanService : Service() {
         val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bm.adapter
         CredentialManager.init(this)
+        // ★★★ 3.15.87：服务重建后，若已认到「真身」（BLE_CAR_IDENTITY），立即恢复真身过滤——
+        //   否则随机地址车型要等下一次 rebind 才切回真身过滤，重启后第一次「车多扫描」又慢。
+        val ident = CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim()
+        setIdentityFilterUsable(ident.isNotEmpty() && AdvancedConfig.bool("scan.mfrFilter"))
         // ★ 3.14.32：启动服务内的扫描看门狗（不依赖扫描协程，见 SCAN_WATCHDOG_MS 说明）
         serviceStartedAt = System.currentTimeMillis()
         handler.postDelayed(scanWatchdog, SCAN_WATCHDOG_MS)
@@ -1364,6 +1377,12 @@ class BleScanService : Service() {
         if (intent?.action == ACTION_KEEPALIVE_MUTE) {
             KeepAliveHelper.muteKeepAlive(this)
             log("保活提醒已静音 7 天（用户在通知栏点了「不再提醒」）")
+            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            return START_STICKY
+        }
+        // ★★★ 3.15.88：切「媒体形态」开关后由 [requestNotifyRefresh] 补的这条 ——
+        //   只刷通知（buildNotification 内部会按新开关删旧建新渠道），不做其它任何事。
+        if (intent?.action == ACTION_NOTIFY_REFRESH) {
             try { goForeground(notificationText()) } catch (_: Throwable) {}
             return START_STICKY
         }
@@ -1505,6 +1524,16 @@ class BleScanService : Service() {
             now - lastScanRebuildAt >= SCAN_REBUILD_MIN_GAP_MS) {
             lastScanRebuildAt = now
             warmupRebuildCount++
+            // ★★★ 3.15.85：MAC 过滤下开扫零回调 ⇒ 很可能是「车机地址与绑定值不符」，先回退 UUID 过滤
+            if (setMacFilterUsable(false)) {
+                bumpScanFilterEpoch()
+                log("MAC 过滤下开扫无回调 → 回退服务 UUID 过滤（地址可能不对）")
+            }
+            // ★★★ 3.15.87：真身过滤下开扫零回调 ⇒ 很可能是 ROM 不支持 manufacturerData 过滤，回退 UUID
+            if (setIdentityFilterUsable(false)) {
+                bumpScanFilterEpoch()
+                log("真身过滤下开扫无回调 → 回退服务 UUID 过滤（ROM 可能不支持厂商数据过滤）")
+            }
             log("开扫 ${(now - lastScanStartAt) / 1000}s 仍未收到任何蓝牙广播" +
                 "（第 $warmupRebuildCount/$WARMUP_REBUILD_MAX 次）→ 重建扫描注册")
             restartScanning()
@@ -1512,6 +1541,17 @@ class BleScanService : Service() {
         }
         if (idle >= SCAN_STALL_MS && now - lastScanRebuildAt >= SCAN_STALL_MS) {
             lastScanRebuildAt = now
+            // ★★★ 3.15.85：MAC 过滤下长时间零回调 ⇒ 车机可能换了广播地址（MAC 过滤收不到）
+            //   ⇒ 先回退服务 UUID 过滤再重建，避免「MAC 过滤挂在旧地址上永远扫不到」的死锁。
+            if (setMacFilterUsable(false)) {
+                bumpScanFilterEpoch()
+                log("MAC 过滤下 ${idle / 1000}s 无回调 → 回退服务 UUID 过滤（疑似车机换了广播地址）")
+            }
+            // ★★★ 3.15.87：真身过滤下长时间零回调 ⇒ 回退 UUID（ROM 不支持厂商数据过滤 / 真身漂移）
+            if (setIdentityFilterUsable(false)) {
+                bumpScanFilterEpoch()
+                log("真身过滤下 ${idle / 1000}s 无回调 → 回退服务 UUID 过滤（疑似 ROM 不支持厂商数据过滤）")
+            }
             log("扫描器疑似被系统停掉（${idle / 1000}s 无任何扫描回调）→ 强制重建扫描")
             restartScanning()
         }
@@ -1869,6 +1909,33 @@ class BleScanService : Service() {
             CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
         } catch (_: Throwable) { "" }
         if (mac.isEmpty()) return null   // 还没认车 → 无过滤（学习阶段，仅前台使用）
+
+        // ★★★ 3.15.87（用户「多车场景扫描慢一定要解决」）：**随机地址车型按真身过滤（最高优先级）**。
+        //   随机地址车型广播地址会变、不能用 MAC filter；但它 6 字节「真身」稳定写进厂商数据
+        //   ⇒ 用 setManufacturerData 精确匹配，入口就干净（车多也只回调本车）。
+        //   真身来源 = BLE_CAR_IDENTITY（rebind 时写入、云端 bluetoothMacAddress 权威值）。
+        if (identityFilterUsable && AdvancedConfig.bool("scan.mfrFilter")) {
+            val identity = try {
+                CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim()
+            } catch (_: Throwable) { "" }
+            if (identity.isNotEmpty()) {
+                com.qinl.car.pub.bluetooth.BydBleSignClient.buildIdentityFilter(identity)?.let {
+                    return listOf(it)
+                }
+            }
+        }
+
+        // ★★★ 3.15.85（P3）：已认车 + 车机用**静态广播地址**（实测广播地址==绑定地址）⇒ 
+        //   改用「按设备地址(MAC)」单条过滤：命中即回调，**入口就干净**（不再收进附近别的比亚迪车），
+        //   也就不再依赖 onScanResult 的 MAC 排他兜底。地址字符串非法时回落 UUID 分支。
+        if (macFilterUsable && AdvancedConfig.bool("scan.macFilter")) {
+            try {
+                return listOf(ScanFilter.Builder().setDeviceAddress(mac).build())
+            } catch (_: Throwable) {
+                // 地址不合法（历史脏值）⇒ 走 UUID 过滤，别把扫描整个搞废
+            }
+        }
+
         // ★ 3.14.139：保留 Service-UUID 过滤（可能对熄屏存活有功）；「别的车」由 onScanResult 的 MAC 排他挡住。
         // ★ 3.15.67：新车机（U8 等）广播的是**第二套服务 UUID**（00003008 系）—— 只挂 42594420
         //   会把它们整个滤掉（表现就是「找不到车」）⇒ 三组都挂，任一命中即投递（多 filter 之间是「或」）。
@@ -1878,6 +1945,26 @@ class BleScanService : Service() {
             ScanFilter.Builder().setServiceUuid(ParcelUuid(S.BYD_SERVICE_UUID_NEW)).build(),
             ScanFilter.Builder().setServiceUuid(ParcelUuid(S.BYD_SERVICE_UUID_NEW16)).build()
         )
+    }
+
+    /**
+     * ★★★ 3.15.85（P3）：**进程内扫描过滤方式自适应切换**。
+     *
+     * 判据 = onScanResult 观察到的「广播地址是否 == 绑定地址」：
+     *  · 恒等 ⇒ 该车机用**静态广播地址** ⇒ 可安全改用 MAC 单过滤（[macFilterUsable] = true）；
+     *  · 不等（真身匹配、地址变）⇒ **随机地址** ⇒ 必须回退服务 UUID 过滤（MAC 过滤会一条都收不到）。
+     *
+     * 切换后 `bumpScanFilterEpoch()` 让扫描主循环重挂 filter。只在状态真正翻转时记日志，避免刷屏。
+     */
+    private fun noteMacFilterUsable(usable: Boolean) {
+        val want = usable && AdvancedConfig.bool("scan.macFilter")
+        if (!setMacFilterUsable(want)) return
+        bumpScanFilterEpoch()
+        if (want) {
+            log("✓ 车机用静态广播地址 → 进程内扫描改用 MAC 过滤（入口更干净，不再收别的比亚迪车）")
+        } else {
+            log("· 车机广播地址会变（随机地址）→ 进程内扫描回退服务 UUID 过滤")
+        }
     }
 
     /**
@@ -1969,15 +2056,12 @@ class BleScanService : Service() {
     }
 
     /**
-     * ★★★ 3.14.164（用户 2026-10-07：「新老用户都不自动绑定，手动选择」）：
-     * **认车不再自动落库**。
+     * ★★★ 3.14.169 建 / 2026-10-12 改：**认车自动落库**（用户要求「跟老版本一样自动选」）。
      *
-     * 老版本扫到"本轮信号最强的比亚迪设备"就握手 → 通过就把 MAC 写死；
-     * 附近有**别的比亚迪车**时会绑错（用户报「选错车了」「连不上蓝牙」）。
-     *
-     * 现在这里只做一件事：**把本轮候选车机跑一次数字加签握手做"身份验证"，
-     * 结果（verified）写回发现表** —— 用户在蓝牙页看到哪台打了 ✅「已验证」，
-     * 就知道那是自己车的钥匙能开的那台。**绑定动作交给用户点选**（[bindCar]）。
+     * 扫到"本轮信号最强的比亚迪设备"就握手 → 通过就把 MAC 写死。
+     * 3.14.164 一度改成"只做验证、绑定交给用户点选"，2026-10-12 用户要求撤销手动选择、回到自动
+     * —— 于是这里就是自动绑定路径：**握手验证通过 = 密码学证明"这把钥匙真能开这台车" ⇒ 直接绑定**。
+     * 「附近有别的比亚迪车会绑错」的风险由握手互证消除（UUID / 名字都相同也分得清）。
      *
      * ⚠ 仍然只在"还没绑车"时跑；已绑定用户不需要这份验证，也不该被无谓握手打扰。
      */
@@ -2003,7 +2087,6 @@ class BleScanService : Service() {
             false
         }
         if (ok) {
-            markDiscoveredVerified(mac)
             // ★★★ 3.14.169（用户 2026-10-07：「不让用户手动选择。用户手动选择。全是问题。」）：
             //   **握手验证通过 = 密码学证明"这把钥匙真能开这台车"** ⇒ 直接自动绑定。
             //
@@ -2140,6 +2223,10 @@ class BleScanService : Service() {
                     }
                     return
                 }
+                // ★★★ 3.15.85（P3）：观察该车机是否用**静态广播地址**（广播地址 == 绑定地址）。
+                //   静态 ⇒ 进程内扫描可改用 MAC 单过滤（入口干净、不再收别的比亚迪车）；
+                //   随机 ⇒ 只能继续用服务 UUID 过滤（MAC 过滤对随机地址会一条都扫不到）。
+                noteMacFilterUsable(mac.equals(targetMac, ignoreCase = true))
                 // 命中、但当前地址 ≠ 绑定地址 ⇒ 车机换了广播地址：把绑定地址跟到活地址。
                 if (!mac.equals(targetMac, ignoreCase = true) && mac.isNotEmpty()) {
                     log("✓ 认出本车（真身 ${advId.ifEmpty { identityMac }} 匹配）：广播地址 = $mac → 跟随更新")
@@ -2341,22 +2428,22 @@ class BleScanService : Service() {
             .getInt(CredentialManager.DEBOUNCE_COUNT_V2, DEFAULT_DEBOUNCE_COUNT)
             .coerceIn(MIN_DEBOUNCE_COUNT, MAX_DEBOUNCE_COUNT)
 
-        // ── 取连接态样本 ────────────────────────────────────────────
+        // ── 取样本（连接态 RSSI）──
         val connOk = GattProbe.isConnected()
         val rawConn = GattProbe.lastConnRssi
-        val sampleValid = connOk && rawConn in RSSI_VALID_MIN..-1
+        val bleValid = connOk && rawConn in RSSI_VALID_MIN..-1
+        val sampleValid = bleValid
+        val rawSample = rawConn
+        val srcTag = if (bleValid) "BLE" else "无"
 
         // ★ 连接活着 ⇒ 车机此刻确实在附近 ⇒ 刷新「新鲜度」
         //   （lastSeenAt 的语义从此是「最近一次确认车在附近」，不再只由广播刷新；
         //     WebBridge 判断"锁车值不值得先试蓝牙"就是读它。）
         if (sampleValid) markSeen()
 
-        // ★★★ 3.15.8：**有效样本喂进分组链**（无效 / 未连上不喂 —— 用户「远离只做信号 -95 之前的」）。
-        //   ⚠ 不是每轮落一个组：内部每 [TREND_GROUP_SAMPLES]=5 个 200ms 采样才落 1 个组值（1 组 = 1 秒）。
-        //   ★ 3.15.49：趋势不再有独立分支 ⇒ 这里只负责**持续喂养**，结果由下方 [rate]/[trendGroups] 取用。
-        //   ⚠ 中断超过 [TREND_STALE_MS] 之后的第一帧：**整条链作废重来** ——
-        //     否则断开前攒的老组会混进断开后的新窗口（3.15.7 的"旧值当真判方向"就是这么来的）。
-        if (sampleValid) {
+        // ★★★ 3.15.8：**有效样本喂进分组链**（趋势链，保持不变；无效 / 未连上不喂）。
+        //   ⚠ 中断超过 [TREND_STALE_MS] 之后的第一帧：**整条链作废重来**。
+        if (bleValid) {
             if (lastSampleAt > 0L && now - lastSampleAt > TREND_STALE_MS) {
                 groupAccum.clear(); trendGroups.clear(); stillGroups = 0
             }
@@ -2364,14 +2451,18 @@ class BleScanService : Service() {
             feedTrend(rawConn)
         }
 
-        val med = if (sampleValid) pushConnSample(rawConn) else Int.MIN_VALUE
+        // ★★★ 3.15.85：**净化**（回归外推 + 连续野值阻尼 + EMA）—— 判定输入升级为 [judged]。
+        val judged = if (sampleValid) rssiFilter.feed(now, rawSample) else null
+        // 自适应迟滞偏移按轮间隔衰减（每 hystDecaySec 秒减 1dB，直至归零）
+        rssiFilter.decay(roundGapMs)
+
+        val med = if (bleValid) pushConnSample(rawConn) else Int.MIN_VALUE
 
         // ── 对外状态（界面/通知读的就是这几个，语义与旧版一致）──────
-        //   lastRssi 从此 = 连接态 RSSI ⇒ WebBridge 与通知的显示自动跟着变，无需改它们。
-        lastRssi = if (sampleValid) rawConn else -100
-        lastRssiAvg = if (sampleValid) med.toDouble() else Double.NaN
-        lastFound = sampleValid
-        handshakeVerified = sampleValid
+        lastRssi = if (bleValid) rawConn else -100
+        lastRssiAvg = if (bleValid) med.toDouble() else Double.NaN
+        lastFound = bleValid
+        handshakeVerified = bleValid
 
         // ── 趋势（3.15.12 核心量）：组值序列的**最小二乘斜率 = 变化速率**(dB/s)；
         //    组数不够 M 个为 NaN。
@@ -2392,13 +2483,14 @@ class BleScanService : Service() {
             //   去抖次数）与两个趋势开关的效果都看这一行。趋势开关字段：串=解锁串联 / 并=离开并联。
             val swTxt = "解锁=" + (if (unlockTrend) "串" else "关") +
                         " 离开=" + (if (leaveTrend) "并" else "关")
-            log("靠近诊断 方案=阈值｜源=连接｜RSSI=" +
-                (if (sampleValid) "${rawConn}dBm" else "无") +
-                "｜中位=${if (med != Int.MIN_VALUE) "${med}dBm" else "无"}" +
-                "｜阈值 进$enterThreshold/离$exitThreshold" +
+            log("靠近诊断 方案=阈值｜源=$srcTag｜RSSI=" +
+                (if (sampleValid) "${rawSample}dBm" else "无") +
+                "｜净化=${judged ?: "无"}｜中位=${if (med != Int.MIN_VALUE) "${med}dBm" else "无"}" +
+                "｜阈值 进$enterThreshold/离$exitThreshold(偏移${rssiFilter.offsetDbm})" +
                 "｜确认 近$nearStreak·远$farStreak｜趋势 $swTxt" +
                 "｜速率=${if (rate.isNaN()) "—" else "%.1f".format(rate)}dB/s" +
-                "｜状态=$currentState｜连=${if (connOk) "是" else "否"}｜失联=$aliveTxt" +
+                "｜状态=$currentState｜连=${if (connOk) "是" else "否"}" +
+                "｜失联=$aliveTxt" +
                 "｜屏=${if (isScreenOn()) "亮" else "灭"}" +
                 (if (rebuildSilentUntil > now) "｜静默剩${(rebuildSilentUntil - now) / 1000}s" else ""))
         }
@@ -2439,6 +2531,9 @@ class BleScanService : Service() {
                 nearStreak = 0
                 farStreak = 0
                 rssiTrendDir = -1
+                // ★ 3.15.85：失联 = 无样本 ⇒ 净化链清空；同记一次「上锁成功」的迟滞
+                rssiFilter.reset()
+                rssiFilter.onSuccess(false)
                 log(">>> 远离（连接已失联 ${aliveMs / 1000}s ≥ ${CONN_LOST_LOCK_MS / 1000}s）→ 蓝牙锁车 <<<")
                 refreshNotification(force = true)
                 pushState()
@@ -2458,9 +2553,23 @@ class BleScanService : Service() {
         //   解锁误判的代价（车自己开了）本来就远小于误锁，而下面**照样要求连续 CONN_NEAR_CONFIRM
         //   轮** ⇒ 单点野值依然过不去（野值是一秒强一秒弱，连不过两轮）。
         //   锁车方向相反：继续用中位窗抗野值 + 连续确认轮 ⇒ 判锁时间与提速前等价。
-        val nearHit = sampleValid && rawConn >= enterThreshold
-        val farHit = med != Int.MIN_VALUE && med <= exitThreshold
+        // ★★★ 3.15.85：**自适应迟滞偏移**生效 —— 实际阈值 = 用户设阈值 + 动态偏移（咚咚同款）。
+        val enterEff = enterThreshold + rssiFilter.offsetDbm
+        val exitEff = exitThreshold + rssiFilter.offsetDbm
+        // 解锁：取「原始样本 ∨ 净化值」的较大者 —— 不牺牲走近时的响应速度；
+        // 锁车：用**净化值**（EMA）—— 抗连续野值造成的误锁（原中位窗只能抗单点）。
+        val nearHit = sampleValid && judged != null &&
+            (rawSample >= enterEff || judged >= enterEff)
+        val farHit = judged != null && judged <= exitEff
         when {
+            // ★★★ 3.15.84（用户 2026-10-12）：**解冻轮（thawed）的采样整体不可信 —— 两个方向都不累积**。
+            //   现象：08:41:30 检测到运动刚恢复扫描（间隔 23s ≫ 正常 200~500ms），日志已打
+            //   「失联判据不可信，本轮不判锁车」；但同一个采样照样走进下面 farHit 累积判定 ⇒
+            //   一边说不可信、一边用不可信的单点（中位 = 单样本 -91）**同一轮判了「远离→锁车」**。
+            //   修法：这一轮既不判近、也不判远（清零两个 streak），要求**解冻后重新攒满确认轮**
+            //   （正常轮隔 200/500ms ⇒ 锁车最多晚一轮，不会漏锁）。趋势判据同理由 [lockHit] 的
+            //   `!thawed` 挡掉（趋势速率在刚解冻那轮也是拿旧窗算的，不可信）。
+            thawed -> { nearStreak = 0; farStreak = 0 }
             nearHit -> { nearStreak++; farStreak = 0 }
             farHit -> { farStreak++; nearStreak = 0 }
             else -> { nearStreak = 0; farStreak = 0 }   // 中间段必须清零，否则会累积成误判
@@ -2485,7 +2594,9 @@ class BleScanService : Service() {
         if (currentState != State.NEAR && nearStreak >= CONN_NEAR_CONFIRM && (!unlockTrend || trendUp)) {
             currentState = State.NEAR
             proximityState = "靠近"
-            log(">>> 靠近（连接 RSSI=$rawConn ≥ 进入阈值 $enterThreshold，近$nearStreak" +
+            // ★ 3.15.85：解锁成功 → 动态偏移往**负**走（更难再判远/锁车），防刚解锁又锁
+            rssiFilter.onSuccess(true)
+            log(">>> 靠近（源=$srcTag RSSI=$rawSample 净化=$judged ≥ 进入阈值 $enterEff，近$nearStreak" +
                 (if (unlockTrend) "｜趋势+${"%.1f".format(rate)}dB/s" else "") + "）→ 蓝牙解锁 <<<")
             refreshNotification(force = true)
             pushState()
@@ -2495,10 +2606,14 @@ class BleScanService : Service() {
 
         // ── 锁车：阈值连续确认 **∨**（若开「离开趋势判定」）趋势强递减 —— **并联** ──
         //   并上趋势后：远场梯度平缓、慢速走远时阈值上不去，趋势递减可提前放行，治"走出范围还不锁"。
-        if (currentState != State.FAR && (farStreak >= farConfirm || (leaveTrend && trendDown))) {
+        //   ★★★ 3.15.84：外加 `!thawed` —— 刚解冻那轮的**趋势速率**同样是拿解冻前的旧窗算的，
+        //   不可信；阈值那条已靠 streak 清零挡住，这里补上趋势那条（两条判据都要挡全）。
+        if (currentState != State.FAR && !thawed && (farStreak >= farConfirm || (leaveTrend && trendDown))) {
             currentState = State.FAR
             proximityState = "远离"
-            log(">>> 远离（连接 RSSI 中位=$med ≤ 离开阈值 $exitThreshold，远$farStreak/$farConfirm" +
+            // ★ 3.15.85：上锁成功 → 动态偏移往**正**走（更难再判近/解锁），防刚锁又解锁
+            rssiFilter.onSuccess(false)
+            log(">>> 远离（源=$srcTag 净化=$judged ≤ 离开阈值 $exitEff，远$farStreak/$farConfirm" +
                 (if (leaveTrend && trendDown) "｜趋势${"%.1f".format(rate)}dB/s" else "") + "）→ 蓝牙锁车 <<<")
             refreshNotification(force = true)
             pushState()
@@ -2907,7 +3022,22 @@ class BleScanService : Service() {
             //     ③ 判据与界面角标 / 手动路径同源（都是 GATT 连接态），不另起一套。
             val gattRunning = try { GattProbe.isRunning() } catch (_: Throwable) { false }
             val gattConn = try { GattProbe.isConnected() } catch (_: Throwable) { true }
-            val skipBleFar = !isUnlock && gattRunning && !gattConn
+            // ★★★ 3.15.84（用户 2026-10-12「PLATE_1004 蓝牙联动白等 19.3s」）：**判据补上「信号」这一维**。
+            //   旧判据只看「GATT 是否连着」—— 本例探针秒连上（gattConn=true）⇒ 照试蓝牙 ⇒ 但那条
+            //   连接 RSSI -91、5 秒就断（心跳 0/0）⇒ 白等 19.3s（熄火 + 锁车各超时一次），
+            //   而**同一时刻云端 4.4s 就锁上了**。
+            //   新增：GATT 虽连着、但**连接 RSSI 已 ≤ [BLE_USABLE_MIN]**(-85) 时判「蓝牙无望」，直接走云端。
+            //   ⚠ 必须「云端账号可用」才跳过 —— 否则**纯蓝牙用户（没配云端账号）会被这条判据锁不上车**。
+            //   云端账号判定同源：CredentialManager.BYD_USERNAME 非空（登录直连 / 账户页保存过即有）。
+            val connRssi = lastRssi
+            val bleTooWeak = gattConn && connRssi in RSSI_VALID_MIN..BLE_USABLE_MIN
+            val cloudReady = try {
+                CredentialManager.get(CredentialManager.BYD_USERNAME).isNotBlank()
+            } catch (_: Throwable) { false }
+            val skipBleFar = !isUnlock && gattRunning && (!gattConn || (bleTooWeak && cloudReady))
+            if (!isUnlock && gattRunning && bleTooWeak && !cloudReady) {
+                log("自动锁车：连接信号 $connRssi dBm 很弱、但未配云端账号 —— 仍试蓝牙（避免锁不上）")
+            }
 
             // ★★★ 3.15.3（2026-10-09，用户「Ab」）：蓝牙失败**真因**要带到云端兜底的文案里。
             //   否则台账/通知只显示云端那句（如"还没填比亚迪账号 / 密码"），
@@ -3496,6 +3626,19 @@ class BleScanService : Service() {
 
     private var lastNotifAt = 0L
 
+    // ═══════════ ★★★ 3.15.88：媒体形态通知（可选）═══════════
+
+    /** 当前已建的渠道是不是「媒体形态」—— null 表示还没建过。与开关不一致时重建渠道。 */
+    private var currentMediaChannel: Boolean? = null
+
+    /** 懒建的唯一一个 MediaSession；随服务生命周期存活（onDestroy 里 release）。 */
+    private var carMediaSession: android.media.session.MediaSession? = null
+
+    /** 懒建的媒体卡片封面位图（512×512，只生成一次）。 */
+    private var carCoverArt: android.graphics.Bitmap? = null
+
+    private fun mediaStyleOn(): Boolean = AdvancedConfig.bool("notify.mediaStyle")
+
     /** 按当前实测数据刷新前台通知（默认 2 秒节流；状态切换时传 force=true 立刻刷）。 */
     private fun refreshNotification(force: Boolean = false) {
         val now = System.currentTimeMillis()
@@ -3511,6 +3654,14 @@ class BleScanService : Service() {
     }
 
     private fun buildNotification(text: String = notificationText()): Notification {
+        val media = mediaStyleOn()
+        // 渠道形态与开关不一致 ⇒ 先切渠道（渠道 immutable，只能删旧建新）
+        if (currentMediaChannel != media) createNotificationChannel()
+        return if (media) buildMediaNotification(text) else buildPlainNotification(text)
+    }
+
+    /** 普通形态（默认）：BigTextStyle 多行仪表盘 + 后台未保住时的两个保活按钮。 */
+    private fun buildPlainNotification(text: String): Notification {
         val b = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("BYD 蓝牙控车")
             .setContentText(text)
@@ -3550,6 +3701,209 @@ class BleScanService : Service() {
         return b.build()
     }
 
+    /**
+     * ★★★ 3.15.88：媒体形态（可选，开关 notify.mediaStyle 打开才走这里）。
+     *
+     *   锁屏上普通通知默认折叠、且不渲染 action 按钮；只有媒体控制（MediaStyle + MediaSession）
+     *   这一种形态，系统才允许锁屏直接露出可点大按钮。所以用 framework 的 MediaStyle
+     *   （零新增依赖）+ 一个无音频的常驻 MediaSession，把这条通知渲染成"媒体卡片"。
+     *
+     *   ⚠ 代价：系统会把它当"媒体"渲染，媒体面板/车机/耳机可能看到"有个媒体在播"；
+     *   且不再有 BigTextStyle 多行仪表盘（状态精简为一行 contentText）。
+     */
+    @Suppress("DEPRECATION")
+    private fun buildMediaNotification(text: String): Notification {
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            Notification.Builder(this, CHANNEL_ID_MEDIA)
+        else
+            Notification.Builder(this)
+
+        b.setContentTitle("BYD 控车")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setContentIntent(openAppForKeepAliveIntent())
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            b.setPriority(Notification.PRIORITY_LOW)
+        }
+
+        // 四颗控车键：requestCode 两两不同（4301-4304），否则后建的覆盖先建的
+        val autoOn = try { com.qinl.car.pub.wui.BleRuntime.autoAll(this) } catch (_: Throwable) { false }
+        b.addAction(carAction(R.drawable.ic_w_play, "解锁", CarActionRunner.ACTION_UNLOCK, 4301))
+        b.addAction(carAction(R.drawable.ic_w_pause, "上锁", CarActionRunner.ACTION_LOCK, 4302))
+        b.addAction(carAction(android.R.drawable.ic_menu_upload, "后备箱", CarActionRunner.ACTION_TRUNK, 4303))
+        b.addAction(carAction(android.R.drawable.ic_menu_manage,
+            if (autoOn) "靠近 开" else "靠近 关", CarActionRunner.ACTION_AUTO, 4304))
+
+        // 后台没保住时才挂保活按钮
+        val unstable = try {
+            !KeepAliveHelper.keepAliveMuted(this) &&
+                !KeepAliveHelper.runtime(this, serviceUptimeMs()).stable
+        } catch (_: Throwable) {
+            false
+        }
+        if (unstable) {
+            b.addAction(plainAction(android.R.drawable.ic_menu_preferences, "去设置保活", fixSettingsIntent()))
+            b.addAction(plainAction(android.R.drawable.ic_menu_close_clear_cancel, "不再提醒", muteKeepAliveIntent()))
+        }
+
+        // MediaStyle：系统据此在锁屏渲染成"媒体卡片"，锁屏才给按钮
+        val session = ensureCarMediaSession()
+        try {
+            val sub = "▶ 解 · ⏸ 锁 · ⏮ 尾箱 · ⏭ 靠近"
+            val md = android.media.MediaMetadata.Builder()
+                .putString(android.media.MediaMetadata.METADATA_KEY_TITLE, text)
+                .putString(android.media.MediaMetadata.METADATA_KEY_ARTIST, sub)
+                .putString(android.media.MediaMetadata.METADATA_KEY_DISPLAY_TITLE, text)
+                .putString(android.media.MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, sub)
+            coverArt()?.let { art ->
+                md.putBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART, art)
+                md.putBitmap(android.media.MediaMetadata.METADATA_KEY_ART, art)
+            }
+            session.setMetadata(md.build())
+        } catch (_: Throwable) {}
+        b.setStyle(
+            Notification.MediaStyle()
+                .setMediaSession(session.sessionToken)
+                .setShowActionsInCompactView(0, 1, 2)
+        )
+        return b.build()
+    }
+
+    /** 控车按钮的 Notification.Action（framework）。 */
+    private fun carAction(iconRes: Int, title: String, action: String, reqCode: Int): Notification.Action =
+        Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, iconRes),
+            title,
+            carActionIntent(action, reqCode)
+        ).build()
+
+    /** 非控车按钮（保活类）的 Notification.Action。 */
+    private fun plainAction(iconRes: Int, title: String, pi: PendingIntent): Notification.Action =
+        Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, iconRes),
+            title,
+            pi
+        ).build()
+
+    /** 通知栏控车按钮 → [CarActionReceiver]（转发给 [CarActionRunner]）。 */
+    private fun carActionIntent(action: String, reqCode: Int): PendingIntent {
+        val i = Intent(this, CarActionReceiver::class.java).apply {
+            this.action = CarActionReceiver.ACTION
+            putExtra(CarActionReceiver.EXTRA_ACTION, action)
+            putExtra(CarActionReceiver.EXTRA_TRIGGER, "锁屏")
+        }
+        return PendingIntent.getBroadcast(this, reqCode, i, PI_FLAGS)
+    }
+
+    /** 媒体卡片的方形封面：深色渐变 + 居中白车形；失败返回 null（只是没封面，不影响控车）。 */
+    private fun coverArt(): android.graphics.Bitmap? {
+        carCoverArt?.let { return it }
+        return try {
+            val size = 512
+            val bmp = android.graphics.Bitmap.createBitmap(
+                size, size, android.graphics.Bitmap.Config.ARGB_8888
+            )
+            val c = android.graphics.Canvas(bmp)
+            val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            p.shader = android.graphics.LinearGradient(
+                0f, 0f, size.toFloat(), size.toFloat(),
+                intArrayOf(0xFF1B2130.toInt(), 0xFF0A0D13.toInt()),
+                null, android.graphics.Shader.TileMode.CLAMP
+            )
+            c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), p)
+            p.shader = null
+            val d = try { resources.getDrawable(R.drawable.ic_w_cover_car, null) } catch (_: Throwable) { null }
+            if (d != null) {
+                val pad = (size * 0.22f).toInt()
+                d.setBounds(pad, pad, size - pad, size - pad)
+                try { d.setTint(0xFFFFFFFF.toInt()) } catch (_: Throwable) {}
+                d.draw(c)
+            }
+            carCoverArt = bmp
+            bmp
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 建 / 取常驻 MediaSession（无真实音频，只为让系统认它是"媒体控制"）。 */
+    private fun ensureCarMediaSession(): android.media.session.MediaSession {
+        var s = carMediaSession
+        if (s == null) {
+            s = android.media.session.MediaSession(this, "qinl_car_ctrl").apply {
+                setFlags(android.media.session.MediaSession.FLAG_HANDLES_MEDIA_BUTTONS)
+                setPlaybackState(
+                    android.media.session.PlaybackState.Builder()
+                        .setState(android.media.session.PlaybackState.STATE_PAUSED, 0L, 1f)
+                        .setActions(carTransportActions())
+                        .build()
+                )
+                setCallback(object : android.media.session.MediaSession.Callback() {
+                    override fun onPlay() = carMediaAct(
+                        CarActionRunner.ACTION_UNLOCK,
+                        android.media.session.PlaybackState.STATE_PLAYING
+                    )
+                    override fun onPause() = carMediaAct(
+                        CarActionRunner.ACTION_LOCK,
+                        android.media.session.PlaybackState.STATE_PAUSED
+                    )
+                    override fun onStop() = carMediaAct(
+                        CarActionRunner.ACTION_LOCK,
+                        android.media.session.PlaybackState.STATE_PAUSED
+                    )
+                    override fun onPlayFromMediaId(mediaId: String?, extras: android.os.Bundle?) =
+                        carMediaAct(
+                            CarActionRunner.ACTION_UNLOCK,
+                            android.media.session.PlaybackState.STATE_PLAYING
+                        )
+                    override fun onSkipToPrevious() =
+                        carMediaAct(CarActionRunner.ACTION_TRUNK, null)
+                    override fun onSkipToNext() =
+                        carMediaAct(CarActionRunner.ACTION_AUTO, null)
+                })
+                isActive = true
+            }
+            carMediaSession = s
+        }
+        return s
+    }
+
+    /** 媒体卡片能认的 transport 动作集合（凑出 ⏮ / ▶⏸ / ⏭ 三颗独立键）。 */
+    private fun carTransportActions(): Long =
+        android.media.session.PlaybackState.ACTION_PLAY or
+            android.media.session.PlaybackState.ACTION_PAUSE or
+            android.media.session.PlaybackState.ACTION_PLAY_PAUSE or
+            android.media.session.PlaybackState.ACTION_STOP or
+            android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT
+
+    /** 媒体卡片按钮的统一控车入口；newState 非空时同步翻转播放/暂停态。 */
+    private fun carMediaAct(action: String, newState: Int?) {
+        try {
+            val i = Intent(this, CarActionReceiver::class.java).apply {
+                this.action = CarActionReceiver.ACTION
+                putExtra(CarActionReceiver.EXTRA_ACTION, action)
+                putExtra(CarActionReceiver.EXTRA_TRIGGER, "锁屏")
+            }
+            sendBroadcast(i)
+        } catch (_: Throwable) {}
+        if (newState == null) return
+        try {
+            carMediaSession?.setPlaybackState(
+                android.media.session.PlaybackState.Builder()
+                    .setState(newState, 0L, 1f)
+                    .setActions(carTransportActions())
+                    .build()
+            )
+        } catch (_: Throwable) {}
+    }
+
     // ═══════════ ★★★ 3.14.197：通知栏的三颗 PendingIntent ═══════════
     //    requestCode 必须两两不同 —— 否则后建的会覆盖先建的，
     //    "点「去设置保活」却打开了 App"就是这么来的。
@@ -3580,29 +3934,53 @@ class BleScanService : Service() {
     }
 
     private fun createNotificationChannel() {
+        val media = mediaStyleOn()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            // ★ 3.14.30：把锁屏可见性升级成 PUBLIC。
-            //   lockscreenVisibility 在不同 ROM（MIUI / EMUI / ColorOS）上「原地更新旧渠道」
-            //   的行为并不一致，为了一次到位，直接启用新渠道 v2，并把旧渠道删掉（避免设置里留脏项）。
+            // ★ 3.14.30：把锁屏可见性升级成 PUBLIC；lockscreenVisibility 在不同 ROM 上
+            //   「原地更新旧渠道」行为不一致，所以用删旧建新的方式切渠道。
             try { nm.deleteNotificationChannel("qinl_ble_service") } catch (_: Throwable) {}
-            val channel = NotificationChannel(
-                CHANNEL_ID, "蓝牙控车服务",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "BLE 信号扫描与自动控车"
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC   // ★ 锁屏可见
-                setShowBadge(false)
-                enableVibration(false)
-                setSound(null, null)
+            if (media) {
+                // 媒体形态 ⇒ DEFAULT 级 + v3 渠道（锁屏才露媒体按钮）
+                try { nm.deleteNotificationChannel(CHANNEL_ID) } catch (_: Throwable) {}
+                val channel = NotificationChannel(
+                    CHANNEL_ID_MEDIA, "蓝牙控车服务",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "BLE 信号扫描与自动控车（锁屏可显示控车按钮）"
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    setShowBadge(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(channel)
+            } else {
+                // 普通形态 ⇒ LOW 级 + v2 渠道（原行为）
+                try { nm.deleteNotificationChannel(CHANNEL_ID_MEDIA) } catch (_: Throwable) {}
+                val channel = NotificationChannel(
+                    CHANNEL_ID, "蓝牙控车服务",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "BLE 信号扫描与自动控车"
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    setShowBadge(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(channel)
             }
-            nm.createNotificationChannel(channel)
             // ★ 3.15.17（#228）：原「锁车告警」通知渠道（qinl_lock_alarm）已删除。
         }
+        currentMediaChannel = media
     }
 
     override fun onDestroy() {
         isRunning = false
+        // ★ 3.15.88：释放媒体会话与封面（随服务销毁一并收，避免泄漏）
+        try { carMediaSession?.release() } catch (_: Throwable) {}
+        carMediaSession = null
+        try { carCoverArt?.recycle() } catch (_: Throwable) {}
+        carCoverArt = null
         // ★★★ 3.14.193：把休眠这一套一起收掉 —— 服务都要没了，钩子和兜底闹钟不能留
         //   （否则它们会握着已销毁实例的引用）。sleepMode 一并清掉，新实例 onCreate 还会再清一次。
         wakeHook = null

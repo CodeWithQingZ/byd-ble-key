@@ -66,6 +66,16 @@
      另外：更新公告只在**发现比本机新的版本**时提示一次，装好之后就不再弹
      （原生侧 UpdateChecker 记「本版已提示」），用户想回顾就来这张卡看。 */
   var APP_CHANGELOG = [
+    { v: '3.15.88', items: [
+      '【新增】锁屏控车卡片（可选）：设置 → 保活 →「通知改媒体形态」开关（默认关）。开启后，常驻通知变成媒体控制卡片，锁屏上直接露出「解锁 / 锁车 / 后备箱 / 靠近」四颗大按钮，不解锁手机也能控车；后台保活不住的机器，媒体会话还能多拿一层省电豁免。⚠ 系统会把它当「媒体在播」，且不再显示多行状态仪表盘，介意就别开。',
+      '【修复·重要】多车场景扫描慢：随机地址车型改为按车机广播里的「真身」过滤 —— 车多、信号杂的地方也只认你自己的车，不再被附近别的比亚迪车拖慢。',
+      '【优化】蓝牙靠近/远离判定更稳（参考咚咚钥匙）：信号先净化再去野值，阈值再叠加自适应迟滞 —— 明显减少「人在车外徘徊不解锁」「刚解锁又锁车」这类误判。',
+      '【修复】蓝牙联动锁车偶发白等十几秒：判定补上「信号」这一维，车机不回就主动重来，不再干等。',
+      '【修复】云端上锁前先检测车辆状态：熄火、关窗、锁车三步，每一步都先拉一遍实时车况 —— 车已经熄火/关窗/锁车就跳过，防止重复操作或误判。',
+      '【优化】首页状态更实在：在线文案改「已连接」，车辆状态三态「已熄火 / 启动中 / 行驶中」；上锁联动里「熄火」与「熄火候选」互斥（二选一，默认熄火）。',
+      '【修复】巴法云语音控制后台存活时卡片离线的问题。',
+      '【新增】账户页「登录时获取蓝牙钥匙」复选框（默认勾选）：不勾就只登录账户、钥匙改走扫码授权。'
+    ]},
     { v: '3.15.83', items: [
       '【修复】设置页「关于 → 版本」与「更新日志」**冷启动后显示 `--` / 空白**（时好时坏）—— 根因：这两张卡在**设置页**，但填充它们的代码只挂在**账户页**的页面切换回调上；冷启动后直接点右上角 ⚙️ 进设置页（没先去账户页），就一直是占位符。',
       '现已把「版本号 + 更新日志」的填充逻辑独立出来，**账户页与设置页都会执行** ⇒ 只要打开设置页就必定显示当前版本与累计更新日志。'
@@ -511,7 +521,7 @@
     var onlineKnown = (b.online_known != null) ? (b.online_known === true) : (b.online != null);
     var online = b.online === true;
     if (!onlineKnown) setPill('pillOnline', '', '--', false);
-    else setPill('pillOnline', online ? 'on' : 'off', online ? '在线' : '离线', online);
+    else setPill('pillOnline', online ? 'on' : 'off', online ? '云在线' : '云离线', online);
     var locked = b.locked;
     if (locked === true) setPill('pillLock', 'on', '已锁车', true);
     else if (locked === false) setPill('pillLock', 'warn', '未锁车', true);
@@ -601,10 +611,11 @@
     // ★★★ 3.14.37：启动状态（问题1「缺少车辆启动状态」）。
     //   服务端 brief.engine_on 一直都有（car_hub.car_status 里 engineStatus==1），
     //   但这个槽位此前**从未在界面上绑定过** —— 所以用户一直看不到。
-    //   三态如实显示：true=已启动 / false=已熄火 / 其余（接口没给）='--'，不编数据。
+    //   ★★★ 3.15.83+（用户 2026-10-12）三态如实显示：行驶中 / 启动中 / 已熄火，其余（接口没给）='--'。
     setKV('kvPower',
-      b.engine_on === true ? '已启动' : (b.engine_on === false ? '已熄火' : '--'),
-      b.engine_on === true ? 'warn' : '');
+      (b.speed != null && b.speed > 0) ? '行驶中'
+        : (b.engine_on === true ? '启动中' : (b.engine_on === false ? '已熄火' : '--')),
+      (b.speed != null && b.speed > 0) ? 'warn' : (b.engine_on === true ? 'warn' : ''));
 
     /* ★★★ 3.14.58（用户：「日志里返回了很多我们界面上没显示的字段，比如车速、胎压」）
        下面这几项的数据 brief 里**一直都有**，只是界面从来没绑过 —— 属于"有数据没处看"。
@@ -1327,8 +1338,7 @@
         _mo.textContent = '静止 ' + _l + 's 后停扫';
       }
     }
-    // ★★★ 3.14.164：车机卡片回显（169 起：扫码直绑为主，点重连可重选）
-    curBoundMac = st.mac || '';
+    // ★ 2026-10-12：车机卡片回显（车机地址由蓝牙钥匙自动绑定，不再手动选择）
     var carBound = $('carBound');
     if (carBound) {
       carBound.textContent = st.mac
@@ -1414,6 +1424,9 @@
     var swNM = $('swNeedMotion');
     if (swNM) swNM.classList.toggle('on', !!st.lockNeedMotion);
     $('swKeeper').classList.toggle('on', !!st.running);
+    /* ★★★ 3.15.88：通知「媒体形态」开关回显（字段 media_style，'1'=开）。 */
+    var swMS = $('swMediaStyle');
+    if (swMS) swMS.classList.toggle('on', st.media_style === '1');
     /* ★★★ 3.14.177：【锁车动作】多选回显（3.14.150 那个单开关 #swLockChain 已换成复选框组）。
        后端 bleStatus 给 `lockSteps` = 逗号分隔的**已选步骤**（不含恒选的 lock），
        例如 `"off,windows"`（3.14.194 起关空调已移出联动链）；空串 = 只锁车。
@@ -1482,9 +1495,9 @@
   //   用户 2026-10-01：「蓝牙码表相关的代码删了吧，没用。」
   $('btnBleConn').addEventListener('click', function () {
     busy(this, true); toast('正在启动蓝牙守护…'); call('keeperStart');
-    // ★★★ 3.14.165（用户要求）：这颗按钮同时就是「扫描附近车机」的入口 ——
-    //   点「重新连接 / 已连接」即扫描，下面「车机」卡片里直接列出候选让用户选（选中后会握手核验）。
-    startCarScan();
+    // ★★★ 2026-10-12（用户要求「不让用户手动选择蓝牙地址」）：本按钮**不再**触发
+    //   "扫描附近车机 → 列候选 → 用户点选"；车机地址改由蓝牙钥匙自动绑定
+    //   （见原生 `BleScanService.autoLearn`：扫到 + 握手验证通过即自动绑）。
     setTimeout(function () { busy($('btnBleConn'), false); loadBle(); }, 1500);
     // ★★★ 3.15.13（用户：「去掉扫码授权」）：原来这里在"钥匙没就绪"时会**自动弹出扫码授权窗**；
     //   现在改成**静默**触发一次本地直连准备（挖车主手机号 + 取蓝牙密码），
@@ -1621,6 +1634,13 @@
   $$('#lockSteps input[type=checkbox]').forEach(function (x) {
     x.addEventListener('change', function () {
       if (x.disabled) return;
+      // ★★★ 3.15.83+（用户 2026-10-12）「熄火」与「熄火候选」互斥：两种熄火手段只能选一个。
+      //   勾一个自动取消另一个（底层都是熄火，同时发会重复下发两条熄火动作）。
+      var step = x.getAttribute('data-step');
+      if (x.checked && (step === 'off' || step === 'ac_off')) {
+        var other = step === 'off' ? 'ac_off' : 'off';
+        $$('#lockSteps input[data-step="' + other + '"]').forEach(function (o) { o.checked = false; });
+      }
       var sel = lockStepsSel();
       haptic(sel.length ? 'light' : 'medium');
       call('setLockSteps', sel.join(','));
@@ -1660,6 +1680,15 @@
     this.classList.toggle('on', on);
     haptic(on ? 'light' : 'medium');
     if (on) call('keeperStart'); else call('keeperStop');
+  });
+  /* ★★★ 3.15.88：通知「媒体形态」开关（默认关；保活不住的机器可选开）。 */
+  var swMS = $('swMediaStyle');
+  if (swMS) swMS.addEventListener('click', function () {
+    var on = !this.classList.contains('on');
+    this.classList.toggle('on', on);
+    haptic(on ? 'light' : 'medium');
+    call('setMediaStyle', on ? '1' : '0');
+    toast(on ? '已切换媒体形态（锁屏出控车大按钮）' : '已还原普通通知');
   });
 
   /* ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
@@ -1882,85 +1911,14 @@
      钥匙改为**登录后自动准备**（保存账号 force 备一次 + 冷启动按需补），无需手动入口。
      （原生 legacyPrepare 桥方法保留 —— [btnBleConn] 的点击里仍在静默调用它做一次兜底准备。） */
 
-  /* ═══════════ ★★★ 3.14.169 车机：扫码自动绑 + 点重连可重选（重选要核验）═══════════
-     用户 2026-10-07 两条要求合起来：
-       · 「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。不让用户手动选择。」→ ② 见下
-       · 「点重新连接的时候，让用户再选一次呀。**并且 mac 地址要和用户的车辆一样**。」
-     形态：
-       ① **默认不用管** —— 扫码时云端返回的车机地址会**自动绑定**（原生 WatchQrService 直接写）；
-       ② **这儿是"重选"入口**：点圆环「重新连接」→ 扫描列出附近车机 → 用户点一台「选它」；
-       ③ **点了不等于绑上** —— 原生 `bleBind` 会**握手核验**，不是本车就**自动撤销**并推
-          `onCarBindResult` 回来（见上面 window.App.onCarBindResult）⇒ 绑上去的一定是你的车。 */
-  var carScanTimer = null;
-  /* 当前已绑定的 MAC（renderBle 更新；列表里给那台标「（当前）」） */
-  var curBoundMac = '';
-
-  function stopCarScan() {
-    if (carScanTimer) { clearInterval(carScanTimer); carScanTimer = null; }
-  }
-
-  function renderCarList(arr) {
-    var box = $('carList');
-    if (!box) return;
-    if (!arr || !arr.length) {
-      box.innerHTML = '<div class="hint">还没扫到车机 —— 请走到<b>你的车</b>旁边（1~2 米内），保持蓝牙开启，再等几秒。</div>';
-      return;
-    }
-    var html = '';
-    arr.forEach(function (c) {
-      var sig = (c.rssi != null && c.rssi > -100) ? (Math.round(c.rssi) + ' dBm') : '--';
-      var macU = String(c.mac || '').toUpperCase();
-      var isCur = !!curBoundMac && macU === String(curBoundMac).toUpperCase();
-      var nm = String(c.name || 'BYD 车机').replace(/[<">]/g, '');
-      html += '<div class="car-row">'
-        + '<div class="car-main">'
-        +   '<div class="car-name">' + (c.verified ? '✅ ' : '📶 ') + nm
-        +     (isCur ? '<span class="car-cur">（当前）</span>' : '') + '</div>'
-        +   '<div class="car-sub">' + (c.mac || '') + ' · ' + sig
-        +     (c.verified ? ' · 已验证是本车钥匙' : '') + '</div>'
-        + '</div>'
-        + '<button class="btn btn-ghost car-pick" data-mac="' + (c.mac || '') + '" data-name="' + nm + '">选它</button>'
-        + '</div>';
-    });
-    box.innerHTML = html;
-    $$('.car-pick', box).forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var mac = btn.getAttribute('data-mac');
-        var nm = btn.getAttribute('data-name') || 'BYD 车机';
-        call('bleBind', mac, nm);
-        stopCarScan();
-        box.style.display = 'none';
-        toast('已选定：' + nm + ' —— 正在核验是不是你的车…');
-        call('haptic', 'light');
-        loadBle();
-      });
-    });
-  }
-
-  function startCarScan() {
-    call('bleDiscover');
-    var box = $('carList');
-    if (!box) return;
-    box.style.display = 'block';
-    box.innerHTML = '<div class="hint">正在扫描附近车机…（站到你的车旁边，几秒内出现）</div>';
-    stopCarScan();
-    var deadline = Date.now() + 25000;
-    carScanTimer = setInterval(function () {
-      var arr = json(call('bleCars'), []) || [];
-      renderCarList(arr);
-      if (Date.now() > deadline) {
-        stopCarScan();
-        if (!arr.length) {
-          box.innerHTML = '<div class="hint">扫描结束，附近没扫到车机。可能：① 车机蓝牙没开 / 车不在附近；'
-            + '② 蓝牙权限没给；③ 车机被别人连着时它不广播。把手机拿到车边、重开一次蓝牙再试。</div>';
-        }
-      }
-    }, 1500);
-  }
-
-  /* ★★★ 3.14.165（用户 2026-10-07：「不要新加按钮。点重新连接或已连接，就开始扫描附近的车机呀。」）：
-     扫描**不再有自己的按钮** —— 入口就是圆环里那颗「立即连接 / 重新连接 / 已连接」
-     （见下方 `btnBleConn` 的绑定里调 `startCarScan()`）。选新车即覆盖旧绑定，所以也不需要「解绑」按钮。 */
+  /* ═══════════ ★★★ 2026-10-12（用户要求）：车机地址**自动选择**，不提供手动选择 ═══════════
+     撤销 3.14.164 的「点圆环 → 扫描列出附近车机 → 用户点「选它」」入口。
+     现在车机地址只由蓝牙钥匙自动带下来：
+       · 走「登录直取」⇒ 云端返回的 bluetoothMacAddress（云端权威值）自动绑定；
+       · 走「扫码授权」⇒ 扫码返回的车机地址自动绑定；
+       · 两者都没有时，扫到车机并**握手验证通过**（密码学互证是本车）也会自动绑定
+         —— 见原生 `BleScanService.autoLearn`。
+     用户不再需要、也无法手动选车机。 */
   // ★ 3.14.6：日志功能已按用户要求整体移除（界面日志卡/导出/自动上传全删）
 
   function appendBleLog(msg) {
@@ -2039,36 +1997,36 @@
     $('stConsume').textContent = b.consumption || '--';
 
     var arr = loadTrips();
-    /* ★ 3.15.17（用户 2026-10-10「当日里程累加少算」）：
-       旧算法拿「今天第一条采样」当今日起点。问题：用户当天第一次打开 App 时车往往已经开过一段
-       （早上出门、中午才看手机），那段里程已含在第一条读数里 ⇒ 基线偏高 ⇒ **少算**；
-       今天只采到一条时更是直接显示 0.0（明明开了车）。
-       改法：今日起点改取「时间上离今天 0 点最近的一条采样」——
-       在「今天 0 点前最后一条」与「今天第一条」之间夹逼，取更靠近 0 点的那条，误差最小。
+    /* ★★★ 今日累计（用户 2026-10-12 报「显示 0.0」）：
+       旧算法（3.15.17）在「今天 0 点前最后一条」与「今天第一条」之间**夹逼取更靠近 0 点的那条**当基线。
+       缺陷：当**今天只有一条采样**时，更靠近 0 点的往往正是「今天第一条」——而它同时就是「今天最后一条」
+       ⇒ 相减恒为 0（图片实测：今天 08:11 明明有 +14.0，累计却显示 0.0）。
+       改法：按跨度**线性插值**估算今天 0 点时刻的里程，再拿今天最后一次采样相减：
+         0点里程 ≈ prevDay.mi + (firstToday.mi - prevDay.mi) × (0点 - prevDay.t) / (firstToday.t - prevDay.t)
+       这样既不会漏算成 0，也不会把整段过夜里程全吞进来（比"二选一夹逼"更准）。
        云端不提供当日里程字段（mileage 就是 totalMileage），只能这样本地估。 */
     var today = new Date(); today.setHours(0, 0, 0, 0);
     var t0 = Math.floor(today.getTime() / 1000);
     var iFirst = -1;
     for (var q = 0; q < arr.length; q++) { if (arr[q].t >= t0) { iFirst = q; break; } }
-    var lastToday = iFirst >= 0 ? arr[arr.length - 1] : null;
-    var base = null;
+    var lastToday = iFirst >= 0 ? arr[arr.length - 1] : null;   // 今天最后一次采样
+    var km = null;
     if (lastToday) {
-      var prevDay = iFirst > 0 ? arr[iFirst - 1] : null;      // 今天 0 点之前的最后一条（跨日基线）
-      var firstToday = arr[iFirst];
-      if (prevDay && firstToday && firstToday.t !== prevDay.t) {
-        base = (t0 - prevDay.t) <= (firstToday.t - t0) ? prevDay : firstToday;
-      } else {
-        base = prevDay || (arr.length - iFirst >= 2 ? firstToday : null);
+      var prevDay = iFirst > 0 ? arr[iFirst - 1] : null;        // 今天 0 点之前的最后一次采样（跨日基线）
+      var firstToday = arr[iFirst];                             // 今天第一次采样
+      if (prevDay && firstToday.t > prevDay.t) {
+        var frac = (t0 - prevDay.t) / (firstToday.t - prevDay.t);
+        frac = Math.max(0, Math.min(1, frac));
+        var baseMi = prevDay.mi + (firstToday.mi - prevDay.mi) * frac;
+        km = lastToday.mi - baseMi;
+      } else if (arr.length - iFirst >= 2) {
+        km = lastToday.mi - firstToday.mi;                      // 今天有多条、但没有 0 点前的基线
       }
+      // 其余情况（今天只采到一条、且没有任何跨日基线）⇒ km 保持 null ⇒ 无从估算
     }
-    if (lastToday && base) {
-      var km = lastToday.mi - base.mi;
-      $('tripToday').textContent = km > 0 ? km.toFixed(1) : '0.0';
-    } else if (lastToday) {
-      $('tripToday').textContent = '0.0';    // 今天有采样，但没有任何可当基线的样本（新装 / 刚清空）
-    } else {
-      $('tripToday').textContent = '--';     // 今天还没采到样
-    }
+    $('tripToday').textContent = (km != null && isFinite(km) && km > 0)
+      ? km.toFixed(1)
+      : (lastToday ? '0.0' : '--');
 
     var list = $('tripList');
     if (!arr.length) {
@@ -2240,6 +2198,8 @@
     $('cfUser').value = c.byd_user || '';
     $('cfPass').value = c.byd_pass || '';
     $('cfPin').value = c.byd_pin || '';
+    // ★★★ 2026-10-12（用户要求）：回显「登录时获取蓝牙钥匙」勾选态（缺省 / 空 = 勾选）。
+    if ($('cfGetKey')) $('cfGetKey').checked = (c.login_get_key !== '0');
     /* ★★★ 3.14.190（2026-10-08 深夜）：**撤销 3.14.189 的「账号一改就清空 PIN 框」**。
        为什么撤（同一台机、同一套代码的实测对照，实锤）：
          · 23:21:44 账号 HASH_A（PIN PIN_A / md5 MD5_A）⇒ verify `code=0` → remoteControl **`code=0`**，全链路通；
@@ -2345,7 +2305,10 @@
       //   落盘前由 CredentialManager 做 AES 加密，绝不写明文）。
       byd_user: $('cfUser').value.trim(),
       byd_pass: $('cfPass').value.trim(),
-      byd_pin: $('cfPin').value.trim()
+      byd_pin: $('cfPin').value.trim(),
+      // ★★★ 2026-10-12（用户要求）：登录时是否自动获取蓝牙钥匙（'1' 勾选 / '0' 取消）。
+      //   原生据此决定四步登录第④步是否取钥匙、以及冷启动是否自动补取。
+      get_key: ($('cfGetKey') && $('cfGetKey').checked) ? '1' : '0'
     })), {}) || {};
     if (r.ok === false) {
       hint.className = 'hint err'; hint.textContent = r.msg || '保存失败';
@@ -2970,28 +2933,6 @@
       var r = json(s, {}) || {};
       var el = $('cdmText');
       if (el) el.textContent = r.text || '（无内容）';
-    },
-    /* ★★★ 3.14.169：手动选车机的**核验结果**（原生 bleBind 在后台握手核验后推回来）。
-       ok=true  → 已确认「这台就是你钥匙能开的车」；
-       ok=false → 不是你的车，**绑定已被自动撤销**（回到选之前的状态）。 */
-    onCarBindResult: function (s) {
-      var r = json(s, {}) || {};
-      if (r.ok && r.unverified === true) {
-        /* ★ 3.15.70（测试版）：手动选的车**核验没过也保留**（不再撤销）。
-           U8 这类新车机（协议族=DK）legacy 核验恒失败；旧逻辑会撤销 ⇒ 用户“选不上车”。
-           这里只如实提示；连不上就重选身边信号最强那台。 */
-        toast('已选定 —— 没能核验这台（可能用新协议）；要是连不上，就重选你身边信号最强那台');
-      } else if (r.ok && r.verified === false) {
-        /* ★ 3.14.169：还没准备好蓝牙钥匙 ⇒ 核验根本做不了，**绑定照常生效、不撤销**
-           （否则会误报"不是你的车"，正好踩在用户最反感的"绑错车"上）。
-           给恢复路径：到设置页填好账号保存（会自动准备），或点「蓝牙直连 · 一键准备」。 */
-        toast('已选定这台 —— 还没准备好蓝牙钥匙，暂时无法核验是不是你的车');
-      } else if (r.ok) {
-        toast('已绑定 —— 已验证是你的车', 'ok');
-      } else {
-        toast('这台不是你的车（钥匙核验没过），已取消这次选择', 'err');
-      }
-      loadBle();
     },
     /* ★ 2026-10-03：onKeySync（登录直下发结果回调）已随链路删除。 */
     /* ★ 2026-10-11 恢复：扫码授权事件（原生 WatchQrService → 界面）。 */

@@ -34,6 +34,18 @@ object BleRuntime {
     fun autoNear(ctx: Context): Boolean = prefs(ctx).getBoolean(AUTO_NEAR, true)
     fun autoFar(ctx: Context): Boolean = prefs(ctx).getBoolean(AUTO_FAR, true)
 
+    /** 自动化总状态：两个开关都开才算开。 */
+    fun autoAll(ctx: Context): Boolean = autoNear(ctx) && autoFar(ctx)
+
+    /** 一键开关「走近解锁 + 离开锁车」。@return 切换后的状态 */
+    fun setAutoAll(ctx: Context, on: Boolean): Boolean {
+        prefs(ctx).edit()
+            .putBoolean(AUTO_NEAR, on)
+            .putBoolean(AUTO_FAR, on)
+            .apply()
+        return on
+    }
+
     /** ★ 3.15.73：离开自动锁车是否要求「1 秒内有运动」（默认关）。 */
     fun lockNeedMotion(ctx: Context): Boolean = prefs(ctx).getBoolean(LOCK_NEED_MOTION, false)
 }

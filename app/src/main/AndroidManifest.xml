@@ -224,5 +224,16 @@
             </intent-filter>
         </receiver>
 
+        <!-- 锁屏 / 通知栏控车按钮的落点。
+             exported=false 足够：PendingIntent 由本应用自己创建（显式指向本类），
+             不需要对任何外部应用开放。 -->
+        <receiver
+            android:name=".CarActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.qinl.car.pub.CAR_ACTION" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>

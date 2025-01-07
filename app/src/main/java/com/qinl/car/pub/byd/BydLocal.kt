@@ -3,6 +3,7 @@ package com.qinl.car.pub.byd
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CredentialManager
 import com.qinl.car.pub.DeviceFingerprint
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -380,6 +381,99 @@ object BydLocal {
         }
     }
 
+    // ── 云端锁车「每步前拉状态」探测（★ 3.15.83+）────────────────────────
+
+    /**
+     * ★★★ 3.15.83+（用户 2026-10-12）：「云端上锁必须检测状态。先拉一下车辆数据，
+     *   看车辆是否处于 熄火 / 关窗 / 上锁 —— 因为有可能上锁时车已经熄火、已经关窗、
+     *   或者用户手动锁了。这三步每一步都要等前一步做完再做，必须等到回执再进行下一步。」
+     *
+     * 语义：**触发一次**车况，然后**每秒轮询一次结果**，最多 [timeoutMs]（默认 10 秒）；
+     *   期间一旦 [what] 对应的目标状态达成 → 立即返回 true（上层据此跳过该步）；
+     *   超时 / 拉不到 → 返回 false（上层照常下发，绝不因"查不到状态"漏锁）。
+     *
+     * 为什么不用 [brief(force=true)]：
+     *   · brief 每次都「触发 + 3 次轮询 + 拉空调 + 车辆能力表 + 唤醒地板」，一次 4.5~6 秒，
+     *     且带 [realtimeGate] 串行锁 + 30 秒唤醒地板 —— 每秒调一次既做不到、又会撞唤醒节流。
+     *   · 这里只关心熄火/关窗/锁车三个字段，触发一次 + 同 serial 每秒轮询结果即可，
+     *     轻量、不请求放大、不受唤醒地板影响。
+     *
+     * @param what      "off"(熄火) / "ac_off"(熄火候选=关空调) / "windows"(关车窗) / "lock"(锁车)
+     */
+    suspend fun awaitState(
+        what: String,
+        timeoutMs: Long = 10_000L,
+        intervalMs: Long = 1_000L
+    ): Boolean = withSession { cfg, s ->
+        realtimeGate.withLock {
+            val v = vin()
+            if (v.isEmpty()) return@withLock false
+
+            fun asMap(x: Any?): Map<String, Any?> =
+                if (x is Map<*, *>) x as Map<String, Any?> else emptyMap()
+
+            // 空调字段来自 hvac（不是 realtime），拉一次备用（「熄火候选」ac_off 的判定要用 air_on）。
+            val hvac = runCatching { BydCar.fetchHvac(http, cfg, s, v) }.getOrNull()
+
+            val now0 = System.currentTimeMillis()
+            val rand0 = BydCloud.randomHex()
+            var serial = BydCar.newSerial()
+
+            // 触发（一次）
+            val first = try {
+                asMap(BydCloud.postTokenJson(
+                    http, cfg, s, BydCloud.EP_REALTIME_REQUEST,
+                    BydCar.buildRealtimeInner(cfg, v, serial, now0, rand0), now0, now0
+                ))
+            } catch (e: Throwable) {
+                BydCloud.tr("锁车状态检测·触发失败：${e.message?.take(70) ?: ""}")
+                emptyMap<String, Any?>()
+            }
+            val backSerial = first["requestSerial"]?.toString()
+            if (!backSerial.isNullOrEmpty() && backSerial != serial) serial = backSerial
+
+            // 首帧就达标 → 立即返回
+            if (first.isNotEmpty() && stateReached(what, toAppBrief(first, hvac))) {
+                BydCloud.tr("锁车状态检测：$what 首帧已达标，跳过")
+                return@withLock true
+            }
+
+            // 每秒轮询结果（最多 timeoutMs）
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var poll = 0
+            while (System.currentTimeMillis() < deadline) {
+                delay(intervalMs)
+                poll++
+                val t2 = System.currentTimeMillis()
+                val r2 = BydCloud.randomHex()
+                val d2 = try {
+                    asMap(BydCloud.postTokenJson(
+                        http, cfg, s, BydCloud.EP_REALTIME_RESULT,
+                        BydCar.buildRealtimeInner(cfg, v, serial, t2, r2), t2, t2
+                    ))
+                } catch (e: Throwable) {
+                    BydCloud.tr("锁车状态检测·轮询第 $poll 次失败：${e.message?.take(70) ?: ""}")
+                    emptyMap<String, Any?>()
+                }
+                if (d2.isNotEmpty() && stateReached(what, toAppBrief(d2, hvac))) {
+                    BydCloud.tr("锁车状态检测：$what 第 $poll 次轮询已达标，跳过")
+                    return@withLock true
+                }
+            }
+            BydCloud.tr("锁车状态检测：$what ${timeoutMs / 1000}s 内未达标，照常下发")
+            false
+        }
+    }
+
+    /** 目标状态是否已达成（字段 null = 未上报，不算达成）。 */
+    private fun stateReached(what: String, b: Map<String, Any?>): Boolean = when (what) {
+        "off" -> b["engine_on"] == false
+        "ac_off" -> b["air_on"] == false
+        "windows" -> (b["windows_open_n"] as? Number)?.toInt() == 0
+        "lock" -> b["locked"] == true
+        else -> false
+    }
+
     /**
      * ★ 3.14.62：唤醒车机的节流间隔。
      * 唤醒是「让车机现在就开始上报」的重动作，每次刷新都唤醒 = 请求量爆炸。
@@ -434,7 +528,9 @@ object BydLocal {
         if (capTrunkVin == v) capPowerTrunk?.let { return it }
         val diskVin = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK_VIN)
         val diskVal = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK)
-        if (diskVin == v && (diskVal == "1" || diskVal == "0")) {
+        // ★ 3.15.84：**判据版本必须一致**才认旧结果 —— 端点/口径改过之后，
+        //   旧版落盘的 "0"/"1" 不再可信（否则老用户被旧判定永久钉死）。
+        if (diskVin == v && capRuleMatches() && (diskVal == "1" || diskVal == "0")) {
             capTrunkVin = v
             capPowerTrunk = (diskVal == "1")
             return capPowerTrunk
@@ -442,37 +538,79 @@ object BydLocal {
         return null
     }
 
+    /** ★ 3.15.84：当前能力判据版本。**判据（端点/参数/口径）一变就抬它** ⇒ 旧落盘结果自动作废重拉。 */
+    private const val CAP_RULE_V = "2"
+
+    /** 落盘的能力结果是否出自**当前**判据版本。 */
+    private fun capRuleMatches(): Boolean =
+        CredentialManager.get(CredentialManager.BYD_CAP_TRUNK_RULE) == CAP_RULE_V
+
+    /** ★★★ 3.15.84：最近一次「能力表」请求失败的时刻（失败退避用）。 */
+    @Volatile private var capLastFailAt: Long = 0L
+
+    /** ★★★ 3.15.84：能力表失败后的静默期（原来从未成功 ⇒ 每轮车况都白打一次云）。 */
+    private const val CAP_FAIL_BACKOFF_MS = 10 * 60_000L
+
     /**
-     * 拉一次「车辆能力表」并落盘（每 VIN 一次）。失败静默 —— 能力拿不到只影响按钮样式，
-     * 绝不能拖垮车况主链路。与 [brief] 同会话（[withSession]）内调用。
+     * 拉一次「车辆能力表」并落盘（每 VIN 一次）。与 [brief] 同会话（[withSession]）内调用。
+     *
+     * ★★★ 3.15.84（2026-10-12 实机定案）：**失败不再静默**。
+     *   原实现是 `runCatching{}.getOrNull() ?: return` —— 异常被吞得**一点痕迹都不留**。
+     *   实机证据（`00603768508A-PLATE_1005` / v3.15.72 / 2026-10-12）：同一轮车况里
+     *   另外三个接口都成对出现 `[云] → x` + `[云] ← code=0 …`，而 `getLatestConfig`
+     *   **15 次调用 → 0 条 ←、0 条 ❌、0 条 ⚠** ⇒ 请求必失败，失败点在被吞掉的那个 try 里。
+     *   ⇒ 「有电动尾门的车，闪灯不变成关后备箱」就是这么来的：
+     *     能力永远判不出来 ⇒ `power_trunk` 恒缺 ⇒ 前端 `b.power_trunk === true` 恒假。
+     *   现在：异常记一条（类型 + message，message 里带云端响应片段），并做 10 分钟失败退避。
      */
     private suspend fun ensureCapabilities(cfg: BydConfig, s: BydSession, v: String) {
         if (v.isBlank()) return
         if (capTrunkVin == v && capPowerTrunk != null) return
         val diskVin = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK_VIN)
-        if (diskVin == v) {
+        if (diskVin == v && capRuleMatches()) {
             val diskVal = CredentialManager.get(CredentialManager.BYD_CAP_TRUNK)
             if (diskVal == "1" || diskVal == "0") {
                 capTrunkVin = v; capPowerTrunk = (diskVal == "1"); return
             }
         }
+        val nowMs = System.currentTimeMillis()
+        if (capLastFailAt > 0L && nowMs - capLastFailAt < CAP_FAIL_BACKOFF_MS) return
+        // ★★★ 3.15.84（2026-10-12 官方实证）：**端点与参数此前都是错的**。
+        //   旧形态（`/vehicle/vehicleswitch/getLatestConfig` + `appConfigVersion`/`terminalType`/
+        //   `vinList` 字符串）整段来自 pybyd 参考实现；但官方 App 的 dex 里
+        //   **`appConfigVersion` 和 `cfFixedList` 一次都没出现**（`getLatestConfig` 却在
+        //   `app/config/getLatestConfig` 上）⇒ 参考实现自造了端点与参数名。
+        //   现在按官方形态发：只带公共信封字段 + `vinList`（**JSON 数组**，
+        //   与官方响应里的 `vinListResultVos` 成对；写成字符串 `"[\"VIN\"]"` 不是官方口径）。
         val inner = BydCloud.buildCnInnerBase(cfg, System.currentTimeMillis())
-        inner["appConfigVersion"] = "2"
-        inner["terminalType"] = "0"
-        inner["vinList"] = "[\"" + v + "\"]"
-        val res = runCatching {
+        inner["vinList"] = listOf(v)
+        val res = try {
             BydCloud.postTokenJson(http, cfg, s, BydCloud.EP_LATEST_CONFIG, inner)
-        }.getOrNull() ?: return
-        val fns = collectFunctionNos(res)
-        if (fns.isEmpty()) {
-            AppLog.add("[能力] 车辆能力表为空 / 取不到 —— 暂不判定电动尾门（下次刷新再试）")
+        } catch (t: Throwable) {
+            capLastFailAt = nowMs
+            AppLog.add(
+                "[能力] ❌ 车辆能力表(getLatestConfig)请求失败 → 本次无法判电动尾门" +
+                    "（${CAP_FAIL_BACKOFF_MS / 60_000} 分钟内不再重试）：" +
+                    t.javaClass.simpleName + "：" + (t.message ?: "(无 message)")
+            )
             return
         }
+        val fns = collectFunctionNos(res)
+        if (fns.isEmpty()) {
+            capLastFailAt = nowMs
+            AppLog.add(
+                "[能力] 车辆能力表为空 / 取不到 —— 暂不判定电动尾门" +
+                    "（${CAP_FAIL_BACKOFF_MS / 60_000} 分钟内不再重试）"
+            )
+            return
+        }
+        capLastFailAt = 0L
         val has = fns.contains("10020003")
         capTrunkVin = v
         capPowerTrunk = has
         CredentialManager.put(CredentialManager.BYD_CAP_TRUNK_VIN, v)
         CredentialManager.put(CredentialManager.BYD_CAP_TRUNK, if (has) "1" else "0")
+        CredentialManager.put(CredentialManager.BYD_CAP_TRUNK_RULE, CAP_RULE_V)   // ★ 3.15.84：连同判据版本一起落盘
         AppLog.add("[能力] functionNo 共 ${fns.size} 个：" + fns.sorted().take(40).joinToString(","))
         AppLog.add(
             "[能力] 电动尾门(functionNo 10020003)=" + (if (has) "有" else "无") +

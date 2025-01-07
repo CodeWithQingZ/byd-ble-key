@@ -1,5 +1,6 @@
 package com.qinl.car.pub
 
+import com.qinl.car.pub.byd.BydLocal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 
@@ -168,6 +169,19 @@ object CloudLockChain {
             if (aborted) {
                 // 能走到这里 = aborted 且这一步是「锁车」：前面虽已放弃，锁车单独再发一次。
                 onStep?.invoke("锁车：（前面步骤已放弃）锁车是必选步，仍单独再发一次")
+            }
+            // ★★★ 3.15.83+（用户 2026-10-12）每步下发前先拉状态，已达标就跳过 ——
+            //   避免「车已熄火 / 已关窗 / 用户已手动锁」时重复下发。
+            //   ⚠ 锁车步也照检：检测到已锁 → 视为锁车成功（lockOk=true）并跳过；
+            //     超时 / 拉不到 → 照常下发，绝不因"查不到状态"漏锁。
+            val alreadyDone = try {
+                BydLocal.awaitState(step.action)
+            } catch (_: Throwable) { false }
+            if (alreadyDone) {
+                notes.add(step.label + "⊘已达成")
+                onStep?.invoke("${step.label} 跳过：云端车况已${step.label}，无需重复下发")
+                if (step.action == "lock") lockOk = true
+                continue
             }
             var (good, why) = runStep(step)
 

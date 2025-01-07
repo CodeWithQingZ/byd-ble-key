@@ -37,13 +37,24 @@ object CredentialManager {
     // ★★★ 3.15.62：车辆能力（电动尾门）—— getLatestConfig 判定结果，**按 VIN 落盘**
     //   （每车只拉一次配置表；换车/换账号 VIN 变了才重新判）。值 = "1"(支持) / "0"(不支持)。
     const val BYD_CAP_TRUNK_VIN = "byd_cap_trunk_vin"
-    const val BYD_CAP_TRUNK = "byd_cap_trunk" 
+    const val BYD_CAP_TRUNK = "byd_cap_trunk"
+    // ★★★ 3.15.84：能力判定的**判据版本号**。判据（端点/参数/口径）一变就抬版本，
+    //   旧版落盘的结果自动作废、重拉一次 —— 否则老用户会被旧判定永久钉死
+    //   （这正是「代码改了、用户那儿还是老样子」的经典陷阱）。
+    const val BYD_CAP_TRUNK_RULE = "byd_cap_trunk_rule" 
 
     // ★★★ 2026-10-11（用户规格）：「登录」= **四步全部走完**才算数：
     //   ① 登录（账号/密码/控制密码）② 判定账户身份（主/授权）③ 取 VIN ④ 取蓝牙钥匙。
     //   "1" = 四步全绿 → 界面按钮切成「退出登录」；空 = 未完成 → 按钮仍是「保存账户并测试」。
     //   由 [WebBridge.loginFlow] 四步跑完时置位；退出账户 / 换账号时清除。
     const val LOGIN_READY = "login_ready"
+    // ★★★ 2026-10-12（用户要求）：**登录时是否自动获取蓝牙钥匙**（账户页新增的勾选项，默认勾选）。
+    //   "0" = 用户取消了勾选 ⇒ 只登录账户（前三步），**不自动取钥匙**，
+    //         蓝牙钥匙改由「蓝牙」页的「扫码授权钥匙」获取；
+    //   空 / 其它 = 勾选（默认）⇒ 登录后自动取钥匙（与旧版一致）。
+    //   由 [WebBridge.saveConfig] 落盘；[com.qinl.car.pub.byd.BydLoginKeyFetch.runLoginFlow]
+    //   第④步、[com.qinl.car.pub.byd.BydLoginKeyFetch.needsAutoPrepare] 据此决定是否取钥匙。
+    const val LOGIN_GET_BLE_KEY = "login_get_ble_key"
     // 巴法云：**只认私钥 UID（32 位，MQTT clientId），不认登录账号密码**
     //   ⚠ UID 等同密钥：不许回显到任何日志 / Toast / 崩溃报告里。
     const val BEMFA_UID = "bemfa_uid"

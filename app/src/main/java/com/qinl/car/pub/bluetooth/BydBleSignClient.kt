@@ -255,6 +255,38 @@ class BydBleSignClient private constructor(private val context: Context) {
         }
 
         /**
+         * ★★★ 3.15.87（用户：「多车场景扫描慢一定要解决」）—— **按「真身」做硬件过滤**。
+         *
+         * 背景：随机地址车型（BLE3 等）广播地址每次会话都变，**不能用 MAC filter**，
+         *   只能挂比亚迪通用 Service-UUID filter ⇒ 车多场景把附近**所有**比亚迪车都收进来，
+         *   再靠 onScanResult 逐条按真身排他 ⇒ 慢。
+         *
+         * 解法：比亚迪车机把 6 字节「真身 MAC」写进广播的厂商数据（实测 raw=…07FF D3 54 DA 57 FA AD）：
+         *   · Android 把厂商数据拆成 companyId（前 2 字节小端，如 D3 54 → 0x54D3）+ payload（后 4 字节）。
+         *   · `setManufacturerData(companyId, payload, mask)` 即可在**芯片/栈层**精确匹配「厂商数据=我的真身」，
+         *     命中即回调、入口就干净（不再收别的比亚迪车），随机地址车型也能享受 MAC 过滤同款效果。
+         *
+         * @param identityMac 6 字节「真身」MAC（如 02:00:00:00:00:28，来自 BLE_CAR_IDENTITY）。
+         * @return 构造好的 ScanFilter；真身非法/不完整时返回 null（调用方回落 UUID 过滤）。
+         */
+        fun buildIdentityFilter(identityMac: String): android.bluetooth.le.ScanFilter? {
+            val b = try {
+                identityMac.split(':').map { it.trim().toInt(16) }
+            } catch (_: Throwable) { return null }
+            if (b.size != 6 || b.any { it < 0 || it > 255 }) return null
+            // companyId = 前 2 字节小端（与 mfrIdentityMac 的还原方向一致）
+            val companyId = b[0] or (b[1] shl 8)
+            // payload = 后 4 字节，mask 全 FF（精确匹配整段真身）
+            val payload = byteArrayOf(b[2].toByte(), b[3].toByte(), b[4].toByte(), b[5].toByte())
+            val mask = byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte())
+            return try {
+                android.bluetooth.le.ScanFilter.Builder()
+                    .setManufacturerData(companyId, payload, mask)
+                    .build()
+            } catch (_: Throwable) { null }
+        }
+
+        /**
          * ★★★ 2026-09-30（用户：「问题是蓝牙控制也慢的要死」）—— **全局 GATT 互斥**。
          *
          * 根因：Android BLE 栈对**同一台外设**只允许一条 GATT 连接 ——

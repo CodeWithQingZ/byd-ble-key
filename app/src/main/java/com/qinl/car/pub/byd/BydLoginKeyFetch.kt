@@ -123,6 +123,13 @@ internal object BydLoginKeyFetch {
         emit(3, "车辆 VIN", vin0.isNotEmpty(), vin0.ifEmpty { "未取到 VIN" })
 
         // ── ④ 获取蓝牙钥匙 ─────────────────────────────────────────────────
+        // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」**未勾选** ⇒ 只登录账户、不取钥匙，
+        //   第④步直接标记"已跳过"（ok=true，登录仍算完成）；钥匙改到「蓝牙」页点「扫码授权钥匙」获取。
+        val getKey = CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY, "").trim() != "0"
+        if (!getKey) {
+            emit(4, "蓝牙钥匙", true, "已跳过（未勾选「登录时获取蓝牙钥匙」；请到「蓝牙」页点「扫码授权钥匙」获取）")
+            return out
+        }
         val keyMsg = try { prepareLegacyLogin() } catch (t: Throwable) {
             "✗ 取钥匙异常：" + friendly(t)
         }
@@ -157,6 +164,8 @@ internal object BydLoginKeyFetch {
      *   —— 这正是我们要的「可重试」；10 分钟节流在 [autoPrepareThrottled] 里。
      */
     fun needsAutoPrepare(): Boolean {
+        // ★★★ 2026-10-12（用户要求）：未勾选「登录时获取蓝牙钥匙」⇒ 不走自动取钥匙链路（钥匙走扫码）。
+        if (CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY, "").trim() == "0") return false
         val hasScanDk = CredentialManager.get(CredentialManager.BLE_DK_SRC).trim() == "scan" &&
             CredentialManager.get(CredentialManager.BLE_KA_KEY).trim().isNotEmpty()
         if (hasScanDk) return false
@@ -266,8 +275,29 @@ internal object BydLoginKeyFetch {
 
         // 老钥匙路必须有 pwd14。
         if (pwd.isEmpty()) {
-            val t = "✗ watchInfo 没给 blueToothPassword（code=${info?.code ?: "?"} ${info?.msg ?: ""}）→ 缺 pwd14，无法准备钥匙"
-            AppLog.add("[蓝牙直连] " + t)
+            // ★★★ 3.15.84（用户 2026-10-12）：**账号在别的设备用密码登录过**时，云端 watchInfo
+            //   对该账号**不回** blueToothPassword（日志原话「您的账号在 XIAOMINPNNC 上通过密码登录」）。
+            //   旧行为只报「缺 pwd14，无法准备钥匙」—— 用户只看到"蓝牙钥匙没有"，不知道为什么、
+            //   也不知道怎么办。两条改进：
+            //     ① **别误清已有钥匙**：本机之前若已存过 pwd，就沿用（本次取不到不影响使用）；
+            //     ② **给可执行引导**：判定为「设备占用」时，明确告诉用户走「扫码授权钥匙」
+            //        （或先在原设备退出登录）—— 该入口在当前版本已存在（蓝牙页扫码）。
+            val oldPwd = CredentialManager.get(CredentialManager.BLE_WATCH_PWD).trim()
+            val infoMsg = info?.msg.orEmpty()
+            val busyElsewhere = infoMsg.contains("登录") || infoMsg.contains("设备") ||
+                infoMsg.contains("认证") || infoMsg.contains("车主") || infoMsg.contains("手机")
+            val t = when {
+                oldPwd.isNotEmpty() ->
+                    "✓ 云端这次没回蓝牙钥匙密码（${infoMsg.ifBlank { "code=${info?.code ?: "?"}" }}），" +
+                        "已沿用本机保存的钥匙，不影响使用"
+                busyElsewhere ->
+                    "✗ 云端未下发蓝牙钥匙密码：$infoMsg\n" +
+                        "  原因：该账号的钥匙密码被其它设备占用（常见于「账号在另一台手机用密码登录」）。\n" +
+                        "  解决：到「蓝牙」页点「扫码授权钥匙」用扫码方式获取；或先在原设备退出登录后重试。"
+                else ->
+                    "✗ watchInfo 没给 blueToothPassword（code=${info?.code ?: "?"} $infoMsg）→ 缺 pwd14，无法准备钥匙"
+            }
+            AppLog.add("[蓝牙直连] " + t.replace("\n", " | "))
             return t
         }
 
