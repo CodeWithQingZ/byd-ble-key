@@ -148,5 +148,19 @@
             </intent-filter>
         </service>
 
+        <!-- ★★★ 3.14.149：心跳看门狗（从 git 历史恢复）。
+             3.14.125「方案二瘦身」把它连同调用点一起删了，注释说改由「托管扫描」兜底，
+             但那段托管扫描代码在工程里从未落地 ⇒ 划掉后台后**没有任何复活通道**
+             （实测：划掉后台后静默 52s / 64s，只能手动打开 App 才恢复）。
+
+             它是「AlarmManager → PendingIntent.getForegroundService → 直指 BleScanService」
+             的落点：闹钟到点由**系统**替我们启动前台服务（Android 12+ 官方豁免路径），
+             不经过"App 从后台启动 FGS"那条在 Android 12+ 必然被拒的路。
+
+             exported=false：只有本应用自己的 AlarmManager 会用到它。 -->
+        <receiver
+            android:name=".ServiceWatchdogReceiver"
+            android:exported="false" />
+
     </application>
 </manifest>

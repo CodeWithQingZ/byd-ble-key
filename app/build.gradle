@@ -438,8 +438,20 @@ android {
         //   ★ 148 修「上传抓不到失败过程」：uploadPending() 改读**日志文件尾部**（readRecent(600)），
         //     不再发那 30 秒的内存缓冲（实测 19:50 失败 → 19:54 上传，过程全丢）；
         //     且缓冲为空时点「上传日志」也会真的上传（旧写法会直接 return 毫无反应）。
-        versionCode 250
-        versionName "3.14.148"
+        //   ★ 149 修「**划掉后台就没反应**」（用户车机 02:00:00:00:00:20 的 148 日志核对）：
+        //     现象：20:11:04→20:11:56（52s）、20:12:11→20:13:15（64s）两段**彻底静默**，
+        //         连每秒一条的「靠近诊断」都停，都得等**手动打开 App** 才恢复。
+        //     四条常规保活路全断：onTaskRemoved 不派（0 条日志）/ START_STICKY 被 ROM 无视 /
+        //     CDM 不回调（车机一直在范围内 ⇒ 无"出现"事件 ⇒ 不 bind，0 条 [CDM探针]）/
+        //     Application 醒来也不拉服务。
+        //     修法（三处加法，不碰任何判定逻辑）：
+        //       ① QinlApp.onCreate 末尾补 BleScanService.start()（进程被拉起即恢复服务）；
+        //       ② CarCompanionService.onCreate 补 wakeBleService()（系统 bind 即恢复）；
+        //       ③ BleScanService.onTaskRemoved / onDestroy 安排一次性「秒级自愈」闹钟
+        //          （AlarmManager + PendingIntent.getForegroundService，官方豁免路径；30s 节流）；
+        //       ④ start() 不再静默吞异常 —— 后台启动被拒时落日志，便于下次核对。
+        versionCode 251
+        versionName "3.14.149"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

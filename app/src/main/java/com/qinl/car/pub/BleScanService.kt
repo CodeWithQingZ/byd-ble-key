@@ -92,6 +92,16 @@ class BleScanService : Service() {
          *   ⚠ 本版是**纯探针版**：收到后只记日志，不做任何判定、不改任何状态。
          */
         const val ACTION_CDM_WAKE = "com.qinl.car.pub.CDM_WAKE"
+
+        /**
+         * ★★★ 3.14.149：心跳周期（60s，沿用 3.14.125 删除前的原值）。
+         *
+         * 服务每被拉起一次 / 每轮心跳都**续排**一次 —— 这条闹钟链一旦断掉，
+         * 下次服务真被杀就再也拉不起来了（3.14.125 删掉它之后就是这个下场：
+         * 划掉后台静默 52s / 64s，只能手动打开 App 恢复）。
+         */
+        const val HEARTBEAT_INTERVAL_MS = 60 * 1000L
+
         const val SCAN_DURATION = 2000L  // 窗口扫 2 秒（学习阶段用）
         // ★★★ 3.14.145（用户 2026-10-06：「我到车跟前 2 秒钟，他才解锁」）：**提速到 500ms 一轮**。
         //   原来 1s 一轮 ⇒ 光「连续 2 轮确认」就要 2 秒；再叠上中位窗滞后，实测**3 秒**才解锁：
@@ -357,7 +367,12 @@ class BleScanService : Service() {
                 val i = Intent(ctx, BleScanService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
                 else ctx.startService(i)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                // ★★★ 3.14.149：以前这里是**静默**吞异常 —— Android 12+ 在后台调用
+                //   startForegroundService 会被拒（ForegroundServiceStartNotAllowedException），
+                //   于是用户只看到「划掉后台没反应」，日志里连个线索都没有。
+                //   现在落一条，下次上传的日志能直接看出是哪一级被 ROM 挡住了。
+                AppLog.add("拉起蓝牙服务失败（" + t.javaClass.simpleName + "）：" + (t.message ?: ""))
             }
         }
 
@@ -366,7 +381,10 @@ class BleScanService : Service() {
             userStopped = true
             try { ctx.stopService(Intent(ctx, BleScanService::class.java)) } catch (_: Throwable) {
             }
-            // ★ 3.14.125：守护进程 / 心跳闹钟已随保活三件套移除，这里无需再收尾。
+            // ★★★ 3.14.149：用户主动关时**必须撤掉已排的闹钟** —— 否则到点它会把服务
+            //   违背用户意愿地又拉回来（这是"关了还自己起来"的成因）。
+            try { ServiceWatchdogReceiver.cancel(ctx) } catch (_: Throwable) {}
+            try { ServiceWatchdogReceiver.cancelLadder(ctx) } catch (_: Throwable) {}
         }
 
         @Volatile
@@ -579,6 +597,14 @@ class BleScanService : Service() {
             log("★[CDM探针] 系统唤醒到达 → 前台服务已就绪（屏=${if (isScreenOn()) "亮" else "灭"}）")
             try { goForeground(notificationText()) } catch (_: Throwable) {}
         }
+        // ★★★ 3.14.149：心跳 / 看门狗闹钟到达（由 ServiceWatchdogReceiver 排）——
+        //   服务是**被系统从闹钟拉起来**的，这条日志是「自愈真的生效了」的直接证据。
+        if (intent?.action == ServiceWatchdogReceiver.ACTION_HEARTBEAT ||
+            intent?.action == ServiceWatchdogReceiver.ACTION_LADDER
+        ) {
+            log("★[自愈] 看门狗闹钟拉起成功 → 服务已恢复（屏=${if (isScreenOn()) "亮" else "灭"}）")
+            try { goForeground(notificationText()) } catch (_: Throwable) {}
+        }
         val ok = hasPermissions(this)
         if (!ok) {
             log("✗ 缺少蓝牙权限，服务无法启动 —— 请到「系统设置 → 应用 → BYD 控车 → 权限」里允许「附近的设备」")
@@ -602,6 +628,12 @@ class BleScanService : Service() {
         // ★ 3.14.30：改用幂等的 ensureScanAlive() —— 服务被系统反复拉起时
         //   绝不能因为"已经启动过"就跳过扫描（那正是「保活了但不搜蓝牙」的样子）。
         ensureScanAlive()
+        // ★★★ 3.14.149（**恢复 3.14.125 被删掉的原设计**）：服务每活着一次就**续排一次心跳闹钟**。
+        //   60s 后由系统按「指向 Service 的 PendingIntent」拉起前台服务
+        //   （getForegroundService，Android 12+ 官方豁免路径）——
+        //   这就是「被杀 → 到点拉回」整条链的每一环；链断一次，下次被杀就真回不来了。
+        //   ⚠ 服务已在跑时 startForegroundService 是幂等的，多排几次无害（只会多走一遍本方法）。
+        try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_INTERVAL_MS) } catch (_: Throwable) {}
         return START_STICKY
     }
 
@@ -707,6 +739,17 @@ class BleScanService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // App 被从后台划掉：靠前台服务 + START_STICKY 保活，扫描看门狗继续自愈。
         log("App 已从后台划掉 → 蓝牙扫描继续保持")
+        try {
+            // ★★★ 3.14.149（**恢复 3.14.125 删掉的原设计**）：划掉后台后 **5 秒**把服务拉回来。
+            //   这个闹钟是 AlarmManager → PendingIntent.getForegroundService **直指本服务**
+            //   （Android 12+ 系统豁免路径），到点由系统替我们启动前台服务 ——
+            //   这是划掉后台后唯一能真正复活服务的通道。
+            //   ⚠ 实测部分 ROM（小米 HyperOS）划掉任务时**连 onTaskRemoved 都不派**，
+            //     所以这条是"派到就赚到"；兜底还有 onDestroy 的 2s 闹钟 + Application 补拉。
+            ServiceWatchdogReceiver.schedule(this, 5000L)
+        } catch (t: Throwable) {
+            log("划掉后台后的自动恢复没能排上：" + FriendlyError.fromException(t))
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -2008,6 +2051,19 @@ class BleScanService : Service() {
         try { unregisterReceiver(screenReceiver) } catch (_: Throwable) {}
         scanJob?.cancel()
         try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) {}
+        // ★★★ 3.14.149（**恢复 3.14.125 删掉的原设计**）：
+        //   · 不是用户主动关 → 排一次「2 秒后自动复活」的闹钟：AlarmManager →
+        //     PendingIntent.getForegroundService 直指本服务（Android 12+ 官方豁免路径，
+        //     "广播中转"那条旧写法在 Android 12+ 必然失败）。
+        //   · 用户主动关 → **必须撤掉已排的闹钟**，否则到点它会违背用户意愿把服务拉回来。
+        if (!userStopped) {
+            log("服务被系统回收 → 排定自动复活（2 秒后）")
+            try { ServiceWatchdogReceiver.schedule(this, 2000L) } catch (_: Throwable) {}
+        } else {
+            log("服务停止（用户主动关闭）→ 撤销自动复活闹钟")
+            try { ServiceWatchdogReceiver.cancel(this) } catch (_: Throwable) {}
+            try { ServiceWatchdogReceiver.cancelLadder(this) } catch (_: Throwable) {}
+        }
         log("服务已停止")
         super.onDestroy()
     }

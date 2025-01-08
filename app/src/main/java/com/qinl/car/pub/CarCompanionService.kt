@@ -36,6 +36,22 @@ import androidx.core.content.ContextCompat
 class CarCompanionService : CompanionDeviceService() {
 
     /**
+     * ★★★ 3.14.149：系统 bind 本服务时（进程刚被唤醒）**先拉一次蓝牙服务**。
+     *
+     * 为什么不只在 [onDeviceAppeared] 里拉（用户车机 3.14.148 日志给出的教训）：
+     *   · 日志里 `[CDM探针] ★ 设备出现` **一次都没出现** —— 因为车机**一直在范围内**，
+     *     没有"出现"这个状态跳变 ⇒ onDeviceAppeared 永远不来；
+     *   · 但系统 bind 进程的那一刻，onCreate **一定**会跑 —— 这才是可靠的挂载点。
+     *
+     * 放在这里后，"系统因 CDM 把进程唤醒"的每一次都会顺带把蓝牙守护服务补回来。
+     */
+    override fun onCreate() {
+        super.onCreate()
+        AppLog.add("[CDM探针] 服务被系统绑定（进程已唤醒）→ 拉起蓝牙服务")
+        wakeBleService()
+    }
+
+    /**
      * 车机进入 BLE 范围 —— 系统把我们唤醒了。
      *
      * ★★★ 3.14.141（用户：「做一版 CDM 和 GATT 的版本」）：本版是**纯探针**，
