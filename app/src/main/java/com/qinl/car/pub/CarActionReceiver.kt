@@ -30,7 +30,7 @@ class CarActionReceiver : BroadcastReceiver() {
         if (intent.action != ACTION) return
         val act = intent.getStringExtra(EXTRA_ACTION)?.trim().orEmpty()
         if (act.isEmpty()) return
-        val trigger = intent.getStringExtra(EXTRA_TRIGGER)?.trim().orEmpty().ifEmpty { "锁屏" }
+        val trigger = intent.getStringExtra(EXTRA_TRIGGER)?.trim().orEmpty().ifEmpty { "锁屏卡" }
         CarActionRunner.run(context.applicationContext, act, trigger)
     }
 }

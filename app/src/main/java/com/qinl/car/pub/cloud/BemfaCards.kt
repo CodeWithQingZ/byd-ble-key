@@ -92,6 +92,174 @@ object BemfaCards {
 
     fun byTopic(t: String): Card? = ALL.firstOrNull { it.topic == t }
 
+    // ═══════════ 自定义卡片（3.16.30）═══════════════════════════════════
+    //
+    //  ★★★ 用户 2026-10-17：「开启巴法云自定义卡片。可以自定义名称和执行命令。
+    //      名称做成输入框，执行命令做成选择框。」
+    //
+    //  与固定 12 张卡的关系：
+    //    · **固定卡不动**（小爱训练绑的就是那 12 个名字，改了等于全废）；
+    //    · 自定义卡是**追加**的：用户自己起名 + 选一条动作，topic 自动生成；
+    //    · 两类卡走完全相同的建卡 / 订阅 / 执行链路，没有任何特殊分支。
+    //
+    //  topic 规则（巴法云的硬规则，改不得）：
+    //    · 8~12 位字母数字；
+    //    · **末三位 = 设备类型**，006 = 开关（与固定卡一致，米家才有"点一下就动作"的按钮语义）；
+    //    ⇒ 用 `carx` + 3 位序号 + `006`，共 10 位，例：`carx001006`。
+    //
+    //  ⚠ 名称**不保证唯一**是坑：小爱训练按"设备名"绑定，两张同名卡会绑错。
+    //    addCustom 里强制去重。
+
+    /** 一张自定义卡。 */
+    data class Custom(
+        val topic: String,
+        val name: String,
+        val action: String,
+        val args: Map<String, String> = emptyMap(),
+    )
+
+    /** 「执行命令」下拉里的一项。 */
+    data class CmdOption(
+        val id: String,
+        val label: String,
+        val action: String,
+        val args: Map<String, String> = emptyMap(),
+    )
+
+    /**
+     * ★ 下拉框的数据源。
+     *
+     *  ⚠ `action` 必须与 [com.qinl.car.pub.byd.BydCar.CMDS]（账户直连）和
+     *    [WatchCloud]（扫码通道）里的动作名**逐字一致** —— 3.16.29 那个
+     *    `unknown_cmd 未知指令：air_vent` 就是动作名两边对不上造成的。
+     *
+     *  空调三档拆成三条，理由与固定卡相同：载荷里的温度会污染指令。
+     */
+    val CMD_OPTIONS: List<CmdOption> = listOf(
+        CmdOption("lock", "锁车（含联动）", "lock"),
+        CmdOption("unlock", "解锁", "unlock"),
+        CmdOption("start", "启动车辆", "start"),
+        CmdOption("off", "熄火", "off"),
+        CmdOption("trunk_open", "开后备箱", "trunk_open"),
+        CmdOption("trunk_close", "关后备箱", "trunk_close"),
+        CmdOption("ac18", "开空调 18℃", "ac_on", mapOf("temp" to "18", "min" to "10", "wind" to "3")),
+        CmdOption("ac25", "开空调 25℃", "ac_on", mapOf("temp" to "25", "min" to "10", "wind" to "3")),
+        CmdOption("ac30", "开空调 30℃", "ac_on", mapOf("temp" to "30", "min" to "10", "wind" to "3")),
+        CmdOption("ac_off", "关空调", "ac_off"),
+        CmdOption("windows", "关车窗", "windows"),
+        CmdOption("air_vent", "车窗透气", "air_vent"),
+        CmdOption("flash", "闪灯（不鸣笛）", "flash"),
+        CmdOption("find", "寻车（闪灯+鸣笛）", "find"),
+    )
+
+    private const val KEY_CUSTOM = "cards_custom"
+
+    /** 自定义卡上限 —— 巴法云免费账号设备数有限，留 10 张足够且不会撑爆。 */
+    const val MAX_CUSTOM = 10
+
+    /** 读本机自定义卡（不联网）。坏数据一律丢弃，绝不让它拖垮整张列表。 */
+    fun customs(ctx: Context): List<Custom> = try {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_CUSTOM, null)
+        if (raw.isNullOrBlank()) emptyList() else {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val t = o.optString("topic", "").trim()
+                val n = o.optString("name", "").trim()
+                val a = o.optString("action", "").trim()
+                if (t.isEmpty() || n.isEmpty() || a.isEmpty()) return@mapNotNull null
+                val m = LinkedHashMap<String, String>()
+                o.optJSONObject("args")?.let { ja ->
+                    for (k in ja.keys()) m[k] = ja.optString(k, "")
+                }
+                Custom(t, n, a, m)
+            }
+        }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    fun setCustoms(ctx: Context, list: List<Custom>) {
+        try {
+            val arr = JSONArray()
+            for (c in list) {
+                val o = JSONObject()
+                    .put("topic", c.topic).put("name", c.name).put("action", c.action)
+                if (c.args.isNotEmpty()) {
+                    val ja = JSONObject()
+                    for ((k, v) in c.args) ja.put(k, v)
+                    o.put("args", ja)
+                }
+                arr.put(o)
+            }
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_CUSTOM, arr.toString()).apply()
+        } catch (_: Throwable) {}
+    }
+
+    /** 找一个没被占用的 topic（固定卡 / 已废弃卡 / 已有自定义卡都算占用）。 */
+    fun newTopic(ctx: Context): String? {
+        val used = (ALL.map { it.topic } + RETIRED + customs(ctx).map { it.topic }).toSet()
+        for (i in 1..99) {
+            val t = "carx" + i.toString().padStart(3, '0') + "006"
+            if (t !in used) return t
+        }
+        return null
+    }
+
+    /**
+     * 新增一张自定义卡（只写本机；云端建卡仍走 [enable]）。
+     * @return Pair(是否成功, 给用户看的话)
+     */
+    fun addCustom(ctx: Context, name: String, optId: String): Pair<Boolean, String> {
+        val n = name.trim()
+        if (n.isEmpty()) return false to "卡片名称不能为空"
+        if (n.length > 12) return false to "名称最多 12 个字（巴法云设备名有长度限制）"
+        val opt = CMD_OPTIONS.firstOrNull { it.id == optId } ?: return false to "请选择一个执行命令"
+        val list = customs(ctx).toMutableList()
+        if (list.size >= MAX_CUSTOM) return false to "最多 $MAX_CUSTOM 张自定义卡片"
+        if (list.any { it.name == n }) return false to "已经有同名卡片「$n」，小爱会绑错，换个名字"
+        val topic = newTopic(ctx) ?: return false to "没有可用的主题编号了"
+        list.add(Custom(topic, n, opt.action, opt.args))
+        setCustoms(ctx, list)
+        // 新建的卡默认勾上 —— 用户既然建了，就是要用它。
+        setSelected(ctx, selected(ctx) + topic)
+        AppLog.add("小爱卡片：新增自定义卡「$n」→ $topic（${opt.action} ${opt.args}）")
+        return true to "已添加「$n」，点「开启所选」才会在巴法云建卡"
+    }
+
+    /** 删除一张自定义卡（只删本机配置；云端卡由 [disable] 删）。 */
+    fun removeCustom(ctx: Context, topic: String): Boolean {
+        val list = customs(ctx).toMutableList()
+        val hit = list.firstOrNull { it.topic == topic } ?: return false
+        list.remove(hit)
+        setCustoms(ctx, list)
+        setSelected(ctx, selected(ctx) - topic)
+        AppLog.add("小爱卡片：已删除自定义卡「${hit.name}」（$topic）")
+        return true
+    }
+
+    /**
+     * 改名。⚠ 云端卡名是**建卡时**写进去的 —— 光改本地不会变，
+     * 所以这里只改本地，界面会提示「需重新建卡才对云端生效」。
+     */
+    fun renameCustom(ctx: Context, topic: String, name: String): Pair<Boolean, String> {
+        val n = name.trim()
+        if (n.isEmpty()) return false to "卡片名称不能为空"
+        if (n.length > 12) return false to "名称最多 12 个字"
+        val list = customs(ctx).toMutableList()
+        val i = list.indexOfFirst { it.topic == topic }
+        if (i < 0) return false to "找不到这张卡"
+        if (list.any { it.name == n && it.topic != topic }) return false to "已经有同名卡片「$n」"
+        list[i] = list[i].copy(name = n)
+        setCustoms(ctx, list)
+        AppLog.add("小爱卡片：自定义卡 $topic 改名为「$n」（云端需重新建卡才生效）")
+        return true to "已改名；要让它在小爱里生效，需「关闭」再「开启所选」重建这张卡"
+    }
+
+    fun customByTopic(ctx: Context, t: String): Custom? =
+        try { customs(ctx).firstOrNull { it.topic == t } } catch (_: Throwable) { null }
+
     /** 巴法云 UID（= MQTT clientId = 账号私钥）。 */
     fun uid(): String = try {
         CredentialManager.get(CredentialManager.BEMFA_UID).trim()
@@ -111,12 +279,14 @@ object BemfaCards {
      */
     fun selected(ctx: Context): Set<String> = try {
         val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_SEL, null)
+        // ★ 3.16.30：自定义卡也算「表内」—— 否则用户新建的卡会被下面的过滤条件直接抹掉。
+        val customSet = customs(ctx).map { it.topic }.toSet()
         if (raw == null) {
-            ALL.map { it.topic }.toSet()
+            ALL.map { it.topic }.toSet() + customSet
         } else {
             val set = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
             for ((old, new) in RETIRED_MAP) if (set.remove(old)) set.add(new)
-            set.filter { byTopic(it) != null }.toSet()
+            set.filter { byTopic(it) != null || it in customSet }.toSet()
         }
     } catch (_: Throwable) {
         ALL.map { it.topic }.toSet()
@@ -129,7 +299,7 @@ object BemfaCards {
         } catch (_: Throwable) {}
     }
 
-    /** 给界面渲染用：12 张卡 + 本地勾选态（不联网）。 */
+    /** 给界面渲染用：12 张固定卡 + 自定义卡 + 勾选态 + 可选动作表（全部不联网）。 */
     fun tableJson(ctx: Context): String = try {
         val sel = selected(ctx)
         val arr = JSONArray()
@@ -142,9 +312,28 @@ object BemfaCards {
                     .put("sel", sel.contains(c.topic))
             )
         }
-        JSONObject().put("cards", arr).toString()
+        // ★ 3.16.30：自定义卡（带 action / 命令中文名，界面要显示"这张卡干嘛"）
+        val cArr = JSONArray()
+        for (c in customs(ctx)) {
+            // ⚠ 反查要**带 args 比**：ac_on 有 18/25/30 三档，只比 action 会把三档都认成第一条。
+            val opt = CMD_OPTIONS.firstOrNull { it.action == c.action && it.args == c.args }
+                ?: CMD_OPTIONS.firstOrNull { it.action == c.action }
+            cArr.put(
+                JSONObject()
+                    .put("topic", c.topic)
+                    .put("name", c.name)
+                    .put("action", c.action)
+                    .put("optId", opt?.id ?: c.action)      // 编辑时下拉要靠它回显
+                    .put("label", opt?.label ?: c.action)
+                    .put("sel", sel.contains(c.topic))
+            )
+        }
+        // ★ 下拉框数据源：id + 中文名（action 不必给前端，避免两边各记一套）
+        val oArr = JSONArray()
+        for (o in CMD_OPTIONS) oArr.put(JSONObject().put("id", o.id).put("label", o.label))
+        JSONObject().put("cards", arr).put("customs", cArr).put("options", oArr).toString()
     } catch (_: Throwable) {
-        "{\"cards\":[]}"
+        "{\"cards\":[],\"customs\":[],\"options\":[]}"
     }
 
     // ── 云端读写 ──────────────────────────────────────────────────────
@@ -198,10 +387,12 @@ object BemfaCards {
 
     /**
      * 开启：把 [want] 里**云端缺的**卡建出来（已有的跳过，名字原样不动）。
+     * ★ 3.16.30：`want` 现在可以包含**自定义卡**（名字取用户填的那个）。
      * @param onStep (topic, 文案, 是否成功, 已完成数, 总数)
      * @return 全部成功 = true
      */
     fun enable(
+        ctx: Context,
         uid: String,
         want: List<String>,
         onStep: (String, String, Boolean, Int, Int) -> Unit
@@ -211,6 +402,9 @@ object BemfaCards {
             onStep("", "没有勾选任何卡片", false, 0, 0)
             return false
         }
+        // 固定卡 + 自定义卡的**统一取名**入口（建卡时写进巴法云的就是这个字符串）
+        val customMap = customs(ctx).associateBy { it.topic }
+        fun nameOf(t: String): String? = byTopic(t)?.name ?: customMap[t]?.name
         val cloud = cloudTopics(uid)
         if (cloud == null) {
             onStep("", "读不到云端卡片列表 —— 巴法云 UID 是否正确？网络通不通？", false, 0, total)
@@ -246,15 +440,15 @@ object BemfaCards {
         var done = 0
         var allOk = true
         for (t in want) {
-            val c = byTopic(t) ?: continue          // 只认表内的卡
+            val nm = nameOf(t) ?: continue          // 只认固定表 / 自定义表里的 topic
             if (t in cloud) {
                 done++
                 onStep(t, "已存在，保持原名不动", true, done, total)
                 continue
             }
-            if (create(uid, c.topic, c.name)) {
+            if (create(uid, t, nm)) {
                 done++
-                onStep(t, "已建立「${c.name}」", true, done, total)
+                onStep(t, "已建立「$nm」", true, done, total)
             } else {
                 allOk = false
                 onStep(t, "建立失败（云端没接受）", false, done, total)
@@ -277,14 +471,17 @@ object BemfaCards {
 
     /**
      * 关闭：删除 [want] 里的卡（再开启时会按**固定名字**重建）。
-     * ⚠ 只删 [ALL] 表内的 topic —— 账号里其它设备一律不动。
+     * ⚠ 只删 [ALL] 与**自定义表**内的 topic —— 账号里其它设备一律不动。
      */
     fun disable(
+        ctx: Context,
         uid: String,
         want: List<String>,
         onStep: (String, String, Boolean, Int, Int) -> Unit
     ): Boolean {
-        val targets = want.filter { byTopic(it) != null }
+        val customMap = customs(ctx).associateBy { it.topic }
+        fun nameOf(t: String): String? = byTopic(t)?.name ?: customMap[t]?.name
+        val targets = want.filter { nameOf(it) != null }
         val total = targets.size
         if (total == 0) {
             onStep("", "没有勾选任何卡片", false, 0, 0)
@@ -293,10 +490,10 @@ object BemfaCards {
         var done = 0
         var allOk = true
         for (t in targets) {
-            val c = byTopic(t)!!
-            if (delete(uid, c.topic)) {
+            val nm = nameOf(t) ?: continue
+            if (delete(uid, t)) {
                 done++
-                onStep(t, "已删除「${c.name}」", true, done, total)
+                onStep(t, "已删除「$nm」", true, done, total)
             } else {
                 allOk = false
                 onStep(t, "删除失败", false, done, total)

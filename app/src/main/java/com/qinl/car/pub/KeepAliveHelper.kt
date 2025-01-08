@@ -74,14 +74,6 @@ object KeepAliveHelper {
         }
     }
 
-    fun resetBatteryPrompted(ctx: Context) {
-        try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_BA_PROMPTED, false).apply()
-        } catch (_: Throwable) {
-        }
-    }
-
     // ══════════════════════════════════════════════════════════════════════
     // ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈后台保活不住，华为用户居多」）
     //   下面这一组解决的是「**自启动到底开没开**」：华为 / 荣耀「应用启动管理」
@@ -281,26 +273,6 @@ object KeepAliveHelper {
     // ★★★ 3.14.125（方案二瘦身）：删除无障碍保活段（isAccessibilityOn / openAccessibilitySettings）——
     //   KeepAliveAccessibilityService 已整体移除，保活只保留 CDM + 托管扫描 + 开机自启。
 
-    /**
-     * ★★★ 3.14.36：一行人类可读的保活状态（进通知展开视图）。
-     *
-     * 用户 2026-09-27 两张截图给出硬证据：22:31「第 1 次启动」→ 22:33「第 2 次启动」，
-     * 两分钟内 `bootCount` 涨了 1、`proximityState` 从「靠近」回到默认「安全区域」、
-     * `lastSeenAt` 归零 —— 主进程被杀过。
-     * 而**电池优化白名单这一项不在系统「权限」列表里**，光看权限页永远看不出来，
-     * 所以必须摊在通知上，让用户一眼知道该点哪。
-     */
-    fun statusText(ctx: Context): String {
-        // ★ 3.14.46：带本地兜底 —— 国产 ROM 上系统查询恒为 false（见 isBatteryOk 注释）
-        val white = isBatteryOk(ctx)
-        val save = isPowerSaveMode(ctx)
-        return when {
-            !white && save -> "电池优化：未加白 + 省电模式开着（划掉后极易被冻结）"
-            !white -> "电池优化：未加白（划掉后可能被系统冻结）"
-            save -> "电池优化：已加白（但省电模式开着，后台扫描仍会被压制）"
-            else -> "电池优化：已加白（划掉后仍可后台运行）"
-        }
-    }
 
     // ══════════════════════════════════════════════════════════════════════
     // ★★★ 3.14.197（用户 2026-10-09：「APP 结束后台后，通知栏，强制通知 APP

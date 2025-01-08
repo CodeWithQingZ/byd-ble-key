@@ -2,6 +2,8 @@ package com.qinl.car.pub
 
 import com.qinl.car.pub.byd.BydException
 import com.qinl.car.pub.byd.BydLocal
+import com.qinl.car.pub.cloud.WatchCloud
+import com.qinl.car.pub.cloud.WatchQrService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -127,12 +129,14 @@ object CloudCmdQueue {
      *                小爱语音、其他所有动作都走默认值，**不受任何保护、行为一字不变**。
      */
     fun submit(action: String, args: Map<String, String>, cb: Callback, guarded: Boolean = false) {
-        // ★★★ 3.15.35（用户 2026-10-10）：「没有登录账户 / 退出了账号 → 不自动进行任何网络收发」。
-        //   云端控车是**出网请求**；未登录时直接拒绝、不入队、不打云端。
-        //   （手动点控车 与 自动走近/离开 的云端兜底 都汇聚到本函数。）
-        if (!BydLocal.isConfigured()) {
-            AppLog.add("控车→未登录账户，不发送云端请求：$action")
-            cb.onDone(0, false, "", "未登录账户，请先登录后再控车", false, 0L)
+        // ★★★ 3.15.111（用户 2026-10-14：「扫码登录账户之后…所有错误描述怎么都是关于
+        //   账号没有登录？我们不是扫码方式吗？」）：**扫码会话也是合法云控凭据**。
+        //   未登录账户不再一律拒绝 —— 有托管扫码会话就走 watch 域云控（WatchCloud），
+        //   两条线互为备援：账户登录走 BydLocal，扫码授权走 watch。
+        //   两边都没有 → 如实说明「还没授权」，并指出两条可行路径。
+        if (!BydLocal.isConfigured() && !WatchQrService.hasSession()) {
+            AppLog.add("控车→未授权（无账户登录、无扫码会话），不发送云端请求：$action")
+            cb.onDone(0, false, "", "尚未授权：请先扫码授权（账户页），或用比亚迪账户登录", false, 0L)
             return
         }
         val id = ++seq
@@ -167,8 +171,14 @@ object CloudCmdQueue {
                     // 原始异常留一份（Result 是 value class，不能在下面用 res.exceptionOrNull()）
                     var rawEx: Throwable? = null
                     // ★ 2026-09-29：直连比亚迪云（PIN 校验 → 唤醒 → 下发，全在本机完成）
+                    //   ★ 3.15.111：账户登录态走 BydLocal；否则（扫码会话）走 watch 域云控。
                     val res: Result<Map<String, Any?>>? = try {
-                        withTimeoutOrNull(TIMEOUT_MS) { runCatching { BydLocal.command(action, args) } }
+                        withTimeoutOrNull(TIMEOUT_MS) {
+                            runCatching {
+                                if (BydLocal.isConfigured()) BydLocal.command(action, args)
+                                else WatchCloud.command(action, args)
+                            }
+                        }
                     } catch (_: Throwable) { null }
                     val cost = System.currentTimeMillis() - t0
                     if (res == null) {
@@ -222,6 +232,13 @@ object CloudCmdQueue {
                                             ?.takeIf { it.isNotEmpty() } ?: "未说明原因")
                                     else -> "比亚迪云 code=${ex.code}：${ex.message ?: "未说明原因"}"
                                 }
+                            }
+                            // ★★★ 3.15.113（用户截图：车况刷新失败 code=9001「已在其他手表
+                            //   设备登录」）：扫码会话被其他手表顶掉 → 清掉死凭据 + 指引重扫。
+                            //   云控线同理：不清的话下次还拿同一套死 token 打云端。
+                            msg.contains("code=9001") -> {
+                                WatchQrService.clearSession()
+                                detail = "扫码授权已被其他设备顶掉，请到账户页「钥匙授权」重新扫码"
                             }
                             msg.contains("timeout", true) || msg.contains("超时") -> {
                                 cancelled = true

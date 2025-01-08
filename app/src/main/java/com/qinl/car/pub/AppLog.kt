@@ -44,7 +44,7 @@ object AppLog {
      *   服务端全库 grep `HUAWEI` / `EMUI` / `荣耀` 一条都命中不了。于是两件事都做不到：
      *     ① 「华为用户是否确实占多数」无法验证（只能听转述）；
      *     ② 改完之后无法验证有没有生效（分不清某条日志来自哪个厂商）。
-     *   [reportBody]（手动导出 / 邮件）里早就有机型，但**上传那条路没有** ——
+     *   日志正文（手动导出 / 邮件 / 上传共用）里早就有机型，但**上传那条路没有** ——
      *   本函数是上传 body 与启动日志**共用的唯一来源**。
      *   ⚠ 机型指不到具体的人，不构成个人标识，故**不做** [maskId] 脱敏。
      */
@@ -67,13 +67,19 @@ object AppLog {
     /**
      * 上次崩溃栈（由 QinlApp 启动时从 CrashHandler 读回注入）。
      * ★ 2026-09-26：以前崩溃只写文件、没人读，导出日志里永远看不到栈 ——
-     *   闪退问题因此查不动。现在它会被 reportBody() 附在最前面。
+     *   闪退问题因此查不动。现在它会被拼在日志正文的最前面。
      */
     @Volatile
     var lastCrash: String = ""
 
+    /** ★ SimpleDateFormat 构造很重（加载 Locale/时区/编译 pattern），add 在高频路径上被调用，
+     *  这里用 ThreadLocal 每线程复用一份（SimpleDateFormat 非线程安全，不能全局共享）。 */
+    private val tsFormat = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+    }
+
     fun add(msg: String) {
-        val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+        val ts = tsFormat.get().format(Date())
         var line = "[$ts] $msg"
         // ★ 3.14.168：超长行截断（见 [MAX_LINE_CHARS]）。
         if (line.length > MAX_LINE_CHARS) {
@@ -130,22 +136,4 @@ object AppLog {
         }
     }
 
-    /** 邮件正文：设备信息 + 日志，方便拿到就能直接定位问题 */
-    fun reportBody(): String {
-        val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        return buildString {
-            append("BYD 控车 App 运行日志\n")
-            append("时间：$time\n")
-            append("机型：${Build.MANUFACTURER} ${Build.MODEL}\n")
-            append("系统：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
-            append("App 版本：$appVersion\n")
-            append("—".repeat(30)).append("\n\n")
-            if (lastCrash.isNotBlank()) {
-                append("【上次崩溃堆栈】\n")
-                append(lastCrash.takeLast(6000)).append("\n")
-                append("—".repeat(30)).append("\n\n")
-            }
-            append(if (lines.isEmpty()) "（本次暂无日志）" else all())
-        }
-    }
 }

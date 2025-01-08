@@ -34,4 +34,28 @@
     <color name="act_start">#34D399</color>
     <color name="act_off">#FF5470</color>
     <color name="act_acoff">#94A3B8</color>
+
+    <!-- ★★★ 2026-10-16（用户）：「桌面小组件（4×2）」配色 —— **浅色/日间档**。
+         night 档见 values-night/colors.xml（同名单，整套切换）。
+         图标五色抄 App 主界面浅色主题；全部沿用 BYD云控 1.1.10 小组件源码的原值，
+         保证与用户已习惯的观感一致。 -->
+    <color name="w_bg">#F2FFFFFF</color>            <!-- 卡片底：白 95% -->
+    <color name="w_stroke">#14102038</color>        <!-- 卡片描边：深 8% -->
+    <color name="w_val">#1B2A41</color>             <!-- 车况数值：深蓝黑 -->
+    <color name="w_label">#7A8AA0</color>           <!-- 车况标签：灰蓝 -->
+    <color name="w_btn_bg">#0D102038</color>        <!-- 按钮底：深 5% -->
+    <color name="w_btn_bg_busy">#07102038</color>   <!-- 按钮底（控车中）：深 2.7% -->
+    <color name="w_btn_txt">#2A3B52</color>         <!-- 按钮文字 -->
+    <color name="w_btn_txt_busy">#662A3B52</color>  <!-- 按钮文字（控车中）40% -->
+    <color name="w_refresh">#8A9AAE</color>         <!-- 刷新图标 -->
+    <color name="w_ico_unlock">#178A4C</color>
+    <color name="w_ico_lock">#1466C0</color>
+    <color name="w_ico_trunk">#A96E15</color>
+    <color name="w_ico_ac">#0E8A7E</color>
+    <color name="w_ico_off">#6A46A8</color>
+    <color name="w_ico_windows">#4E6B85</color>
+    <color name="w_ico_flash">#A87B00</color>
+    <color name="w_ico_find">#0277BD</color>
+    <color name="w_ico_start">#C25E00</color>
+    <color name="w_ico_settings">#8A9AAE</color>
 </resources>

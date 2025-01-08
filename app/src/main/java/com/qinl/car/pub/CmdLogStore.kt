@@ -58,6 +58,24 @@ object CmdLogStore {
          * ⚠ 放在**参数表末尾并带默认值**，任何位置参数调用都不受影响。
          */
         val uncertain: Boolean = false,
+        /**
+         * ★★★ 3.16.14（用户 2026-10-16 质疑）：
+         *   「**如果被挡了，为什么被挡的 控车日志里面应该有显示才对吧？**」
+         *
+         * `skipped=true` = **这次自动控车压根没发起** —— 既不是成功、也不是失败，而是被一道门槛挡下：
+         *   服务刚重建的静默期 / 媒体蓝牙抑制 / 锁车冷却 / 车况门控（运行中、已锁）/ 锁车信号回上 /
+         *   临时下车豁免 / 走近·离开自动开关关闭 / 云端冷却 / 云端状态未变 …
+         *
+         * 改之前：这些分支**只写运行日志（AppLog）、一行台账都不落**。而波形上的「上锁/解锁」
+         *   竖线是「判定达成（本该发指令）」的标注、与是否真发起控车**完全解耦**（见
+         *   BleScanService 3.15.91 注释）—— 于是用户看到「波形有条线、控制日志里啥都没有」，
+         *   误以为 App 坏了。
+         * 现在：每个「被挡」都把原因落进台账，界面显示**灰色「未执行」**（既非红也非黄）。
+         *
+         * ⚠ 放在**参数表末尾并带默认值**，任何位置参数调用都不受影响。
+         * ⚠ 原生侧写入时**同一原因 60s 内只记一条**（见 BleScanService.logAutoSkipped），避免刷屏。
+         */
+        val skipped: Boolean = false,
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("ts", ts)
@@ -71,6 +89,7 @@ object CmdLogStore {
             put("rssi", rssi)
             put("phone", phone)
             put("uncertain", uncertain)
+            put("skipped", skipped)
         }
 
         companion object {
@@ -87,6 +106,8 @@ object CmdLogStore {
                 phone = o.optString("phone"),
                 // ★ 3.15.19（#230）：老记录没有这个键 → false = 老口径（就是"失败"），不变。
                 uncertain = o.optBoolean("uncertain", false),
+                // ★ 3.16.14：老记录没有这个键 → false = 「已发起过的动作」，口径不变。
+                skipped = o.optBoolean("skipped", false),
             )
         }
     }
@@ -132,8 +153,12 @@ object CmdLogStore {
             //   现场原文（pub-logs，2026-10-09）：
             //     [控制] 解锁｜蓝牙失败→云端｜失败｜已下发（未收到车端执行确认，请看下车辆状态）｜1767ms
             //   这条被用户读成"云端解锁失败"，实际是"已下发、只是没等到车端回执"。
+            // ★★★ 3.16.14：**四态** —— 再加一档「未执行」（被门槛挡下、根本没发起控车）。
+            //   顺序要紧：skipped 必须排在 uncertain 之前 —— 被挡的记录 ok=false 但语义是
+            //   "没做"，不是"没等到回执"，两者不能混。
             val resTxt = when {
                 item.ok -> "成功"
+                item.skipped -> "未执行"
                 item.uncertain -> "未确认"
                 else -> "失败"
             }
@@ -156,6 +181,41 @@ object CmdLogStore {
             }
             out
         } catch (_: Throwable) { emptyList() }
+    }
+
+    /**
+     * ★★★ 3.16.37（用户 2026-10-18：「失败就是失败，成功就是成功」+「自动锁车后 5 秒调用一次云端
+     *   检查车辆状态，没成功就云端兜底」）：**把某一条记录的最终结论改判**。
+     *
+     * 场景：自动锁车时蓝牙报成功/失败都不算数 —— 5 秒后拉一次云端真车况才是裁决：
+     *   · 云端说已锁 ⇒ 这条记**成功**（不管蓝牙当时怎么报）；
+     *   · 云端说没锁 ⇒ 云端兜底再发一次，按兜底结果记**成功/失败**。
+     * 改判后就地覆盖 `ok / via / detail`，**不新增一条** —— 台账一条记录只留最终真相，
+     * 用户不会看到"先失败后成功"两条互相打架。
+     *
+     * @param ts     原记录的时间戳（[add] 时用的同一个值）
+     * @param ok     最终结论
+     * @param via    最终通道（如「蓝牙联动→云端兜底」）
+     * @param detail 最终说明
+     */
+    fun revise(ctx: Context, ts: Long, ok: Boolean, via: String, detail: String) {
+        try {
+            val list = load(ctx).toMutableList()
+            val idx = list.indexOfFirst { it.ts == ts }
+            if (idx < 0) return
+            val old = list[idx]
+            list[idx] = old.copy(
+                ok = ok, via = via, detail = detail,
+                uncertain = false, skipped = false,
+            )
+            val arr = JSONArray()
+            for (i in list) arr.put(i.toJson())
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY, arr.toString()).apply()
+            try {
+                AppLog.add("[控制·复核] ${old.cn}｜$via｜${if (ok) "成功" else "失败"}｜${detail.take(100)}")
+            } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
     }
 
     fun clear(ctx: Context) {

@@ -24,9 +24,13 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.qinl.car.pub.bluetooth.GattProbe
 import kotlinx.coroutines.*
+import kotlin.math.abs
 import java.text.SimpleDateFormat
 import java.util.*
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * BLE 扫描前台服务
@@ -115,6 +119,64 @@ class BleScanService : Service() {
         private var appCtx: android.content.Context? = null
 
         /**
+         * ★★★ 3.16.x（用户定案「托管扫描」）：**托管扫描结果 action**。
+         *
+         *   托管扫描（`startScan(filters, settings, PendingIntent)`）由**系统 + 蓝牙芯片**持有，
+         *   命中后按本 PendingIntent 投递结果 → BleOffloadReceiver 收下 → 转交本服务。
+         *   它与进程内扫描是**两条独立通道**：进程内负责亮屏高帧率，托管负责熄屏/Doze/进程被杀
+         *   时的持续可见性（芯片执行，不依赖进程存活）。
+         */
+        const val ACTION_OFFLOAD_SCAN = "com.qinl.car.pub.OFFLOAD_SCAN"
+
+        /** 当前存活的 [BleScanService] 实例（onCreate 赋值 / onDestroy 清空）。
+         *  托管扫描结果优先**直接投喂**给活着的实例，避免无谓地拉起服务。 */
+        @Volatile
+        private var svcRef: BleScanService? = null
+
+        /** 服务不在时暂存的托管扫描结果（onCreate 时消费）。 */
+        private val pendingOffloadResults = java.util.concurrent.ConcurrentLinkedQueue<ScanResult>()
+
+        /** ★ 3.16.x：托管帧去重窗口 —— 进程内回调这么"新"就说明它在正常工作，托管帧直接丢。 */
+        const val OFFLOAD_DEDUP_MS = 1500L
+
+        /**
+         * ★★★ 3.16.x：**托管扫描结果的静态转交口**（由 BleOffloadReceiver 于主线程调用）。
+         *
+         *   两条路，各司其职：
+         *    · 服务**活着**（熄屏被掐的只是进程内 ScanCallback 的投递，进程还在）⇒
+         *      把结果 post 到主线程，喂进与进程内回调**同一条**判定链（零启动开销、零扫描配额）；
+         *    · 服务**已死**（进程不在）⇒ 暂存结果并尝试拉起前台服务（被系统拒绝也无妨，
+         *      START_STICKY + 心跳链兜底）。
+         */
+        fun onOffloadScanResults(ctx: Context, results: ArrayList<ScanResult>) {
+            val svc = svcRef
+            if (svc != null) {
+                svc.handler.post {
+                    // 进程内回调仍然活跃 ⇒ 托管帧是重复的，丢弃（同一帧喂两次会把 dy 拉平，
+                    // 污染「平滑穿越」判定；进程内通道更密，优先信它）。
+                    if (System.currentTimeMillis() - svc.lastAnyCbAt < OFFLOAD_DEDUP_MS) return@post
+                    for (r in results) {
+                        try { svc.consumeScanResult(r) } catch (_: Throwable) {}
+                    }
+                }
+                return
+            }
+            pendingOffloadResults.addAll(results)
+            try {
+                ContextCompat.startForegroundService(
+                    ctx, Intent(ctx, BleScanService::class.java).setAction(ACTION_OFFLOAD_SCAN)
+                )
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** ★★★ 3.16.x：托管扫描侧的错误回调（由 BleOffloadReceiver 于主线程转来）。 */
+        fun onOffloadScanFailed(errorCode: Int) {
+            val svc = svcRef ?: return
+            svc.handler.post { svc.noteOffloadScanFailed(errorCode) }
+        }
+
+        /**
          * ★★★ 3.15.88：从任意线程请求前台服务刷新一次通知。
          *   实现 = 给运行中的服务补一个 [ACTION_NOTIFY_REFRESH] 的 startService：
          *   onStartCommand 里处理该 action 走 goForeground（重建渠道 + 重发通知），
@@ -140,11 +202,46 @@ class BleScanService : Service() {
          */
         const val HEARTBEAT_INTERVAL_MS = 60 * 1000L
 
+        // ═══════════ ★★★ 3.16.x 耗电修复：心跳间隔自适应 ═══════════
+        //   60s 一轮的 setExactAndAllowWhileIdle 心跳 = 服务健康时也每分钟唤醒一次 CPU。
+        //   改成：连续 5 轮心跳都「服务本来就活着且无需自愈」→ 间隔拉长到 5 分钟；
+        //   一旦某轮做了拉起/自愈动作 → 立即回 60s 并清零计数（被杀后仍能快速恢复）。
+        //   注：真被杀的当场还有 onTaskRemoved(5s) / onDestroy(2s) 两条快速复活闹钟
+        //   兜底，拉长到 5 分钟只影响「静默被杀且两个兜底都没排上」的最坏情形。
+        const val HEARTBEAT_RELAXED_MS = 5 * 60 * 1000L
+        const val HEARTBEAT_HEALTHY_NEEDED = 5
+        @Volatile var heartbeatGapMs: Long = HEARTBEAT_INTERVAL_MS
+        @Volatile private var healthyBeats: Int = 0
+
+        /** 心跳轮结束时的健康评估（healthy = 服务本来就活着 && 本轮没做扫描自愈）。
+         *  间隔变化时打一行日志，方便以后从日志判读切换点。 */
+        fun noteHeartbeatHealth(healthy: Boolean) {
+            if (healthy) {
+                healthyBeats++
+                if (healthyBeats >= HEARTBEAT_HEALTHY_NEEDED && heartbeatGapMs != HEARTBEAT_RELAXED_MS) {
+                    heartbeatGapMs = HEARTBEAT_RELAXED_MS
+                    AppLog.add("心跳间隔 → 5min（连续 $healthyBeats 次健康，省电）")
+                }
+            } else {
+                healthyBeats = 0
+                if (heartbeatGapMs != HEARTBEAT_INTERVAL_MS) {
+                    heartbeatGapMs = HEARTBEAT_INTERVAL_MS
+                    AppLog.add("心跳间隔 → 60s（检测到拉起/自愈动作）")
+                }
+            }
+        }
+
+        // ★ 3.16.x 耗电修复：screenScan / diagScope 两把 WakeLock 的租约时长。
+        //   原来都是 acquire() 无超时 —— 主循环一旦卡死/协程死掉，锁会一直悬挂到服务销毁。
+        //   改成 10 分钟租约 + 主循环每轮滚动续租：正常路径永远续着，异常路径最迟 10 分钟自动放。
+        const val WAKELOCK_LEASE_MS = 10 * 60 * 1000L
+
         const val SCAN_DURATION = 2000L  // 窗口扫 2 秒（学习阶段用）
         // ★★★ 3.14.145（用户 2026-10-06：「我到车跟前 2 秒钟，他才解锁」）：**提速到 500ms 一轮**。
         //   原来 1s 一轮 ⇒ 光「连续 2 轮确认」就要 2 秒；再叠上中位窗滞后，实测**3 秒**才解锁：
         //     phone-20261006.log 17:38:10 首个强样本(-42) → 17:38:11 中位仍被旧值拖在 -76（白等一轮）
         //     → 17:38:12 近1 → 17:38:13 近2 → 才判「靠近」。
+        //   ⚠★★★ 3.15.92 纯广播模式：下述「连上→停扫/autoConnect 常连」连接模型已废——无 GATT 连接，GattProbe 已删。
         //   配套三处（缺一不可，否则只是把窗口缩短、锁车会变敏感）：
         //     · 探针 RSSI 采样同步 1s → 500ms（GattProbe 的轮询间隔）；
         //     · 锁车侧 CONN_WINDOW / CONN_FAR_CONFIRM 同步翻倍（3→6），时间跨度维持 3 秒不变；
@@ -153,10 +250,7 @@ class BleScanService : Service() {
         // ★★★ 3.15.1（用户 2026-10-09：「为什么是 0.5？我之前让你不是 200ms 以内吗」）：
         //   **回到 200ms 一轮**。演变：200ms（2026-10-02 我自己的记录）→ 换成 GATT 判定源时变 1s
         //   → 3.14.145 提速到 500ms 就停住了。用户要的是 **200ms 以内**，本次归位。
-        //   配套（缺一不可）：[GattProbe.setPollMs] 同步 500 → 200，否则判定每轮读到同一个值、纯白转。
-        //   ★★★ 3.15.1 二次（用户 2026-10-09：「拿不到运动传感器就把 200 改成 500」）：
-        //     有运动传感器 = 200ms（[SCAN_ROUND_MS]）；没有 = 500ms（[SCAN_ROUND_MS_NO_SENSOR]），
-        //     主循环每轮算一次 [roundMs] 并同步给探针。
+        //   ★ 3.15.92 起纯广播模式：采样节奏由扫描回调决定（真身命中即得），判定轮询独立设速。
         //   时间语义（★★ 3.15.8 起）：**确认不再按"轮数"算** —— 判定窗口 = M 组
         //     （M = 用户设的**防抖秒数**），而每 5 个 200ms 采样 = 1 组 = 1 秒。
         //   ⚠ 历史坑（3.15.7）：那时的确认写成"每轮 +1"，可主循环是 **200ms 一轮** ⇒
@@ -165,13 +259,20 @@ class BleScanService : Service() {
         //     3.15.8 把判定单位整体换成「组」（1 秒），时间语义与设置页的"秒"直接对齐。
         // ★★★ 3.15.82（用户「高级设置」）：本块带 AdvancedConfig 的常量 = **现场可调** ——
         //   改值写进 prefs，下一次读该常量即为新值（多数为每轮现读 ⇒ 无需重启）。
-        val SCAN_ROUND_MS: Long get() = AdvancedConfig.long("scan.roundMs")
-
-        // ★★★ 3.15.1 二次（用户 2026-10-09）：「2 如果拿不到运动传感器。就把 200ms 改成 500」。
-        //   拿不到运动传感器 ⇒ 运动门控整套失效（[maybeEnterSleep] 直接返回、永不关扫描），
-        //   那种机器只能靠**降频**省电：判定轮询与探针采样都降到 500ms。
-        //   （不是"不扫"——不扫就永远发现不了车，解锁/锁车全废。）
-        val SCAN_ROUND_MS_NO_SENSOR: Long get() = AdvancedConfig.long("scan.roundMsNoSensor")
+        //   ★ 3.15.103（用户「去掉解锁和上锁防抖和轮数」）：**这段话里的"确认"机制已整体删除** ——
+        //     不再按"轮数/组数"确认，判定 = 单帧命中即触发（防误触发靠净化 + 曲率闸 + 跳变闸）。
+        //     以下 3.15.8 的组值描述仅作历史留档。
+        // ★★★ 3.16.x（用户 2026-10-15 定案）：**判定采样按信号档位固定三档，内置死值、取消自定义。**
+        //   采样密度跟着「信号在曲线的哪一段」走，不再看亮屏/息屏：
+        //     · 无连接（无有效本车样本）            → [ROUND_MS_NOSIGNAL]（3s，最省电）
+        //     · 解锁阈值往上（人已在车内/贴车）      → [ROUND_MS_INSIDE]  （1s）
+        //     · 有信号 → 到解锁阈值之间（车外走近）  → [ROUND_MS_APPROACH]（0.2s=5Hz 密采，抓准穿越）
+        //   走到「解锁阈值往上」这段就说明人已进车，密采已无必要；无信号时人不在车边，最省即可。
+        const val ROUND_MS_NOSIGNAL = 3000L
+        const val ROUND_MS_INSIDE = 1000L
+        const val ROUND_MS_APPROACH = 200L
+        /** ★ 3.16.28 常连模式：探针 500ms 一个 RSSI ⇒ 判定节奏对齐采样率。 */
+        const val ROUND_MS_CONN = 500L
 
         // ═══════════════════════════════════════════════════════════════════
         // ★★★ 3.15.33（用户 2026-10-10）：「扫0.5 停3秒测试」
@@ -196,7 +297,7 @@ class BleScanService : Service() {
         const val DEFAULT_RSSI_EXIT = -80
 
         /**
-         * ★★★ 3.15.84（用户 2026-10-12「PLATE_1004 蓝牙联动白等 19.3s」）：
+         * ★★★ 3.15.84（用户 2026-10-12「蓝牙联动白等 19.3s」）：
          * **走远锁车时「蓝牙还能不能干活」的连接 RSSI 下限**。
          *
          * 依据：该车 08:41 走远锁车，连接 RSSI 中位 **-91 dBm**，探针刚秒连上、
@@ -220,18 +321,12 @@ class BleScanService : Service() {
          * 判据 = 距最后一次收到扫描回调超过这个时长（见 [ensureScanAlive]）。
          * 带 MAC 过滤时「车不在附近」也会长时间没回调，所以重建有节流，不会抖。
          *
-         * ★★★ 3.14.140（用户 2026-10-05）：**120s → 50s**。
-         *   实测（19:21~19:25）：熄屏后系统只给约 **55~60 秒**的扫描窗口就被整体掐掉
-         *   （那之后连「别的比亚迪车」都收不到 ⇒ 是系统掐扫描，不是车机停播）。
-         *   ★ 关键：**盲区 = 本阈值本身**（判据是「距最后一次回调多久」，到点才动手），
-         *   所以 120s 阈值 = **约 125 秒盲区**（实测 19:23:00 断 → 19:25:05 才恢复）。
-         *   改成 50s ⇒ 盲区降到约 55 秒。
-         *   · 误触发风险已排除：车机在广播范围内时「最近扫到」通常 0~5 秒，够不到 50s。
-         *   · 已知代价（用户知情并选「简单版 A」）：**人车分离**（车机不在附近 / 不广播）时
-         *     会每 50s 重建一次 ⇒ 耗电上升 + 频繁 startScan（有前台服务的 App 通常不受配额
-         *     限制，且实测每次重建都成功，但 MIUI 是否另有卡口未验证）。若日后要省电，可改「两档」。
+         * ★★★ 3.16.x（用户定案）：**固定 10s**（取消用户自定义，AdvancedConfig 已删本参数）。
+         *   改用可 offload 的服务 UUID 过滤后，熄屏不再必然被掐；本阈值退化为纯兜底 ——
+         *   即便真被系统掐掉（权限/配额/Doze），也在 10 秒内拉回，不再罚站。
+         *   （历史：3.14.140 曾由 120s 改 50s，当时的盲区 ≈ 阈值本身。）
          */
-        val SCAN_STALL_MS: Long get() = AdvancedConfig.long("scan.stallMs")
+        const val SCAN_STALL_MS = 10_000L
 
         /**
          * ★★ 3.14.34：**扫描注册失败**后的重建节流。
@@ -256,7 +351,7 @@ class BleScanService : Service() {
          *
          * ## 根因（两个条件同时成立才触发）
          *   ① 该机型的蓝牙栈**拒绝注册**（errorCode=2 = 全系统最多 5 个扫描注册，已超限）；
-         *   ② `GattProbe.isConnected()` 在 true/false 之间抖动 ⇒ [startScanning] 的 while
+         *   ② `GattProbe.isConnected()` 在 true/false 之间抖动（历史成因，GattProbe 已删） ⇒ [startScanning] 的 while
          *      每轮（500ms）在 [stopContinuousScan] / [ensureContinuousScan] 之间来回切；
          *      每次切回都 `startScan` → 又被拒 → 又记一条日志 ⇒ **2 条/秒、永不停止**。
          *   [ensureContinuousScan] 里 `continuous = true` 是在 `startScan` **之后无条件**设的
@@ -280,6 +375,21 @@ class BleScanService : Service() {
         const val SCAN_FAIL_LOG_GAP_MS = 30 * 1000L
 
         /**
+         * ★★★ 3.15.108（罚站实锤）：MAC 过滤被「无回调」回退后，多久内不允许 onScanResult 重新启用。
+         *
+         * 现场（13:10:00 一秒内）：`ensureScanAlive` 因 GATT 后车机静默判定「MAC 过滤 50s
+         * 无回调」→ 回退 UUID 过滤 + bump；同一秒车机恢复广播、帧到达 → `noteMacFilterUsable`
+         * 又判定「静态地址」→ 启用 MAC 过滤 + 再 bump ⇒ 1 秒两次 stopScan+startScan。
+         *
+         * 后果：白烧 startScan 配额（系统限 5 次/30s，撞限额期间零投递 = 真罚站），
+         * 且刚挂上的 UUID 过滤瞬间被换成 MAC 过滤，稳定性全无。
+         *
+         * 本常量 = 该横跳的冷静期。回退后先用 UUID 过滤正常收帧（本来就能收到），
+         * 冷静期过了若地址仍恒同，再启用 MAC 过滤不迟。
+         */
+        const val MAC_FILTER_RETRY_COOLDOWN_MS = 30 * 1000L
+
+        /**
          * ★★★ 3.14.36：**开扫后多久内一条广播都没有，就判定为「注册没真正投递」并重建**。
          *
          * 用户 22:33 截图核对：进程重启后 41 秒「尚未扫到 / 41s 内无广播」。
@@ -288,8 +398,12 @@ class BleScanService : Service() {
          *
          * 原来只有 [SCAN_STALL_MS]（120s）一条兜底，而 30 秒的看门狗要跑四轮才够 120 秒，
          * 对「走到车边要解锁」来说等于白等两分钟。15 秒足够排除「车机 1~2 秒播一次」的抖动。
+         *
+         * ★★★ 3.16.x（用户定案）：**固定 6s**（取消用户自定义，AdvancedConfig 已删本参数）。
+         *   改用可 offload 的 UUID 过滤后，开扫零回调主要剩「蓝牙栈重绑 / 注册被吞」这类瞬时态，
+         *   6 秒足以判定并重建，进一步压缩盲区。
          */
-        val SCAN_WARMUP_MS: Long get() = AdvancedConfig.long("scan.warmupMs")
+        const val SCAN_WARMUP_MS = 6_000L
 
         /** 同一次进程内「开扫零回调」最多重建几次 —— 防止附近真没设备时无限重建。 */
         val WARMUP_REBUILD_MAX: Int get() = AdvancedConfig.int("scan.warmupRebuildMax")
@@ -347,6 +461,23 @@ class BleScanService : Service() {
         var bootCount: Int = 0
 
         const val KEY_LAST_REPORTED_STATE = "ble_last_reported_state"
+        /** ★ 3.15.108：最近一次**成功**的自动锁车时刻（冷却用，见 [LOCK_COOLDOWN_MS]）。 */
+        const val KEY_LAST_AUTO_LOCK_AT = "ble_last_auto_lock_at"
+
+        /**
+         * ★★★ 3.16.54（用户 2026-10-18 指出「60 秒把解锁的时间也判定进去了」）：
+         * **解锁成功 ⇒ 上一次锁车的防重复冷却彻底作废**。
+         * 冷却防的是「同一秒连做两遍」（3.15.108 误锁链同秒双发），不是「锁车后 60 秒内
+         * 发生的一切都不许再锁」。用户手动解锁 → 拿东西 → 离开，是**全新的锁车意向**；
+         * 旧实现在"手动解锁"（不走自动判定状态机、activeActionDir 残留 lock）时不清冷却
+         * ⇒ 第二次真实锁车被"还剩 XXs"挡掉。供手动路径（WebBridge）与自动路径共同调用。
+         */
+        fun clearAutoLockCooldown() {
+            try {
+                appCtx?.getSharedPreferences(RUNTIME_PREFS, Context.MODE_PRIVATE)
+                    ?.edit()?.remove(KEY_LAST_AUTO_LOCK_AT)?.commit()
+            } catch (_: Throwable) {}
+        }
         /** ★ 3.14.35：服务实例被创建次数的持久化键（见 [bootCount]）。 */
         const val KEY_BOOT_COUNT = "ble_boot_count"
         const val RUNTIME_PREFS = "qinl_runtime"
@@ -402,50 +533,15 @@ class BleScanService : Service() {
             private set
 
         /**
-         * ★★★ 3.14.134（用户 2026-10-05：「好 95」）：**有效 RSSI 的下界**。
-         *   原来判有效用的是 `RSSI_VALID_MIN..-1`，可 -99 其实是「几乎收不到」的极弱帧。
-         *   拿它当真实值去比阈值，就会出现「最后一次扫到的恰好是极弱帧 ⇒ 直接判远离 ⇒ 触发锁车」。
-         *   收紧到 -95：**-96 ~ -99 一律按「没扫到」处理**（不参与阈值判定，也不进界面动画）。
+         * ★★★ 3.14.134 建；★ 3.16.x（用户 2026-10-15）：**固定死 -95，取消自定义。**
+         *   弱于 -95（-96 ~ -99）的帧一律按「没扫到」处理（不参与阈值判定，也不进界面动画）——
+         *   那种几乎收不到的极弱帧若被当真实值比阈值，会出现「最后一帧恰好极弱 ⇒ 直接判远离 ⇒ 锁车」。
          */
-        val RSSI_VALID_MIN: Int get() = AdvancedConfig.int("scan.rssiValidMin")
+        const val RSSI_VALID_MIN = -95
 
-        /**
-         * ★★★ 3.15.85（P3）：**已认车且车机用静态广播地址**（实测广播地址 == 绑定地址）时，
-         * 进程内扫描改用「按设备地址(MAC)」单条过滤 —— 入口就干净（命中即回调，
-         * 不会收进附近别的比亚迪车），无需再靠 onScanResult 排他。
-         *
-         * ⚠ 随机广播地址的车机**不能**用 MAC 过滤（会一条都扫不到）⇒ 由 onScanResult
-         * 观察「广播地址是否 == 绑定地址」自适应切换；一旦启用后长时间无回调，
-         * [ensureScanAlive] 会回退（见该处注释）。
-         */
-        @Volatile
-        var macFilterUsable: Boolean = false
-            private set
 
-        /** ★ 3.15.85：切换 MAC 过滤可用性；**返回是否真的翻转了**（调用方据此决定要不要重挂扫描）。 */
-        fun setMacFilterUsable(usable: Boolean): Boolean {
-            if (usable == macFilterUsable) return false
-            macFilterUsable = usable
-            return true
-        }
 
-        /**
-         * ★★★ 3.15.87（用户「多车场景扫描慢一定要解决」）：**随机地址车型按「真身」做硬件过滤**。
-         *
-         * 随机地址车型（BLE3）不能用 MAC filter（地址会变），但它的 6 字节「真身」稳定写进
-         * 广播厂商数据 ⇒ 可用 [BydBleSignClient.buildIdentityFilter] 做精确过滤，入口同样干净。
-         * 若 ROM/芯片不支持 manufacturerData 过滤（表现为挂上后无回调），[ensureScanAlive] 会回退。
-         */
-        @Volatile
-        var identityFilterUsable: Boolean = false
-            private set
 
-        /** 切换「真身过滤」可用性；返回是否真的翻转了（调用方据此决定要不要重挂扫描）。 */
-        fun setIdentityFilterUsable(usable: Boolean): Boolean {
-            if (usable == identityFilterUsable) return false
-            identityFilterUsable = usable
-            return true
-        }
 
         // ══════════════════════════════════════════════════════════════════
         // ★★★ 3.14.143（用户 2026-10-06：「去掉广播 专注连接 开始做」）
@@ -457,8 +553,8 @@ class BleScanService : Service() {
         //   证明扫描通道是活的，是本车不播）⇒ 判定链拿到的 `RSSI=-62` 是 3 分钟前的缓存值。
         //   而连接态 RSSI 是：**每秒一个值、有效 175/175、3 分钟零断开、熄屏也照样读**。
         //
-        //   广播扫描**没有删掉**，只是从"判定数据源"降级为"重连发现器"：
-        //   未连接时开（用来发现车机、喂 [GattProbe.ensureStarted]），连上即停（省电 + 减少干扰）。
+        //   ★★★ 3.15.92（用户定案「只用扫描 去掉gatt」）：回到纯广播 —— 扫描就是判定数据源
+        //   （真身命中的广播 RSSI），已绑车机挂持续扫描（LOW_LATENCY），不再建 GATT 探针连接。
         // ══════════════════════════════════════════════════════════════════
 
         /** 中位数窗口长度。★ 3.14.145：3 → 6（轮询提到 0.5s/轮后，6 个样本仍 = 3 秒窗）。
@@ -468,145 +564,15 @@ class BleScanService : Service() {
          *  顺带让"走远"反应更快（这正是用户要的方向）。 */
         val CONN_WINDOW: Int get() = AdvancedConfig.int("scan.connWindow")
 
-        /** 连续 N 轮中位数 ≥ 进入阈值才判「靠近」→ 解锁（每秒 1 轮 ⇒ 约 N 秒）。 */
-        val CONN_NEAR_CONFIRM: Int get() = AdvancedConfig.int("scan.connNearConfirm")
-
-        /** 连续 N 轮中位数 ≤ 离开阈值才判「远离」→ 锁车（★ 3.15.21 起 N 由用户在设置页定，见下）。
-         *  ★ 3.14.145：3 → 6。轮询提到 0.5s/轮后 6 轮仍 = 3 秒，**判锁时间与提速前等价** ——
-         *  本次提速只加在**解锁**方向（用户抱怨的是解锁慢），锁车行为一个字节都不改。
-         */
-        // ══════════ ★★★ 3.15.21（用户 2026-10-10：「把原来的阈值方案还原，两套方案做成
-        //            按钮切换 默认阈值方案」）══════════
+        // ══════════ ★★★ 3.15.103（用户：「去掉解锁和上锁防抖和轮数」）══════════
         //
-        //   **3.15.7 删掉的三个常量原样恢复**，语义 =「取样**次数**」（范围 3~15，默认 5）——
-        //   它们**只服务于阈值方案**；趋势方案走的是「秒」（[DEBOUNCE_SECS_*]）。
-        //   两套参数各自独立、互不影响，用户可在设置页切换方案（默认阈值）。
-        //
-        //   ⚠ 用 key [CredentialManager.DEBOUNCE_COUNT_V2]（不是老的 `debounce_count`）：
-        //     老 key 默认 3 且**从未生效过**（判定当年写死 6），沿用会把老用户瞬间变成
-        //     「3 次 = 0.6 秒」⇒ 误锁暴增。老 key 一律忽略。
-        const val DEFAULT_DEBOUNCE_COUNT = 5
-        const val MIN_DEBOUNCE_COUNT = 3
-        const val MAX_DEBOUNCE_COUNT = 15
-
-        // ══════════ ★★★ 3.15.73（用户 2026-10-11）：自动锁车前的「运动闸门」══════════
-        //   开启「非运动不锁车」后，离开自动锁车前要求**最近 [MOTION_LOCK_WINDOW_MS] 内有过运动**
-        //   （[MotionGate.lastMotionAgoMs]），否则挡掉不锁 —— 治「手机落在车里、人走了却被自动锁车」。
-        /** 运动闸门的观察窗：1 秒内有运动才放行锁车。 */
-        val MOTION_LOCK_WINDOW_MS: Long get() = AdvancedConfig.long("motion.lockWindowMs")
-        /** 被挡掉时记日志/台账的节流间隔（静止时每轮都会挡，不节流会刷爆）。 */
-        const val MOTION_BLOCK_LOG_MS = 10_000L
-
-        // ══════════ ★★★ 3.15.8（用户 2026-10-09 定案）：趋势判定 =「组 + 滑动窗口」══════════
-        //
-        //  演进（3.15.7 → 3.15.8，全部按用户现场口径改）：
-        //    3.15.7 =「1 秒聚合 1 个样本 × 10 个 = 10 秒窗」+「连续 N 个样本确认」。两个毛病
-        //    （10-09 实机日志实锤）：
-        //      ① 采样被我擅自降到 1 秒（违背用户原话「1 秒采集 5 个样本」）；
-        //      ② 确认计数写的是「每轮 +1」，而主循环 **200ms 一轮** ⇒ 标称
-        //         `TREND_CONFIRM=3` 实际只有 **0.6 秒**、慢速通道 8 只有 **1.6 秒** ⇒
-        //         迟滞带与慢速通道形同虚设。实机后果（用户那台机 20:27 / 20:29）：
-        //           · 20:27:01 锁车 → 20:27:11 **又解锁**（窗口滑过、Δ 从 -29 漂回 +8.9）；
-        //           · 20:29:46 人还在车边（RSSI -59dBm）被判「远离」**又锁一次**。
-        //
-        //  3.15.8 结构（用户逐条定，原话见各常量注释）：
-        //    · 采样 **200ms**；
-        //    · 每 [TREND_GROUP_SAMPLES]=5 个采样打成 **1 组**（= 1 秒），组值 = 组内 5 点**中位**；
-        //    · 判定窗口 = **最近 M 组**（M = 用户设的**防抖秒数**，**5~10**，默认 5），
-        //      **滑动**推进：每建好 1 个新组就重算一次（用户「1 2 3 4 5 → 23456 → 34567」）；
-        //    · 判定量 = 组值序列的最小二乘**斜率 = 变化速率**（dB/s）—— ★ 3.15.12 改，
-        //      改前是「斜率 × (M−1) = 等效总变化量」，见常量区 [TREND_RATE_MIN] 上方注释；
-        //    · 迟滞带**两侧不对称**（[TREND_RATE_HYST_LOCK]=5.0 / [TREND_RATE_HYST_UNLOCK]=2.5 dB/s，
-        //      取值依据 = 用户那台机 10-09 的真实序列回放，见常量区注释）；
-        //    · 静止门控（用户「±2 就是波动」「连续 5 次没有波动就不算采样数据」）：
-        //      相邻**组值**差 ≤ [TREND_STILL_STEP] ⇒ 记一次静止；连续 [TREND_STILL_GROUPS] 组
-        //      都静止 ⇒ 判「人车无相对运动」⇒ **不控车**（同时供运动门控决定要不要停扫描）。
-        //
-        //  ★ 为什么静止判据落在**组值**上、而不是原始 200ms 点：实测静止段（用户那台机，
-        //    10-09 20:29，人没走）组值相邻差 = 2,6,3,1,1,2,0,0,1,0,1,1,1,1,5,0,2,0,7… ——
-        //    有**连续 8 组 ≤2** 可判「人没动」；原始点噪声更大，±2 会被一直击穿。
-
-        /** 一个「组」= 每这么多个 200ms 采样（[TREND_GROUP_SAMPLES] × 200ms = **1 秒**）。 */
-        val TREND_GROUP_SAMPLES: Int get() = AdvancedConfig.int("trend.groupSamples")
-
-        /** ★★★ 3.15.12（用户 2026-10-09 定案）：「这个滑动条。**第一个是为了调整解锁和上锁的
-         *  时间。第二个是为了稳数值。**」—— 这两句就是它的验收标准，下面用**速率判定**同时满足：
-         *    · 时间：窗口越长 ⇒ 斜率估计对"刚开始变化"的滞后越大 ⇒ **触发越晚**（实测 3.3s→7.4s）；
-         *    · 稳数值：窗口越长 ⇒ 斜率估计方差越小 ⇒ **噪声越不容易凑出趋势**（实测误触 0%）。
-         *
-         *  ⚠ 3.15.12 把下限从 **2 提到 5**（默认仍是 5）——**这是实测逼出来的，不是拍脑袋**：
-         *     _uitest/_sim315.py 蒙特卡洛（σ=3.9dB，200 次）：
-         *       M=2 ⇒ 静止期误触发率 **234%**（每次跑平均误触发 2.3 次解锁！）
-         *       M=3 ⇒ **62%**   M=5 ⇒ **0%**   M=6~10 ⇒ 全 0%
-         *     根因：窗口越短，最小二乘斜率的噪声越大（σ_斜率 ∝ √(12/(M(M²−1))) × σ_组）：
-         *       M=2 → σ≈3.1dB/s、M=5 → σ≈0.69、M=10 → σ≈0.24。固定速率阈值在 M≤3 时**低于噪声**，
-         *       于是「站在原地不动」也会被判成"正在快速接近"⇒ 误解锁。**2~4 秒档在物理上不可用。**
-         *     ⇒ 范围收成 **5~10**（对应触发延迟约 3.3s ~ 7.4s，2.2 倍可调）。
-         *  ⚠ 老用户存过 <5 的值 ⇒ 下面 [maxGroups] 的 coerceIn 会自动夹到 5，不会出问题。 */
-        const val DEBOUNCE_SECS_DEFAULT = 5
-        const val DEBOUNCE_SECS_MIN = 5
-        const val DEBOUNCE_SECS_MAX = 10
-
-        /** 静止判据：相邻**组值**差 ≤ 这个值（dB）⇒ 这一组判「静止」。
-         *  用户原话：「±2 就是采样。波动」—— 超过 ±2 才算「在动」。 */
-        val TREND_STILL_STEP: Int get() = AdvancedConfig.int("trend.stillStep")
-
-        /** 连续这么多组都静止 ⇒ 判「人车无相对运动」⇒ 不控车。
-         *  用户原话：「如果连续 5 次没有波动，就不能算作采样数据」。 */
-        val TREND_STILL_GROUPS: Int get() = AdvancedConfig.int("trend.stillGroups")
-
-        /** 采样中断超过这么久 ⇒ **整条组链作废重来**。
-         *  没有它，断开前攒的老组会混进断开后的新窗口 —— 复现 3.15.7 那种
-         *  「拿很久以前的旧值当真判方向」（典型：走远断连 → 回来一连上就误判）。 */
-        val TREND_STALE_MS: Long get() = AdvancedConfig.long("trend.staleMs")
-
-        // ══════════ ★★★ 3.15.12（用户 2026-10-09）：判定量从「总变化量」改成「**速率**」══════════
-        //
-        //  改前的公式（3.15.8~3.15.11）：Δ = 最小二乘斜率(dB/组) × (M−1) = 「窗口的等效总变化量」，
-        //  阈值是**写死的绝对值**。后果（用户当场指出，实测也证实）：
-        //    · 窗口越长，Δ 被放大得越多 ⇒ **越容易过阈值** ⇒ 调大反而更灵敏、更容易误触发；
-        //    · 于是这个滑条**根本调不动响应时间**：真实日志重放（_uitest/_sim314.py）M=2 vs M=10
-        //      首次解锁只差 1 秒（21:14:11 / 21:14:12）；
-        //    · 与用户给这个滑条定的两个目的（① 调时间 ② 稳数值）**方向相反**。
-        //
-        //  改后：**窗口内组值序列的最小二乘斜率**，单位 = dB/组；因为 1 组恒 = 1 秒
-        //  （[TREND_GROUP_SAMPLES] × 200ms），所以数值上就是 **dB/s（变化速率）**。
-        //  阈值同时按基准窗口 M=5 换算（8/(5−1)=2.0 等）⇒ **M=5 时与改前逐条等价**
-        //  （真实序列重放已验：21:14:03 lock / 21:14:11 unlock，一字不差）。
-        //
-        //  这样两个目的自然同时成立（合成序列 200 次蒙特卡洛，_uitest/_sim315.py）：
-        //      M :   5     6     7     8     9     10
-        //      延迟: 3.3s  4.3s  5.0s  5.8s  6.6s  7.4s   ← ① 时间单调可调
-        //      误触: 0%    0%    0%    0%    0%    0%    ← ② 稳数值
-        //  对比改前：延迟 3.4~3.8s（几乎不动）、且 M=2/3 时误触 234%/62%。
-
-        /** 判定方向所需的**变化速率**下限（dB/s）。= 旧阈值 8.0 ÷ (基准窗口 5 − 1)。 */
-        val TREND_RATE_MIN: Double get() = AdvancedConfig.double("trend.rateMin")
-
-        // ── ★★★ 迟滞带：**反向翻转**所需的更大变化（dBm → 3.15.12 起是 dB/s）—— 两侧**不对称** ──
-        //
-        //  为什么必须不对称（★ 用用户那台机 10-09 20:26:55~20:29:45 的真实组值序列回放得出，
-        //  脚本 _uitest/_sim309c.py；下表是那次回放里的**等速率**读数）：
-        //    真值：站车边(-51) → 走远(-92) → 又走回(-55) → 停在车边(-55)
-        //    实测各段的等效速率：
-        //      · 走远首秒            -27.2 dB/s（再下一秒 -42.4）
-        //      · 走回                +11.2 → **+13.2** → +14.8 → +17.6
-        //      · 原地小跳(-72/-71)   -6.0 → **-18.0**   ← 野生负向尖峰，必须挡住
-        //      · 停稳在车边          -8.3               ← 窗口跨接残留，必须挡住
-        //  ⇒ 两侧的「真信号」和「假尖峰」大小正好是错开的：
-        //      负向：真 -27.2 / 假 -18.0   ⇒ 门槛落在 (18, 27.2) 之间
-        //      正向：真 +13.2 / 假（无）    ⇒ 门槛落在 (8, 13.2) 之间
-        //  ⇒ 用同一个数值必然一头卡死（对称 25 = 走回来一次都不解锁；对称 8 = 原地小跳误锁）。
-        //     换算到 3.15.12 的速率刻度（÷ 基准窗口 4）：20/4=5.0、10/4=2.5。
-        //
-        //  ★ 这两个值来自**一台车一次现场**，是**可调参数**不是定律；换车型/环境要重新看日志校准。
-
-        /** 已在「近处」时，再判**远离**（锁车）所需的反向速率。挡的是走远途中/停稳后的野生负向尖峰。 */
-        val TREND_RATE_HYST_LOCK: Double get() = AdvancedConfig.double("trend.hystLock")
-
-        /** 已在「远处」时，再判**靠近**（解锁）所需的正向速率。比锁车侧低 —— 走回来的正向
-         *  趋势本来就比走远时弱（远场 dB 梯度平缓），门槛给 5.0 会把「真走回来」也卡死。 */
-        val TREND_RATE_HYST_UNLOCK: Double get() = AdvancedConfig.double("trend.hystUnlock")
+        //  原来**两套「轮数」**叠加在判定上：
+        //    · CONN_NEAR_CONFIRM（解锁：需连续 N 轮达标，默认 2）；
+        //    · DEBOUNCE_COUNT_V2（锁车：需连续 N 轮达标，默认 5，界面「去抖次数」）。
+        //  两者 3.15.103 一起删除 ⇒ 判定 = **单帧命中即触发**。
+        //  取而代之的防误触发手段是 [ProximityRssiFilter] 这条链：
+        //    净化（回归外推 + 野值阻尼 + EMA）+ 曲率反向突变拦截 + 单步跳变拦截 + 中位窗诊断。
+        //  ⇒ 不再有「轮数」「去抖次数」任何参数（前端输入框、原生桥方法、凭据键都已移除）。
 
         /**
          * ★ 连接失联多久 → 判「走远」→ 锁车。
@@ -615,13 +581,73 @@ class BleScanService : Service() {
          * 本身就是「人已经离开」的强信号 —— 这正是 KeyGo 的
          * 「BLE 意外断连也触发锁车（兜底保护）」。
          *
-         * 给 30 秒宽限是为了区分「真的走远」与「偶尔一次重连」：
-         * 期间 [GattProbe] 每 10 秒重连一次，能连回来就恢复实时判定、不进锁车分支。
-         *
-         * ⚠ 前提是「曾经连上过」（`GattProbe.lastAliveAt > 0`）——
-         *   从没连上过（App 刚启动/车不在附近）时**不判**，维持原状态不动。
+         * ★ 3.15.92 纯广播模式：语义 = 「曾经扫到过本车广播、但失联超过这么久 → 判走远锁车」。
+         *   活性时间戳 = lastAdvHitAt（最近一次真身命中）；从没扫到过（App 刚启动/车不在附近）
+         *   时不判，维持原状态不动。
          */
         val CONN_LOST_LOCK_MS: Long get() = AdvancedConfig.long("scan.connLostLockMs")
+
+        /**
+         * ★ 3.15.107（「connLostLockMs 30s vs 广播新鲜期 45s 不自洽，一失联立刻锁车」）：
+         * 失联判锁在「样本新鲜期」之外的额外余量。★ 用户 2026-10-15 定案：失联判锁基准 60s
+         * ⇒ 余量 30s→15s，使 lostFloor = 45000 + 15000 = 60000，不再把 60s 顶回 75s。
+         *
+         * 失联判锁是「彻底没帧」的兜底路径；「真走远」由阈值路径负责（净化值 ≤ 离开阈值，
+         * 信号渐弱判锁）。兜底路径的宽限必须 ≥ advFallbackMs + 一个广播周期，否则就是
+         * 「样本还新鲜（45s 内）就判走远」——广播偶发丢 1~2 帧（Doze 冻结 / 扫描卡顿 /
+         * 兜里遮挡）都会误锁。
+         */
+        const val CONN_LOST_EXTRA_MS = 15 * 1000L
+
+        /**
+         * ★★★ 3.15.108（用户 2026-10-14 09:32 车内误锁两次·熄火+关车窗+锁车）：**锁车持续确认**。
+         *
+         * judged 要**持续**低于离开阈值这么久才真正锁车（0 = 关闭，回到单帧即锁）。
+         *
+         * 为什么必须有：删掉「连续确认轮数」（3.15.103 用户指令）后，锁车 = 单帧命中即触发；
+         * 而阈值窗只有 10dB（默认进-70/离-80），兜里遮挡造成的缓降（实测 judged -62→-81，
+         * 17 秒）末帧超阈 1dB 就锁 —— 曲率闸拦突变、拦不住渐变，跳变闸同理。
+         * 现场铁证：锁车后 7 秒信号就恢复到 -78、20 秒到 -58，人一直在车里。
+         *
+         * 只作用于锁车方向；解锁路径不受影响（走近的灵敏度是刚需）。
+         */
+        val FAR_CONFIRM_MS: Long get() = AdvancedConfig.long("prox.farConfirmMs")
+
+        /**
+         * ★★★ 3.16.43（用户 2026-10-18：「上锁曲率压根没生效」）：**锁车穿越余量**（dB）。
+         *
+         * 判「进入远侧」时必须**真的掉到阈值以下这么深**，否则只认「坡度确实在往下走」。
+         * 为什么：PLATE_0001 15:40:36 实测净化 -81 vs 离开阈值 -80，只低 1dB、坡度≈0，
+         * 却靠「持续 5 秒」锁了车 —— 那就是噪声贴着阈值线抖，不是人走远。
+         * 6dB ≈ 半个阈值窗，也与「解锁要涨够 needRise(≥4.8dB)」对称。
+         */
+        private const val FAR_MARGIN_DB = 6
+
+        /**
+         * ★ 3.16.44：自动动作蓝牙重试的**总预算**（毫秒）。
+         *  超过它立即放弃蓝牙转云端 —— 防止「重试」变成新的罚站（云端兜底也要时间）。
+         */
+        private const val BLE_RETRY_BUDGET_MS = 12_000L
+
+        /**
+         * ★ 3.16.44：解锁成功后的**锁车抑制窗**（毫秒）。
+         *  防「解了又锁」：解锁动作会打断判定链，judged 短暂沿用旧低值（现场：前 80 秒
+         *  一直平在 -80，解锁后 6 秒被判「≤-80 持续 5s」反手锁车 —— 而信号其实在 -48 往上冲）。
+         *  解锁后立刻跑远的场景：8 秒后正常累计锁车确认（5s），慢 8 秒无感。
+         */
+        private const val UNLOCK_LOCK_SUPPRESS_MS = 8_000L
+
+        /**
+         * ★★★ 3.15.108：**自动锁车最小间隔**（跨重启 / 跨服务实例，prefs 持久）。
+         *
+         * 09:32:45 现场：一次误锁链完成后的**同一秒**又触发第二次（熄火+关车窗+锁车连做两遍）。
+         * 触发路径有两条，都靠本项兜住：
+         *   ① 同状态重复触发 —— 链执行期间 actionBusy 挂着判定，链完那一刻状态还没翻，
+         *      下一轮 FAR 再次命中（autoAction 的「动作链在执行」互斥只挡进行中的 job）；
+         *   ② START_STICKY 与看门狗拉起**两个服务实例**并存，各跑一条判定循环、各锁一次。
+         * 「熄火 / 关车窗」是不可逆动作，绝不允许连做 —— 所以用 prefs 而不是实例变量。
+         */
+        val LOCK_COOLDOWN_MS: Long get() = AdvancedConfig.long("scan.lockCooldownMs")
 
         /**
          * ★★★ 3.14.144（用户 2026-10-06「我在车里他还反复锁车」）：**防冻结护栏**。
@@ -629,7 +655,7 @@ class BleScanService : Service() {
          * 本轮距上一轮超过这个值 ⇒ 主循环刚被系统冻过（正常 1s 一轮，留 5 倍富余）。
          * 实测 13:42:22~13:43:29 整个进程被 Doze 冻了 67 秒（那 67 秒连每秒一条的
          * 「靠近诊断」都没有 ⇒ 是整进程停摆，不是探针单独坏），一睁眼就拿 67 秒前的
-         * 旧时间戳判「人走了」→ 误锁。冻结期间 [GattProbe.lastAliveAt] 不会更新，
+         * 旧时间戳判「人走了」→ 误锁。冻结期间 lastAdvHitAt（广播命中）不会更新，
          * 所以那一轮的失联计时**必然是陈旧值，不可信**。
          */
         const val CONN_FREEZE_GAP_MS = 5 * 1000L
@@ -642,6 +668,16 @@ class BleScanService : Service() {
         //   界面用它驱动信号动画 —— 平均值的抖动远小于瞬时值，动画才「稳」。
         @Volatile
         var lastRssiAvg: Double = Double.NaN
+            private set
+
+        // ★★★ 3.15.104（用户：「自动控车判断为什么用的不是处理后的曲线值？」）：
+        //   **判定实际比较的那个值**（[ProximityRssiFilter] 输出的净化值 judged）。
+        //   Int.MIN_VALUE = 本轮没有有效样本 ⇒ 判定链没跑，界面曲线该断开而不是画假值。
+        //   在此之前 bleState 只下发 rssi(原始) 与 rssiAvg(功率域平均窗 med)，而前端把
+        //   rssiAvg 当「判定曲线」实时画 ⇒ **界面上实时那段画的根本不是判定用的值**
+        //   （只有从原生历史读回的那段是）。现在曲线、阈值线、判定三者同源。
+        @Volatile
+        var lastJudged: Int = Int.MIN_VALUE
             private set
 
         // ★ 3.14.26：本轮是否真的扫到目标广播（供界面区分「实扫」与「没扫到」）
@@ -698,44 +734,261 @@ class BleScanService : Service() {
          */
         fun bumpScanFilterEpoch() { scanFilterEpoch++ }
 
-        // ═══════════ ★★★ 3.14.193 建 / 3.14.196 升级：运动门控（扫描直接跟随运动）═══════════
-        //
-        //  用户原话（2026-10-09）：「**运动检测要灵敏。通知栏和前端显示都要同步跟上。不然用户以为
-        //  这个检测不灵敏。运动状态立马拉起扫描。运动停止，30 秒后自动关闭扫描。**」
-        //
-        //  实现（196 按他的口径收敛成"只看运动"）：
-        //    · **一动 ⇒ 立刻拉扫描**：计步器（灵敏档）/ 显著运动（兜底档）任一触发都算，
-        //      见 [MotionGate] 的 onMotion 回调 —— 同一时刻把运动状态刷到**通知栏 + 前端**；
-        //    · **运动停止满 30 秒 ⇒ 关扫描**：[maybeEnterSleep]，判定只剩这一条；
-        //    · **兜底**：最长 [SLEEP_MAX_MS]（30 分钟）强制唤醒一次；
-        //      服务被系统拉起 / 进程重启 ⇒ [sleepMode] 直接归 false（它**不落盘**）⇒ 无条件恢复；
-        //    · **铁底**：拿不到任何运动传感器 ⇒ **永不**关扫描（行为与没有本功能时一致）。
-        //
-        //  ⚠ 省电省的是哪一段：不是"靠近时的高频扫描"（那段已按需提速、且必须留着），
-        //    而是**人走远之后还在徒劳重连**的那一段 —— 日志实录里探针连着重连到第 3083 次
-        //    全失败（车早就远了，还在每 2 秒试一次）。那才是纯烧电的部分。
-
-        /** 当前是否已关扫描（省电）。进程重启后归 false ⇒ 服务拉起即无条件恢复。 */
+        /**
+         * ★★★ 3.15.9x（用户）：示波器「息屏取样本」诊断开关。
+         *   开启后：①持 PARTIAL_WAKE_LOCK 防 Doze 冻结 CPU（息屏后 GATT 探针的 handler 轮询照跑）；
+         *           ②扫描恒开（不因静止/开车停扫描）。
+         *   用途：把手机息屏放兜里走一圈，回来打开示波器看完整波形，
+         *   用来区分「信号问题 / 滤波设置 / 控制指令」到底卡在哪一环。只采样、不发任何控制指令。
+         */
         @Volatile
-        var sleepMode: Boolean = false
-            private set
-
-        /** 本次休眠的开始时刻（0 = 未休眠）。 */
-        @Volatile
-        var sleepSinceAt: Long = 0L
-            private set
-
-        /** 休眠期"请求唤醒"的钩子 —— onCreate 注册实例方法，供静态入口（界面/手动控车）调用。 */
-        @Volatile
-        private var wakeHook: ((String) -> Unit)? = null
+        var diagMode: Boolean = false
+            set(value) {
+                field = value
+                try { diagHook?.invoke(value) } catch (_: Throwable) {}
+            }
+        /** 息屏取样本开关的持久化 key（值 "1"/"0"）。 */
+        const val DIAG_MODE_KEY: String = "diag.scopeKeepAwake"
 
         /**
-         * 外部请求「把扫描叫回来」（用户点「扫描附近车机」/ 手动控车 / 自动绑定）。
-         * 只在**休眠中**才真的动作；没休眠时是空操作（当次 requestWake 无副作用）。
+         * ★★★ 3.16.32（用户 2026-10-18）：最近一次**自动锁车时**的净化值（dBm）。
+         *   用途 = 趋势解锁的「动态地板」：兜里锁车的人信号基线本就低（-90 以下），
+         *   不该逼他涨到固定的 -80 才认，而该按「锁车时基线 + 余温」算。
+         *   持久化（跨服务重建），0 = 无记录（回退旧行为，地板 = 离开阈值）。
          */
-        fun requestWake(reason: String) {
-            try { wakeHook?.invoke(reason) } catch (_: Throwable) {}
+        const val LOCK_RSSI_KEY: String = "ble.lockRssiDb"
+
+        /**
+         * ★★★ 3.16.32：动态地板余温 = 锁车基线之上再多涨这么多，就算「已脱离远侧」。
+         *   太小 ⇒ 兜里抖动一下就解；太大 ⇒ 回到固定地板的罚站。8dB 与遮挡造成的
+         *   10~15dB 下移同量级，是「补齐遮挡偏移」的最小够用量。
+         */
+        const val NEAR_FLOOR_MARGIN_DB: Int = 8
+
+        /**
+         * ★★★ 3.16.33（用户 2026-10-18）：趋势解锁的**曲率尖峰门**（窗内最大 |二阶差分|）。
+         *   掏出手机 = 信号「台阶」：1~2 秒陡升 20~40dB 后横住不动 —— 台阶的二阶差分
+         *   是一对 ±30dB 级的尖峰；真走近是连续爬坡，二阶差分全程 ±1~5。
+         *   窗内只要冒出超过本值的曲率尖峰 ⇒ 整窗形状判「含突变」，本窗拒判。
+         *   （与 [prox.stepJumpDb] 互补：那个拦「这一帧」，这个拦「整个窗」——
+         *     净化层把台阶摊薄、单步门漏网的场合由它兜住。）
+         */
+        const val TREND_SPIKE_DB: Int = 10
+
+        /**
+         * ★★★ 3.16.33：趋势解锁的**两窗确认 + 空档拦截**参数。
+         *   · 相邻前一个窗也满足形状条件（D>0、R≤门限、无尖峰）才真触发（防单窗抖动）；
+         *   · 窗内相邻样本间隔超过本值 ⇒ 视为「扫描空窗后的第一窗」，不判
+         *     （冀E 实锤：14s 空窗后信号从 -89 跳上 -75 平台，裸判据会提前 65s 误解锁）。
+         *   广播低帧率模式（帧间隔可到 5s）不会被误拦：门限取 max(本值, 窗长/2)。
+         */
+        const val TREND_GAP_MS: Long = 2500L
+        const val TREND_MIN_WINDOW_COVER: Double = 0.5
+
+        /**
+         * ★★★ 3.16.40（用户 2026-10-18）：**绝对阈值通道的空档拦截**（新帧间隔上限）。
+         *
+         *   实锤（PLATE_0002 / 20261018.log 13:01:53~13:02:03）：扫描断了 11 秒，
+         *   帧率恒定 0.0Hz、RSSI 一路复读 -73；13:02:05 恢复后**第一帧直接跳到 -66**。
+         *   绝对阈值通道只看 [newFrame]，不看中间断了多久 ⇒ 空窗后第一帧的假跳变
+         *   只要跨过进入阈值就立刻判解锁（趋势通道有 TREND_GAP_MS 兜着，阈值通道一条都没有）。
+         *
+         *   本值 = 相邻两个**新帧**之间允许的最大间隔。超过 ⇒ 该帧只更新显示，不参与
+         *   「上穿」判定（等下一帧正常节奏再判）。
+         *   取 3s：正常广播 1~16Hz、常连探针 2Hz，都远小于它；只有真断档才会超。
+         */
+        const val FRAME_GAP_MAX_MS: Long = 3000L
+
+        /**
+         * ★★★ 3.16.41（用户 2026-10-18）：**空窗恢复观察期**。
+         *
+         *   只拦「空窗后的第一帧」不够 —— 真凶是恢复后把一次跳变拆成两步：
+         *   PLATE_0002 13:02:58~13:03:04 零帧 7s → 首帧 -57（断前 -85，跳 28dB）
+         *   → 第二帧 -72，这一帧的「跨步」只有 4dB，`平滑上穿 -73` 成立 ⇒ 误解锁（13:03:07 门开了）。
+         *   图上那段是**空白**（采样点只有真帧才画），空白后面直接冒出解锁标注 —— 就是这条路径。
+         *
+         *   本值 = 恢复后多久内整段不判解锁。3s 足够让跳变收敛（正常帧率 1~10Hz 至少 3 帧）。
+         *   代价：真走近若恰好赶上一次空窗，最多晚 3 秒开门；换来「断线后不回跳误开」。
+         */
+        const val GAP_RECOVER_MS: Long = 3000L
+
+        /**
+         * ★★★ 3.16.32（用户 2026-10-18）：趋势解锁的「**动态地板**」。
+         *
+         *   旧行为：`judged > exitThreshold`（固定 -80）。问题 = 兜里/包里锁车的人
+         *   基线本就 -88~-95（遮挡下移 10~15dB），-80 这条线他永远先卡在「地板」上，
+         *   哪怕趋势提升量早就够了也不解 —— PLATE_0008 罚站的第二重原因。
+         *
+         *   新行为：地板 = min(离开阈值, 上次锁车基线 + [NEAR_FLOOR_MARGIN_DB])。
+         *   即「比锁车时明显强了」就算脱离远侧。**只放宽、不收紧**（min 保证）。
+         *   无记录 / 记录不合理 ⇒ 原样返回离开阈值（存量行为零变化）。
+         */
+        fun effectiveNearFloor(exitThreshold: Int): Int {
+            val memo = try { CredentialManager.getInt(LOCK_RSSI_KEY, 0) } catch (_: Throwable) { 0 }
+            if (memo == 0 || memo > -40 || memo < -120) return exitThreshold
+            return minOf(exitThreshold, memo + NEAR_FLOOR_MARGIN_DB)
         }
+
+        /**
+         * ★★★ 3.16.32：自动锁车那一刻记下净化基线，供 [effectiveNearFloor] 使用。
+         *   只在锁车方向调用；数值不合理（无样本 / 明显在车内）就不覆盖旧值。
+         */
+        fun rememberLockRssi() {
+            val v = lastJudged
+            if (v == Int.MIN_VALUE || v > -40 || v < -120) return
+            try { CredentialManager.putInt(LOCK_RSSI_KEY, v) } catch (_: Throwable) {}
+        }
+
+        // ═══════════ ★★★ 3.15.91（用户）：示波器原生侧采样缓冲 + 触发标注 ═══════════
+        //   划掉后台后前端 WebView 进程死，localStorage 那套存不下划掉期间的波形；
+        //   原生（前台服务保活）在采样循环里持续记录 + 落盘，重开 App 拉回完整波形。
+        //   触发标注 = 「判定达成（本该发解锁/上锁）」时刻，无论自动控制开关都记 ——
+        //   没开自动控制时只在波形上画竖线标注，不发任何指令（与 autoAction 完全解耦）。
+        data class ScopePoint(val t: Long, val raw: Int, val filt: Int)
+        data class ScopeTrigger(val t: Long, val action: String)
+
+        private val scopeBuf = java.util.concurrent.ConcurrentLinkedQueue<ScopePoint>()
+        // ★★★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
+        //   媒体曲线的独立缓冲（scopeMedia 队列）/ 抽稀常量 / lastMediaScopeAt **整块删除** ——
+        //   示波器只剩「原始采样 / 判定曲线 / 进入阈值 / 离开阈值」四要素。
+        private val scopeTriggers = java.util.concurrent.ConcurrentLinkedQueue<ScopeTrigger>()
+        /** ★3.16.33 趋势解锁「两窗确认」：上一帧的形状判定结果（D>0 ∧ R≤门限 ∧ 无尖峰 ∧ 无空档）。 */
+        @Volatile private var lastTrendShapeOk: Boolean = false
+
+        private var scopeLastSaveAt = 0L
+
+        // ★★★ 3.16.0（用户「蓝牙断开了，判定曲线怎么还稳在 -70」）：最近一次波形点的时刻。
+        //   失联判定：距上点 ≥5s 仍无新鲜样本 → 插一个 raw=filt=0 的**断点**（有效 RSSI 恒为负，
+        //   0 不可能是真样本），前端画线遇断点断开 —— 失联段不再被连线填成「旧值平线」。
+        @Volatile private var lastScopeWaveAt = 0L
+
+        // ★★★ 3.15.104（用户）：波形记录时长 3 分钟 → **10 分钟**（前端可捏合缩放到 15s~10min）。
+        //   点数上限按 10 分钟 @200ms/轮 = 3000 点，留 20% 余量。
+        //   落盘节流 2s → 10s：10 分钟满窗约 3300 点、序列化后 ~130KB，2 秒写一次
+        //   = 每秒钟往 flash 写 60KB+（eMMC 磨损 + 耗电都很实在）；10s 一次丢的最多是
+        //   「划掉后台瞬间的最后 10 秒波形」，对判读无影响。触发标注仍即时落盘（不节流）。
+        val SCOPE_WINDOW_MS = 600_000L
+        val SCOPE_MAX_POINTS = 3600
+        val SCOPE_SAVE_MS = 10_000L
+        val SCOPE_TRIGGER_MAX = 200
+
+        // ★★★ 3.15.93：扫描启动预算器 —— 系统对同 App 的 startScan 有 ~5次/30s 静默配额
+        //   （超限后不回调、不报 onScanFailed，纯零投递）。真机日志实证（2026-10-13 23:02~23:09，
+        //   3.15.92）：划掉后台 → 服务重建 + diagMode 恢复 + 亮屏广播 + 自愈重建
+        //   在 30s 内连环 startScan ≥5 次 → 配额惩罚 → 「源=无」死循环；自愈每 15~20s
+        //   重建一次反而反复续杯，永不恢复。预算器：30s 滑窗内最多放行 4 次真实启动，
+        //   超了暂缓（主循环每轮都会重试，窗口滑出即自动恢复）。
+        private val scanStartTimes = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+        @Volatile private var lastBudgetLogAt = 0L
+        private fun scanStartBudgetOk(): Boolean {
+            val now = System.currentTimeMillis()
+            while (true) {
+                val h = scanStartTimes.peek() ?: break
+                if (now - h < 30_000L) break
+                scanStartTimes.poll()
+            }
+            return scanStartTimes.size < 4
+        }
+        private fun noteScanStart() { scanStartTimes.add(System.currentTimeMillis()) }
+
+        private fun scopeFile(): java.io.File {
+            val ctx = appCtx ?: return java.io.File("/dev/null")
+            return java.io.File(ctx.filesDir, "scope_history.json")
+        }
+
+        /** 采样循环每轮调用：追加一个原生侧采样点（节流落盘）。 */
+        fun scopeAddPoint(t: Long, raw: Int, filt: Int) {
+            scopeBuf.add(ScopePoint(t, raw, filt))
+            while (scopeBuf.size > SCOPE_MAX_POINTS) scopeBuf.poll()
+            val cutoff = System.currentTimeMillis() - SCOPE_WINDOW_MS
+            while (true) {
+                val h = scopeBuf.peek() ?: break
+                if (h.t >= cutoff) break
+                scopeBuf.poll()
+            }
+            if (t - scopeLastSaveAt >= SCOPE_SAVE_MS) { scopeLastSaveAt = t; scopeSave() }
+        }
+
+        /** 判定达成时刻调用：记录触发标注（解锁/上锁），并立即落盘。 */
+        fun scopeAddTrigger(t: Long, action: String) {
+            scopeTriggers.add(ScopeTrigger(t, action))
+            while (scopeTriggers.size > SCOPE_TRIGGER_MAX) scopeTriggers.poll()
+            scopeSave()
+        }
+
+        private fun scopeSave() {
+            try {
+                val buf = JSONArray()
+                for (p in scopeBuf) {
+                    buf.put(JSONObject().apply { put("t", p.t); put("raw", p.raw); put("filt", p.filt) })
+                }
+                val trig = JSONArray()
+                for (q in scopeTriggers) {
+                    trig.put(JSONObject().apply { put("t", q.t); put("action", q.action) })
+                }
+                // ★ 3.16.12：媒体曲线已删除 ⇒ 不再落盘 `media` 段。
+                scopeFile().writeText(
+                    JSONObject().apply {
+                        put("buf", buf); put("triggers", trig)
+                    }.toString()
+                )
+            } catch (_: Throwable) {}
+        }
+
+        private fun scopeLoad() {
+            try {
+                val f = scopeFile()
+                if (!f.exists()) return
+                val root = JSONObject(f.readText())
+                val cutoff = System.currentTimeMillis() - SCOPE_WINDOW_MS
+                val arr = root.optJSONArray("buf")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val t = o.optLong("t", 0L)
+                        if (t < cutoff) continue
+                        scopeBuf.add(ScopePoint(t, o.optInt("raw"), o.optInt("filt")))
+                        if (t > lastScopeWaveAt) lastScopeWaveAt = t   // ★ 3.16.0：同步恢复断点基准
+                    }
+                }
+                val trig = root.optJSONArray("triggers")
+                if (trig != null) {
+                    for (i in 0 until trig.length()) {
+                        val o = trig.optJSONObject(i) ?: continue
+                        scopeTriggers.add(ScopeTrigger(o.optLong("t", 0L), o.optString("action")))
+                    }
+                }
+                // ★ 3.16.12：媒体曲线读回段已删除（不再有 `media` 数组）。
+            } catch (_: Throwable) {}
+        }
+
+        /** WebBridge 拉取：把原生缓冲 + 触发标注整体给前端（重开 App 恢复波形用）。 */
+        fun scopeHistoryJson(): String = try {
+            val buf = JSONArray()
+            for (p in scopeBuf) {
+                buf.put(JSONObject().apply { put("t", p.t); put("raw", p.raw); put("filt", p.filt) })
+            }
+            val trig = JSONArray()
+            for (q in scopeTriggers) {
+                trig.put(JSONObject().apply { put("t", q.t); put("action", q.action) })
+            }
+            // ★ 3.16.12：媒体曲线已删除 ⇒ 不再导出 `media` 字段。
+            JSONObject().apply { put("buf", buf); put("triggers", trig) }
+                .toString()
+        } catch (_: Throwable) { "{\"buf\":[],\"triggers\":[]}" }
+
+        /** WebBridge 拉取：触发标注（bleState 里带上，供前端实时画竖线）。 */
+        fun scopeTriggersJson(): String = try {
+            val trig = JSONArray()
+            for (q in scopeTriggers) {
+                trig.put(JSONObject().apply { put("t", q.t); put("action", q.action) })
+            }
+            trig.toString()
+        } catch (_: Throwable) { "[]" }
+
+        /** 诊断开关的落点 —— onCreate 注册实例方法，供静态入口（WebBridge）调用。 */
+        @Volatile
+        private var diagHook: ((Boolean) -> Unit)? = null
 
         /**
          * ★★★ 3.14.169：**此刻附近有没有车机** —— 用来决定"要不要弹 CDM 关联框"。
@@ -758,9 +1011,7 @@ class BleScanService : Service() {
         @Volatile private var sLastAnyCbAt = 0L
 
         fun hasNearbyCar(): Boolean {
-            // 车机正连着 = 人肯定在附近（最直接、且不依赖扫描是否在跑）。
-            if (GattProbe.isConnected()) return true
-            // 否则看「附近车机」发现表里有没有新鲜样本（未绑定用户常态扫描会持续填它）。
+            // 看「附近车机」发现表里有没有新鲜样本（持续/窗口扫描都在填它）。
             return try {
                 val now = System.currentTimeMillis()
                 synchronized(discoveredCars) {
@@ -814,6 +1065,12 @@ class BleScanService : Service() {
                 AppLog.add("⚠ 忽略非法车机地址（$mac）—— 未绑定")
                 return
             }
+            // ★ 3.16.x 耗电修复：换绑 = 换了一台车 ⇒ 停掉系统对旧车机 MAC 的观察
+            //   （startObservingDevicePresence 注册后永不自动过期，旧车出现会白白拉起服务）。
+            val oldMac = try { CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim() } catch (_: Throwable) { "" }
+            if (oldMac.isNotEmpty() && !oldMac.equals(m, ignoreCase = true)) {
+                try { appCtx?.let { CarCompanion.stopObserving(it, oldMac) } } catch (_: Throwable) {}
+            }
             CredentialManager.put(CredentialManager.BLE_TARGET_MAC, m)
             CredentialManager.put(CredentialManager.BLE_WATCH_MAC, m)
             val nm = name.trim().ifBlank { "BYD 车机" }
@@ -846,25 +1103,12 @@ class BleScanService : Service() {
             val id = CredentialManager.normMac(identity)
             if (id.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, id)
             CredentialManager.put(CredentialManager.BLE_TARGET_MAC, liveMac)
-            // ★★★ 3.15.87：认到真身 ⇒ 启用「按真身做厂商数据过滤」（随机地址车型车多场景也入口干净）。
-            if (id.isNotEmpty() && setIdentityFilterUsable(AdvancedConfig.bool("scan.mfrFilter"))) {
-                AppLog.add("✓ 认到真身 $id → 进程内扫描改用真身过滤（随机地址车型车多场景不再慢）")
-            }
+            // ★ 3.16.x（用户定案）：真身过滤已停用（带厂商数据、不可 offload、熄屏零投递）——
+            //   进程内扫描一律走可 offload 的服务 UUID 过滤，这里不再切换过滤方式。
             scanFilterEpoch++
             AppLog.add("车机蓝牙地址已更新：$liveMac（真身 ${id.ifEmpty { "未知" }} 未变 —— 车机换的是广播地址）")
         }
 
-        /** 目标车机 MAC（大写，空串=未绑定）。 */
-        fun boundMac(): String = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
-
-        // ★★ 3.14.28（用户定的迟滞三段）：当前是否处在「中间段」（exit < 强度 < enter）。
-        //   中间段的语义是**不做任何动作**，界面上标出来，用户一眼就能确认判定对不对
-        //   （他就是靠「信号 -38 却显示已远离」发现问题的，显示必须如实反映判定）。
-        @Volatile
-        var inHysteresis: Boolean = false
-            private set
-
-        fun setHysteresis(v: Boolean) { inHysteresis = v }
 
         // ★★ 3.14.29：蓝牙直控（GATT 连接）**执行期间挂起靠近判定**。
         //   执行 `executeSignedCommand` 要建 GATT 连接，会抢占/抑制 BLE 扫描回调，
@@ -876,13 +1120,41 @@ class BleScanService : Service() {
         var actionBusy: Boolean = false
 
         /** 蓝牙直控开始：挂起判定（不再累计弱信号计时）。 */
-        fun beginAction() { actionBusy = true }
+        suspend fun beginAction() {
+            actionBusy = true
+            // ★★★ 3.16.30（方案 A）：直控前先停常连探针。
+            //   车机对**未认证的 BLE 连接**有 24s 清理墙（日志实证 `status=8｜保持 24s`）。
+            //   探针是「只连不认证」的常驻连接，平时每 24s 被踢一次再自己重连；直控建连
+            //   若正好落在这个窗口里，就会被车机的清理动作一起断送。
+            //   （PLATE_0001 熄火失败即此因：锁车单独重试成功、35s 后手动熄火成功。）
+            //   直控期间靠近判定已被 actionBusy 挂起、也不读探针 RSSI ⇒ 停它零副作用。
+            // ★★★ 3.16.53（用户 2026-10-18 拍板）：**停 ≠ 断** —— 旧 stop() 只是本地销毁
+            //   客户端，ACL 断链在蓝牙栈里异步进行 ⇒ 主控 connectGatt 撞上没释放干净的
+            //   旧连接，车机沉默、主控干等 45s「蓝牙通信超时」（PLATE_0006 实锤）。
+            //   现在主动 disconnect 并**等到断开回调**（≤2s 兜底）才放行主控；
+            //   探针未运行（广播模式）时立即返回，零开销。自动/手动路径同一入口，都受益。
+            try { if (GattProbe.isRunning()) GattProbe.releaseForAction() } catch (_: Throwable) {
+                try { GattProbe.stop() } catch (_: Throwable) {}
+            }
+            // ★★★ 3.16.54（用户 2026-10-18「不管是哪个模式，控制前必须断开重连」）：
+            //   广播模式没有常驻探针，但可能残留**上一条控车链的 GATT 会话**（链被取消时
+            //   收尾是异步的）。等它真正空闲（≤2s）再放行，保证本条动作链拿到一条干净
+            //   的新连接 —— 与常连模式的「探针让路」合起来，两种模式控车前都是先断干净。
+            try { com.qinl.car.pub.bluetooth.BydBleSignClient.waitForIdle(2_000L) } catch (_: Throwable) {}
+        }
 
         /** 蓝牙直控结束：把新鲜度基准重置为「现在」，并恢复判定。
          *  占用期的「没扫到」不是信号变弱的证据，不能算进走远判定。 */
         fun endAction() {
             markSeen()
             actionBusy = false
+            // ★ 3.16.30：直控结束后再把常连探针拉起来（仅常连模式需要；广播模式本就不用探针）。
+            //   顺序要求：先复位 actionBusy 再启动，否则探针首帧回调会被当成「动作中」丢掉。
+            try {
+                appCtx?.let {
+                    if (com.qinl.car.pub.wui.BleRuntime.alwaysConnected(it)) GattProbe.ensureStarted(it)
+                }
+            } catch (_: Throwable) {}
         }
 
         @Volatile
@@ -892,6 +1164,18 @@ class BleScanService : Service() {
         //     看到「未知 · 等待车机 · 守护中」。改完必须 grep 复核。
         var proximityState: String = "安全区域"
             private set
+
+        /**
+         * ★★★ 3.16.55：最近一次「状态归位到 NEAR」的时刻（0 = 无）。
+         * PLATE_0001 21:40 实锤：人走近时信号 -80→-49 一路涨，但形状窗被绕路比连拒 20s，
+         * 期间「连续两帧 ≥ -70」触发状态归位（仅归位、不动作）—— 这一下把状态翻成 NEAR，
+         * 之后趋势形状终于合格，「平滑上穿 -70」**在数学上永远不会再发生**（判定值已在
+         * 阈值上方）⇒ 永不解锁，用户罚站 25s 掏手机手动解。
+         * 归位时刻起 2 分钟内：形状合格 + 帧级平滑 + 位置在地板之上 ⇒ 直接补判解锁
+         * （绝对位置由归位判据「连续两帧 ≥ 进入阈值」背书，不是盲信形状）。
+         */
+        @Volatile
+        var relocatedNearAt: Long = 0L
 
         private val logListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
 
@@ -1030,6 +1314,26 @@ class BleScanService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
 
+    // ★★★ 3.16.x（用户定案「事件驱动 / 提到帧率」）：**每收到一帧本车广播就立即判一次**，
+    //   采样率 = 车机真实帧率上限，不再被主循环 500ms 轮询丢掉中间帧。
+    //   · 投递到主线程 ⇒ 与主循环的周期判定**串行**（[ProximityRssiFilter] 非线程安全，
+    //     所有 feed / 判定必须落在同一线程；onScanResult 在 BLE 回调线程，故必须 post）；
+    //   · [judgeScheduled] 去重：主线程已有待处理判定时不再堆叠（车机狂发也不爆队列）。
+    @Volatile private var judgeScheduled = false
+
+    /** ★ 3.16.x：近窗本车帧时间戳（帧率诊断用；onScanResult 写、诊断行读）。 */
+    private val advFrameTimes = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+
+    /** ★ 3.16.x：把一次判定投递到主线程（事件驱动入口，见 onScanResult）。 */
+    private fun postJudge() {
+        if (judgeScheduled) return
+        judgeScheduled = true
+        handler.post {
+            judgeScheduled = false
+            try { evaluateProximity() } catch (_: Throwable) {}
+        }
+    }
+
     // ★★★ 3.14.197：`serviceStartedAt` 已**上移到 companion** ——
     //   WebBridge 的「后台运行」读数也要读它，必须能静态访问。见 companion 里的同名声明。
 
@@ -1045,76 +1349,6 @@ class BleScanService : Service() {
         }
     }
     private var scanJob: Job? = null
-
-    // ★★★ 3.14.193/196：运动门控的两条支撑（完整说明见 companion 的 [sleepMode]）：
-    //   · [SLEEP_MAX_MS]    —— 最长静默兜底。传感器万一长时间不触发（放包里 / 硬件抽风），
-    //                          也必须醒一次看一眼，绝不能"睡死"。
-    //   · [sleepWatchdog]   —— 那个兜底闹钟本体。
-    //
-    //   ★★★ 3.15.9：30 分钟 → **10 分钟**。现场（10-09）实测这个兜底太钝：
-    //     20:29:47 停扫描 → **20:59:47** 才醒（整整 1800s），21:00:17 停 → 21:13:28 才醒（791s）。
-    //     兜底期间**什么都不会发生**（走远不锁、走近不解），用户看到的就是"功能死了"。
-    //     10 分钟一次的成本只是"扫 30 秒 + 连一次 GATT"，比起功能不可用完全值得。
-    private val SLEEP_MAX_MS = 10 * 60_000L
-
-    /**
-     * ★★★ 3.15.9：「手机在动 + 人车无相对位移 ⇒ 在开车」这个判据**必须持续成立**才算数。
-     *
-     *   用户 2026-10-09 的判据本身是对的：「手机处于运动状态，但手机和车辆没有位移，这种不就是
-     *   在开车吗」。漏洞在**"在动"的实现**：`MotionGate.isMoving()` 的语义是
-     *   **"最近 [MotionGate.FRESH_MS]（30 秒）内动过"**，不是"此刻在动"
-     *   ⇒ **人刚走到车边站住的那 30 秒**，条件会被误命中。
-     *   现场（10-09，`pub-logs/EEF69C61EF12`）：21:14:14 走到车边站住 → **21:14:18 就判"在开车"**
-     *   （只停了 4 秒）；20:27:24 那次同理（解锁后 13 秒）。两次都是**人在车边**被停掉扫描+探针。
-     *
-     *   区分维度 = **持续时长**（RSSI 分不开"站车边"和"坐在车里"——两者都是连着 + 位置不变 + 手机在动）：
-     *     · 真开车 = 「在动 + 无位移」**分钟级持续**；
-     *     · 站车边 = 最多撑 30 秒（此后 `isMoving()` 变 false，条件自己断掉，计时清零）。
-     *   ⇒ 连续保持 [DRIVING_HOLD_MS] 才允许判"在开车"。站车边**永远凑不满**。
-     */
-    private val DRIVING_HOLD_MS = 120_000L
-
-    /** 「在开车」判据连续成立的起点（0 = 当前不成立）。 */
-    private var drivingLikeSince = 0L
-
-    /**
-     * ★ 3.14.196：**60 秒宽限期已废弃**（193 引入、196 按用户口径去掉）。
-     *
-     *   193 的进睡条件是「已远离 + 车已锁 + 已静止」+ 这个宽限期；
-     *   用户 2026-10-09 的反馈是「**运动检测要灵敏…不然用户以为这个检测不灵敏**」——
-     *   他站在车边不动时"已远离"永远不成立 ⇒ 扫描照旧一直跑，看起来像功能没生效。
-     *   ⇒ 196 把判定收敛成**只看运动**（停止满 30 秒就停扫描，见 [maybeEnterSleep]）；
-     *     既然阈值本身就是 30 秒，再叠 60 秒宽限期只会让"30 秒"名不副实。
-     *   [lastWakeAt] 仍记录唤醒时刻，仅用于日志（不再参与门控）。
-     */
-    private var lastWakeAt = 0L
-
-    /**
-     * ★★★ 3.15.1 二次（用户 2026-10-09）：「4 服务被系统拉起…如果不是运动状态 30 秒后停止扫描。」
-     *   「5 五和四的改动方式一样。」⇒ **每次"恢复扫描"都给一个 30 秒观察窗**：
-     *   · 服务被创建（[onCreate]）；
-     *   · 从省电休眠里被叫回来（[exitSleep] —— 运动 / 外部请求 / 30 分钟兜底三条路都算）。
-     *
-     *   窗内 [maybeEnterSleep] 不睡 —— 等价于"刚恢复就当作刚动过"，30 秒内没运动才停。
-     *   为什么不直接 seed [MotionGate.lastMotionAt]：那会连**界面读数**（"运动中"）一起伪造，
-     *   用户会在通知栏看到假的"运动中"。这里只影响睡眠判定，不碰展示。
-     */
-    @Volatile
-    private var scanGraceUntil = 0L
-
-    /** 开一个 [MotionGate.FRESH_MS]（30 秒）的观察窗。 */
-    private fun grantScanGrace() {
-        scanGraceUntil = System.currentTimeMillis() + MotionGate.FRESH_MS
-    }
-
-    private val sleepWatchdog = object : Runnable {
-        override fun run() {
-            if (sleepMode) {
-                log("运动门控 ⏰ 已停扫描满 ${SLEEP_MAX_MS / 60_000} 分钟 → 强制唤醒查一次（兜底：传感器可能长时间未触发）")
-                exitSleep("定时兜底")
-            }
-        }
-    }
 
     private val statePrefs by lazy { getSharedPreferences(RUNTIME_PREFS, Context.MODE_PRIVATE) }
     private var bluetoothAdapter: BluetoothAdapter? = null
@@ -1140,78 +1374,50 @@ class BleScanService : Service() {
        两个字段随「锁车告警」整条链路删除。 */
     // ★ 3.14.27：lastSeenAt 已上移到 companion object（WebBridge 也要读），此处不再重复声明。
 
-    // ★★★ 3.14.143（用户「去掉广播 专注连接」）：连接态样本的中位数窗口（见 evaluateProximity）。
-    //   · connWindow ：最近 CONN_WINDOW 个**连接态** RSSI，取中位数抗单点野值。
-    //   ⚠ 3.15.7：「阈值 + nearStreak/farStreak 三段迟滞」曾整块退役（改成 RSSI 趋势判定）。
-    //   ★ 3.15.21（#231）：**阈值方案重新启用中位窗参与判定**（锁车方向比中位）；
-    //     趋势方案下它仍只作诊断显示（`中位=xx dBm`）—— 同一条窗口，两种用法。
+    // ★★★ 3.14.143 建 / ★ 3.15.103 定性：连接态样本的**功率域平均窗**。
+    //   ⚠ 纯广播模式（3.15.92 起）下它**已不参与任何判定**：判定输入是 [rssiFilter] 的净化值，
+    //     本窗只剩两个用途 —— ① 界面信号动画（[lastRssiAvg]，功率域平均比瞬时值稳）；
+    //     ② 诊断日志里的「中位=xx dBm」对照位。想改判定只动 [ProximityRssiFilter]。
     private val connWindow = ArrayDeque<Int>()
 
-    // ★★★ 3.15.85（用户 2026-10-12：「参考咚咚钥匙的过滤，非常稳定」）——
-    //   **RSSI 净化 + 自适应迟滞**（详见 [ProximityRssiFilter]）：回归外推 + 连续野值阻尼 + 自适应偏移。
-    //   判定输入从「原始连接值 / 中位数」升级为「净化后的 EMA」，抗抖与抗突变都更强。
+    // ★★★ 3.15.85 建 / 3.15.103 扩 ——
+    //   **RSSI 净化 + 曲率**（详见 [ProximityRssiFilter]）：回归外推 + 连续野值阻尼 + EMA，
+    //   再加曲率（趋势）与单步跳变两道突变闸门。判定输入 = 净化后的 EMA（[judged]）。
     private val rssiFilter = ProximityRssiFilter()
 
-    // ★★★ 3.15.21（#231，用户「把原来的阈值方案还原」）：**阈值方案的连续确认计数**，
-    //   3.15.7 删掉、现按要求原样恢复。
-    //   · nearStreak ：连续「够近」（**最新样本** ≥ 进入阈值）的轮数，凑满 [CONN_NEAR_CONFIRM] 判靠近；
-    //   · farStreak  ：连续「够远」（**中位** ≤ 离开阈值）的轮数，凑满用户设的去抖次数判远离。
-    //   ★ 3.15.49：判定方案二选一已取消 ⇒ 不再需要"切方案清零"那套（[proxModeApplied] 已删）。
-    private var nearStreak = 0
-    private var farStreak = 0
+    // ★★★ 3.15.103：**最后一次喂进 [rssiFilter] 的广播帧时间戳**。
+    //   主循环 200ms 一轮，同一帧在新鲜期内会被反复读到 —— 只有 lastAdvHitAt 变了才喂，
+    //   否则曲率窗会被「同值伪样本」灌满（斜率和跳变恒 0，两道闸门全废）。见 evaluateProximity。
+    private var lastFedFrameAt = 0L
 
-    // ★★★ 3.15.8（趋势判定，见 [evaluateProximity]）：取代 3.15.7 的「1 秒聚合样本」。
-    //   · groupAccum  ：当前正在攒的那一组（最多 [TREND_GROUP_SAMPLES]=5 个 200ms 读数）
-    //   · trendGroups ：已建好的**组值**（每组 = 组内 5 点中位），滑动保留最近 M 个
-    //   · stillGroups ：连续「静止」的组数 —— 相邻组值差 ≤ [TREND_STILL_STEP] 就 +1，否则清零
-    //   · rssiTrendDir：方向（1=递增 / -1=递减 / 0=**人车无相对运动**），运动门控读它
-    private val groupAccum = ArrayDeque<Int>()
-    private val trendGroups = ArrayDeque<Int>()
-    private var stillGroups = 0
+    /** ★ 3.16.28：常连模式下最后喂进滤器的探针读数时间戳（探针每 500ms 刷新一次 lastAliveAt）。 */
+    private var lastProbeFedAt = 0L
 
-    /**
-     * ★★★ 3.15.73（用户 2026-10-11「非运动状态下禁止锁车…锁车前必须判断一次运动状态，
-     *   1 秒内有运动就执行，没有就挡掉」）：
-     *   「非运动不锁车」闸门 —— 开启后，**离开自动锁车**被挡掉时给它记一条日志/台账的节流时刻。
-     *   自动锁车的判定每轮都会跑，静止时会被**连续**挡掉；不节流会把日志刷爆。
-     */
-    private var lockMotionBlockLogAt = 0L
+    // ★★★ 3.16.40：上一个**新帧**到达的系统时刻（据 now 计算，不依赖广播时间戳的时钟基准）。
+    //   用途 = 绝对阈值通道的空档拦截：新帧间隔 > FRAME_GAP_MAX_MS ⇒ 该帧不参与上穿判定。
+    private var lastNewFrameAt = 0L
 
-    /** 上一个**有效**采样的时刻 —— 用来识别"中断太久"（见 [TREND_STALE_MS]）。 */
-    private var lastSampleAt = 0L
-    @Volatile
-    private var rssiTrendDir = 0
+    /** ★ 3.16.41：平均新帧间隔（指数平滑，只统计正常帧）。空窗门限的自适应基准。 */
+    private var avgFrameGapMs = 0L
 
-    /** 判定窗口的组数 M = 用户设的**防抖秒数**（2~10，默认 5）。 */
-    private fun maxGroups(): Int =
-        CredentialManager.getInt(CredentialManager.DEBOUNCE_SECS, DEBOUNCE_SECS_DEFAULT)
-            .coerceIn(DEBOUNCE_SECS_MIN, DEBOUNCE_SECS_MAX)
+    /** ★ 3.16.41：最近一次「空窗恢复」的时刻。恢复后 GAP_RECOVER_MS 内整段不判解锁。 */
+    private var gapRecoverAt = 0L
 
-    /**
-     * 把本轮 200ms 的 RSSI 喂进分组链：**每满 [TREND_GROUP_SAMPLES] 个就落 1 个组值**
-     * （= 组内读数的中位），返回"本轮是否刚落了一个新组"。
-     *
-     *  ⚠ 判定必须**只在新组落袋的那一轮**做：主循环 200ms 一轮、而组是 1 秒一个 ——
-     *    否则同一批组会被重复判 5 次（3.15.7 的「确认计数按轮次 +1」踩的就是这个坑，
-     *    标称 3 秒实际 0.6 秒）。
-     */
-    private fun feedTrend(rawRssi: Int): Boolean {
-        groupAccum.addLast(rawRssi)
-        if (groupAccum.size < TREND_GROUP_SAMPLES) return false
-        val g = groupAccum.sorted()[groupAccum.size / 2]   // 5 取中位，抗单点野值
-        groupAccum.clear()
-        // 静止判定：与**上一个组值**比 —— 用户「±2 就是采样。波动」（超过 ±2 才算在动）。
-        val prev = trendGroups.peekLast()
-        stillGroups = if (prev != null && kotlin.math.abs(g - prev) <= TREND_STILL_STEP)
-            stillGroups + 1 else 0
-        trendGroups.addLast(g)
-        val m = maxGroups()
-        while (trendGroups.size > m) trendGroups.removeFirst()
-        return true
-    }
+    /** ★ 3.15.103：最近一次算出的功率域平均值（两次广播之间沿用，供界面动画与诊断对照）。 */
+    private var lastMedV = Int.MIN_VALUE
 
-    /** 组数是否已够 M 个 —— 不够就判不了方向（用户「不能算作采样数据」）。 */
-    private fun trendReady(): Boolean = trendGroups.size >= maxGroups()
+    // ★★★ 3.15.108（用户在车里被误锁两次）：**锁车持续确认计时**。
+    //   judged 首次低于离开阈值的时刻；持续 [prox.farConfirmMs] 不中断才真正锁车。
+    //   信号回上阈值 / 被曲率·跳变闸拦掉 / 判走近 ⇒ 清零重新攒。
+    //   0 = 关闭（回到 3.15.103 的单帧即锁，参数 prox.farConfirmMs 可调）。
+    private var farSinceAt = 0L
+
+    /** ★ 3.15.108：「远离确认中」日志的节流（2s 一条，防刷屏）。 */
+    private var farConfirmLogAt = 0L
+
+    // ★★★ 3.15.103：原 nearStreak / farStreak（连续确认轮数）已删除 ——
+    //   「解锁确认轮数」与「去抖次数」两个参数随用户指令整块移除，判定改为单帧命中即触发；
+    //   防误触发的职责由 [ProximityRssiFilter] 的净化 + 曲率 + 跳变拦截承担。
 
     // ★★★ 3.14.144：主循环上一轮的时间戳。用来量「本轮间隔」——
     //   正常 1s；被 Doze 冻过就是几十秒。见 evaluateProximity 的失联护栏。
@@ -1223,11 +1429,17 @@ class BleScanService : Service() {
     override fun onCreate() {
         super.onCreate()
         appCtx = applicationContext
-        // ★★★ 3.14.193：服务每次创建 = **无条件退出省电休眠**（三条铁底之一）。
-        //   [sleepMode] 是进程内静态量：服务实例被销毁后又被拉起时它会残留 ——
-        //   不清就会出现「新起的服务永不扫描」（比不省电严重得多，等于功能坏了）。
-        sleepMode = false
-        sleepSinceAt = 0L
+        // ★★★ 3.16.39（用户 2026-10-18 日志：自动走近解锁 `蓝牙失败→云端` 报
+        //   「App 上下文未就绪，请重试」·耗时 0.0s ⇒ 云控根本没发出去）：
+        //   **根因**：WatchCloud 的 ctx 只在 WebBridge（主界面）创建时才 attach。
+        //   息屏 / App 被系统回收后由前台服务独占运行（自动解锁正是这种场景），
+        //   WebBridge 从未创建过 ⇒ WatchCloud.appCtx 为 null ⇒ 云端通道直接抛错。
+        //   服务是**常驻**的、且一定持有 applicationContext，所以在 onCreate 就 attach ——
+        //   从此息屏自动控车的云端兜底不再依赖界面上一次打开过。
+        try { com.qinl.car.pub.cloud.WatchCloud.attach(applicationContext) } catch (_: Throwable) {}
+        // ★★★ 3.16.x（用户定案「托管扫描」）：登记当前实例 —— 托管扫描结果经
+        //   [onOffloadScanResults] 直接投喂给活着的实例（不再每次拉起服务）。
+        svcRef = this
         // ★★★ 3.15.44（用户：「划掉后台拉起后为什么会执行锁车或者解锁动作」）：
         //   ① 方案 A —— 读回上次的靠近状态，别让重建把「当前在不在车边」抹成 UNKNOWN；
         //   ② 方案 B —— 无论恢复成败，先开 [REBUILD_SILENT_MS] 静默期，
@@ -1235,12 +1447,6 @@ class BleScanService : Service() {
         restoreProximityState()
         rebuildSilentUntil = System.currentTimeMillis() + REBUILD_SILENT_MS
         log("重建静默期：${REBUILD_SILENT_MS / 1000}s 内不执行自动锁车/解锁（先喂稳状态机）")
-        // ★★★ 3.15.1 二次（用户 2026-10-09）：「4 服务被系统拉起。再判断一次运动状态。
-        //   如果不是运动状态 30 秒后停止扫描。」⇒ 起来后给 30 秒观察窗，窗内先扫着。
-        //   ⚠ 没这个窗会变成"0 秒后停"：进程内的 [MotionGate.lastMotionAt] 初值是 0，
-        //     [MotionGate.isMoving] 里 `t > 0` 不成立 ⇒ 第一轮 maybeEnterSleep 就直接睡。
-        grantScanGrace()
-        handler.removeCallbacks(sleepWatchdog)
         createNotificationChannel()
         // ★★★ 3.14.197（用户 2026-10-09：「**检测我们 APP 是否在后台运行**，
         //   如果不能就让用户自己去做后台保活」）：
@@ -1251,10 +1457,8 @@ class BleScanService : Service() {
         val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bm.adapter
         CredentialManager.init(this)
-        // ★★★ 3.15.87：服务重建后，若已认到「真身」（BLE_CAR_IDENTITY），立即恢复真身过滤——
-        //   否则随机地址车型要等下一次 rebind 才切回真身过滤，重启后第一次「车多扫描」又慢。
-        val ident = CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim()
-        setIdentityFilterUsable(ident.isNotEmpty() && AdvancedConfig.bool("scan.mfrFilter"))
+        // ★ 3.16.x（用户定案）：真身过滤已停用（不可 offload、熄屏零投递）——
+        //   进程内扫描一律走可 offload 的服务 UUID 过滤，服务重建后无需恢复过滤方式。
         // ★ 3.14.32：启动服务内的扫描看门狗（不依赖扫描协程，见 SCAN_WATCHDOG_MS 说明）
         serviceStartedAt = System.currentTimeMillis()
         handler.postDelayed(scanWatchdog, SCAN_WATCHDOG_MS)
@@ -1305,35 +1509,19 @@ class BleScanService : Service() {
         // ★ 2026-09-29：结算上一段会话的保活在线率（服务重建 = 上一段会话结束）。
         //   与 bootCount 同一位置打点，两者合计就能看出「被杀得多不多、断了多久」。
 
-        // ★★★ 3.14.193 建、3.14.196 升级：**运动门控**接线。
-        //   用户 2026-10-09：「**运动检测要灵敏。通知栏和前端显示都要同步跟上。不然用户以为
-        //     这个检测不灵敏。运动状态立马拉起扫描。运动停止，30 秒后自动关闭扫描。**」
-        //   · ensureStarted 幂等；拿不到任何运动传感器 ⇒ isAvailable()=false ⇒ 上层**永不关扫描**
-        //     （行为与没有本功能时一致，见 [MotionGate] 的注释）；
-        //   · onMotion 现在做两件事：**立刻拉扫描**（睡中则醒）+ **立刻把运动状态刷到通知栏与前端**
-        //     —— 后者是用户特别点名的「同步跟上」，否则界面还停在旧状态，看着就像"检测不灵敏"；
-        //   · 回调可能在主线程之外 ⇒ 统一 post 到主线程再动服务状态。
+        // 示波器「息屏取样本」开关的落点。
+        diagHook = { on -> handler.post { applyDiagMode(on) } }
+        // ★★★ 3.15.9x：划掉后台杀进程后，服务重建时恢复「息屏取样本」——
+        //   读持久化标志，若上次开着就自动续上恒扫 + WakeLock，不让用户重开一次。
         try {
-            MotionGate.onMotion = {
-                handler.post {
-                    if (sleepMode) exitSleep("检测到运动") else refreshMotionUi("检测到运动")
-                }
+            if (CredentialManager.get(DIAG_MODE_KEY, "0") == "1") {
+                diagMode = true
+                handler.post { applyDiagMode(true) }
+                log("诊断模式 ▶ 已从持久化恢复（上次息屏取样本未关）")
             }
-            MotionGate.ensureStarted(this)
-            if (!MotionGate.isAvailable()) {
-                log("运动门控：本机没有可用的运动传感器 → 不按运动停扫描（行为与之前一致）")
-            } else {
-                log("运动门控：源=" + MotionGate.modeLabel() +
-                    "（" + (if (MotionGate.isSensitive()) "灵敏" else "基础，授予「运动识别」可更灵敏") + "）" +
-                    "｜运动停止 ${MotionGate.FRESH_MS / 1000}s 后停扫描，一动立刻恢复")
-            }
-        } catch (t: Throwable) {
-            log("运动门控启动失败（不影响扫描）：" + (t.message ?: t.javaClass.simpleName))
-        }
-        // 静态入口（界面「扫描附近车机」/ 手动控车）请求唤醒的落点。
-        wakeHook = { reason ->
-            handler.post { if (sleepMode) exitSleep(reason) }
-        }
+        } catch (_: Throwable) {}
+        // ★★★ 3.15.91：恢复原生侧波形缓冲 + 触发标注（划掉后台不丢）。
+        scopeLoad()
 
         // ★★★ 3.15.13（交接文档 §5）：**冷启动 / 服务重建时补一次「蓝牙直连材料」**。
         //   覆盖的场景：老用户升级到本版后，本机从没有过 pwd14 / uid11 首选
@@ -1342,11 +1530,32 @@ class BleScanService : Service() {
         //   ⇒ 材料齐 / 走 DK 链路的用户，**一次网络都不打**；另有 10 分钟节流防抖。
         CoroutineScope(Dispatchers.IO).launch {
             try {
+                // ★★★ 2026-10-12（U8 实修）：先清旧版遗留的「强制 legacy」协议开关
+                //   （扫码 DK 用户被旧版写死 legacy ⇒ 认证 code=40 恒拒；详见 reconcileProtoModeResidue）。
+                com.qinl.car.pub.byd.BydLoginKeyFetch.reconcileProtoModeResidue()
+                // ★★★ 3.16.19 撤销（用户 2026-10-16：「账户和扫码完完全全是分开的」）：
+                //   3.16.18 曾在此无条件调 ensureOwnerPhone() 挖车主手机号 —— 那是把扫码线的
+                //   命门 uid11 重新拴回账号体系，方向错误，已整体移除。
+                //   uid11 现由「扫码授权」时从扫码响应自身取（WatchQrService：键直取 + 全文正则候选），
+                //   不依赖任何账号输入；下面这行只负责老钥匙材料（pwd14/MAC）的自动补齐。
                 com.qinl.car.pub.byd.BydLoginKeyFetch.autoPrepareThrottled(force = false)
             } catch (_: Throwable) {}
         }
         // ★ 3.15.24（规格 v2 §3#3）：原「无条件校正协议开关」（reconcileProtoMode）已删除 ——
         //   统一走老钥匙后，"legacy" 是目标态，不需要再把它清掉。
+        //   ★ 2026-10-12 变更：改为上面的「条件清理」（仅扫码 DK 机器清残留，见 reconcileProtoModeResidue）。
+
+        // ★★★ 3.16.x（用户定案「托管扫描」）：消费「服务不在时」由托管扫描暂存的结果 ——
+        //   进程刚被系统按托管扫描的广播拉起时，头几帧在这里补喂进判定链，不丢。
+        handler.post {
+            var n = 0
+            while (n < 64) {
+                val r = pendingOffloadResults.poll() ?: break
+                try { consumeScanResult(r) } catch (_: Throwable) {}
+                n++
+            }
+            pendingOffloadResults.clear()
+        }
     }
 
     /**
@@ -1369,6 +1578,11 @@ class BleScanService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // ★ 3.16.x 耗电修复（心跳自适应）：本轮是否为「健康心跳」的两个证据位。
+        //   hbServiceWasAlive = 心跳到达时服务本来就在跑（false = 本轮是闹钟拉起来的）；
+        //   scanWasAliveBeforeHeal = ensureScanAlive 之前扫描协程还活着（false = 本轮做了自愈）。
+        var hbServiceWasAlive = false
+        var scanWasAliveBeforeHeal = true
         // ★ 3.15.17（#228）：原「停止告警」action 分支（ACTION_STOP_LOCK_ALARM → stopLockAlarm）
         //   随「锁车告警」整条链路删除。
         // ★★★ 3.14.197：通知栏「不再提醒」—— 静音保活提醒 7 天，然后把通知刷成新样子。
@@ -1395,7 +1609,8 @@ class BleScanService : Service() {
         try {
             val why = when (intent?.action) {
                 ACTION_CDM_WAKE -> "CDM 唤醒（系统级）"
-                ServiceWatchdogReceiver.ACTION_HEARTBEAT -> "心跳闹钟（60s）"
+                ACTION_OFFLOAD_SCAN -> "托管扫描唤醒（蓝牙芯片命中）"
+                ServiceWatchdogReceiver.ACTION_HEARTBEAT -> "心跳闹钟（自适应 60s~5min）"
                 ServiceWatchdogReceiver.ACTION_LADDER -> "阶梯重试（15/60/180s）"
                 null -> "Activity 或系统重启（无 action）"
                 else -> intent.action.toString()
@@ -1413,11 +1628,29 @@ class BleScanService : Service() {
         //     · 每一轮都要走 startForegroundService；只要有一轮没能在 5 秒内进前台，
         //       系统就抛 "did not start in time" 把进程打死 ⇒ 用户看到的「打开几秒自己闪退」；
         //     · 2 秒一轮的闹钟会不停唤醒进程，白耗电。
-        //   现在：缺权限 → 记一条可执行的指引 → 立即 stopSelf（没进前台就踩不到 5 秒契约），
-        //   并且 onDestroy 那边也不再排自愈（见那里的同款判断）。
+        //   现在：缺权限 → 记一条可执行的指引 → stopSelf，并且 onDestroy 那边也不再排自愈
+        //   （见那里的同款判断）。
+        //   ⚠ 3.15.89 修正旧结论：「stopSelf 就踩不到 5 秒契约」是错的 —— 只要服务是被
+        //   startForegroundService 拉起的，即便立刻 stopSelf，只要没调过 startForeground，
+        //   系统照样抛 ForegroundServiceDidNotStartInTimeException 打死进程（用户日志
+        //   unbound-... / 20261013 实证）。所以下方 stopSelf 前必须先补一次
+        //   startForeground 满足契约。
         //   ⚠ 权限属于"等人去授权"的状态，重试没有意义 —— 所以这里**不做任何退避/重试**。
         if (!hasPermissions(this)) {
             log("✗ 缺少蓝牙权限，服务无法启动 —— 请到「系统设置 → 应用 → BYD 控车 → 权限」里允许「附近的设备」（授权后重开 App 即可；本次不再自动重试）")
+            // ★★★ 3.15.89（修 FGS 崩溃）：stopSelf 之前必须先满足前台契约——
+            //   startForegroundService 拉起的服务若在 5 秒内没调 startForeground，系统会抛
+            //   ForegroundServiceDidNotStartInTimeException 打死进程（用户「打开几秒闪退」）。
+            //   缺 BLUETOOTH_CONNECT 时带 connectedDevice 类型会抛 SecurityException，降级
+            //   为不带类型版本；都失败就吞掉（能救多少救多少，至少不因异常中断 stopSelf）。
+            try {
+                startForeground(
+                    NOTIFICATION_ID, buildNotification(notificationText()),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } catch (_: Throwable) {
+                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (_: Throwable) {}
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -1428,11 +1661,20 @@ class BleScanService : Service() {
             log("★[CDM探针] 系统唤醒到达 → 前台服务已就绪（屏=${if (isScreenOn()) "亮" else "灭"}）")
             try { goForeground(notificationText()) } catch (_: Throwable) {}
         }
+        // ★★★ 3.16.x（用户定案「托管扫描」）：托管扫描由**系统按芯片命中**拉起服务 ——
+        //   能走到这里就是「熄屏/进程不在时，托管通道真的把我们从系统拽起来」的实证。
+        if (intent?.action == ACTION_OFFLOAD_SCAN) {
+            log("★[托管扫描] 系统按蓝牙芯片命中唤醒服务（屏=${if (isScreenOn()) "亮" else "灭"}）")
+            try { goForeground(notificationText()) } catch (_: Throwable) {}
+        }
         // ★★★ 3.14.149：心跳 / 看门狗闹钟到达（由 ServiceWatchdogReceiver 排）——
         //   服务是**被系统从闹钟拉起来**的，这条日志是「自愈真的生效了」的直接证据。
         if (intent?.action == ServiceWatchdogReceiver.ACTION_HEARTBEAT ||
             intent?.action == ServiceWatchdogReceiver.ACTION_LADDER
         ) {
+            // ★ 3.16.x 心跳自适应：进入本分支时 isRunning 仍为 false ⇒ 这轮心跳
+            //   真的是「拉起」（不健康）；服务本来活着 = 健康候选。
+            hbServiceWasAlive = isRunning
             log("★[自愈] 看门狗闹钟拉起成功 → 服务已恢复（屏=${if (isScreenOn()) "亮" else "灭"}）")
             try { goForeground(notificationText()) } catch (_: Throwable) {}
         }
@@ -1452,15 +1694,27 @@ class BleScanService : Service() {
             return START_NOT_STICKY
         }
         isRunning = true
+        // ★★★ 3.16.x（用户「加入媒体蓝牙抑制自动控制」）：媒体蓝牙探测随服务的扫描生命期启停。
+        //   init 只预取 A2DP/HFP proxy（拿连接态）；syncState 在「开关开 && 绑定了车机媒体蓝牙 MAC」
+        //   时才真正起那一路无过滤低功耗扫描 —— 存量用户默认关，零影响。
+        try { MediaBtProbe.init(this); MediaBtProbe.syncState() } catch (_: Throwable) {}
+        scanWasAliveBeforeHeal = scanJob?.isActive == true
         // ★ 3.14.30：改用幂等的 ensureScanAlive() —— 服务被系统反复拉起时
         //   绝不能因为"已经启动过"就跳过扫描（那正是「保活了但不搜蓝牙」的样子）。
         ensureScanAlive()
         // ★★★ 3.14.149（**恢复 3.14.125 被删掉的原设计**）：服务每活着一次就**续排一次心跳闹钟**。
-        //   60s 后由系统按「指向 Service 的 PendingIntent」拉起前台服务
+        //   由系统按「指向 Service 的 PendingIntent」拉起前台服务
         //   （getForegroundService，Android 12+ 官方豁免路径）——
         //   这就是「被杀 → 到点拉回」整条链的每一环；链断一次，下次被杀就真回不来了。
         //   ⚠ 服务已在跑时 startForegroundService 是幂等的，多排几次无害（只会多走一遍本方法）。
-        try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_INTERVAL_MS) } catch (_: Throwable) {}
+        // ★ 3.16.x 耗电修复：间隔自适应 —— 心跳轮健康（服务本来就活着 && 没做扫描自愈）
+        //   连续 5 次拉长到 5 分钟，异常立即回 60s；非心跳轮沿用当前间隔、不评估。
+        if (intent?.action == ServiceWatchdogReceiver.ACTION_HEARTBEAT ||
+            intent?.action == ServiceWatchdogReceiver.ACTION_LADDER
+        ) {
+            noteHeartbeatHealth(hbServiceWasAlive && scanWasAliveBeforeHeal)
+        }
+        try { ServiceWatchdogReceiver.schedule(this, heartbeatGapMs) } catch (_: Throwable) {}
         return START_STICKY
     }
 
@@ -1473,25 +1727,34 @@ class BleScanService : Service() {
      * 而不是只做启动时的动作。
      */
     private fun ensureScanAlive() {
-        // ★★★ 3.14.193：省电休眠中 —— 扫描协程是被我们**主动**停掉的，不是"不在运行"。
-        //   绝不能在这里把它拉回来，否则心跳闹钟每 60 秒就会把休眠打断一次（=白睡）。
-        //   退出休眠只有三条路：检测到运动 / 外部请求唤醒 / 定时兜底（见 exitSleep）。
-        if (sleepMode) return
+        /* ★★★ 3.16.44（用户「按用户体验优先级修复」#3）：**常连模式下不再做 stall 重建**。
+           判据：SCAN_STALL_MS=10s 无任何扫描回调 ⇒ 「疑似被系统停掉」→ 强制重建。
+           但常连模式的判定源 = GATT 探针的**连接态 RSSI**，广播扫描本来就不该有回调
+           ⇒ diag-20261018-164035（荣耀 ELP-AN00）实测：**每 10 秒必打一条**「扫描器疑似
+           被系统停掉 → 强制重建扫描」并切 LOW_LATENCY 持续扫描 —— 纯空转、白耗电，
+           还与控车的 GATT 连接抢射频（探针每 ~24s 被 status=8 踢一次，与重建时刻相关）。
+           现改：常连模式下只做「协程死了拉活」，stall / warmup / 注册失败三类重建全跳过。
+           探针自己的断开重连有独立机制（日志可见 ✗断开 → ✓已连接 2s），不依赖这里。 */
+        val gattMode = try {
+            com.qinl.car.pub.wui.BleRuntime.alwaysConnected(this)
+        } catch (_: Throwable) { false }
+        if (gattMode) {
+            if (scanJob?.isActive != true) {
+                log("扫描协程不在运行 → 重新启动扫描（常连模式仅拉活，不做 stall 重建）")
+                startScanning()
+            }
+            return
+        }
         if (scanJob?.isActive != true) {
             log("扫描协程不在运行 → 重新启动扫描")
             startScanning()
             return
         }
-        // ★★★ 3.15.33：已绑定车机、未连接时走「低频发现扫」（扫 0.5s / 停 3s）——
-        //   窗口外**没有扫描回调是设计如此**，下面是三条"按【无扫描回调】判定扫描坏了 → 重建"
-        //   的规则，不跳过就会把正常当故障：反复 restartScanning + 刷日志风暴。
-        //   ⇒ 已绑车机一律跳过（未绑车机仍走 2 秒窗口学习扫，那套自愈照旧生效）。
-        if (CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim().isNotEmpty()) return
-        // ★★★ 3.14.143（用户「去掉广播 专注连接」）：**连接态跳过「扫描器重建」这条自愈**。
-        //   连接建立后扫描已被主动停掉（车机被连着就不广播，扫了也收不到），
-        //   于是 lastAnyCbAt 必然一直是旧的 ⇒ 不跳过就会「重建扫描 → 下一轮又被停掉」死循环。
-        //   ⚠ 上面那条「协程不在运行 → 重启」**不能跳** —— 判定循环就跑在扫描协程里。
-        if (GattProbe.isConnected()) return
+        // ★★★ 3.15.92（纯广播模式）：删掉「已绑跳过」「连接态跳过」两条 return ——
+        //   扫描现在是已绑用户**唯一**的判定数据源，被系统静默掐掉 = 判定断流 = 误判失联锁车，
+        //   所以下面的 stall/warmup 重建规则必须对已绑用户同样生效。
+        //   车不在附近时长时间无回调是常态 —— 既有护栏照旧兜底：重建节流 + warmup 上限 +
+        //   不会无限重建刷日志。
         // ★★ 3.14.30：协程活着 ≠ 扫描器在工作 —— 这是「保活了但不搜蓝牙」的第二种形态。
         //   scanJob 还在 while 循环里转，但系统已经把 BLE scanner 静默掐掉：
         //   回调彻底不来 → 判定链拿不到任何新数据 → 「不发送任何东西」。
@@ -1524,16 +1787,6 @@ class BleScanService : Service() {
             now - lastScanRebuildAt >= SCAN_REBUILD_MIN_GAP_MS) {
             lastScanRebuildAt = now
             warmupRebuildCount++
-            // ★★★ 3.15.85：MAC 过滤下开扫零回调 ⇒ 很可能是「车机地址与绑定值不符」，先回退 UUID 过滤
-            if (setMacFilterUsable(false)) {
-                bumpScanFilterEpoch()
-                log("MAC 过滤下开扫无回调 → 回退服务 UUID 过滤（地址可能不对）")
-            }
-            // ★★★ 3.15.87：真身过滤下开扫零回调 ⇒ 很可能是 ROM 不支持 manufacturerData 过滤，回退 UUID
-            if (setIdentityFilterUsable(false)) {
-                bumpScanFilterEpoch()
-                log("真身过滤下开扫无回调 → 回退服务 UUID 过滤（ROM 可能不支持厂商数据过滤）")
-            }
             log("开扫 ${(now - lastScanStartAt) / 1000}s 仍未收到任何蓝牙广播" +
                 "（第 $warmupRebuildCount/$WARMUP_REBUILD_MAX 次）→ 重建扫描注册")
             restartScanning()
@@ -1541,17 +1794,6 @@ class BleScanService : Service() {
         }
         if (idle >= SCAN_STALL_MS && now - lastScanRebuildAt >= SCAN_STALL_MS) {
             lastScanRebuildAt = now
-            // ★★★ 3.15.85：MAC 过滤下长时间零回调 ⇒ 车机可能换了广播地址（MAC 过滤收不到）
-            //   ⇒ 先回退服务 UUID 过滤再重建，避免「MAC 过滤挂在旧地址上永远扫不到」的死锁。
-            if (setMacFilterUsable(false)) {
-                bumpScanFilterEpoch()
-                log("MAC 过滤下 ${idle / 1000}s 无回调 → 回退服务 UUID 过滤（疑似车机换了广播地址）")
-            }
-            // ★★★ 3.15.87：真身过滤下长时间零回调 ⇒ 回退 UUID（ROM 不支持厂商数据过滤 / 真身漂移）
-            if (setIdentityFilterUsable(false)) {
-                bumpScanFilterEpoch()
-                log("真身过滤下 ${idle / 1000}s 无回调 → 回退服务 UUID 过滤（疑似 ROM 不支持厂商数据过滤）")
-            }
             log("扫描器疑似被系统停掉（${idle / 1000}s 无任何扫描回调）→ 强制重建扫描")
             restartScanning()
         }
@@ -1653,19 +1895,30 @@ class BleScanService : Service() {
             log("蓝牙未开启")
             return
         }
-        log("开始原厂数字签名钥匙监听守护")
+        log("开始蓝牙钥匙监听守护")
         // ★★★ 3.15.33：未连接车机时用「低频发现扫」——扫 0.5s / 停 3s（见主循环）。
-        log("低频发现扫已启用：未连接时扫 ${DISCOVER_SCAN_WINDOW_MS}ms / 停 ${DISCOVER_SCAN_GAP_MS}ms")
+        log("扫描协程已启动：已绑走纯广播持续扫，未绑走 ${DISCOVER_SCAN_WINDOW_MS}ms 窗口学习扫")
         lastScanStartAt = System.currentTimeMillis()
         scanJob = CoroutineScope(Dispatchers.IO).launch {
             if (delayMs > 0L) delay(delayMs)
             while (isActive) {
                 try {
-                    // ★★★ 3.15.1 二次（用户 2026-10-09）：「2 如果拿不到运动传感器。就把 200ms 改成 500」。
-                    //   有传感器 = 200ms 快档（运动门控会按运动停扫）；
-                    //   没有传感器 = 500ms 慢档（运动门控整套失效，只能靠降频省电）。
-                    val roundMs = if (MotionGate.isAvailable()) SCAN_ROUND_MS else SCAN_ROUND_MS_NO_SENSOR
-                    GattProbe.setPollMs(roundMs)   // 探针采样必须与判定同频，否则每轮读的是同一个值
+                    // ★★★ 3.16.x（用户定案）：采样密度跟**信号档位**走（固定三档、内置死值）——
+                    //   无连接 → 3s；解锁阈值往上（人已在车内）→ 1s；有信号到解锁阈值（车外走近）→ 0.2s。
+                    //   不再看亮屏/息屏：车外走近这一段最需要抓准「平滑穿越」，无论屏幕开关都密采；
+                    //   无连接 3s 本身已最省、车内 1s 亦省。诊断模式下三档同样适用。
+                    val nowTick = System.currentTimeMillis()
+                    val advFreshTick = lastAdvHitAt > 0L &&
+                        nowTick - lastAdvHitAt <= ADV_FALLBACK_MS &&
+                        lastAdvRssi in RSSI_VALID_MIN..-1
+                    val enterThTick = CredentialManager.getInt(CredentialManager.RSSI_ENTER, DEFAULT_RSSI_ENTER)
+                    val roundMs = when {
+                        // ★ 3.16.28：常连模式不吃广播 —— 固定 500ms 跟探针采样率走
+                        com.qinl.car.pub.wui.BleRuntime.alwaysConnected(this@BleScanService) -> ROUND_MS_CONN
+                        !advFreshTick -> ROUND_MS_NOSIGNAL                       // 无连接状态
+                        lastAdvRssi >= enterThTick -> ROUND_MS_INSIDE            // 解锁阈值往上（人进车内）
+                        else -> ROUND_MS_APPROACH                                // 有信号 → 到解锁阈值（车外）
+                    }
                     // ★★★ 3.14.164：用户绑 / 解绑车机后，filter 与判定分支都得按新 MAC 走 ——
                     //   检测到「挂载代次」变化就先把当前扫描注销，下一轮自动按新状态重挂。
                     if (lastFilterEpoch != scanFilterEpoch) {
@@ -1681,26 +1934,18 @@ class BleScanService : Service() {
                         autoLearn()
                     } else {
                         // 已知车机 MAC
-                        // ★★★ 3.14.143：**连接已建立就停扫**。
-                        //   车机被连着时不广播（BLE 标准行为），扫了也收不到本车；
-                        //   扫描在这里的职责只剩「重连发现器」—— 未连接时开（发现车机 → 拉起探针），
-                        //   连上即停（省电，也少一份和连接抢蓝牙栈的东西）。
-                        if (GattProbe.isConnected()) {
-                            // 已连接：停扫（判定走连接态 RSSI，不依赖广播）。
-                            stopContinuousScan(adapter)
-                        } else {
-                            // ★★★ 3.15.33（用户 2026-10-10）：「扫0.5 停3秒」。
-                            //   未连接 → 低频发现扫：每轮一个 500ms 窗口，窗口之间停 3000ms。
-                            //   只在"距上次窗口结束 ≥3 秒"时才发起新一轮；扫到车机即连上，
-                            //   下一轮走上面的"停扫"分支。
-                            val nowMs = System.currentTimeMillis()
-                            if (nowMs - lastDiscoverScanAt >= DISCOVER_SCAN_GAP_MS) {
-                                lowPowerWindowScan(adapter, DISCOVER_SCAN_WINDOW_MS)
-                                lastDiscoverScanAt = System.currentTimeMillis()
-                            }
-                            // 探针幂等自启（主循环每轮调一次，开销可忽略）——保留 autoConnect 常连。
-                            GattProbe.ensureStarted(this@BleScanService)
-                        }
+                        // ★★★ 3.15.92（用户定案「只用扫描 去掉gatt」）：**纯广播持续扫**。
+                        //   不再建 GATT 探针连接 —— 车机对未认证连接按 24s 定期清理（真机日志
+                        //   实证：每 24s status=8 断一次），且连接期间车机不广播、会跟 CDM 关联框
+                        //   / 官方 App / 手表钥匙抢「车机可见性」。纯扫描：
+                        //     · 不 stop 的扫描 session 不受系统 startScan 5次/30s 配额限制；
+                        //     · 真身命中即得 RSSI（判定源 = evaluateProximity 的 advFresh）。
+                        ensureContinuousScan(adapter)
+                        // ★★★ 3.16.x（用户定案「托管扫描」）：并行挂一段 offloaded 托管扫描 ——
+                        //   熄屏后进程内回调被系统掐掉时，芯片侧仍持续投递，判定链不断流（幂等）。
+                        ensureOffloadScan(adapter)
+                        // ★ 3.15.108：GATT 直控结束后的主动重挂（无待办时零开销）
+                        maybeRescanAfterGatt()
                         // ★★★ 3.14.144：量出「本轮距上一轮过了多久」再睡。
                         //   被 Doze 冻结时这个值会飙到几十秒 → evaluateProximity 靠它认出
                         //   「这不是车走了，是我刚被冻醒」（见那里的失联护栏）。
@@ -1708,16 +1953,16 @@ class BleScanService : Service() {
                         val roundGapMs = if (lastTickAt > 0L) tickAt - lastTickAt else roundMs
                         lastTickAt = tickAt
                         delay(roundMs)
-                        evaluateProximity(roundGapMs)
-                        pushState()
+                        // ★★★ 3.16.x 事件驱动：判定统一投递到主线程（与 onScanResult 的 postJudge
+                        //   串行 ⇒ rssiFilter 始终单线程访问）。本轮的职责退化为「失联判锁 +
+                        //   状态推送 + 扫描自愈」；新帧的即时判定由扫描回调触发。
+                        handler.post {
+                            try { evaluateProximity(roundGapMs) } catch (_: Throwable) {}
+                            // ★ 3.16.x 息屏保活：判定更新完 lastAdvHitAt 之后顺带维护 WakeLock
+                            try { updateScreenKeepAlive() } catch (_: Throwable) {}
+                            pushState()
+                        }
                     }
-                    // ★★★ 3.15.1 二次（第 1 条，用户 2026-10-09「把 1 做了」）：
-                    //   **从 else 里挪到外面**。以前只有"已绑定车机 MAC"的分支才会判睡眠，
-                    //   于是**没绑车机的新用户永远不进睡眠、一直扫**（用户报的耗电大头）。
-                    //   ⚠ 位置仍有讲究：必须放在**主循环**里而不是 evaluateProximity 末尾 ——
-                    //     那条函数里有两处"没有有效样本就 return"（失联 / 连接断），而"人已远离"
-                    //     恰恰总走那两条路，放它末尾等于永远判不到。
-                    maybeEnterSleep()
                     // 扫描自愈：协程活着但扫描器被系统掐掉时重建
                     ensureScanAlive()
                 } catch (t: Throwable) {
@@ -1735,29 +1980,11 @@ class BleScanService : Service() {
     /** ★★★ 3.15.33：上一次「低频发现扫」窗口结束的时刻（控制"停 3 秒"）。 */
     private var lastDiscoverScanAt = 0L
 
-    // ★★★ 3.14.134（用户 2026-10-05：「再看一下息屏为什么扫描不到」）：
-    //   **卡住快照**。一旦「超过 60 秒没扫到目标广播」，每 30 秒打一行环境快照 ——
-    //   这样下次直接在日志里看到底是哪一层卡住（屏幕灭 / Doze / 定位权限 / 电池白名单 / 进程被冻结）。
-    //   只在"卡住"时打，正常时不产生任何额外日志，也不参与任何判定。
-    private var lastStuckDiagAt = 0L
-    private val STUCK_AFTER_MS = 60_000L
-    private val STUCK_DIAG_MS = 30_000L
-
-    // ★★★ 3.14.135（2026-10-05 实测后补）：**卡住探针**的在途标记。
-    //   为什么必须有它 —— 「最近扫到」涨到 60 秒时，日志里**分不清**下面两件事：
-    //     (a) 扫描器被系统停了（一条回调都没有）；
-    //     (b) 扫描器好好的，只是**车机没在广播**（车机侧 / 距离太远）。
-    //   原因：`lastAnyCbAt`（自愈判据）在 [buildScanCallback] 里是无条件记的，注释也写着
-    //   「哪怕这台设备不是我们的车」—— 但**那是无 filter 时代的假设**。现在扫描挂了
-    //   MAC 过滤（[inAppFilters]），onScanResult 只会收到车机 ⇒ `lastAnyCbAt` 与
-    //   `lastSeenAt` 实际上是同一个东西，两个病因此就再也分不开了。
-    private var probeBusy = false
-
     // ★★★ 3.14.137（用户 2026-10-05 选「路 A」）：**车机广播采样**（纯诊断，不改 filter）。
     //   为什么需要它 —— 当前扫描挂的 filter 是**设备地址(MAC)**，而 Android 明确规定
     //   **带设备地址的 filter 无法 offload 到蓝牙芯片**；熄屏后系统切到 offload 模式，
     //   这种注册就一条都投递不到 ⇒ 这正是「重建后只能撑 17~44 秒」的疑因。
-    //   官方手表 App 的做法是按广播的 service UUID(`42594420-…` = ASCII "BYD AUTO")
+    //   正确做法是按广播的 service UUID(`42594420-…` = ASCII "BYD AUTO")
     //   + 厂商 ID(`0x3494`) 做**精确过滤**发现车机（见 BydBleSignClient 的常量注释）。
     //   ⚠ 本版**只采样、绝不改 filter** —— 万一用户这台 DK 车的广播不带该 UUID，
     //     换成 service-UUID 过滤会一条都扫不到（重演"完全改废"）。先拿到实测再改。
@@ -1852,19 +2079,14 @@ class BleScanService : Service() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             val on = intent?.action == Intent.ACTION_SCREEN_ON
-            // ★ 3.14.193：省电休眠中 → 熄屏/亮屏不重建扫描。
-            //   休眠的前提就是"人已远离 + 已锁车 + 人已静止"，此时熄屏/亮屏只是用户在别处用手机，
-            //   与车无关；把它当成"扫描卡住"去重建，等于顺手把休眠打断。
-            if (sleepMode) return
             val now = System.currentTimeMillis()
             if (now - lastScreenRebuildAt < 5_000L) return
+            // ★★★ 3.15.93：亮屏时扫描若健康（10s 内有广播命中）则**不重建** —— 之前
+            //   无条件 restart 等于「每次亮屏白烧一次 startScan 配额」，正是配额死循环
+            //   的推手之一（用户每次亮屏看波形 → 触发重建 → 续杯惩罚）。
+            //   熄屏那一刀保留（实测熄屏系统会掐投递，需要重建抵消）。
+            if (on && now - lastAdvHitAt < 10_000L) return
             lastScreenRebuildAt = now
-            // ★★★ 3.14.143：连接态不需要重建扫描 —— 扫描此刻本来就是停着的（判定已由连接接管）。
-            if (GattProbe.isConnected()) {
-                log(if (on) "收到亮屏广播（连接态 → 无需重建扫描）"
-                    else "收到熄屏广播（连接态 → 无需重建扫描）")
-                return
-            }
             log(if (on) "收到亮屏广播 → 重建扫描注册"
                 else "收到熄屏广播 → 重建扫描注册（实测熄屏后系统会掐掉扫描投递）")
             restartScanning()
@@ -1875,6 +2097,50 @@ class BleScanService : Service() {
     private fun isScreenOn(): Boolean = try {
         (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
     } catch (_: Throwable) { true }
+
+    /**
+     * ★★★ 3.16.x（息屏保活）：屏灭且车在身边时持 PARTIAL_WAKE_LOCK —— 息屏后系统会
+     *   冻结进程/掐断扫描投递（实测重建后只能撑 17~44s），导致息屏下解锁/锁车失效。
+     *   · 车在身边判据：5 分钟内收到过本车广播（宽窗防抖 —— 广播 30s 一帧，
+     *     用 ADV_FALLBACK_MS 太短会反复抖动，绝不能拿它当持锁窗）。
+     *   · 每轮主循环都调（幂等，内部自判该持还是该放）；任何异常都吞掉，绝不崩主循环。
+     */
+    private fun updateScreenKeepAlive() {
+        try {
+            val now = System.currentTimeMillis()
+            // 车在身边：广播新鲜（1 分钟宽窗）⇒ 刷新「最近在身边」时刻
+            if (lastAdvHitAt > 0L && now - lastAdvHitAt <= 60_000L) lastCarNearAt = now
+            val shouldHold = !isScreenOn() &&
+                now - lastCarNearAt <= 60_000L &&
+                AdvancedConfig.bool("keepalive.screenScan")
+            if (shouldHold && screenScanWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qinl:screenScan")
+                wl.setReferenceCounted(false)
+                wl.acquire(WAKELOCK_LEASE_MS)
+                screenScanWakeLock = wl
+                log("🔒 息屏保活：持锁（屏灭+车在身边）")
+            } else if (shouldHold && screenScanWakeLock?.isHeld != true) {
+                // ★ 3.16.x：租约到期滚动续租（主循环每轮检查，正常路径永不断）
+                try { screenScanWakeLock?.acquire(WAKELOCK_LEASE_MS) } catch (_: Throwable) {}
+            } else if (!shouldHold && screenScanWakeLock != null) {
+                try { screenScanWakeLock?.release() } catch (_: Throwable) {}
+                screenScanWakeLock = null
+                log("🔓 息屏保活：释放（亮屏或车已远离）")
+            }
+            // ★ 3.16.x：diagScope 锁同租约续期（诊断模式开着时主循环每轮检查）
+            if (diagMode && diagWakeLock?.isHeld != true) {
+                try {
+                    diagWakeLock?.release()
+                    diagWakeLock = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qinl:diagScope")
+                        ?.apply { setReferenceCounted(false); acquire(WAKELOCK_LEASE_MS) }
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {
+            // 保活逻辑绝不能把主循环带崩
+        }
+    }
 
     // ★★★ 3.14.97：靠近诊断日志的限频水位（见 evaluateProximity）。
     //   原来是 0 条 RSSI 日志 —— 「走到车边不解锁」时无从判断是收不到广播还是 RSSI 不够。
@@ -1910,35 +2176,19 @@ class BleScanService : Service() {
         } catch (_: Throwable) { "" }
         if (mac.isEmpty()) return null   // 还没认车 → 无过滤（学习阶段，仅前台使用）
 
-        // ★★★ 3.15.87（用户「多车场景扫描慢一定要解决」）：**随机地址车型按真身过滤（最高优先级）**。
-        //   随机地址车型广播地址会变、不能用 MAC filter；但它 6 字节「真身」稳定写进厂商数据
-        //   ⇒ 用 setManufacturerData 精确匹配，入口就干净（车多也只回调本车）。
-        //   真身来源 = BLE_CAR_IDENTITY（rebind 时写入、云端 bluetoothMacAddress 权威值）。
-        if (identityFilterUsable && AdvancedConfig.bool("scan.mfrFilter")) {
-            val identity = try {
-                CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim()
-            } catch (_: Throwable) { "" }
-            if (identity.isNotEmpty()) {
-                com.qinl.car.pub.bluetooth.BydBleSignClient.buildIdentityFilter(identity)?.let {
-                    return listOf(it)
-                }
-            }
-        }
+        // ★★★ 3.16.x（用户定案）：「熄屏后被掐」的根因 = 挂的 filter 无法被蓝牙芯片 offload。
+        //   实测（2026-10-15 22:04 熄屏）：MAC+真身过滤下，熄屏约 40s 后帧率塌到 0，
+        //   连续 46s 零回调才触发重建；回退服务 UUID 过滤 + 重建后立刻恢复收帧。
+        //   Android 硬规则：**带设备地址/厂商数据的 filter 无法 offload 到蓝牙芯片**，
+        //   熄屏后系统把扫描下放芯片 ⇒ 过滤条件执行不了 ⇒ 一条都投递不到。
+        //   ⇒ 已认车后**一律走可 offload 的服务 UUID 三组过滤**（[uuidOnlyFilters]），
+        //     亮屏/熄屏行为一致；「附近的别的比亚迪车」由 onScanResult 的 MAC 排他挡住。
+        return uuidOnlyFilters()
+    }
 
-        // ★★★ 3.15.85（P3）：已认车 + 车机用**静态广播地址**（实测广播地址==绑定地址）⇒ 
-        //   改用「按设备地址(MAC)」单条过滤：命中即回调，**入口就干净**（不再收进附近别的比亚迪车），
-        //   也就不再依赖 onScanResult 的 MAC 排他兜底。地址字符串非法时回落 UUID 分支。
-        if (macFilterUsable && AdvancedConfig.bool("scan.macFilter")) {
-            try {
-                return listOf(ScanFilter.Builder().setDeviceAddress(mac).build())
-            } catch (_: Throwable) {
-                // 地址不合法（历史脏值）⇒ 走 UUID 过滤，别把扫描整个搞废
-            }
-        }
-
-        // ★ 3.14.139：保留 Service-UUID 过滤（可能对熄屏存活有功）；「别的车」由 onScanResult 的 MAC 排他挡住。
-        // ★ 3.15.67：新车机（U8 等）广播的是**第二套服务 UUID**（00003008 系）—— 只挂 42594420
-        //   会把它们整个滤掉（表现就是「找不到车」）⇒ 三组都挂，任一命中即投递（多 filter 之间是「或」）。
+    /** ★ 3.15.97：服务 UUID 三组过滤（车机广播的服务，任一命中即投递）。
+     *  芯片可 offload ⇒ 息屏后仍持续投递（诊断模式/息屏取样本专用，也作兜底）。 */
+    private fun uuidOnlyFilters(): List<ScanFilter> {
         val S = com.qinl.car.pub.bluetooth.BydBleSignClient
         return listOf(
             ScanFilter.Builder().setServiceUuid(ParcelUuid(S.BYD_CAR_SERVICE_UUID)).build(),
@@ -1948,23 +2198,12 @@ class BleScanService : Service() {
     }
 
     /**
-     * ★★★ 3.15.85（P3）：**进程内扫描过滤方式自适应切换**。
-     *
-     * 判据 = onScanResult 观察到的「广播地址是否 == 绑定地址」：
-     *  · 恒等 ⇒ 该车机用**静态广播地址** ⇒ 可安全改用 MAC 单过滤（[macFilterUsable] = true）；
-     *  · 不等（真身匹配、地址变）⇒ **随机地址** ⇒ 必须回退服务 UUID 过滤（MAC 过滤会一条都收不到）。
-     *
-     * 切换后 `bumpScanFilterEpoch()` 让扫描主循环重挂 filter。只在状态真正翻转时记日志，避免刷屏。
+     * ★★★ 3.16.x（用户定案）：**已停用**。改用可 offload 的 UUID 过滤后，进程内扫描不再在
+     *   MAC 过滤 / UUID 过滤之间横跳（横跳会白烧 startScan 配额，且 MAC 过滤熄屏零投递）。
+     *   保留本函数仅为兼容旧调用点（[onScanResult] 里的调用），实际不做任何事。
      */
-    private fun noteMacFilterUsable(usable: Boolean) {
-        val want = usable && AdvancedConfig.bool("scan.macFilter")
-        if (!setMacFilterUsable(want)) return
-        bumpScanFilterEpoch()
-        if (want) {
-            log("✓ 车机用静态广播地址 → 进程内扫描改用 MAC 过滤（入口更干净，不再收别的比亚迪车）")
-        } else {
-            log("· 车机广播地址会变（随机地址）→ 进程内扫描回退服务 UUID 过滤")
-        }
+    private fun noteMacFilterUsable(@Suppress("UNUSED_PARAMETER") usable: Boolean) {
+        // 已停用：不再切换过滤方式。
     }
 
     /**
@@ -1996,8 +2235,18 @@ class BleScanService : Service() {
         //   正常设备永远收不到 `onScanFailed` ⇒ 冷却恒为 0 ⇒ 本行永不生效（零行为变化）。
         if (System.currentTimeMillis() < scanRegFailCooldownUntil) return
         val scanner = adapter.bluetoothLeScanner ?: return
+        // ★ 3.15.93：过预算器 —— 配额惩罚期间不硬撞（撞了也是零投递，还续杯）。
+        if (!scanStartBudgetOk()) {
+            val now = System.currentTimeMillis()
+            if (now - lastBudgetLogAt > 30_000L) {
+                lastBudgetLogAt = now
+                log("⏸ 扫描启动预算保护：30s 内启动次数已满，本次暂缓重挂（防系统扫描配额掐投递，窗口滑出后自动恢复）")
+            }
+            return
+        }
         try {
             scanner.startScan(inAppFilters(), scanSettingsContinuous, scanCallback)
+            noteScanStart()
             continuous = true
             scanRegistered = true          // ★ 3.14.35：注册调用成功
             log("⚡ 检测到信号 → 切持续扫描（LOW_LATENCY，每 200ms 判定一次）")
@@ -2016,6 +2265,125 @@ class BleScanService : Service() {
         log("⏸ 信号已丢失 → 退出持续扫描，改回窗口扫描")
     }
 
+    // ═══════════════ ★★★ 3.16.x（用户定案「托管扫描」）═══════════════
+    //
+    //  背景（2026-10-15 22:04 熄屏实锤）：进程内扫描的 filter 即便换成可 offload 的
+    //  服务 UUID，熄屏后系统仍可能把**进程内 ScanCallback 的投递**整体掐掉
+    //  （实测：零回调连续 46s，靠 50s 兜底重建才恢复 ⇒ 罚站）。
+    //  真正能"熄屏继续工作"的通道是**托管扫描**：`startScan(filters, settings, PendingIntent)`,
+    //  注册归系统持有、匹配由蓝牙芯片完成 ⇒ 熄屏 / Doze / 进程被杀都继续投递。
+  //
+    //  与进程内通道的分工：
+    //    · 进程内（ensureContinuousScan）：亮屏高帧率（LOW_LATENCY），抓「平滑穿越」；
+    //    · 托管（ensureOffloadScan）：一直挂着，熄屏/被掐时保命 + 把结果喂进同一条判定链
+    //      （consumeScanResult）。
+    //
+    //  ⚠ 与进程内扫描是两个独立注册（配额各算一个），互不干扰；停止进程内扫描时**不停它**。
+
+    /** 托管扫描是否已注册（幂等）；错误回调/销毁时复位。 */
+    @Volatile private var offloadRegistered = false
+    /** 托管扫描注册失败后的重试水位（避免失败后每轮硬撞、刷屏 + 烧配额）。 */
+    @Volatile private var offloadRetryAfter = 0L
+    private val OFFLOAD_RETRY_GAP_MS = 60_000L
+    private val RC_OFFLOAD_SCAN = 4201
+
+    /** 托管扫描用的 PendingIntent（显式指向 BleOffloadReceiver，explicit ⇒ 不受隐式广播限制）。 */
+    private val offloadScanIntent by lazy {
+        PendingIntent.getBroadcast(
+            this, RC_OFFLOAD_SCAN,
+            Intent(this, BleOffloadReceiver::class.java).setAction(ACTION_OFFLOAD_SCAN),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    /**
+     * ★★★ 3.16.x（用户定案「托管扫描，做完打包」）：**挂一段 offloaded 托管扫描**。
+     *
+     *  · 触发条件：已认车（MAC 已知）；由主循环每轮调用，已注册则直接返回（幂等）；
+     *  · scanMode = LOW_POWER：PendingIntent 版扫描只接受低功耗档（其余档系统会降级），
+     *    交给芯片执行正是我们要的 ——「熄屏后不依赖进程」；
+     *  · filter 用**可 offload 的服务 UUID 三组**（与进程内同源，见 uuidOnlyFilters）；
+     *  · 失败只记日志 + 60s 重试，**绝不影响进程内扫描**（那是主判定源）。
+     */
+    @SuppressLint("MissingPermission")
+    private fun ensureOffloadScan(adapter: BluetoothAdapter) {
+        if (offloadRegistered) return
+        // PendingIntent 版本的 startScan 自 API 26（Android 8.1）起提供。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val now = System.currentTimeMillis()
+        if (now < scanRegFailCooldownUntil) return
+        if (now < offloadRetryAfter) return
+        val scanner = adapter.bluetoothLeScanner ?: return
+        // ★ 复用同一套 startScan 配额预算器（系统对同 App 有 ~5次/30s 的静默配额）。
+        if (!scanStartBudgetOk()) return
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+            .setReportDelay(0)      // 托管扫描要求 0（非 0 会抛 IllegalArgumentException）
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .build()
+        try {
+            scanner.startScan(uuidOnlyFilters(), settings, offloadScanIntent)
+            offloadRegistered = true
+            noteScanStart()
+            log("🛟 已挂托管扫描（offloaded，由蓝牙芯片执行 —— 熄屏 / 进程内回调被掐时仍持续投递）")
+        } catch (t: Throwable) {
+            offloadRetryAfter = now + OFFLOAD_RETRY_GAP_MS
+            log("托管扫描注册失败（60s 内不再重试）→ " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** ★★★ 3.16.x：托管扫描侧错误（由 BleOffloadReceiver 经 [onOffloadScanFailed] 转来）。 */
+    private fun noteOffloadScanFailed(errorCode: Int) {
+        // errorCode=1（ALREADY_STARTED）= 我们要的那份已经在跑 ⇒ 视为正常（同进程内回调的处理）。
+        if (errorCode == 1) {
+            offloadRegistered = true
+            return
+        }
+        offloadRegistered = false
+        offloadRetryAfter = System.currentTimeMillis() + OFFLOAD_RETRY_GAP_MS
+        log("托管扫描回调错误（errorCode=$errorCode）→ 不影响进程内扫描，60s 后重试")
+    }
+
+    /** ★★★ 3.16.x：注销托管扫描（仅服务销毁时调用）。 */
+    private fun stopOffloadScan(adapter: BluetoothAdapter?) {
+        if (!offloadRegistered) return
+        offloadRegistered = false
+        try { adapter?.bluetoothLeScanner?.stopScan(offloadScanIntent) } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.15.108（息屏罚站实锤）：GATT 直控结束后的**主动重挂**。
+     *
+     * 现场（13:09:06 锁车 → 13:10:00 才解锁，车边白站 53s）：
+     *   ① 车机被连过之后固件要静默 ~25s 才恢复广播（BLE 标准行为 + 车机个性）；
+     *   ② 旧逻辑干等 [ensureScanAlive] 的 50s stall 兜底才重挂扫描 —— 车机 25s
+     *      就恢复喊话了，白等 25s；且 stall 触发时还会连带「MAC 过滤无回调 → 回退
+     *      UUID → 同秒收到帧 → 又启用 MAC」那波秒级横跳（见 [MAC_FILTER_RETRY_COOLDOWN_MS]）。
+     *
+     * 本方法由 autoAction 的 finally 经 [onGattSessionFinished] 标记、主循环消费：
+     *   · 延迟 2s（让蓝牙栈把 GATT 资源释放干净）后 bump 扫描 filter 代次 ⇒
+     *     主循环 stopScan + startScan 重挂一次，车机恢复广播当轮即抓到；
+     *   · 同时把 [lastAnyCbAt] 基线推到当前时刻 ⇒ 车机静默期不计入 stall，
+     *     不触发回退横跳；真过了 50s 还不恢复才走兜底。
+     */
+    private fun maybeRescanAfterGatt() {
+        if (gattRescanPendingAt <= 0L) return
+        val now = System.currentTimeMillis()
+        if (now < gattRescanPendingAt) return
+        gattRescanPendingAt = 0L
+        // 与既有重建节流共用额度（刚重建过就不重复烧 startScan）
+        if (now - lastScanRebuildAt < SCAN_REBUILD_MIN_GAP_MS) return
+        lastScanRebuildAt = now
+        lastAnyCbAt = now
+        bumpScanFilterEpoch()
+        log("蓝牙直控已结束 → 主动重挂扫描（车机恢复广播约需 25s，不再干等 50s 超时兜底）")
+    }
+
+    /** ★ 3.15.108：标记「GATT 直控已结束，2s 后主动重挂扫描」（由 [maybeRescanAfterGatt] 消费）。 */
+    private fun onGattSessionFinished() {
+        gattRescanPendingAt = System.currentTimeMillis() + 2000L
+    }
+
     /**
      * ★★★ 3.14.111 省电：**一次低功耗窗口扫**（久无信号 / 人车分离时用）。
      *   替代「全程 LOW_LATENCY 持续扫描」—— 只在需要时扫一小段就停，占空比低得多。
@@ -2030,7 +2398,7 @@ class BleScanService : Service() {
         //   而"继续调 startScan"只会被系统再拒一次、再刷一条日志（见 SCAN_REG_FAIL_COOLDOWN_MS）。
         //   正常设备冷却恒为 0 ⇒ 本分支永不进入（零行为变化）。
         if (System.currentTimeMillis() < scanRegFailCooldownUntil) {
-            evaluateProximity()
+            postJudge()
             return
         }
         stopContinuousScan(adapter)
@@ -2045,14 +2413,16 @@ class BleScanService : Service() {
             .setReportDelay(0)
             .build()
         resetCandidate()
+        if (!scanStartBudgetOk()) { postJudge(); return }
         try {
             scanner.startScan(inAppFilters(), settings, scanCallback)
+            noteScanStart()
             delay(windowMs)
             scanner.stopScan(scanCallback)
         } catch (_: Throwable) {
             try { scanner.stopScan(scanCallback) } catch (_: Throwable) {}
         }
-        evaluateProximity()
+        postJudge()
     }
 
     /**
@@ -2118,6 +2488,33 @@ class BleScanService : Service() {
 
     private var targetRssi: Int = -100
 
+    // ★★★ 3.15.90：**广播 RSSI 缓存**（判定源回退用）。
+    //   症状（实测车 · 2026-10-13 铁证）：车机静置一夜后 autoConnect 整早连不上
+    //   （挂 90s×N 重建、心跳 0/0），靠近判定 825 条诊断全「源=无｜状态=FAR」——
+    //   3.15.8 起判定只吃连接 RSSI，连不上 ⇒ 永远 FAR ⇒ 走近不解锁 ⇒「罚站」。
+    //   修法：未连接时若最近命中过本车广播（真身验证），用广播 RSSI 参与判定——
+    //   这是 3.15.8 之前老版本的行为回归，连接 RSSI 仍优先。
+    //   ★ 3.16.x：加 @Volatile —— 主循环（Dispatchers.IO）要读它决定采样档位，
+    //     而写入在 BLE 回调线程（onScanResult），跨线程须保证可见性。
+    @Volatile
+    private var lastAdvRssi: Int = -100
+
+    /** 最近一次「真身命中的本车广播」时刻（onScanResult 写入，evaluateProximity 读）。 */
+    @Volatile
+    private var lastAdvHitAt: Long = 0L
+
+    /** 广播样本的新鲜期：覆盖「发现扫 0.5s/停 3s」一整个周期 ⇒ 命中一次即可供完一轮确认。 */
+    private val ADV_FALLBACK_MS: Long get() = AdvancedConfig.long("scan.advFallbackMs")
+
+    // ★★★ 3.16.x（息屏保活）：屏灭期间持 PARTIAL_WAKE_LOCK，防止系统冻结进程/掐断 BLE
+    //   扫描投递 —— 息屏断流 = 息屏下解锁/锁车全失效，这是生死问题。
+    //   持锁条件 = 屏灭 && 车在身边（5 分钟宽窗）&& 开关打开；车不在身边立刻放锁省电。
+    private var screenScanWakeLock: PowerManager.WakeLock? = null
+
+    /** 最近一次确认「车在身边」的时刻（收到本车广播即刷新；息屏保活的持锁宽窗判据）。 */
+    @Volatile
+    private var lastCarNearAt = 0L
+
     // ★★ 3.14.30 扫描器健康探针（见 ensureScanAlive / restartScanning）：
     //   lastAnyCbAt   —— 最后一次收到**任意** BLE 扫描回调的时刻（不分是不是目标车机）。
     //                    用 null 过滤器扫全量时，周围只要有 BLE 设备就会持续刷新它，
@@ -2127,6 +2524,10 @@ class BleScanService : Service() {
     @Volatile private var lastAnyCbAt = 0L
     @Volatile private var lastScanStartAt = 0L
     @Volatile private var lastScanRebuildAt = 0L
+
+
+    /** ★ 3.15.108：GATT 直控结束后「待主动重挂扫描」的时刻（0 = 无待办，主循环消费）。 */
+    @Volatile private var gattRescanPendingAt = 0L
 
     // ★★ 3.14.34（用户：「App 打开时通知正常，一划掉就不正常」）：
     //   加这个之前，**扫描注册失败是完全静默的** —— `ScanCallback` 只实现了 onScanResult，
@@ -2166,6 +2567,84 @@ class BleScanService : Service() {
 
     private fun buildScanCallback(): ScanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            // ★★★ 3.16.x（用户定案「托管扫描」）：主体已抽到外层方法 consumeScanResult ——
+            //   托管扫描（BleOffloadReceiver）收到结果时走同一段，判定链完全共用，不产生第二套逻辑。
+            consumeScanResult(result)
+        }
+
+        /**
+         * ★★ 3.14.34：**扫描注册失败回调（之前完全缺失）**。
+         *
+         * 这是「服务活着、通知正常、却永远扫不到车」最隐蔽的一种成因：
+         * 系统**拒绝**了 startScan 的注册，于是回调一条都不会来，
+         * 而我们的所有自愈判据（lastAnyCbAt 变旧）要等 120 秒才反应，
+         * 期间通知还显示「等待车机」—— 看起来像"车不在附近"，其实是扫描根本没注册上。
+         *
+         * errorCode 含义（android.bluetooth.le.ScanCallback）：
+         *   1 SCAN_FAILED_ALREADY_STARTED      已有一个相同的注册
+         *   2 SCAN_FAILED_APPLICATION_REGISTRATION_FAILED  **注册超限**（全系统最多 5 个）或权限问题
+         *   3 SCAN_FAILED_INTERNAL_ERROR       蓝牙栈内部错误
+         *   4 SCAN_FAILED_FEATURE_UNSUPPORTED  硬件不支持
+         *   5 SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES 硬件资源耗尽
+         *
+         * 记下来 → [ensureScanAlive] 见到失败会**立即**重建，不等 120 秒。
+         */
+        override fun onScanFailed(errorCode: Int) {
+            // ★★★ 3.14.131：errorCode==1（SCAN_FAILED_ALREADY_STARTED，"已有相同注册"）
+            //   **不是失败** —— 它恰恰说明我们想要的注册**已经生效**（系统按 callback 对象 +
+            //   filter/settings 判重，回这个码即"你要的那份已经在跑了"）。
+            //   真因链：probeRealRssi→quickScanRssi 曾复用本回调做短扫；持续扫描在跑时
+            //   用同一实例再 startScan 相同 filter ⇒ 系统回本码；旧逻辑把它当失败
+            //   ⇒ ensureScanAlive() 立即 restartScanning()，反把**工作着的扫描停掉**
+            //   ⇒ 通知一直「注册未生效（正在自动重建）」无限循环。
+            //   （3.14.131 已把短扫隔离到独立 probeScanCallback，本码正常不会再出现；
+            //     万一某些 ROM 仍投递，也必须当正常，绝不触发重建。）
+            if (errorCode == 1) {
+                scanRegistered = true
+                log("ℹ 蓝牙扫描已是相同注册（errorCode=1）→ 视为正常，不重建")
+                return
+            }
+            val nowFail = System.currentTimeMillis()
+            lastScanFailCode = errorCode
+            lastScanFailAt = nowFail
+            lastAnyCbAt = 0L
+            // ★★★ 3.14.183：**进入冷却** —— 冷却期内 [ensureContinuousScan] /
+            //   [lowPowerWindowScan] 都不再调 startScan。系统已经明确拒绝，
+            //   逐个撞墙只会 2 条/秒地刷日志、把日志窗口和 relay 一起打爆
+            //   （见 [SCAN_REG_FAIL_COOLDOWN_MS] 的完整根因与现场数据）。
+            scanRegFailCooldownUntil = nowFail + SCAN_REG_FAIL_COOLDOWN_MS
+            val why = when (errorCode) {
+                2 -> "注册超限（系统同时只允许 5 个扫描）或权限不足"
+                3 -> "蓝牙栈内部错误"
+                4 -> "硬件不支持该扫描参数"
+                5 -> "蓝牙硬件资源耗尽"
+                else -> "未知错误"
+            }
+            // ★★★ 3.14.183：日志降噪 —— 同一 errorCode 每 [SCAN_FAIL_LOG_GAP_MS] 只记一条。
+            //   改前实况：同一秒 195 条一模一样；`unbound-anon0003` 一次上传 600 行里
+            //   550 行是它，把版本号/机型/真正有用的行全挤出了上传窗口（relay 也被打爆）。
+            if (nowFail - lastScanFailLogAt >= SCAN_FAIL_LOG_GAP_MS) {
+                lastScanFailLogAt = nowFail
+                log(
+                    "✗ 蓝牙扫描注册失败（errorCode=$errorCode，$why）→ 已进入 " +
+                        "${SCAN_REG_FAIL_COOLDOWN_MS / 1000}s 冷却（冷却期内不再重试注册；" +
+                        "同一错误在此期间不重复记录）"
+                )
+            }
+        }
+    }
+
+    /**
+     * ★★★ 3.16.x（用户定案「托管扫描」）：**扫描结果的统一消费入口**。
+     *
+     *   · 进程内扫描回调（buildScanCallback）与**托管扫描**（offloaded PendingIntent scan，
+     *     结果经 BleOffloadReceiver 转来）**共用本方法** —— 两条通道喂同一条判定链，
+     *     不存在第二套逻辑；
+     *   · ⚠ 仅应在**主线程**调用：进程内回调在 BLE 回调线程直接进来（本版现状如此），
+     *     托管路径由 onOffloadScanResults 统一 post 到主线程 —— 两条路径都会读写本实例的
+     *     lastAdvRssi / advFrameTimes 等字段，必须串行，否则判定链被并发污染。
+     */
+    private fun consumeScanResult(result: ScanResult) {
             // ★ 3.14.30：先无条件记账 —— 哪怕这台设备不是我们的车，
             //   它也证明了「扫描器此刻确实在工作」。
             lastAnyCbAt = System.currentTimeMillis()
@@ -2246,10 +2725,23 @@ class BleScanService : Service() {
             // ★ 3.14.111：真实 BLE RSSI 恒为负；127/正数/0 都是无效哨兵（曾被当超强信号误解锁）。
             // ★★★ 3.14.126：同时记「新帧」—— frameSeq / lastFrameAt 是判定链判断
             //   「这一轮到底有没有收到新数据」的唯一依据（见 evaluateProximity 的喂样本条件与帧新鲜门）。
-            // ★★★ 3.14.143：**广播 RSSI 不再写进 lastRssi** —— lastRssi 现在专属于「连接态」
-            //   （由 evaluateProximity 每秒从 GattProbe 写入）。广播值只留 targetRssi 供诊断用；
+            // ★★ 3.15.92 纯广播模式：判定源 = 本车广播 RSSI，写入 targetRssi 供判定与界面。
+            //   （历史注：3.14.143 曾令 lastRssi 专属「连接态」、由 GattProbe 每秒写入——GattProbe 已删，描述作废。）
             //   否则未连接时界面会在「广播值 ↔ -100」之间来回闪。
             targetRssi = if (rssi in -127..-1) rssi else RSSI_INVALID
+            // ★★★ 3.15.90：真身命中 ⇒ 广播 RSSI 进缓存（未连接时判定源回退用，见 ADV_FALLBACK_MS）。
+            if (rssi in RSSI_VALID_MIN..-1) {
+                lastAdvRssi = rssi
+                lastAdvHitAt = System.currentTimeMillis()
+                // ★★★ 3.16.x 事件驱动：本车新帧 ⇒ 记帧时间（帧率诊断）+ **立即投递判定**
+                //   （不再等主循环 500ms 轮询；判定在被投递到主线程后执行）。
+                advFrameTimes.add(lastAdvHitAt)
+                postJudge()
+                // ★ 3.16.12（用户「删除关于媒体蓝牙的信号检测」）：
+                //   媒体侧已**完全不再读 RSSI**（3.16.11 的 feedMainScan 调用已删）——
+                //   本路（车钥匙主扫描）只服务车钥匙判定；媒体抑制只看 A2DP 连接态
+                //   （见 [MediaBtProbe.inCar]），与本路的 RSSI 没有任何关系。
+            }
             // ★ 3.14.27：记录「最近一次真命中」的时刻 —— 判定链的新鲜度基准，
             //   也是「人在不在附近」的唯一可信依据（见 evaluateProximity）。
             //   ⚠ 这里**不再 pushState()**：持续扫描时 callback 会每几十~几百毫秒回调一次，
@@ -2257,72 +2749,7 @@ class BleScanService : Service() {
             // ★ 3.14.137：车机广播采样（限频 30s，纯诊断，不碰任何状态/判定）
             dumpAdvertisement(result)
             markSeen()
-            // ★★★ 3.14.141（CDM + GATT 探针版）：车机一被扫到，就确保 GATT 探针已经起来。
-            //   幂等 —— 已运行就是一次布尔判断，开销可忽略。
-            //   放在这里而不是 onCreate，是因为探针要拿 MAC 才能连，而 MAC 是「认车」之后才有的。
-            GattProbe.ensureStarted(this@BleScanService)
-        }
-
-        /**
-         * ★★ 3.14.34：**扫描注册失败回调（之前完全缺失）**。
-         *
-         * 这是「服务活着、通知正常、却永远扫不到车」最隐蔽的一种成因：
-         * 系统**拒绝**了 startScan 的注册，于是回调一条都不会来，
-         * 而我们的所有自愈判据（lastAnyCbAt 变旧）要等 120 秒才反应，
-         * 期间通知还显示「等待车机」—— 看起来像"车不在附近"，其实是扫描根本没注册上。
-         *
-         * errorCode 含义（android.bluetooth.le.ScanCallback）：
-         *   1 SCAN_FAILED_ALREADY_STARTED      已有一个相同的注册
-         *   2 SCAN_FAILED_APPLICATION_REGISTRATION_FAILED  **注册超限**（全系统最多 5 个）或权限问题
-         *   3 SCAN_FAILED_INTERNAL_ERROR       蓝牙栈内部错误
-         *   4 SCAN_FAILED_FEATURE_UNSUPPORTED  硬件不支持
-         *   5 SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES 硬件资源耗尽
-         *
-         * 记下来 → [ensureScanAlive] 见到失败会**立即**重建，不等 120 秒。
-         */
-        override fun onScanFailed(errorCode: Int) {
-            // ★★★ 3.14.131：errorCode==1（SCAN_FAILED_ALREADY_STARTED，"已有相同注册"）
-            //   **不是失败** —— 它恰恰说明我们想要的注册**已经生效**（系统按 callback 对象 +
-            //   filter/settings 判重，回这个码即"你要的那份已经在跑了"）。
-            //   真因链：probeRealRssi→quickScanRssi 曾复用本回调做短扫；持续扫描在跑时
-            //   用同一实例再 startScan 相同 filter ⇒ 系统回本码；旧逻辑把它当失败
-            //   ⇒ ensureScanAlive() 立即 restartScanning()，反把**工作着的扫描停掉**
-            //   ⇒ 通知一直「注册未生效（正在自动重建）」无限循环。
-            //   （3.14.131 已把短扫隔离到独立 probeScanCallback，本码正常不会再出现；
-            //     万一某些 ROM 仍投递，也必须当正常，绝不触发重建。）
-            if (errorCode == 1) {
-                scanRegistered = true
-                log("ℹ 蓝牙扫描已是相同注册（errorCode=1）→ 视为正常，不重建")
-                return
-            }
-            val nowFail = System.currentTimeMillis()
-            lastScanFailCode = errorCode
-            lastScanFailAt = nowFail
-            lastAnyCbAt = 0L
-            // ★★★ 3.14.183：**进入冷却** —— 冷却期内 [ensureContinuousScan] /
-            //   [lowPowerWindowScan] 都不再调 startScan。系统已经明确拒绝，
-            //   逐个撞墙只会 2 条/秒地刷日志、把日志窗口和 relay 一起打爆
-            //   （见 [SCAN_REG_FAIL_COOLDOWN_MS] 的完整根因与现场数据）。
-            scanRegFailCooldownUntil = nowFail + SCAN_REG_FAIL_COOLDOWN_MS
-            val why = when (errorCode) {
-                2 -> "注册超限（系统同时只允许 5 个扫描）或权限不足"
-                3 -> "蓝牙栈内部错误"
-                4 -> "硬件不支持该扫描参数"
-                5 -> "蓝牙硬件资源耗尽"
-                else -> "未知错误"
-            }
-            // ★★★ 3.14.183：日志降噪 —— 同一 errorCode 每 [SCAN_FAIL_LOG_GAP_MS] 只记一条。
-            //   改前实况：同一秒 195 条一模一样；`unbound-anon0003` 一次上传 600 行里
-            //   550 行是它，把版本号/机型/真正有用的行全挤出了上传窗口（relay 也被打爆）。
-            if (nowFail - lastScanFailLogAt >= SCAN_FAIL_LOG_GAP_MS) {
-                lastScanFailLogAt = nowFail
-                log(
-                    "✗ 蓝牙扫描注册失败（errorCode=$errorCode，$why）→ 已进入 " +
-                        "${SCAN_REG_FAIL_COOLDOWN_MS / 1000}s 冷却（冷却期内不再重试注册；" +
-                        "同一错误在此期间不重复记录）"
-                )
-            }
-        }
+            // ★★★ 3.15.92（纯广播模式）：扫到只取 RSSI（上面已进 lastAdvRssi），不再拉 GATT 探针。
     }
 
     /** 把最新 RSSI/状态即时推给界面（WebBridge → JS onBleState） */
@@ -2394,82 +2821,156 @@ class BleScanService : Service() {
      * 保留的护栏：状态门控（已在「靠近/远离」态不重复动作）+ 控车期间挂起判定（actionBusy）。
      * ★ 3.14.111：蓝牙侧时间冷却全部移除；冷却只保留在云端兜底（见 autoAction）。
      */
-    private fun evaluateProximity(roundGapMs: Long = SCAN_ROUND_MS) {
+    private fun evaluateProximity(roundGapMs: Long = ROUND_MS_APPROACH) {
         // ★★★ 3.14.143（用户 2026-10-06：「去掉广播 专注连接 开始做」）：
         //
-        //   数据源 = **[GattProbe] 的 GATT 连接态 RSSI**，不再读广播。
         //   广播那条路在连接建立后必然收不到（车机被连着就不广播，3.14.142 实测 3 分钟零收获），
         //   而连接态 RSSI 是每秒一个值、100% 有效、3 分钟零断开、熄屏也照样读。
         //
-        //   ★★★ 3.15.49（用户 2026-10-11）：判定方案二选一**已取消**。本函数只保留**阈值方案**
-        //     （3.15.6 及以前的「三段迟滞 + 连续确认」，参数 = 进入/离开阈值 + 去抖次数）；
-        //     趋势判定改为叠加在阈值之上的**两个可选开关**（见下方 [unlockTrend] / [leaveTrend]）。
-        if (actionBusy) return           // 直控执行中（探针会被控车流程牵连），本轮跳过
+        //   ★★★ 3.15.92（用户定案「删干净」）：趋势判定已整块删除 —— 判据只剩
+        //     阈值方案（进入/离开阈值；3.15.103 起去抖次数也已删，单帧命中），无任何叠加开关。
+        if (actionBusy) return           // 直控执行中，本轮跳过
 
         val now = System.currentTimeMillis()
 
-        // ══════════ ★★★ 3.15.49（用户 2026-10-11）：趋势判定改为**两个可选开关** ══════════
-        //   阈值方案**永远生效、不可取消**；趋势只作为叠加选项（见下方判定分流）：
-        //     · unlockTrend ⇒ 解锁走**串联**（阈值达标 ∧ 趋势递增）
-        //     · leaveTrend  ⇒ 锁车走**并联**（阈值达标 ∨ 趋势递减）
-        //   默认全关 ⇒ 行为 = 3.15.6 阈值方案（零回归）。开关每轮现读 ⇒ 改了下一轮即生效。
-        //   ⚠ 趋势链（[feedTrend] / [trendGroups] / [rate]）**无条件喂养**、不依赖开关 ——
-        //     开关只在判定时决定"要不要用趋势结果"，所以中途开/关不需要重建窗口。
-        val unlockTrend = CredentialManager.trendUnlock()
-        val leaveTrend = CredentialManager.trendLeave()
+        // ★★★ 3.16.28：「常连模式」下先把探针拉起来（幂等，MAC 未知时静默等待）。
+        //   受限机型（一加/ColorOS）应用层扫描被吞，靠扫描一切皆废；探针走 autoConnect，不看扫描结果。
+        val alwaysMode = try {
+            com.qinl.car.pub.wui.BleRuntime.alwaysConnected(this)
+        } catch (_: Throwable) {
+            false
+        }
+        if (alwaysMode) try {
+            GattProbe.ensureStarted(this)
+        } catch (_: Throwable) {
+        } else try {
+            // 用户切回广播模式 → 立刻收掉常连，别让两条路同时跑
+            if (GattProbe.isRunning()) GattProbe.stop()
+        } catch (_: Throwable) {
+        }
 
-        // ── 两套参数（各自独立；只读自己那套，另一套仅用于诊断日志展示）─────
-        //   阈值方案：进入阈值 / 离开阈值 / 去抖**次数**（3~15，默认 5）
+        // ── 判定参数（★ 3.15.103：只剩两个阈值 —— 去抖次数/确认轮数已整体删除）──────
         val enterThreshold = CredentialManager.getInt(CredentialManager.RSSI_ENTER, DEFAULT_RSSI_ENTER)
         val exitThreshold = CredentialManager.getInt(CredentialManager.RSSI_EXIT, DEFAULT_RSSI_EXIT)
-        //   ★ 用新 key（[_V2]）：旧 `debounce_count` 默认 3 且**从未生效过**（判定当年写死 6），
-        //     沿用会把老用户瞬间变成「3 次 = 0.6 秒」⇒ 误锁暴增。老 key 一律忽略。
-        val farConfirm = CredentialManager
-            .getInt(CredentialManager.DEBOUNCE_COUNT_V2, DEFAULT_DEBOUNCE_COUNT)
-            .coerceIn(MIN_DEBOUNCE_COUNT, MAX_DEBOUNCE_COUNT)
 
-        // ── 取样本（连接态 RSSI）──
-        val connOk = GattProbe.isConnected()
-        val rawConn = GattProbe.lastConnRssi
-        val bleValid = connOk && rawConn in RSSI_VALID_MIN..-1
+        // ── 取样本（★★★ 3.15.92 纯广播模式：唯一判定源 = 新鲜期内的本车广播 RSSI）──
+        //   广播是真身命中（onScanResult 排他 + inAppFilters 入口过滤），不是别的车；
+        //   复用旧值偏弱（保守）⇒ 宁慢勿误。新鲜期 = [ADV_FALLBACK_MS]。
+        val advFresh =
+            lastAdvHitAt > 0L && now - lastAdvHitAt <= ADV_FALLBACK_MS &&
+            lastAdvRssi in RSSI_VALID_MIN..-1
+
+        // ★★★ 3.16.28 常连模式：判定源改用**连接态 RSSI**（探针每 500ms 一个值）。
+        //   3 秒内的读数才算新鲜 —— 断开后立刻退回广播/无样本，不会拿残影当"人在车边"。
+        val probeRssi = try { GattProbe.rssi } catch (_: Throwable) { Int.MIN_VALUE }
+        val probeFresh = alwaysMode && probeRssi in RSSI_VALID_MIN..-1 &&
+            GattProbe.lastAliveAt > 0L && now - GattProbe.lastAliveAt <= 3_000L
+
+        val bleValid = probeFresh || advFresh
         val sampleValid = bleValid
-        val rawSample = rawConn
-        val srcTag = if (bleValid) "BLE" else "无"
+        val rawSample = if (probeFresh) probeRssi else lastAdvRssi
+        val srcTag = when {
+            probeFresh -> "连接"
+            advFresh -> "广播"
+            else -> "无"
+        }
 
         // ★ 连接活着 ⇒ 车机此刻确实在附近 ⇒ 刷新「新鲜度」
         //   （lastSeenAt 的语义从此是「最近一次确认车在附近」，不再只由广播刷新；
         //     WebBridge 判断"锁车值不值得先试蓝牙"就是读它。）
         if (sampleValid) markSeen()
 
-        // ★★★ 3.15.8：**有效样本喂进分组链**（趋势链，保持不变；无效 / 未连上不喂）。
-        //   ⚠ 中断超过 [TREND_STALE_MS] 之后的第一帧：**整条链作废重来**。
-        if (bleValid) {
-            if (lastSampleAt > 0L && now - lastSampleAt > TREND_STALE_MS) {
-                groupAccum.clear(); trendGroups.clear(); stillGroups = 0
-            }
-            lastSampleAt = now
-            feedTrend(rawConn)
+        // ★★★ 3.15.103 修（关键）：**只在真收到新广播帧时**才喂净化链。
+        //
+        //   主循环 200ms 一轮，而广播 30s 才一帧 ⇒ 同一帧在新鲜期（45s）内会被读到 ~225 次。
+        //   旧实现每轮都 `feed(now, rawSample)` ⇒ 往滤器里灌入大量「同值、不同时刻」的伪样本：
+        //     · 斜率窗内全是同一个值 ⇒ 斜率恒 ≈0、单步跳变恒 0 ⇒ **曲率闸与跳变闸双双失效**
+        //       （这正是「曲率明明写了却拦不住突变」的第二层原因，第一层是 3.15.100 的密度门控）；
+        //     · EMA 被同值反复拉平 ⇒ 判定曲线贴死原始采样（用户看到的「两条线几乎重合」）。
+        //   现在：只有 lastAdvHitAt 真的变了才喂，滤器看到的就是真实帧序列（30s 间隔）。
+        // ★ 3.16.28：常连模式下探针每 500ms 出一个新的 lastAliveAt ⇒ 每个新读数都算"新帧"。
+        val newFrame = sampleValid && (
+            if (probeFresh) GattProbe.lastAliveAt != lastProbeFedAt
+            else lastAdvHitAt != lastFedFrameAt
+            )
+        // ★★★ 3.16.40：**新帧间隔**（空档检测）。0 = 本服务首次收到帧，无从比较。
+        //   与 newFrame 同源：只有真来了新帧才算间隔，同一帧在新鲜期内复用不算。
+        val frameGapMs = if (newFrame && lastNewFrameAt > 0L) now - lastNewFrameAt else 0L
+        /* 空窗门限 = max(3s, 平均帧间隔×3)。
+           ★ 3.16.41：**不能写死 3s** —— 低频广播车机（帧间隔可到 5s）会被判成"永远处于空窗"，
+           解锁彻底失效。用平均间隔自适应，正常节奏永远进不了空窗分支。 */
+        val gapLimitNow = maxOf(FRAME_GAP_MAX_MS, avgFrameGapMs * 3)
+        // 空窗后的第一帧：间隔超限 ⇒ 不参与上穿判定（见 FRAME_GAP_MAX_MS）。
+        val frameAfterGap = newFrame && frameGapMs > gapLimitNow
+        if (newFrame) lastNewFrameAt = now
+        // 空窗后的**观察期**：真凶不是"空窗那一帧"，而是空窗恢复后把跳变拆成两步 ——
+        //   实锤 PLATE_0002 13:02:58~13:03:04 零帧 7s → 13:03:05 首帧 -57（相对断前 -85 跳 28dB）
+        //   → 13:03:06 第二帧 -72，跨步只算 4dB，「平滑上穿 -73」成立 → 误解锁。
+        //   所以只拦首帧不够，恢复后 GAP_RECOVER_MS 内整段不判解锁，等信号自己站稳。
+        if (frameAfterGap) gapRecoverAt = now
+        val inGapRecovery = gapRecoverAt > 0L && now - gapRecoverAt < GAP_RECOVER_MS
+        // 平均间隔只在正常帧上更新（空窗帧会把平均值带偏，反而放过下一次空窗）
+        if (newFrame && frameGapMs > 0L && !frameAfterGap) {
+            avgFrameGapMs = if (avgFrameGapMs <= 0L) frameGapMs
+                           else (avgFrameGapMs * 7 + frameGapMs) / 8
+        }
+        val judged: Int? = if (!sampleValid) null else if (newFrame) {
+            if (probeFresh) lastProbeFedAt = GattProbe.lastAliveAt else lastFedFrameAt = lastAdvHitAt
+            rssiFilter.feed(now, rawSample)
+        } else {
+            // 旧帧：沿用上一次的净化值（同一帧，值本就不变），不重复污染滤器
+            rssiFilter.value() ?: rawSample
+        }
+        // 功率域平均（只喂新帧；两次广播之间沿用上次值）—— 界面动画 + 诊断对照，不参与判定
+        val med = if (!bleValid) Int.MIN_VALUE else if (newFrame) {
+            pushConnSample(rawSample).also { lastMedV = it }
+        } else lastMedV
+
+        // ★★★ 3.15.91：原生侧波形采样点 —— raw=瞬时原始采样。
+        // ★★★ 3.15.99 修：filt 原来画的是 [med]（功率域平均窗），与判定用的 [judged] 不是一回事 ——
+        //   结果是 ① 调「平滑系数(emaAlpha)」波形一个像素都不变（它只作用于 judged）；
+        //   ② 用户看着曲线过没过阈值线，实际判定比的是另一条值，完全对不上。
+        //   现在 filt = judged（判定实际用的净化值）：曲线与阈值线同源，
+        //   「曲线过绿线」= 解锁判据成立，「曲线掉到橙线以下」= 锁车判据成立，一眼就对得上。
+        // ★★★ 3.16.0（用户「蓝牙断开了，曲线怎么还稳在 -70」）：**波形 ≠ 判定，画法分离**。
+        //   旧实现：只要新鲜期（45s）内就每 200ms 把 EMA 保持值重画一遍 → 同值密集点；
+        //   失联 >45s 后又不加点 → 断档被前端两点连线直接填平 → 用户看到「车机失联 50s，
+        //   判定曲线还稳在 -70 的假平线」。现在：
+        //     · 真值点只在**真收到新广播帧**时画（真实帧序列，约 30s 一帧）；
+        //     · 失联后 ≥5s 插 raw=filt=0 断点，前端遇断点断线 —— 断了就是断了，残影消失。
+        //   判定本身不受影响：judged 在新鲜期内的保持/复用规则原样（宁慢勿误）。
+        if (newFrame && judged != null) {
+            scopeAddPoint(now, rawSample, judged)
+            lastScopeWaveAt = now
+        } else if (!bleValid && lastScopeWaveAt > 0L && now - lastScopeWaveAt >= 5_000L) {
+            scopeAddPoint(now, 0, 0)   // 断点哨兵
+            lastScopeWaveAt = now
         }
 
-        // ★★★ 3.15.85：**净化**（回归外推 + 连续野值阻尼 + EMA）—— 判定输入升级为 [judged]。
-        val judged = if (sampleValid) rssiFilter.feed(now, rawSample) else null
-        // 自适应迟滞偏移按轮间隔衰减（每 hystDecaySec 秒减 1dB，直至归零）
-        rssiFilter.decay(roundGapMs)
-
-        val med = if (bleValid) pushConnSample(rawConn) else Int.MIN_VALUE
+        // ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
+        //   媒体曲线的喂点（scopeAddMediaPoint 调用）已整块删除 —— 示波器不再有媒体那条线。
 
         // ── 对外状态（界面/通知读的就是这几个，语义与旧版一致）──────
-        lastRssi = if (bleValid) rawConn else -100
+        lastRssi = if (bleValid) rawSample else -100
         lastRssiAvg = if (bleValid) med.toDouble() else Double.NaN
+        // ★ 3.15.104：判定值对外（界面「判定曲线」与「信号」格都读它，与判定同源）
+        lastJudged = if (sampleValid && judged != null) judged else Int.MIN_VALUE
         lastFound = bleValid
         handshakeVerified = bleValid
 
-        // ── 趋势（3.15.12 核心量）：组值序列的**最小二乘斜率 = 变化速率**(dB/s)；
-        //    组数不够 M 个为 NaN。
-        //    窗口越长 ⇒ 斜率估计的方差越小（更稳）、对"刚开始变化"的滞后越大（更慢）。
-        //    ★ 3.15.49：趋势只在两个可选开关打开时作为判据使用（见下方阈值分支）——
-        //      此处**无条件求速率**供其取用，与开关无关（开关改动不影响窗口重建）。
-        val rate = trendRate()
+        // ★★★ 3.16.28 常连模式：**失联基准**也要跟着换源 —— 探针读数不写 lastAdvHitAt，
+        //   若仍只看它，常连模式下会恒为 0 ⇒「失联判锁」这条兜底永不触发 ⇒ 车开走都不锁。
+        //   取两者最新值：哪条路活着就以哪条为准（定义提前，诊断行也读它）。
+        // ★★★ 3.16.53（PLATE_0006 diag-20261018-200333 实锤「广播已失联 143s → 蓝牙锁车」）：
+        //   **探针盲窗护栏**：常连模式下探针在运行、但**从未读到过有效读数**（lastAliveAt=0
+        //   ⇒ 心跳/RSSI 全 0）⇒ hitAt 只能来自控车占用前的陈旧基准，"失联 143s"其实是
+        //   "探针刚重启还没第一帧"，拿它判走远锁车 = 拿最脏的数据做最危险的决策。
+        //   豁免窗 = 探针最近一次连上后 45s 内（连上后 500ms 就该有读数，45s 仍没有 = 探针
+        //   真瞎，此时不再豁免、恢复失联兜底，"宁可漏锁窗口短、不可误锁零界"）。
+        val probeBlind = alwaysMode && GattProbe.isRunning() &&
+            GattProbe.lastAliveAt == 0L && GattProbe.lastConnectedAt > 0L &&
+            now - GattProbe.lastConnectedAt < 45_000L
+        val hitAt = if (alwaysMode) maxOf(lastAdvHitAt, GattProbe.lastAliveAt) else lastAdvHitAt
 
         // ── 诊断日志（1 秒一条，这是判读本版的主要窗口）──────────────
         //
@@ -2477,27 +2978,55 @@ class BleScanService : Service() {
         //     （混着旧值）还是真判反了」，以及「静止组数够没够（静止门控是否生效）」。
         if (now - lastProxDiagAt >= PROX_DIAG_MS) {
             lastProxDiagAt = now
-            val aliveTxt = if (GattProbe.lastAliveAt > 0L)
-                "${(now - GattProbe.lastAliveAt) / 1000}s" else "从未"
-            // ★ 3.15.49（用户 2026-10-11）：判定诊断窗口（只剩阈值方案）—— 调参（进入/离开阈值、
-            //   去抖次数）与两个趋势开关的效果都看这一行。趋势开关字段：串=解锁串联 / 并=离开并联。
-            val swTxt = "解锁=" + (if (unlockTrend) "串" else "关") +
-                        " 离开=" + (if (leaveTrend) "并" else "关")
-            log("靠近诊断 方案=阈值｜源=$srcTag｜RSSI=" +
+            val aliveTxt = if (hitAt > 0L)
+                "${(now - hitAt) / 1000}s" else "从未"
+            // ★★★ 3.16.x 帧率诊断：近 5s 收到的**本车广播帧数**（车机真实广播频率）。
+            //   用来验证「事件驱动」是否真把采样率提到了帧率上限（原来主循环 500ms 会丢帧）。
+            while (true) {
+                val h = advFrameTimes.peek() ?: break
+                if (now - h > 5000L) advFrameTimes.poll() else break
+            }
+            val frameRateTxt = "%.1fHz(近5s %d帧)".format(advFrameTimes.size / 5.0, advFrameTimes.size)
+            /* ★ 3.16.40：方案字段**原先写死「纯广播」** —— 常连模式下日志照样写"纯广播"，
+               排查时被彻底带偏：现场就出现过「用户开着常连，日志写着纯广播 + 源=无」，
+               被误判成"模式没开"。现在按实际 alwaysMode 如实写，并带上探针活性，
+               一眼能分清「没开常连」和「开了但探针没读数」。
+               ★ 3.16.40：**解锁判据**也要如实写（趋势/阈值）—— 原来不管趋势开没开，
+               一律写「阈值」，PLATE_0002 就是被这行带偏成"趋势没生效"。 */
+            val modeTxt = if (alwaysMode) "常连(GATT)" else "纯广播"
+            val diagTrendOn = try {
+                com.qinl.car.pub.wui.BleRuntime.nearTrend(this@BleScanService)
+            } catch (_: Throwable) { false }
+            val schemeTxt = (if (diagTrendOn) "趋势" else "阈值") + "($modeTxt)"
+            /* ★ 3.16.43：诊断行也要能看到**坡度**（曲率区间的核心量）——
+               否则用户只能看到「弯折=0」却不知道当前到底在不在坡上。 */
+            val diagWinMs = try {
+                val w = com.qinl.car.pub.wui.BleRuntime.nearTrendWinMs(this@BleScanService)
+                if (w > 0L) w else 5_000L
+            } catch (_: Throwable) { 5_000L }
+            val diagBend = try { rssiFilter.pathBend(diagWinMs) } catch (_: Throwable) { null }
+            val probeTxt = if (!alwaysMode) "" else
+                if (GattProbe.isRunning())
+                    "｜探针=" + (if (probeFresh) "新鲜" else
+                        if (GattProbe.lastAliveAt > 0L) "陈旧${(now - GattProbe.lastAliveAt) / 1000}s" else "无读数")
+                else "｜探针=未启动"
+            log("靠近诊断 方案=$schemeTxt$probeTxt｜源=$srcTag｜帧率=$frameRateTxt｜RSSI=" +
                 (if (sampleValid) "${rawSample}dBm" else "无") +
                 "｜净化=${judged ?: "无"}｜中位=${if (med != Int.MIN_VALUE) "${med}dBm" else "无"}" +
-                "｜阈值 进$enterThreshold/离$exitThreshold(偏移${rssiFilter.offsetDbm})" +
-                "｜确认 近$nearStreak·远$farStreak｜趋势 $swTxt" +
-                "｜速率=${if (rate.isNaN()) "—" else "%.1f".format(rate)}dB/s" +
-                "｜状态=$currentState｜连=${if (connOk) "是" else "否"}" +
-                "｜失联=$aliveTxt" +
+                "｜阈值 进$enterThreshold/离$exitThreshold" +
+                "｜弯折=${rssiFilter.curvatureD2()?.let { "${it}dB" } ?: "样本<3(降级)"}" +
+                "｜坡度=${diagBend?.let { "%.2f".format(it.slope) } ?: "—"}dB/s(窗${diagWinMs / 1000}s/" +
+                "涨${diagBend?.D ?: 0}dB)" +
+                "｜半径R=${rssiFilter.curvatureRadius()?.let { r -> if (r >= 1e12) "∞" else "%.0f".format(r) } ?: "—"}" +
+                "｜跨步=${rssiFilter.stepDeltaDb()}dB" +
+                "｜状态=$currentState" +
+                "｜距上次命中=$aliveTxt" +
                 "｜屏=${if (isScreenOn()) "亮" else "灭"}" +
+                "｜锁=${if (screenScanWakeLock != null) "持" else "无"}" +
+                // ★ 3.16.41：空窗恢复期如实标注 —— 排查时一眼看出「这段为什么不判解锁」
+                (if (inGapRecovery) "｜空窗恢复中${(GAP_RECOVER_MS - (now - gapRecoverAt)) / 1000}s" else "") +
                 (if (rebuildSilentUntil > now) "｜静默剩${(rebuildSilentUntil - now) / 1000}s" else ""))
         }
-
-        // ★★★ 3.15.49（用户 2026-10-11）：原「趋势方案」整块（①~⑤：组+滑动窗口+速率判定）已移除
-        //   —— 趋势不再作为与阈值并列的独立方案，改为叠加在阈值之上的**两个可选开关**
-        //   （unlockTrend 串联 / leaveTrend 并联），判定逻辑见下方阈值分支。
 
         // ══════════════════════════════════════════════════════════════════
         //  ★★★ 3.15.21（#231）：**阈值方案**（用户「把原来的阈值方案还原」）
@@ -2520,387 +3049,534 @@ class BleScanService : Service() {
         //     随阈值方案一起还原 —— 护栏仍是这两条，已知局限同上（实例变量重新归零时会漏护栏）。
         val thawed = roundGapMs > CONN_FREEZE_GAP_MS
         if (thawed) {
+            // ★ 3.15.107：正常轮询 ≤1s（均远小于
+            //   CONN_FREEZE_GAP_MS 5s），日志不再写死单一数值，避免息屏时对不上。
             log("靠近诊断·疑似解冻恢复（本轮间隔 ${roundGapMs / 1000}s，" +
-                "正常 ${SCAN_ROUND_MS}~${SCAN_ROUND_MS_NO_SENSOR}ms）→ 失联判据不可信，本轮不判锁车")
+                "正常轮询 ≤1s）→ 失联判据不可信，本轮不判锁车")
         }
-        if (!sampleValid && !thawed && GattProbe.lastAliveAt > 0L) {
-            val aliveMs = now - GattProbe.lastAliveAt
-            if (aliveMs >= CONN_LOST_LOCK_MS && currentState != State.FAR) {
+        // ★★★ 3.16.28 常连模式：失联基准 hitAt 见上方定义（广播/连接两源头取最新）。
+        if (!sampleValid && !thawed && hitAt > 0L && !probeBlind) {
+            val aliveMs = now - hitAt
+            // ★ 3.16.x（用户 2026-10-15 定案）：**删除「强信号宽限 ×N」判定**。
+            //   原设计（3.15.101）= 最后一帧够强就宽限 ×3 防误锁。实测无用：广播断了就是断了，
+            //   延长宽限只是把「该锁不锁」拖长，判定正确率一点没提高。失联判锁现在只看一个门限。
+            // ★ 3.15.107：下限 = 新鲜期 + 半个广播周期（15s，用户 2026-10-15 定案失联基准 60s）。早于这个值就是「样本还新鲜就锁车」——
+            //   advFallbackMs（默认 45s）内的帧仍是有效判定样本，30s 就判走远自相矛盾；
+            //   本车广播 30s 一帧，偶发丢 1~2 帧（Doze/扫描卡顿/遮挡）不该锁车。
+            //   真走远由阈值路径（judged ≤ exitThreshold 渐弱）锁，这条只兜「彻底没帧」。
+            val lostFloor = ADV_FALLBACK_MS + CONN_LOST_EXTRA_MS
+            val lostLimit = maxOf(CONN_LOST_LOCK_MS, lostFloor)
+            if (aliveMs >= lostLimit && currentState != State.FAR) {
                 currentState = State.FAR
+                farSinceAt = 0L
                 proximityState = "远离"
-                nearStreak = 0
-                farStreak = 0
-                rssiTrendDir = -1
-                // ★ 3.15.85：失联 = 无样本 ⇒ 净化链清空；同记一次「上锁成功」的迟滞
+                // 失联 = 无样本 ⇒ 净化链（含曲率窗）清空
                 rssiFilter.reset()
-                rssiFilter.onSuccess(false)
-                log(">>> 远离（连接已失联 ${aliveMs / 1000}s ≥ ${CONN_LOST_LOCK_MS / 1000}s）→ 蓝牙锁车 <<<")
+                log(">>> 远离（广播已失联 ${aliveMs / 1000}s ≥ ${lostLimit / 1000}s，末帧 ${lastAdvRssi}dBm）→ 蓝牙锁车 <<<")
                 refreshNotification(force = true)
                 pushState()
+                scopeAddTrigger(now, "lock")   // ★ 3.15.91：失联判锁标注
                 autoAction("lock")
                 return
             }
         }
 
-        // ── ② 没有有效样本 → 不动（失联但还没到超时，就等它重连回来）──
-        if (med == Int.MIN_VALUE) return
+        // ── ② 没有有效样本 → 不动（失联但还没到超时，就等它重播回来）──
+        if (judged == null) return
 
-        // ── ③ 三段迟滞 + 连续确认 ────────────────────────────────────
+        // ── ③ 判定（★ 3.16.x 重写：曲率「平滑穿越」准入 —— 值语义 → 事件语义）──────────
         //
-        //   ★★★ 3.14.145（用户 2026-10-06「我到车跟前 2 秒钟，他才解锁」）：
-        //   **解锁改用最新样本，锁车仍用中位数**。中位窗对「刚走近」是**滞后**而不是保护：
-        //   人已到跟前、最新样本 -42，窗里却还压着两个 -76 的旧值 ⇒ 中位数仍是 -76 ⇒ 白等一轮。
-        //   解锁误判的代价（车自己开了）本来就远小于误锁，而下面**照样要求连续 CONN_NEAR_CONFIRM
-        //   轮** ⇒ 单点野值依然过不去（野值是一秒强一秒弱，连不过两轮）。
-        //   锁车方向相反：继续用中位窗抗野值 + 连续确认轮 ⇒ 判锁时间与提速前等价。
-        // ★★★ 3.15.85：**自适应迟滞偏移**生效 —— 实际阈值 = 用户设阈值 + 动态偏移（咚咚同款）。
-        val enterEff = enterThreshold + rssiFilter.offsetDbm
-        val exitEff = exitThreshold + rssiFilter.offsetDbm
-        // 解锁：取「原始样本 ∨ 净化值」的较大者 —— 不牺牲走近时的响应速度；
-        // 锁车：用**净化值**（EMA）—— 抗连续野值造成的误锁（原中位窗只能抗单点）。
-        val nearHit = sampleValid && judged != null &&
-            (rawSample >= enterEff || judged >= enterEff)
-        val farHit = judged != null && judged <= exitEff
-        when {
-            // ★★★ 3.15.84（用户 2026-10-12）：**解冻轮（thawed）的采样整体不可信 —— 两个方向都不累积**。
-            //   现象：08:41:30 检测到运动刚恢复扫描（间隔 23s ≫ 正常 200~500ms），日志已打
-            //   「失联判据不可信，本轮不判锁车」；但同一个采样照样走进下面 farHit 累积判定 ⇒
-            //   一边说不可信、一边用不可信的单点（中位 = 单样本 -91）**同一轮判了「远离→锁车」**。
-            //   修法：这一轮既不判近、也不判远（清零两个 streak），要求**解冻后重新攒满确认轮**
-            //   （正常轮隔 200/500ms ⇒ 锁车最多晚一轮，不会漏锁）。趋势判据同理由 [lockHit] 的
-            //   `!thawed` 挡掉（趋势速率在刚解冻那轮也是拿旧窗算的，不可信）。
-            thawed -> { nearStreak = 0; farStreak = 0 }
-            nearHit -> { nearStreak++; farStreak = 0 }
-            farHit -> { farStreak++; nearStreak = 0 }
-            else -> { nearStreak = 0; farStreak = 0 }   // 中间段必须清零，否则会累积成误判
+        //   三条线把信号分成三区：
+        //     近侧   = 净化值 ≥ 进入阈值（默认 -70，信号够强）
+        //     安全区 = 两条阈值之间（默认 -70 ~ -80）—— **不动作**
+        //     远侧   = 净化值 ≤ 离开阈值（默认 -80，信号够弱）
+        //
+        //   只有信号**从另一侧平滑穿过边界线**，才算一次真实的走近/走远事件：
+        //     · 平滑**上穿**进入阈值（安全区/远侧 → 近侧）⇒ 解锁
+        //     · 平滑**下穿**离开阈值（安全区/近侧 → 远侧）⇒ 锁车
+        //   穿越那一步若不平滑（突变窜过），拦掉、不动作，重新待命。
+        //
+        //   「平滑」= 两个条件同时成立：
+        //     · 单步不跳：|dy|  ≤ [prox.stepJumpDb]   （dy  = v2 - v1）
+        //     · 弯折不急：|d2y| ≤ [prox.curvMaxDb]    （d2y = v2 - 2*v1 + v0，二阶差分）
+        //   ⚠ 曲率用**二阶差分 |d2y|**，不用「曲率半径 R」—— R 在 dB 刻度下会把越大的尖峰
+        //     算成越大的 R（方向反），理由见 [ProximityRssiFilter.curvatureRadius]。
+        //   ⚠ 二阶差分需 3 个真实帧；纯广播 30s 一帧 ⇒ 服务刚起/恢复后头两帧（≈60s）d2y 不可用，
+        //     此时**降级**为只看单步 |dy|（不空等、不误拦）。
+        /* ★★★ 3.16.43（用户 2026-10-18）：「3 让曲率变成真正的曲率 —— 拦截突变，
+           也不能让太平缓的作为信号。用户只需要设定一个曲率，我们就应该生成一个曲率范围。
+           只动作曲率范围内的，这个范围，并且要大。」
+
+           ── 为什么以前「曲率压根没生效」 ──────────────────────────────────
+             旧的三个参数（走近准入 8dB / 走远准入 25dB / 尖峰门 10dB）全都只当**上限闸**用：
+             `|d2y| > 门限 ⇒ 本次不判`。它只拦「太陡」，从不要求「必须有坡」。
+             平线上 |d2y| 恒在 0~3dB，永远 < 8/25 ⇒ 闸门永远放行 ⇒ 效果上等于不存在。
+             PLATE_0001 2026-10-18 15:40 实测：全程 |d2y| 最大 3dB、净化值 -75~-81（平线），
+             却靠「5 秒内净涨 2dB、R=1.00」解了锁，又靠「-81 贴线 5 秒」锁了车。
+
+           ── 现在：一个基准 → 一个**区间**（上下限都有）──────────────────
+             base = [prox.curvBaseDb]（用户唯一旋钮，默认 8dB）
+             W    = 当前趋势跨度（秒）
+               · 净涨幅下限 needRise = max(3, base×0.6)      ← 拦「太平缓」
+               · 坡度下限  slopeLo   = needRise / W           ← 每秒至少涨这么多
+               · 坡度上限  slopeHi   = slopeLo × 4            ← 拦「突变」；4 倍刻意放宽
+               · 弯折上限  bendMax   = base × 2               ← 拦「掏手机」式拐点
+             只有落在 [slopeLo, slopeHi] 且 D ≥ needRise 且 maxD2 ≤ bendMax 的窗口才动作。
+             **范围要宽**：base=8 / W=5s ⇒ 坡度 0.96~3.84 dB/s（等效 5 秒涨 4.8~19.2dB），
+             正常走近（哪怕慢）都落在里面；被排除的只有「根本没在走」和「一步窜过去」。 */
+        val trendOn = try {
+            com.qinl.car.pub.wui.BleRuntime.nearTrend(this@BleScanService)
+        } catch (_: Throwable) { false }
+        val trendWinMs = if (trendOn) {
+            try { com.qinl.car.pub.wui.BleRuntime.nearTrendWinMs(this@BleScanService) }
+            catch (_: Throwable) { 10000L }
+        } else 0L
+        val curvBase = AdvancedConfig.int("prox.curvBaseDb").coerceIn(3, 30).toDouble()
+        /* 曲率窗长：趋势解锁开了就用「趋势跨度」（用户已经理解这个时间尺度）；
+           没开也要有 —— **锁车方向同样要走曲率区间**（用户原话「这个解锁曲率和上锁曲率
+           压根没生效啊」），默认给 5 秒。 */
+        val curvWinMs = if (trendWinMs > 0L) trendWinMs else 5_000L
+        val needRise = maxOf(3.0, curvBase * 0.6)
+        val bendMaxDb = (curvBase * 2.0).toInt().coerceAtLeast(6)
+        val stepJump = AdvancedConfig.int("prox.stepJumpDb").coerceAtLeast(1)
+        val tri = rssiFilter.lastTriple()                 // (v2,v1,v0) 或 null
+        val v1 = tri?.second ?: rssiFilter.prevValue()    // 上一帧净化值（可无）
+        val dy = if (tri != null) tri.first - tri.second else rssiFilter.stepDeltaDb()
+        val d2 = tri?.let { it.first - 2 * it.second + it.third }
+        val stepOk = abs(dy) <= stepJump
+        /* 逐帧「穿越那一步」的平滑性：单步 + 弯折。
+           走近用 bendMax，走远放宽 1.5 倍（人离开是衰减＋遮挡＋多径，二阶差分天然更大）。 */
+        val smoothNear = stepOk && (d2 == null || abs(d2) <= bendMaxDb)
+        val smoothFar = stepOk && (d2 == null || abs(d2) <= (bendMaxDb * 3) / 2)
+
+        // 穿越（只在**真收到新广播帧**时可能成立：同一帧在新鲜期内复用 ⇒ v1==v2 不跨线）
+        // ★ 3.16.40：解锁方向再叠两道**空窗门** ——
+        //   ① 空窗（断帧超限）后的第一帧不判上穿；
+        //   ② 恢复后 GAP_RECOVER_MS 内整段不判（拆成两步的跳变也拦得住）。
+        //   实锤：PLATE_0002 断 7s 后 -85→-57→-72，首帧 -66 不判、第二帧却"跨步只 4dB"照过 ⇒ 误开门。
+        val crossedNear = newFrame && !frameAfterGap && !inGapRecovery &&
+            v1 != null && v1 < enterThreshold && judged >= enterThreshold
+        val crossedFar = newFrame && v1 != null && v1 > exitThreshold && judged <= exitThreshold
+
+        // ★★★ 3.16.22（用户 2026-10-16）：「**趋势解锁**」—— 做成**用户开关**（默认**关**），
+        //   不再内置默认开。用户原话：「好多人是可以用的呀，只是有部分人出现了这个问题，
+        //   **你不能一刀直接切**。」
+        //
+        //   问题（只影响一部分用户）：判定窗只有 10dB（进 -70 / 离 -80），而手机**揣兜 /
+        //   被身体遮挡**会让**同一物理位置**的 RSSI 整体下移 10~15dB（用户实测：手拿到车边
+        //   -63dBm，揣兜只有 -73~-78dBm）⇒ 揣兜走近永远上穿不了 -70，人贴到车边也不解锁（罚站）。
+        //   （Android 没有公开的「是否在口袋里」API；传感器只能做辅助，见 AdvancedConfig 说明。）
+        //
+        //   开关语义：
+        //     · **关（默认）** ⇒ 本判据整块不生效，判定 100% 走原来的绝对阈值 —— 存量用户零变化；
+        //     · **开** ⇒ 解锁方向改用「**趋势 + 曲率**」，★3.16.33 判据**六条**（用户定案），
+        //       全部是**形状 / 时间 / 位置**量，**没有一条问「涨了多少 dB」**（跑走快慢彻底无关）：
+        //       ① **方向朝上**：D = 末值 − 窗内最低值 > 0（窗内最低 = 比较基准，不受兜里整体下移影响）；
+        //       ② **形状直**：绕路比 R = L/D ≤ 门限（L = 相邻差绝对值之和＝实际路程；
+        //          R≈1 直坡＝真走近，R 很大＝来回折返＝站定漂移。门限 = [prox.trendBendMaxX10]/10，
+        //          默认 1.6，**这就是用户调解锁灵敏度的曲率旋钮**）；
+        //       ③ **单步不跳**：|dy| ≤ [prox.stepJumpDb]（拦一帧内的暴跳）；
+        //       ④ **位置够近**：judged > 动态地板（[effectiveNearFloor]：比锁车基线明显强了即脱离远侧）；
+        //       ⑤ **防空窗/单窗抖动**：窗内相邻样本间隔 ≤ max(2.5s, 跨度/2)（扫描空窗后的第一窗不判，
+        //          冀E 实锤：14s 空窗后 -89 跳上 -75 平台，裸判据会提前 65s 误解锁），
+        //          且**相邻前一窗**也满足形状条件（两窗确认）；
+        //       ⑥ **窗内无曲率尖峰**：max|d2y| < [prox.trendSpikeDb]（掏出手机式「台阶」
+        //          的二阶差分是 ±30dB 级尖峰，真走近全程 ±1~5 —— 整窗拒判，净化摊薄也兜得住）。
+        //       反直觉点：台阶的 R 也是 1.0，**拦台阶不能靠 R**，靠 ⑤持续性 + ⑥尖峰 + ③单步三道。
+        //       「趋势跨度」= 时间旋钮（窗越长越不灵敏），②门限 = 形状旋钮，两旋钮正交。
+        //       同时示波器隐藏解锁阈值线（那条线对趋势判定已无意义）。
+        //
+        //   为什么安全：
+        //     ① 解锁是**安全方向**（多解一次不会把人困在车外）；
+        //     ② 深远区漂移全部卡在 ④ 地板上（6 用户 3160 样本回放：漂移触发 180 次，误解锁 0）；
+        //     ③ 掏出手机（台阶）：⑥ 整窗拒判 + 之后平台 D=0 永不触发 —— 不会掏个手机就解锁；
+        //     ④ 锁车方向一字不动（不可逆方向，防误锁确认照旧）。
+        //   ⚠ [prox.trendBendMaxX10] = 0 ⇒ 连趋势路径也关掉（留作高级设置里的兜底）。
+        //   ★ 3.16.43：trendOn / trendWinMs / 曲率区间已在函数前段统一读好（曲率区间要用跨度换算坡度）。
+        // ★ 3.16.33：绕路比门限（×10 存整数，16 = 1.6）。0 = 停用趋势判据。
+        // ★★★ 3.16.51（用户 2026-10-18 20:05「我要的是一个曲率」）：绕路比独立旋钮已从设置页删除，
+        //   门限改为**由「曲率基准」自动推导**：基准×2（默认 8 → 16 = R≤1.6，与原默认完全一致，
+        //   行为零变化）。基准 3~30 ⇒ R 上限 0.6~6.0；coerceAtLeast(10) 保证 R≥1.0（L≥D 物理下限）。
+        //   旧 prefs 里残留的 trendBendMaxX10 自定义值不再读取。
+        val bendMaxX10 = if (trendOn) maxOf(10, (curvBase * 2.0).toInt()) else 0
+        /* ★★★ 3.16.55（PLATE_0001 21:40 罚站 25s 实锤）：**大涨幅放宽绕路比**。
+           窗内净涨 ≥15dB 的真走近，绕路比门限 ×2 —— 车边多径/遮挡会让窗内带折返抖动，
+           净涨 30dB 的真实走近被 R=1.67~2.73 连拒 20s（「折返/漂移形状」）。
+           小幅缓坡仍按原门限严判（防误锁一点不放松）；单步/尖峰/空窗三道闸照旧全过才动作。 */
+        val trendRLimitX10: (Double) -> Int = { rise ->
+            if (rise >= 15.0) bendMaxX10 * 2 else bendMaxX10
+        }
+        // ★ 3.16.32：动态地板 —— 见 [effectiveNearFloor]。
+        val nearFloor = effectiveNearFloor(exitThreshold)
+        // ★ 3.16.33：每帧都算窗形状（两窗确认需要上一帧的形状结果）。
+        //   ★ 3.16.43：**与趋势开关解耦** —— 锁车方向也要用这个窗（上锁曲率同理要生效）。
+        //
+        //   ⚠ 采样稀疏时窗口自动放大：PLATE_0001 15:40 实测常连探针约 **4 秒一个点**，
+        //     「趋势跨度 5 秒」的窗里只有 1~2 点 ⇒ pathBend 返回 null ⇒ 趋势解锁彻底失效（罚站）。
+        //     所以不够 3 点就按 2× / 3× 扩窗，坡度用**实际窗长**换算（见下方 effSec）——
+        //     判据仍是「每秒涨多少」，扩窗不改变语义，只保证有足够的点算出这条斜率。
+        var usedWinMs = curvWinMs
+        var bend = try { rssiFilter.pathBend(usedWinMs) } catch (_: Throwable) { null }
+        if (bend == null || bend.n < 3) {
+            usedWinMs = curvWinMs * 2
+            bend = try { rssiFilter.pathBend(usedWinMs) } catch (_: Throwable) { null }
+        }
+        if (bend == null || bend.n < 3) {
+            usedWinMs = curvWinMs * 3
+            bend = try { rssiFilter.pathBend(usedWinMs) } catch (_: Throwable) { null }
+        }
+        val effSec = usedWinMs / 1000.0
+        val slopeLo = needRise / effSec
+        /* 上限 = 下限 × 4（**刻意放宽**：「范围要大」）。5 秒窗 ⇒ 最多 24dB / 5s 仍算走近；
+           真正一帧窜 28dB 的突变由单步闸（stepJump 20dB）先拦，这里只是第二道。 */
+        val slopeHi = slopeLo * 4.0
+        val slopeOk = bend != null && bend.slope in slopeLo..slopeHi
+        val riseOk = bend != null && bend.D >= needRise
+        val gapLimitMs = maxOf(TREND_GAP_MS, trendWinMs / 2)
+        /* ★★★ 3.16.43：**曲率区间**（见上方 base → 区间的推导）。
+             ⑥ 条判据里，原来的「D>0」「maxD2<spikeMax」升级成：
+               · D ≥ needRise      —— 涨得够（平线/漂移过不去）
+               · slope ∈ [lo, hi]  —— 坡度在区间内（太缓=没在走，太陡=突变）
+               · maxD2 ≤ bendMax   —— 没台阶
+             R（绕不绕）与 stepJump（单步暴跳）保持不变，两者与本区间正交。 */
+        val shapeOk = bend != null && bend.D > 0 &&
+            riseOk &&
+            slopeOk &&
+            bend.R <= trendRLimitX10(bend.D.toDouble()) / 10.0 &&
+            abs(dy) <= stepJump &&
+            bend.maxD2 <= bendMaxDb &&
+            bend.maxGapMs <= gapLimitMs
+        val prevShapeOk = lastTrendShapeOk
+        lastTrendShapeOk = shapeOk
+        // ★ 趋势路径 = 六条判据缺一不可（帧级「平滑穿越」准入 smoothNear 继续叠加保留）。
+        val relLiftOk = newFrame && trendOn && shapeOk && prevShapeOk && judged > nearFloor
+        val crossedNearRel = relLiftOk && smoothNear
+
+        // ⚠ 若被相对提升判据兜住了，就不打「判定拦截」（否则日志自相矛盾：拦了又立刻解锁）
+        if (newFrame && crossedNear && !smoothNear && !crossedNearRel) {
+            log("判定拦截：跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}（门限 $stepJump/$bendMaxDb）｜" +
+                "靠近方向 平滑穿越未成立（净化 $v1 → $judged 跨线）")
+        }
+        // ★ 3.16.33：形状条件差哪条，如实写日志（免得开了「趋势解锁」却不动作、日志一片空白）。
+        if (newFrame && trendOn && !shapeOk && bend != null) {
+            val why = when {
+                bend.D <= 0 -> "窗内没有净提升（末值 ${bend.base + bend.D} ≤ 基准 ${bend.base}）"
+                !riseOk -> "净涨幅 ${bend.D}dB < 下限 ${"%.1f".format(needRise)}dB（太平缓，只在噪声里抖）"
+                !slopeOk -> "坡度 ${"%.2f".format(bend.slope)}dB/s 不在区间 ${"%.2f".format(slopeLo)}~${"%.2f".format(slopeHi)}（" +
+                    (if (bend.slope < slopeLo) "太缓=没在走" else "太陡=突变") + "）"
+                bend.R > trendRLimitX10(bend.D.toDouble()) / 10.0 ->
+                    "绕路比 R=${"%.2f".format(bend.R)} > 门限 ${trendRLimitX10(bend.D.toDouble()) / 10.0}" +
+                        (if (bend.D >= 15) "（大涨幅已放宽 ×2）" else "") + "（折返/漂移形状）"
+                abs(dy) > stepJump -> "单步 ${dy}dB > $stepJump"
+                bend.maxD2 > bendMaxDb -> "窗内曲率尖峰 ${bend.maxD2}dB > $bendMaxDb（台阶/突变形状）"
+                else -> "窗内采样空档 ${bend.maxGapMs / 1000.0}s > ${gapLimitMs / 1000.0}s（空窗后的第一窗不判）"
+            }
+            log("趋势形状未过：$why ｜ 窗=${usedWinMs / 1000.0}s 样本=${bend.n} 地板=$nearFloor")
+        }
+        if (newFrame && crossedFar && !smoothFar) {
+            log("判定拦截：跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}（门限 $stepJump/${(bendMaxDb * 3) / 2}）｜" +
+                "远离方向 平滑穿越未成立（净化 $v1 → $judged 跨线）")
+        }
+        val nearHitAbs = crossedNear && smoothNear
+        /* ★★★ 3.16.40（用户 2026-10-18）：**趋势接管时关掉绝对阈值通道**。
+           原实现 3.16.22 起一直是 `nearHit = nearHitAbs || crossedNearRel`（并联），
+           与「趋势解锁：已开启（解锁改用趋势+曲率判定，**解锁阈值线隐藏**）」的开关
+           文案完全矛盾 —— 阈值线藏起来了，判定却照跑，用户看到的就是：
+           **阈值线上明明没有曲线穿过，门却开了**。
+
+           实锤（PLATE_0002 / 20261018.log）：
+             · 13:02:34 解锁 → 「净化 -74 → -73 平滑上穿 -73」= 绝对阈值通道，**只差 1dB**；
+             · 13:03:31 解锁 → 「趋势解锁：净化 -88 → -76 提升 12dB，未上穿绝对阈值 -73」。
+           同一次下车两条通道各开一次门 ⇒ 长下坡上「锁了又开」。
+
+           现在改成**互斥**：趋势生效则只认形状判据；趋势参数被关（bendMaxX10=0）
+           或形状窗拿不到（bend=null：样本不足/异常）时，**退回**绝对阈值通道，
+           保证任何情况下都有一条解锁路径存在，不会把用户关在车外。 */
+        val trendTakeover = trendOn && bendMaxX10 > 0 && bend != null
+        /* ★★★ 3.16.44（用户 2026-10-18 18:53「趋势靠近解锁也加入阈值判定」）：
+           3.16.40 的互斥改成**双条件** —— 趋势接管时必须「形状过 + 净化值平滑上穿解锁阈值」
+           两条都成立才解锁。实锤动机：PLATE_0002 13:03:31「-88 → -76 提升 12dB」在未上穿
+           -73 的情况下被趋势通道开门 —— 形状对了但绝对位置还远（电梯里下行？隔墙位姿变化？）
+           就是误解锁源。现在趋势只负责"形状像走近"，最终开门仍要值真的够近（≥ enterThreshold）。
+           ⚠ 与 3.16.40 记录的"长下坡锁了又开"不冲突：那条是**锁车方向**的事，解锁方向
+           加阈值只会让门更难开、不会更难关。
+           ⚠ 保证仍有解锁路径：形状窗拿不到（bend=null）时退回纯阈值通道，同 3.16.40。 */
+        val nearHit = if (trendTakeover) {
+            // ★★★ 3.16.55：归位补判 —— 归位（连续两帧 ≥ 进入阈值）已证明"人确实到了近侧"，
+            //   归位后 2 分钟内趋势形状合格的帧直接算过：等一个不可能再发生的"上穿"
+            //   是把解锁事件吞在归位护栏里（PLATE_0001 21:40 罚站 25s 的真凶）。
+            val relocatedRecently = relocatedNearAt > 0L && now - relocatedNearAt < 120_000L
+            (crossedNearRel && nearHitAbs) || (crossedNearRel && relocatedRecently)
+        } else nearHitAbs
+        // ★ 3.16.44：趋势形状过了但没上穿阈值 ⇒ 如实记一笔（原来是"阈值通道已关"，语义已变）。
+        //   ★ 3.16.55：归位补判窗口内不再打这条（形状过即解锁，日志换到解锁行）。
+        val relocatedRecently = relocatedNearAt > 0L && now - relocatedNearAt < 120_000L
+        if (newFrame && trendTakeover && crossedNearRel && !nearHitAbs && !relocatedRecently) {
+            log("趋势形状已过：窗 ${usedWinMs / 1000.0}s 内 ${bend?.base} → $judged 净涨 ${bend?.D}dB，" +
+                "但未平滑上穿解锁阈值 $enterThreshold ⇒ **不判解锁**（3.16.44 起解锁=形状+阈值双条件）")
         }
 
-        // 对外方向（[isDrivingLike] 读它）：正在攒「靠近」= 递增；正在攒「远离」= 递减；否则 0。
-        rssiTrendDir = when {
-            nearStreak > 0 -> 1
-            farStreak > 0 -> -1
-            else -> 0
-        }
-
-        // ★★★ 3.15.49（用户 2026-10-11）：两个可选趋势开关的判据。
-        //   · trendUp   = 递增（rate ≥ +[TREND_RATE_MIN]=2.0 dB/s）
-        //   · trendDown = 强递减（rate ≤ −[TREND_RATE_HYST_LOCK]=5.0 dB/s，与迟滞带一致）
-        //   速率为 NaN（窗口未就绪 / 样本不足）⇒ 视为"趋势暂不可用"，两个条件都不成立。
-        val trendUp = !rate.isNaN() && rate >= TREND_RATE_MIN
-        val trendDown = !rate.isNaN() && rate <= -TREND_RATE_HYST_LOCK
-
-        // ── 解锁：阈值连续确认（必过）**∧**（若开「解锁趋势判定」）趋势递增 —— **串联** ──
-        //   串上趋势后：人在远处、只是转身动了一下（RSSI 无上升趋势，或根本没到进入阈值）⇒ 不解锁。
-        if (currentState != State.NEAR && nearStreak >= CONN_NEAR_CONFIRM && (!unlockTrend || trendUp)) {
+        // ── 解锁：平滑上穿进入阈值（或 ★3.16.22 趋势解锁：提升量达标）──
+        //   ★ 3.16.55：归位补判窗口内状态已是 NEAR 也允许进门（进门后立刻清标记，
+        //     恢复"状态 NEAR 不重复解锁"的常态；标记只活 2 分钟）。
+        val unlockFresh = currentState != State.NEAR ||
+            (relocatedNearAt > 0L && now - relocatedNearAt < 120_000L)
+        if (unlockFresh && nearHit) {
             currentState = State.NEAR
             proximityState = "靠近"
-            // ★ 3.15.85：解锁成功 → 动态偏移往**负**走（更难再判远/锁车），防刚解锁又锁
-            rssiFilter.onSuccess(true)
-            log(">>> 靠近（源=$srcTag RSSI=$rawSample 净化=$judged ≥ 进入阈值 $enterEff，近$nearStreak" +
-                (if (unlockTrend) "｜趋势+${"%.1f".format(rate)}dB/s" else "") + "）→ 蓝牙解锁 <<<")
+            relocatedNearAt = 0L
+            // ★ 3.16.40：日志分支跟**判定来源**严格一致（原来用 nearHitAbs 判断，
+            //   趋势接管时两条判据同时成立会误写成「平滑上穿」，又一次把人带偏）。
+            if (!trendTakeover) {
+                log(">>> 靠近（源=$srcTag 净化 $v1 → $judged 平滑上穿 $enterThreshold，跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}）→ 蓝牙解锁 <<<")
+            } else {
+                log(">>> 靠近（源=$srcTag **趋势解锁**：窗 ${usedWinMs / 1000.0}s 内 ${bend?.base} → $judged " +
+                    "净涨 ${bend?.D}dB（下限 ${"%.1f".format(needRise)}）路程 ${bend?.L}dB" +
+                    " 坡度 ${bend?.let { "%.2f".format(it.slope) } ?: "—"}dB/s（区间 ${"%.2f".format(slopeLo)}~${"%.2f".format(slopeHi)}）" +
+                    " 绕路比 R=${bend?.let { "%.2f".format(it.R) } ?: "—"}≤${trendRLimitX10((bend?.D ?: 0).toDouble()) / 10.0}" +
+                    " 尖峰 ${bend?.maxD2}dB≤$bendMaxDb；" +
+                    (if (relocatedRecently) "★3.16.55 归位补判（位置已由归位判据背书）" else "已平滑上穿解锁阈值 $enterThreshold") +
+                    "）→ 蓝牙解锁 <<<")
+            }
             refreshNotification(force = true)
             pushState()
+            scopeAddTrigger(now, "unlock")   // ★ 3.15.91：解锁标注
             autoAction("unlock")
             return
         }
 
-        // ── 锁车：阈值连续确认 **∨**（若开「离开趋势判定」）趋势强递减 —— **并联** ──
-        //   并上趋势后：远场梯度平缓、慢速走远时阈值上不去，趋势递减可提前放行，治"走出范围还不锁"。
-        //   ★★★ 3.15.84：外加 `!thawed` —— 刚解冻那轮的**趋势速率**同样是拿解冻前的旧窗算的，
-        //   不可信；阈值那条已靠 streak 清零挡住，这里补上趋势那条（两条判据都要挡全）。
-        if (currentState != State.FAR && !thawed && (farStreak >= farConfirm || (leaveTrend && trendDown))) {
+        // ── 锁车：平滑进入远侧 + 持续确认（★ 3.15.108 车内误锁护栏保留；解冻轮不判锁）──
+        //
+        //   起点 = 平滑地处于远侧（[farEnter]，含「下穿那一刻」与「之后平稳停在远侧」）；
+        //   起点后只要值仍在远侧就继续累计，累计够 [FAR_CONFIRM_MS] 才真锁。
+        //   信号回上安全区 ⇒ 计时清零、下次重新攒。
+        //   为什么保留「持续确认」：兜里遮挡造成的缓降（judged -62→-81）本身是**平滑**的，
+        //   光靠曲率拦不住，必须靠「降下去又回来不算数」兜。⚠ 只加在锁车方向（解锁一字不拖）。
+        //   ★★★ 3.16.43（用户 2026-10-18：「上锁曲率压根没生效」）：
+        //     判「进入远侧」不再只看「值 ≤ 离开阈值」——那会**贴着线抖也算**。
+        //     PLATE_0001 15:40:36 实测：净化 -81 vs 阈值 -80，只低 1dB、坡度≈0、弯折 -1dB ⇒ 锁了车。
+        //     现在必须满足「曲线确实在往下走」之一：
+        //       ① 已经掉得够深：judged ≤ 阈值 − FAR_MARGIN_DB（默认 6dB，等效穿越余量）；
+        //       ② 坡度够负：窗内回归斜率落在 [−slopeHi, −slopeLo]（**同一区间镜像**：
+        //          太缓=贴着线抖，太陡=突变下坠/遮挡，两头都不算）。
+        //     贴着阈值线只抖 1~2dB 的，两条都不成立 ⇒ 不锁。
+        //   ★★★ 3.16.44（用户「按用户体验优先级修复」#5「解了又锁」）：
+        //     解锁成功后 [UNLOCK_LOCK_SUPPRESS_MS]（8s）内**不启动/不保持锁车计时**。
+        //     现场实锤（PLATE_0003 / 3.16.31 / 16:52 截图）：解锁（绿）后 6 秒就上锁（橙），
+        //     而上锁那刻信号 ≈-48 且在往上冲 —— 离开阈值还有 32dB，锁车判据在数学上
+        //     不可能成立 ⇒ 那次上锁是解锁动作打断判定链、judged 沿用旧低值（前 80 秒
+        //     一直平在 -80）造成的假成立。放在 [ActionFeedback.lastUnlockOkAt] 里记时刻，
+        //     因为所有成功路径（蓝牙/云端/手动）都走 report()。
+        val unlockSuppress =
+            (System.currentTimeMillis() - ActionFeedback.lastUnlockOkAt) < UNLOCK_LOCK_SUPPRESS_MS
+        val farZone = judged <= exitThreshold
+        val farDeep = judged <= exitThreshold - FAR_MARGIN_DB
+        val farSlopeOk = bend != null && bend.slope <= -slopeLo && bend.slope >= -slopeHi
+        val farCurvOk = farDeep || farSlopeOk
+        val farEnter = farZone && smoothFar && farCurvOk && !unlockSuppress
+        if (!thawed && currentState != State.FAR && !unlockSuppress &&
+            (farEnter || (farSinceAt > 0L && farZone))) {
+            if (farSinceAt <= 0L) farSinceAt = now
+            val heldMs = now - farSinceAt
+            if (heldMs >= FAR_CONFIRM_MS) {
+                currentState = State.FAR
+                proximityState = "远离"
+                log(">>> 远离（源=$srcTag 平滑进入远侧 $exitThreshold → 净化 $judged" +
+                    "，已持续 ${heldMs / 1000}s，跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}" +
+                    "，坡度=${bend?.let { "%.2f".format(it.slope) } ?: "—"}dB/s（区间 ${"%.2f".format(-slopeHi)}~${"%.2f".format(-slopeLo)}）" +
+                    (if (farDeep) "，已低于阈值 ${FAR_MARGIN_DB}dB" else "") + "）→ 蓝牙锁车 <<<")
+                refreshNotification(force = true)
+                pushState()
+                scopeAddTrigger(now, "lock")   // ★ 3.15.91：锁车标注
+                autoAction("lock")
+                return
+            } else if (now - farConfirmLogAt >= 2000L) {
+                farConfirmLogAt = now
+                log("远离确认中：净化=$judged ≤ $exitThreshold 已持续 ${heldMs / 1000}s" +
+                    "（需 ${FAR_CONFIRM_MS / 1000}s 才锁车；信号回上则重新计时）")
+            }
+        } else {
+            // 信号回上阈值 / 不平滑被拦 / 已置 FAR / **解锁后 8s 抑制窗** ⇒ 持续确认作废，下次重新攒
+            if (unlockSuppress && farSinceAt > 0L) {
+                log("解锁后 ${UNLOCK_LOCK_SUPPRESS_MS / 1000}s 抑制窗内，锁车计时清零（防「解了又锁」）")
+            }
+            farSinceAt = 0L
+        }
+
+        // ── 状态归位（**只改状态/显示，不发任何控车命令**）──────────────────────────
+        //   ★★★ 3.16.x（实锤修，2026-10-16）：原来只对 UNKNOWN 归位 ⇒ **状态一旦是 FAR 就永远卡死**。
+        //     现场（PLATE_0001 / 20261016.log 00:44~01:04）：442 条诊断状态恒为 FAR，而
+        //     01:02~01:04 人已在车内（净化 -50~-65、帧率 4.4Hz）⇒ 界面显示「远离」。
+        //     机制：解锁只认「上穿事件」（v1 < 进入阈值 && judged ≥ 进入阈值），而人在车里时
+        //     v1 本来就在阈值之上 ⇒ crossedNear 永远 false ⇒ 永远不置 NEAR；
+        //     叠加服务重建时 restoreProximityState() 读回上次下车留下的 FAR ⇒ 卡死。
+        //     危害不止显示：状态恒 FAR 时锁车判据 `currentState != State.FAR` 恒 false
+        //     ⇒ **下车也不会锁车**（功能失效，不只是显示错）。
+        //   归位判据与 UNKNOWN 同款（连续两帧稳定在近侧），保险起见仍**不发动作** ——
+        //   解锁必须「从安全区平滑上穿」这条用户定案一字不改。
+        if (currentState != State.NEAR && v1 != null &&
+            v1 >= enterThreshold && judged >= enterThreshold) {
+            val was = currentState
+            currentState = State.NEAR
+            proximityState = "靠近"
+            // ★ 3.16.55：记录归位时刻 —— 归位 = 「上穿事件已被这次到达提前完成」，
+            //   2 分钟内形状合格的帧可以直接补判解锁（见 nearHit 计算处的 relocatedRecently）。
+            relocatedNearAt = System.currentTimeMillis()
+            log("状态归位：连续两帧 ≥ $enterThreshold（$v1/$judged）但原状态=$was，仅归位、不动作" +
+                "（★3.16.55 归位后 2 分钟内趋势形状合格将补判解锁）")
+        } else if (currentState == State.UNKNOWN && v1 != null &&
+            v1 <= exitThreshold && judged <= exitThreshold) {
             currentState = State.FAR
             proximityState = "远离"
-            // ★ 3.15.85：上锁成功 → 动态偏移往**正**走（更难再判近/解锁），防刚锁又解锁
-            rssiFilter.onSuccess(false)
-            log(">>> 远离（源=$srcTag 净化=$judged ≤ 离开阈值 $exitEff，远$farStreak/$farConfirm" +
-                (if (leaveTrend && trendDown) "｜趋势${"%.1f".format(rate)}dB/s" else "") + "）→ 蓝牙锁车 <<<")
-            refreshNotification(force = true)
-            pushState()
-            autoAction("lock")
+            log("远离状态同步：连续两帧 ≤ $exitThreshold（$v1/$judged），仅归位、不动作")
         }
-    }
-
-    /**
-     * ★★★ 3.15.12：窗口 [trendGroups] 的**最小二乘斜率 = 变化速率**（dB/s）。
-     *
-     *   · 组数不够 M 个 ⇒ 返回 [Double.NaN]（调用方据此"不判定"）；
-     *   · 纯噪声窗口斜率≈0 ⇒ 返回 ~0.0（自然落进"无趋势"档，不会误判方向）。
-     *
-     *   x 取组在窗口内的序号 0..M-1（等间隔，**1 组恒 = 1 秒**）⇒ 斜率单位 = dB/组，
-     *   数值上就等于 **dB/s**，所以阈值可以直接按速率写（[TREND_RATE_MIN] 等）。
-     *
-     *   ⚠ 3.15.8~3.15.11 这里曾经再乘一个 `(n-1)`（「等效总变化量」）——那会让窗口越长
-     *     阈值相对越松（放大 Δ），滑条调大反而更容易触发、更易误触，且响应时间调不动。
-     *     3.15.12 去掉该因子，理由与实测见常量区 [DEBOUNCE_SECS_MIN] 上方的注释。
-     */
-    private fun trendRate(): Double {
-        val n = trendGroups.size
-        if (n < maxGroups()) return Double.NaN
-        var sx = 0.0; var sy = 0.0; var sxy = 0.0; var sxx = 0.0
-        var i = 0
-        for (v in trendGroups) {
-            val x = i.toDouble()
-            sx += x; sy += v.toDouble(); sxy += x * v; sxx += x * x
-            i++
-        }
-        val den = n * sxx - sx * sx
-        if (den == 0.0) return 0.0
-        return (n * sxy - sx * sy) / den
     }
 
     // ═══════════ ★★★ 3.14.193 建 / 3.14.196 升级：运动门控（扫描直接跟随运动）═══════════
     //
-    //  用户原话（2026-10-09）：「**运动检测要灵敏。通知栏和前端显示都要同步跟上。不然用户以为
-    //  这个检测不灵敏。运动状态立马拉起扫描。运动停止，30 秒后自动关闭扫描。**」
-    //
-    //  193 那版把"不动"当**唤醒器**（能不能睡另有"已远离 + 车已锁 + 静止"三条 + 60 秒宽限期），
-    //  用户实测的感受是**不灵敏** —— 他站在车边不动时"已远离"不成立，扫描照旧一直跑。
-    //  ⇒ 196 按他的口径改成**直接跟随运动**：
-    //      一动 ⇒ 立刻拉起扫描（[MotionGate] 的 onMotion 回调）；
-    //      停止满 [MotionGate.FRESH_MS]（30 秒）⇒ 关扫描（[maybeEnterSleep]）。
-    //    灵敏度由**计步器**兜住（用户在设置页授予「运动识别」即生效，见 [MotionGate]）。
-    //
-    //  ★★★ 3.15.7（用户 2026-10-09 第 4 条）：在"跟随运动"之上再加一条 ——
-    //    **"手机在动"未必是"人在走"**：人在开车时手机随车一起动，传感器照样报"在动"，
-    //    于是扫描一直跑、白耗电。区分办法 = 看**人车相对运动趋势**：
-    //      有趋势（递增/递减）⇒ 人在走近/走远 ⇒ 该扫；
-    //      趋势恒为 0 且车一直连得上 ⇒ 人和车一起在动 = **在开车** ⇒ 不该扫。
-    //    实现集中在 [shouldKeepScanning]（两个调用点共用，避免两处条件不一致）。
-    //
-    //  ★★★ 3.15.9：上面这条 ⑤ **必须"持续成立" [DRIVING_HOLD_MS] 才认**。现场实锤（10-09）：
-    //    21:14:14 走到车边站住 → **21:14:18 就判"在开车"**（只停了 4 秒）、20:27:24 同理（13 秒），
-    //    两次都把"人在车边"停掉扫描+探针 ⇒ 之后走远不锁、走近不解。
-    //    根因 = `MotionGate.isMoving()` 是"最近 [MotionGate.FRESH_MS]=30 秒内动过"，**不是"此刻在动"**。
-
     /**
-     * ★★★ 3.15.7：**"现在该不该继续扫描"的唯一判据**（[maybeEnterSleep] 与 [enterSleep] 共用）。
-     *
-     *  返回 true = 继续扫；false = 可以睡（停扫描 + 停探针）。
-     *
-     *  三条铁底（缺条件就不许把功能做没）：
-     *    ① App 在前台 ⇒ 恒 true（用户正开着界面，什么都不用判断，长扫描 —— 3.15.1 定案）；
-     *    ② 拿不到任何运动传感器 ⇒ 恒 true（[MotionGate.isAvailable]）；
-     *    ③ 刚被叫回来的观察窗内 ⇒ 恒 true（[scanGraceUntil]）。
-     *
-     *  然后是"有没有必要扫" —— **扫描的目的只有一个：发现人车相对运动**。
-     *    ④ 手机静止满 [MotionGate.FRESH_MS]（30 秒）⇒ 没必要扫；
-     *    ⑤ ★★★ **手机在动、但"人车无相对运动"（趋势恒为 0）⇒ 这是"在开车"的特征**
-     *       （人和手机一起随车动，与车的位置从来没变）⇒ 也没必要扫。
-     *       用户 2026-10-09 第 4 条原话：「没有趋势说明人和车辆不做相对运动。这个就不能再去控车了，
-     *       运动感知的逻辑也要把这一块加上，不然人在开车的过程中，他还是会一直扫描，费电，
-     *       所以运动状态要确保是人运动。而不是在开车。」（不控车那一半在 [evaluateProximity]）
-     *
-     *  ⚠ ⑤ 的成立条件很**严**，必须三条同时满足**且连续保持 [DRIVING_HOLD_MS]（120 秒）**，
-     *    才敢判"在开车"：
-     *       [trendReady]（组数够 M 个）+ `rssiTrendDir == 0`（无相对运动）+ [GattProbe.isConnected]。
-     *     —— 人在走路时趋势会变（递增/递减）⇒ 不睡；
-     *        人还没走到车边、根本连不上车 ⇒ 也不睡（保守，宁可多扫一会儿）；
-     *        ★ 人**站在车边**，最多撑 30 秒（此后 `isMoving()` 变 false ⇒ 条件断、计时清零）
-     *          ⇒ **永远凑不满 120 秒**，不会再被误判成"在开车"。
-     *        只有"连得好好的、位置又一直不变"这一种情况才判"在开车"。
+     * ★★★ 3.15.9x（用户）：示波器「息屏取样本」—— 开启/关闭诊断模式。
+     *   只采样本、不发任何控制指令；开启后持 WakeLock + 恒扫，息屏也持续采样推送。
      */
-    private fun shouldKeepScanning(): Boolean {
-        if (QinlApp.appInForeground) return true
-        if (!MotionGate.isAvailable()) return true
-        if (System.currentTimeMillis() < scanGraceUntil) return true
-        if (!MotionGate.isMoving()) return false              // ④ 静止 ⇒ 可以睡
-        // ⑤ 在动：再区分"人在走"与"人在开车"
-        //
-        //   ★★★ 3.15.9：**必须"持续成立" [DRIVING_HOLD_MS] 才认**（原先是当轮成立就当开车）。
-        //     为什么：`isMoving()` = "最近 30 秒内动过" ≠ "此刻在动" ⇒ 人**刚走到车边站住**的那
-        //     30 秒里条件会被误命中（现场 21:14:18 只站了 4 秒就被判"在开车"、20:27:24 同理）。
-        //     站车边最多撑 30 秒就会因 `isMoving()` 变 false 而自动清零 ⇒ 永远凑不满 120 秒；
-        //     真开车是分钟级持续 ⇒ 照常省电。
-        val drivingLike = trendReady() && rssiTrendDir == 0 && GattProbe.isConnected()
-        if (!drivingLike) {
-            drivingLikeSince = 0L
-            return true
-        }
-        val nowMs = System.currentTimeMillis()
-        if (drivingLikeSince == 0L) drivingLikeSince = nowMs
-        return nowMs - drivingLikeSince < DRIVING_HOLD_MS
-    }
-
-    /** ★ 3.15.7：把"为什么可以睡"写成一行，给日志和通知用。 */
-    private fun sleepWhyText(): String {
-        if (!MotionGate.isMoving()) {
-            val ago = MotionGate.lastMotionAgoMs()
-            return "已静止 " + (if (ago >= 0) "${ago / 1000}s" else "—")
-        }
-        val held = if (drivingLikeSince > 0L)
-            (System.currentTimeMillis() - drivingLikeSince) / 1000 else 0L
-        return "在动但人车无相对运动（趋势=0）已持续 ${held}s ≥ ${DRIVING_HOLD_MS / 1000}s，判为在开车"
-    }
-
-    /**
-     * 每轮判定后问一次：「该不该继续扫？」不该就关扫描省电。
-     *
-     *  ⚠ 真正的动作在 [enterSleep]，而且**必须 post 到主线程** ——
-     *    本函数是在扫描协程里调的，而 enterSleep 要 cancel 的正是那条协程自己。
-     */
-    private fun maybeEnterSleep() {
-        if (sleepMode) return
-        if (shouldKeepScanning()) return
-        handler.post { enterSleep() }
-    }
-
-    /**
-     * 关扫描（省电）：停扫描 + 停探针，只留运动传感器在监听（计步/显著运动都跑在硬件 hub 里，很省电）。
-     *
-     * ⚠ 只在**主线程**执行（[maybeEnterSleep] 与唤醒钩子都 post 过）。
-     */
-    @Synchronized
-    private fun enterSleep() {
-        if (sleepMode) return
-        // 再确认一次：post 排队期间状态可能已变 ⇒ 那就别关。
-        if (shouldKeepScanning()) return
-        sleepMode = true
-        sleepSinceAt = System.currentTimeMillis()
-        val why = sleepWhyText()
-        log("运动门控 ▶ 停扫描（$why）→ 停扫描、停探针；一动立刻恢复；最长 ${SLEEP_MAX_MS / 60_000} 分钟自动唤醒")
-        // ★★★ 3.15.9：**睡下去的同时把运动门控"重新武装"**。
-        //   不重新武装的后果（10-09 现场）：若是在"运动途中"睡的（人刚走到车边站住被判在开车），
-        //   MotionGate 里 `lastMotionAt` 还是新鲜的 ⇒ 之后一路走远都**不算跃变** ⇒ onMotion 永不触发
-        //   ⇒ 扫描永远叫不回来，只能等 30 分钟兜底。清零后：睡中走一步就立刻醒。
-        try { MotionGate.rearmOnSleep() } catch (_: Throwable) {}
-        try { scanJob?.cancel() } catch (_: Throwable) {}
-        scanJob = null
-        continuous = false
-        scanRegistered = false
-        try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Throwable) {}
-        try { GattProbe.stop() } catch (_: Throwable) {}
-        // ★ 3.14.196：通知栏与前端**立刻**显示"已停扫描（省电）"，不等下一轮。
-        refreshMotionUi("运动停止 · $why")
-        handler.removeCallbacks(sleepWatchdog)
-        handler.postDelayed(sleepWatchdog, SLEEP_MAX_MS)
-    }
-
-    /**
-     * 恢复扫描：把扫描与探针叫回来。三条触发路径 ——
-     *   ① 检测到运动（[MotionGate] 的 onMotion 回调）—— **主要路径**；
-     *   ② 外部请求唤醒（打开 App / 点「扫描附近车机」/ 手动控车 / 自动绑定，走 [requestWake]）；
-     *   ③ 定时兜底（[sleepWatchdog]，最长 30 分钟，防传感器长时间不触发）。
-     *
-     * ⚠ 服务被拉起 / 进程重启**不走这里** —— 那条路在 [onCreate] 里直接把 sleepMode 清成 false。
-     */
-    @Synchronized
-    private fun exitSleep(reason: String) {
-        if (!sleepMode) return
-        val slept = if (sleepSinceAt > 0L) (System.currentTimeMillis() - sleepSinceAt) / 1000 else 0L
-        sleepMode = false
-        sleepSinceAt = 0L
-        lastWakeAt = System.currentTimeMillis()
-        // ★★★ 3.15.1 二次（第 5 条「五和四的改动方式一样」）：**每次被叫回都给 30 秒观察窗**。
-        //   没有它，30 分钟兜底唤醒（sleepWatchdog）之后 lastMotionAt 还是 30 分钟前那个值
-        //   ⇒ isMoving() 立刻 false ⇒ 下一轮马上又睡回去 = "醒了等于没醒"。
-        grantScanGrace()
-        handler.removeCallbacks(sleepWatchdog)
-        log("运动门控 ■ 恢复扫描（$reason）｜停了 ${slept}s → 扫描与探针已叫回")
-        if (isRunning) {
-            restartScanning()
-            try { GattProbe.ensureStarted(this) } catch (_: Throwable) {}
-        }
-        // ★ 3.14.196：通知栏/前端**立刻**从"已停扫描"切回"运动中 · 扫描中"。
-        refreshMotionUi("运动恢复（$reason）")
-    }
-
-    /**
-     * ★★★ 3.14.196：把「运动 / 扫描」的实时状态**立刻**同步到通知栏与前端。
-     *
-     *  为什么要一个专用入口 —— 用户点名「**通知栏和前端显示都要同步跟上**」：
-     *  原有的刷新都挂在**扫描循环**里（每轮 pushState + 2 秒节流的 refreshNotification），
-     *  而"运动开始"与"运动停止满 30 秒"这两个关键时刻**恰好都不在那条链上**
-     *  （一个发生在睡中、扫描循环没跑；另一个刚把循环停掉）⇒ 界面/通知会停在旧状态，
-     *  看起来就像"这个检测不灵敏"。
-     *
-     *  [pushState] 内部虽也调 refreshNotification，但它有 2 秒节流；这里**再直接 updateNotification
-     *  一次**，保证通知栏与前端同一拍更新；[reason] 非空时额外留一行日志便于回看。
-     */
-    private fun refreshMotionUi(reason: String?) {
-        try { pushState() } catch (_: Throwable) {}
-        try { updateNotification(notificationText()) } catch (_: Throwable) {}
-        if (reason != null) {
-            try { log("运动状态同步：$reason") } catch (_: Throwable) {}
+    private fun applyDiagMode(on: Boolean) {
+        // ★★★ 3.15.9x：持久化 —— 划掉后台杀进程后，服务重建时据此恢复，而不是丢开关。
+        try { CredentialManager.put(DIAG_MODE_KEY, if (on) "1" else "0") } catch (_: Throwable) {}
+        if (on) {
+            try {
+                diagWakeLock?.release()
+                diagWakeLock = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qinl:diagScope")
+                    ?.apply { setReferenceCounted(false); acquire(WAKELOCK_LEASE_MS) }
+            } catch (_: Throwable) {}
+            // ★ 3.15.93：不再 restartScanning —— 持续扫描本来就不断，重启只是白烧一次
+            //   startScan 配额（服务重建恢复 diagMode 时正是配额风暴的一环）。
+            // ★ 3.15.97：过滤器换成可 offload 的 UUID 组 ⇒ bump 纪元让主循环重挂（不重启扫描）。
+            bumpScanFilterEpoch()
+            log("诊断模式 ▶ 息屏取样本：持 WakeLock + 恒扫 + UUID 过滤（息屏可存活，已持久化）")
+        } else {
+            try { diagWakeLock?.release() } catch (_: Throwable) {}
+            diagWakeLock = null
+            bumpScanFilterEpoch()   // ★ 3.15.97：切回真身/MAC 过滤
+            log("诊断模式 ■ 已关闭：恢复恒扫（已持久化）")
         }
     }
 
-    /** ★ 3.14.143：把连接态样本喂进中位数窗口，返回当前中位数。 */
+    /** ★ 3.14.143（3.15.9x 改次方平滑）：把连接态样本喂进窗口，返回**功率域平均**。
+     *  RSSI 是 dBm（对数刻度），直接算术平均（中位数/去极值平均都算）会被对数刻度扭曲、
+     *  中位数还会"样本一换台阶跳"（曲线锯齿）。正确做法是**次方函数**：先 10^(dBm/10)
+     *  转回线性功率，在功率域求平均，再 10·log10 转回 dBm —— 连续、平滑、且天然抗野值
+     *  （野值在功率域占比极小，不像 dB 域那样直接左右中位）。 */
     private fun pushConnSample(v: Int): Int {
         connWindow.addLast(v)
         while (connWindow.size > CONN_WINDOW) connWindow.removeFirst()
-        return connWindow.sorted()[connWindow.size / 2]
+        var sum = 0.0
+        for (r in connWindow) {
+            sum += Math.pow(10.0, r / 10.0)
+        }
+        val avgP = sum / connWindow.size
+        return Math.round(10.0 * Math.log10(avgP)).toInt()
     }
 
-    /**
-     * ★★★ 3.14.134（用户 2026-10-05：「再看一下息屏为什么扫描不到」）：
-     *   一行说清「现在到底卡在哪一层」。只在「超过 60 秒没扫到目标广播」时由
-     *   [evaluateProximity] 打出，正常时不产生任何日志，**也不参与任何判定**。
-     *
-     *   要能一眼区分三种完全不同的病因：
-     *     · 屏=亮 且 一切正常 → 是「车真的不在附近」，不是故障；
-     *     · 屏=灭 + Doze=是 / 省电=开 → 是系统省电把进程按住（Doze / HyperOS 省电策略）；
-     *     · 屏=灭 + 后台定位=无 → 是 Android 10+ 的硬规则：后台扫描结果被整个丢弃，
-     *       必须在设置里把定位授成「始终允许」；
-     *     · 电池白名单=无 → 白名单没生效，Doze / App Standby 会照样冻结。
-     */
-    private fun stuckSnapshot(now: Long): String {
-        val pm = try { getSystemService(Context.POWER_SERVICE) as? PowerManager } catch (_: Throwable) { null }
-        val screenOn = try { pm?.isInteractive ?: true } catch (_: Throwable) { true }
-        val dozing = try { pm?.isDeviceIdleMode ?: false } catch (_: Throwable) { false }
-        val powerSave = try { pm?.isPowerSaveMode ?: false } catch (_: Throwable) { false }
-        val ignoringOpt = try { pm?.isIgnoringBatteryOptimizations(packageName) ?: false } catch (_: Throwable) { false }
-        val bgLoc = hasBackgroundLocation(this)
-        val gap = if (lastSeenAt > 0L) (now - lastSeenAt) / 1000 else -1L
-        return "卡住诊断 已停${gap}s｜屏=${if (screenOn) "亮" else "灭"}" +
-            "｜Doze=${if (dozing) "是" else "否"}" +
-            "｜省电=${if (powerSave) "开" else "关"}" +
-            "｜后台定位=${if (bgLoc) "有" else "无"}" +
-            "｜电池白名单=${if (ignoringOpt) "有" else "无"}"
-    }
+    // ═══════════ ★★★ 3.16.14：被挡的自动控车也要进控车台账 ═══════════
+    //
+    //   用户 2026-10-16 质疑：「如果被挡了，为什么被挡的 **控车日志里面应该有显示**才对吧？」
+    //
+    //   背景（真因）：波形上的「上锁/解锁」竖线是 `scopeAddTrigger()` 打的**判定达成**标注，
+    //     它与是否真发起控车**完全解耦**（见 3.15.91 注释）。而 [autoAction] 里任何一道门槛
+    //     过去都是 `return` 了事、**一行台账都不落** ⇒ 用户看到「波形上有条线、控制日志里
+    //     一条都没有」，直接判定 App 坏了。这不是"没锁上"，是"根本没发起、还没人告诉你"。
+
+    /** ★ 3.16.14：上一次「未执行」台账记录（原因 key + 时刻），用于同因去重。 */
+    @Volatile private var skipLogKey = ""
+    @Volatile private var skipLogAt = 0L
+
+    /** ★ 3.16.14：同一原因写台账的最小间隔（ms）—— 判定循环 200ms 一轮，不去重会刷屏。 */
+    private val SKIP_LOG_DEDUP_MS = 60_000L
 
     /**
-     * ★★★ 3.14.135（2026-10-05 实测后补）：**卡住探针**。
+     * ★★★ 3.16.14（用户 2026-10-16）：「被挡」这件事**必须落控车台账**。
      *
-     *   只做一件事：在"卡住"时用一个**不带任何 filter** 的 2 秒扫描，数一下周围到底
-     *   有几个 BLE 设备。这是把「扫不到」拆成两种病因的唯一手段：
-     *     · 探针扫到 ≥1 个设备 ⇒ **扫描器活着** ⇒ 是**车机没在广播**（车机侧休眠 / 距离 / 遮挡）；
-     *     · 探针一个都扫不到   ⇒ **本机扫描通道被系统停了** ⇒ 系统层问题（省电 / 配额 / 蓝牙栈）。
+     * 语义：`skipped=true` = 本该动作、但被门槛挡下 —— **既非成功、也非失败**（界面显示灰色「未执行」）。
      *
-     *   ⚠ 屏幕灭时不跑：Android 对**无过滤**扫描在熄屏下根本不投递结果，跑了只会得到
-     *     一个假阴性（"0 个设备"），反而误导。
-     *   ⚠ 纯诊断：2 秒后自动 stopScan，结果只进日志，**不影响判定、不常驻**。
+     * 去重：同一 `key`（原因类别，含方向）在 [SKIP_LOG_DEDUP_MS] 内**只记一条**；
+     *   不同原因（如先"静默期"后"车况门控"）各记各的，便于用户顺着时间线还原现场。
      */
-    @SuppressLint("MissingPermission")
-    private fun probeSurroundings() {
-        if (probeBusy) return
-        val pm = try { getSystemService(Context.POWER_SERVICE) as? PowerManager } catch (_: Throwable) { null }
-        if (pm?.isInteractive != true) return          // 熄屏跑无过滤扫描必假阴性
-        val scanner = try { bluetoothAdapter?.bluetoothLeScanner } catch (_: Throwable) { null } ?: return
-        probeBusy = true
-        val seen = java.util.Collections.synchronizedSet(HashSet<String>())
-        val cb = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult?) {
-                result?.device?.address?.let { seen.add(it) }
+    /**
+     * ★★★ 3.16.32（用户 2026-10-17 21:25「我要的是纯扫码功能的。我这个 APP 就是为了去除账户登录的」）：
+     *   **「临时下车」判熄火只走扫码线 —— 账户线彻底不参与，不再"账户优先 + 扫码兜底"。**
+     *
+     *   实证（PLATE_0003 · 02:00:00:00:00:03）当初失败的原因：
+     *     `…拉车况异常：还没填比亚迪账号 / 密码` → `无车况不豁免，照常自动锁车`
+     *   本 App 的产品前提就是**不要 BYD 账号密码**、只有扫码会话
+     *   （signToken/encryToken）。留一条账户线 = 给一条永远走不通的路留入口，
+     *   日志里还会冒「还没填比亚迪账号/密码」这种与产品定位相反的噪音。
+     *
+     *   唯一通道：`WatchCloud.brief()` —— watch 域，只要扫码会话，
+     *   产出与账户线 `BydLocal.toAppBrief` **完全同构**（含 engine_on），判定零改动。
+     *
+     *   拿不到（没扫码会话 / 无网 / 超时）⇒ 返回 null ⇒ 无车况不豁免、照常锁车，
+     *   与 3.16.29「必须真实获取到车况才豁免」的口径一致。
+     *   取到的真车况顺手写进 [CarStateGate] 缓存 —— 下次 20 秒内直接命中，零网络。
+     */
+    private suspend fun fetchBriefScanOnly(): Map<String, Any?>? {
+        val hasQr = try { com.qinl.car.pub.cloud.WatchCloud.hasSession() } catch (_: Throwable) { false }
+        if (!hasQr) {
+            log("…本机没有扫码授权记录（本 App 不走账户登录）→ 取不到车况")
+            return null
+        }
+        return try {
+            val b = withContext(Dispatchers.IO) {
+                com.qinl.car.pub.cloud.WatchCloud.attach(this@BleScanService)
+                com.qinl.car.pub.cloud.WatchCloud.brief()
             }
-        }
-        try {
-            val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-                .build()
-            scanner.startScan(null, settings, cb)      // 无过滤：周围有什么就收什么
-            handler.postDelayed({
-                try { scanner.stopScan(cb) } catch (_: Throwable) {}
-                probeBusy = false
-                val n = seen.size
-                log("卡住探针：周围 2s 内扫到 $n 个 BLE 设备 → " +
-                    if (n > 0) "扫描器活着，是车机没在广播（车机侧/距离问题）"
-                    else "本机一条广播都收不到，扫描通道被系统停了")
-            }, 2000L)
+            if (b.isEmpty()) {
+                log("…扫码线返回空车况")
+                null
+            } else {
+                log("…扫码线取到车况（${b.size} 字段）")
+                rememberTempParkBrief(b)
+            }
         } catch (t: Throwable) {
-            probeBusy = false
-            log("卡住探针异常：" + (t.message ?: t.javaClass.simpleName))
+            log("…扫码线取车况失败（" + (t.message ?: t.javaClass.simpleName) + "）")
+            null
         }
+    }
+
+    /** 把车况写进 [CarStateGate]（空壳不写）—— 下次判定直接吃 20s 新鲜缓存，不再拉云端。 */
+    private fun rememberTempParkBrief(b: Map<String, Any?>): Map<String, Any?> {
+        try {
+            if (b["stale"] != true) {
+                val j = JSONObject()
+                for ((k, v) in b) {
+                    try { j.put(k, v) } catch (_: Throwable) { }
+                }
+                CarStateGate.record(j.toString(), System.currentTimeMillis())
+            }
+        } catch (_: Throwable) { }
+        return b
+    }
+
+    private fun logAutoSkipped(action: String, key: String, reason: String) {
+        try {
+            val k = "$action|$key"
+            val now = System.currentTimeMillis()
+            if (k == skipLogKey && now - skipLogAt < SKIP_LOG_DEDUP_MS) return
+            skipLogKey = k
+            skipLogAt = now
+            CmdLogStore.add(this, CmdLogStore.Item(
+                ts = now,
+                action = action,
+                cn = ActionFeedback.cn(action),
+                via = "未执行",
+                ok = false,
+                skipped = true,
+                detail = reason,
+                costMs = 0L,
+                trigger = if (action == "unlock") "自动·走近" else "自动·离开",
+                rssi = rssiForLog(),
+                phone = CmdLogStore.phoneState(this),
+            ))
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -2916,9 +3592,52 @@ class BleScanService : Service() {
         if (silentLeft > 0L) {
             log("自动${if (action == "unlock") "解锁" else "锁车"} → 已抑制：服务刚重建，" +
                 "静默期剩余 ${(silentLeft + 999) / 1000}s（方案 B）")
+            // ★ 3.16.14：被挡也要进控车台账（用户「被挡的应该有显示」）
+            logAutoSkipped(action, "silent",
+                "服务刚重建，静默期剩余 ${(silentLeft + 999) / 1000}s（先喂稳状态机，故本次不执行）")
             return
         }
         val isUnlock = action == "unlock"
+
+        // ★★★ 3.16.32：锁车方向先记下「此刻的净化基线」—— 下次解锁用动态地板判，
+        //   兜里 -94 锁车的，涨到 -86 就算脱离远侧，不用贴到 -70。
+        //   放在静默期 return 之后：重建静默期里没真锁车，不该覆盖基线。
+        if (!isUnlock) rememberLockRssi()
+
+        // ★★★ 3.16.12（用户 2026-10-16 原话：「**只保留媒体蓝牙抑制开关**。
+        //   **如果媒体蓝牙已连接，就不执行自动解锁**，这样不就好了吗？」）：**媒体蓝牙抑制**。
+        //   判据（[MediaBtProbe.inCar]）：开关开 + 已绑车机媒体蓝牙 + 手机**此刻正连着**
+        //   那台车机的媒体蓝牙（A2DP/HFP）。★ 不再看任何信号值 / 阈值 —— 就是一个布尔量。
+        //   ⚠ 抑制的是**自动解锁**方向（严格按用户原话实现；语义 = 媒体蓝牙还连着 ⇒ 人跟车
+        //     在一起，不做「自动解锁」这个多余动作）。
+        //   开关默认关、未绑定 MAC 时空转 ⇒ 存量用户零影响。
+        if (isUnlock && MediaBtProbe.inCar()) {
+            val why = MediaBtProbe.inCarWhy().ifEmpty { "媒体蓝牙抑制生效" }
+            log("自动解锁 → 已抑制：$why（媒体蓝牙已连接，不自动解锁）")
+            // ★ 3.16.14：被挡也要进控车台账
+            logAutoSkipped(action, "mediabt", "媒体蓝牙已连接（$why）—— 已开「媒体蓝牙抑制」，不自动解锁")
+            return
+        }
+
+        // ★★★ 3.15.108（车内误锁实锤 09:32:45）：**自动锁车最小间隔**（prefs，跨重启/跨实例）。
+        //   现场：一次误锁链（熄火+关车窗+锁车）完成后的同一秒又触发第二次 ——
+        //   判定循环同状态重复触发 / START_STICKY 与看门狗两个实例各判一次。
+        //   只作用于锁车（熄火/关车窗不可逆，绝不允许连做）；
+        //   解锁是安全方向，一个字不加（走近该多快解锁还是多快）。
+        if (!isUnlock && LOCK_COOLDOWN_MS > 0L) {
+            val coolLast = try { statePrefs.getLong(KEY_LAST_AUTO_LOCK_AT, 0L) } catch (_: Throwable) { 0L }
+            if (coolLast > 0L) {
+                val left = LOCK_COOLDOWN_MS - (System.currentTimeMillis() - coolLast)
+                if (left > 0L) {
+                    log("自动锁车 → 已抑制：距上次成功锁车不足 ${LOCK_COOLDOWN_MS / 1000}s" +
+                        "（还剩 ${(left + 999) / 1000}s）—— 防重复控车 / 双实例补刀")
+                    // ★ 3.16.14：被挡也要进控车台账
+                    logAutoSkipped(action, "lockcool",
+                        "距上次成功锁车不足 ${LOCK_COOLDOWN_MS / 1000}s（还剩 ${(left + 999) / 1000}s）—— 防重复控车")
+                    return
+                }
+            }
+        }
 
         // 动作链互斥 + 最新意向覆盖（保留：防止重复/并发控车）
         val prevDir = activeActionDir
@@ -2930,6 +3649,8 @@ class BleScanService : Service() {
             lastReportedStateClear()             // 让新方向不被「状态未变」挡下
         } else if (prevDir == action && activeActionJob?.isActive == true) {
             log("动作链已在执行（$action），本次跳过以免重复控车")
+            // ★ 3.16.14：被挡也要进控车台账（同因 60s 去重，不会刷屏）
+            logAutoSkipped(action, "busy", "同类动作链还在执行中，本次跳过以免重复控车")
             return
         }
         activeActionDir = action
@@ -2945,53 +3666,107 @@ class BleScanService : Service() {
                 is CarStateGate.Decision.Block -> {
                     log("自动${if (isUnlock) "解锁" else "锁车"} → 已阻止：${g.why}")
                     ActionFeedback.report(this@BleScanService, action, false, "车况门控", g.why)
+                    // ★ 3.16.14（用户「被挡的应该有显示」）：车况门控挡住 = 最典型的"被挡"，
+                    //   过去只发通知、**控车台账里一行都没有**，用户完全看不到为什么没执行。
+                    logAutoSkipped(action, "gate_block", "车况门控阻止：${g.why}")
                     return@launch
                 }
                 is CarStateGate.Decision.Done -> {
                     log("自动${if (isUnlock) "解锁" else "锁车"} → 跳过：${g.why}")
+                    // ★ 3.16.14：目标状态已达成 → 同样落一条"未执行"，别让用户以为没反应
+                    logAutoSkipped(action, "gate_done", "目标状态已达成，无需动作：${g.why}")
                     return@launch
                 }
                 else -> {}
             }
+            // ★★★ 3.15.108（车内误锁第三道保险）：**锁车前复判判定信号**。
+            //   持续确认（10s）保证触发时信号是持续低的，但「触发后人把手机从兜里掏出来」
+            //   （信号数秒内回上）仍可能发生 —— 熄火/关窗是不可逆动作，发链前再看一眼：
+            //   判定值已回到「离开阈值 + 2dB」以上 ⇒ 人在车边，整个链跳过。
+            //   （解锁方向不加 —— 解锁是安全方向，宁可多解一次不可困人。）
+            if (!isUnlock) {
+                val exitNow = CredentialManager.getInt(CredentialManager.RSSI_EXIT, DEFAULT_RSSI_EXIT)
+                val j = lastJudged
+                if (j != Int.MIN_VALUE && j > exitNow + 2) {
+                    log("自动锁车 → 已中止：判定信号已回上 ${j}dBm（离开阈值 $exitNow）—— 人在车边，不发锁车链")
+                    // ★ 3.16.14：被挡也要进控车台账
+                    logAutoSkipped(action, "far_rebound",
+                        "判定信号已回上 ${j}dBm（离开阈值 $exitNow）—— 人在车边，不发锁车链")
+                    return@launch
+                }
+            }
             // 开关：走近解锁 / 离开锁车可单独关
+            // ★ 3.15.114「临时下车」：勾选后暂停自动控制（不熄火、不清用户原开关），
+            //   放在两个单独开关之前 —— 取消勾选即恢复原行为，用户不用重新设 autoNear/autoFar。
+            // ★★★ 3.16.8（用户 2026-10-16）：「临时下车」豁免**以车辆未熄火为前提** ——
+            //   勾选的前提本就是「人临时下车、车不熄火、别锁我」；一旦车辆已熄火，
+            //   该场景即结束（人已真正离开/已下电），**锁车方向必须照常执行**，
+            //   否则车停在外、人走远、门还开着且永不自动上锁（安全缺口）。
+            //   · 车已熄火（engineOffMemo()==true）⇒ 对**锁车**方向豁免失效，继续往下走正常锁车链；
+            //   · 未熄火 / 判不出（null）⇒ 维持豁免（**只暂停锁车**，见下）；
+            //   ~~· **解锁方向不受熄火影响**：勾着就继续暂停自动解锁（人还在车边，避免解了又走、反复动作）。~~
+            // ★★★ 3.16.21（用户 2026-10-16 定案·**推翻上面那句**）：「临时下车」**只豁免锁车方向，
+            //   不再拦解锁**。用户原话：「临时下车不应该只拦截上锁，解锁功能不能被拦截吧」。
+            //   实锤（v3.16.14 截图）：`10-16 21:31:14 解锁｜自动·走近｜未执行｜信号 -63 dBm`
+            //   —— 人已贴到车边（-63dBm）却只因勾着临时下车被拦掉 ⇒ 站在门外罚站。
+            //   原理由「人还在车边，避免解了又走、反复动作」被证伪：车没熄火 ≠ 人没走远，
+            //   而人一定**会**回来。⇒ 解锁方向**完全不受** tempPark 管辖（照常走近解锁）；
+            //   锁车方向完整保留 3.16.8 / 3.16.13 的熄火判据。
+            //   ⚠ 因此本块内 isUnlock **恒为 false**（下面不再判它）。
+            if (!isUnlock && com.qinl.car.pub.wui.BleRuntime.tempPark(this@BleScanService)) {
+                // ★★★ 3.16.29（用户 2026-10-17 三条指令，**整体重写**）：
+                //   「蓝牙锁车取消网络验证」→ 未勾临时下车时锁车零网络（现状已满足，不动）；
+                //   「临时下车。一定要获取到车辆状态」→ **豁免必须建立在真实获取到的车况上**：
+                //     ① 20s 内的新鲜车况有 → 直接用（零网络，省一发云请求）；
+                //     ② 没有 → 现拉一次云端车况（force=true，8 秒超时）—— 这就是"一定要获取"；
+                //     ③ **拉不到（无云端账号 / 无网 / 超时）→ 不再维持豁免，照常走自动锁车链**。
+                //        旧实现（3.16.13）拿"判不出"当豁免、还回落 15 分钟长记忆，
+                //        实锤后果 = 网络差 / 没配云端账号的车 **永远不自动锁**（用户报的丢锁场景）。
+                //   判定结果：未熄火 → 豁免（暂停锁车）；已熄火 / 拉不到 → 照常锁车。
+                //   ⚠ 只对锁车方向（本块入口已限定 !isUnlock）；解锁方向根本不进这里。
+                var engineOn: Boolean? = try {
+                    CarStateGate.engineOffFresh()?.let { !it }
+                } catch (_: Throwable) { null }
+                if (engineOn == null) {
+                    log("已勾「临时下车」→ 正在获取一次车况（判定车辆是否已熄火）…")
+                    val b = try {
+                        withTimeoutOrNull(8000L) { fetchBriefScanOnly() }
+                    } catch (t: Throwable) {
+                        log("…拉车况异常：" + (t.message ?: t.javaClass.simpleName))
+                        null
+                    }
+                    engineOn = b?.get("engine_on") as? Boolean
+                    if (engineOn != null) {
+                        log("…车况已取到：engine_on=$engineOn ⇒ " +
+                            if (engineOn) "车辆未熄火" else "车辆已熄火")
+                    } else if (b != null) {
+                        log("…车况取到了但读不出熄火状态（engine_on 未上报）→ 无判据不豁免，照常自动锁车")
+                    } else {
+                        log("…车况没取到（账号线 / 扫码线都不可用，或超时）→ 无车况不豁免，照常自动锁车")
+                    }
+                }
+                when (engineOn) {
+                    true -> {
+                        log("已勾「临时下车」且车辆未熄火 → 暂停自动锁车")
+                        // ★ 3.16.14：被挡也要进控车台账（临时下车是最常见的"看着没反应"场景）
+                        logAutoSkipped(action, "temppark", "已勾「临时下车」，车辆未熄火 → 暂停自动锁车")
+                        return@launch
+                    }
+                    false -> log("已勾「临时下车」但车辆已熄火 → 豁免失效，照常自动锁车")
+                    else -> log("已勾「临时下车」但车况未获取到 → 无车况不豁免，照常自动锁车")
+                }
+            }
             if (isUnlock && !com.qinl.car.pub.wui.BleRuntime.autoNear(this@BleScanService)) {
                 log("走近自动解锁已关闭，跳过")
+                // ★ 3.16.14：被挡也要进控车台账
+                logAutoSkipped(action, "sw_near", "「走近自动解锁」开关已关闭")
                 return@launch
             }
             if (!isUnlock && !com.qinl.car.pub.wui.BleRuntime.autoFar(this@BleScanService)) {
                 log("离开自动锁车已关闭，跳过")
+                // ★ 3.16.14：被挡也要进控车台账
+                logAutoSkipped(action, "sw_far", "「离开自动锁车」开关已关闭")
                 return@launch
-            }
-
-            // ★★★ 3.15.73（用户 2026-10-11：「非运动状态下禁止锁车。有些用户手机放在车里、
-            //   人走了，但是有时候会锁车。开启这个选项后，锁车之前必须判断一次运动状态：
-            //   1 秒内有运动就执行，没有运动就挡掉」）：
-            //   自动锁车前的**运动闸门** —— 只作用于「离开自动锁车」，手动锁车不拦
-            //   （人要主动锁车时手机常在支架上静止，计步器/显著运动都不会触发，拦了会变成
-            //   「点锁车没反应」）。取不到运动传感器 ⇒ 闸门不生效、照常锁车（否则会永久锁不了车）。
-            if (!isUnlock && com.qinl.car.pub.wui.BleRuntime.lockNeedMotion(this@BleScanService)) {
-                if (MotionGate.isAvailable()) {
-                    val ago = MotionGate.lastMotionAgoMs()
-                    if (ago < 0L || ago > MOTION_LOCK_WINDOW_MS) {
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lockMotionBlockLogAt > MOTION_BLOCK_LOG_MS) {
-                            lockMotionBlockLogAt = nowMs
-                            val why = if (ago < 0L) "未检测到运动"
-                            else "最近运动在 ${ago}ms 前（>${MOTION_LOCK_WINDOW_MS}ms）"
-                            log("离开自动锁车 → **挡掉**：非运动状态（$why）—— 「非运动不锁车」已开启")
-                            CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
-                                ts = nowMs, action = action,
-                                cn = ActionFeedback.cn(action),
-                                via = "已挡掉·非运动", ok = false,
-                                detail = "非运动不锁车：$why",
-                                costMs = 0L, trigger = trig, rssi = rssiForLog(), phone = phoneSt))
-                        }
-                        return@launch
-                    }
-                    log("离开自动锁车 → 运动闸门通过（最近运动 ${ago}ms 前）")
-                } else {
-                    log("离开自动锁车 → 运动闸门**未生效**：本机无可用运动传感器（照常锁车）")
-                }
             }
 
             val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
@@ -3005,38 +3780,21 @@ class BleScanService : Service() {
             //   有钥匙就试蓝牙；蓝牙不可用或失败 → 直接走云端。删掉的判据包括：
             //   座椅占用闸门、媒体蓝牙仲裁、CDM 复核、bleWorthTrying 三分支、媒体蓝牙闭环重发。
             //
-            // ★★★ 3.14.181（用户 2026-10-08 授权改法「B」）：**只给"走远锁车"补回一条最小判据** ——
-            //   **本机与车机当前根本没连上（GATT 探针未连接）时，不试蓝牙、直接走云端**。
-            //
-            //   现场依据（用户控制台账）：
-            //     16:47:09 锁车（自动·离开）蓝牙联动·失败 `关空调✗→熄火✗→关车窗✗→锁车✗` 123.2s · **-95 dBm**
-            //   走远锁车的触发本身就是"信号衰减 / 失联"；此刻若连都没连上，蓝牙直控还要先
-            //   重新建连 + 握手，弱信号下大概率失败，纯白等一次超时；而云端通道是通的 ⇒
-            //   直接走云端更快、更稳（手动路径 3.14.66 早就是这条判据，本次只是把它补回自动路径）。
-            //
-            //   ⚠ 三重保守设计，确保不倒退：
-            //     ① **只在锁车方向**（isUnlock == false）生效 —— 走近时人正在靠近、探针常在
-            //        重连间隙，用连接态判会误伤"车就在跟前"的秒级解锁；
-            //     ② **探针必须确实在运行**（`GattProbe.isRunning()`）才用它做判据 ——
-            //        探针没跑（异常状态）时保持原行为，绝不因判据缺数据把蓝牙整条挡掉；
-            //     ③ 判据与界面角标 / 手动路径同源（都是 GATT 连接态），不另起一套。
-            val gattRunning = try { GattProbe.isRunning() } catch (_: Throwable) { false }
-            val gattConn = try { GattProbe.isConnected() } catch (_: Throwable) { true }
-            // ★★★ 3.15.84（用户 2026-10-12「PLATE_1004 蓝牙联动白等 19.3s」）：**判据补上「信号」这一维**。
-            //   旧判据只看「GATT 是否连着」—— 本例探针秒连上（gattConn=true）⇒ 照试蓝牙 ⇒ 但那条
-            //   连接 RSSI -91、5 秒就断（心跳 0/0）⇒ 白等 19.3s（熄火 + 锁车各超时一次），
-            //   而**同一时刻云端 4.4s 就锁上了**。
-            //   新增：GATT 虽连着、但**连接 RSSI 已 ≤ [BLE_USABLE_MIN]**(-85) 时判「蓝牙无望」，直接走云端。
-            //   ⚠ 必须「云端账号可用」才跳过 —— 否则**纯蓝牙用户（没配云端账号）会被这条判据锁不上车**。
+            // ★★★ 3.15.92（纯广播模式）：旧判据「GATT 没连上 → 锁车直接云端」（3.14.181）与
+            //   「GATT 连着但 RSSI ≤ -85 → 云端」（3.15.84）合并简化 —— 不再有连接态，
+            //   "没连上"恒真会让所有自动锁车绕过蓝牙（纯蓝牙用户直接锁不上车），必须删。
+            //   只保留信号维度：**锁车方向 && 广播 RSSI ≤ [BLE_USABLE_MIN](-85) && 云端可用
+            //   → 跳过蓝牙直接云端**（弱信号下蓝牙建连+握手大概率白等超时，3.15.84 实测）。
+            //   ⚠ 必须「云端账号可用」才跳过 —— 否则纯蓝牙用户（没配云端账号）会被这条判据锁不上车。
             //   云端账号判定同源：CredentialManager.BYD_USERNAME 非空（登录直连 / 账户页保存过即有）。
             val connRssi = lastRssi
-            val bleTooWeak = gattConn && connRssi in RSSI_VALID_MIN..BLE_USABLE_MIN
+            val bleTooWeak = connRssi in RSSI_VALID_MIN..BLE_USABLE_MIN
             val cloudReady = try {
                 CredentialManager.get(CredentialManager.BYD_USERNAME).isNotBlank()
             } catch (_: Throwable) { false }
-            val skipBleFar = !isUnlock && gattRunning && (!gattConn || (bleTooWeak && cloudReady))
-            if (!isUnlock && gattRunning && bleTooWeak && !cloudReady) {
-                log("自动锁车：连接信号 $connRssi dBm 很弱、但未配云端账号 —— 仍试蓝牙（避免锁不上）")
+            val skipBleFar = !isUnlock && bleTooWeak && cloudReady
+            if (!isUnlock && bleTooWeak && !cloudReady) {
+                log("自动锁车：广播信号 $connRssi dBm 很弱、但未配云端账号 —— 仍试蓝牙（避免锁不上）")
             }
 
             // ★★★ 3.15.3（2026-10-09，用户「Ab」）：蓝牙失败**真因**要带到云端兜底的文案里。
@@ -3044,6 +3802,8 @@ class BleScanService : Service() {
             //   把蓝牙的真因（如"车机不认这把蓝牙钥匙"）盖掉 —— 用户看不出哪一环坏了。
             //   作用域必须盖到下面的 reportGate，所以在 if 之外声明。
             var bleFailWhy = ""
+            // ★ 3.16.37：本次失败台账的时间戳（0 = 蓝牙那段没跑，没有台账可改判）
+            var bleLogTs = 0L
             if (mac.isNotEmpty() && keyOk && !skipBleFar) {
                 // 直控期间挂起靠近判定（actionBusy），避免 GATT 占用期被误判。
                 beginAction()
@@ -3054,33 +3814,88 @@ class BleScanService : Service() {
                 var lockChainOn = true
                 try {
                     if (isUnlock) {
-                        val r = try {
-                            com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(this@BleScanService)
-                                .executeSignedCommand(mac, 0x05)
-                        } catch (t: Throwable) {
-                            Result.failure(t)
+                        /* ★★★ 3.16.44（用户「按用户体验优先级修复」#6/#1 降级版）：
+                           自动解锁蓝牙失败 **退避重试**，不再一次就放弃。
+                           实锤（diag-20261018-164035 / PLATE_0002 16:32:26）：
+                             · 息屏自动解锁 0.4s 报「连接断开」→ 立即转云端 → 云端也没网 → 双灭；
+                             · 11 秒后用户手动点解锁（同一条链路）2.4s 成功。
+                           ⇒ 链路本身可用，缺的是「断开后立刻重连会撞车机旧连接未释放」的时序
+                             —— 隔 1~2 秒再连就通（16:39:15 秒败 → 16:39:22 隔 7s 就成功）。
+                           预算：最多 3 次尝试、退避 1s/2s、总预算 12s（[BLE_RETRY_BUDGET_MS]）
+                             —— 超预算立即转云端，不许把「转云端」拖成新的罚站。
+                           ⚠ 只有**链路级**失败才重试（[BleLinkage.isLinkLevelFail]）；
+                             业务级（车机拒绝码/零回执）重发一次还是被拒，直接转云端。 */
+                        var attempt = 0
+                        val tBle0 = System.currentTimeMillis()
+                        while (true) {
+                            attempt++
+                            val r = try {
+                                com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(this@BleScanService)
+                                    .executeSignedCommand(mac, 0x05)
+                            } catch (t: Throwable) {
+                                Result.failure(t)
+                            }
+                            bleOk = r.isSuccess && r.getOrNull()?.isNotBlank() == true
+                            bleDetail = r.getOrNull() ?: r.exceptionOrNull()?.message ?: "未知"
+                            if (bleOk) break
+                            val link = com.qinl.car.pub.bluetooth.BleLinkage.isLinkLevelFail(bleDetail)
+                            val elapsed = System.currentTimeMillis() - tBle0
+                            if (!link || attempt >= 3 || elapsed > BLE_RETRY_BUDGET_MS) break
+                            val wait = if (attempt == 1) 1000L else 2000L
+                            log("自动解锁：蓝牙第 $attempt 次失败（$bleDetail）→ ${wait / 1000}s 后重试" +
+                                "（第 ${attempt + 1}/3 次；仅链路级失败重试，总预算 12s）")
+                            delay(wait)
                         }
-                        bleOk = r.isSuccess && r.getOrNull()?.isNotBlank() == true
-                        bleDetail = r.getOrNull() ?: r.exceptionOrNull()?.message ?: "未知"
                     } else {
-                        // 自动锁车走上锁链：开关开 = 关空调 → 熄火 → 关车窗 → 锁车；关 = 只发锁车。
-                        lockChainOn = CredentialManager.lockChainEnabled()
-                        val oc = com.qinl.car.pub.bluetooth.BleLinkage
-                            .runLockChain(this@BleScanService, mac) { m -> log("自动锁车：" + m) }
-                        bleOk = oc.keyOk
-                        bleDetail = oc.detail
+                        /* ★★★ 3.16.44：自动锁车链 —— 链路级失败且**整链失败得快**（<15s）时
+                           整链重试一次。16:39 现场：熄火 1s 秒败（「连接已断开」没被旧关键词
+                           匹配上 ⇒ 没短路）→ 关车窗/锁车每步干等 23s，总 69.7s。
+                           链内短路靠 [BleLinkage.isLinkLevelFail]（3.16.44 修好漏匹配后真能触发，
+                           锁车是必选步仍会单独再试 —— 3.14.192 契约不变）。
+                           这里补的是另一种情况：整链很快全灭（连车机都没给机会），
+                           隔 2s 整链重来一次 —— 与解锁重试同一时序逻辑。
+                           ⚠ 业务级失败绝不重试；整链第一次就跑了 15s 以上的也不重试
+                            （那说明每步都在等超时，重来一次只会再罚一站，直接交云端）。 */
+                        var attempt = 0
+                        val tBle0 = System.currentTimeMillis()
+                        while (true) {
+                            attempt++
+                            lockChainOn = CredentialManager.lockChainEnabled()
+                            val oc = com.qinl.car.pub.bluetooth.BleLinkage
+                                .runLockChain(this@BleScanService, mac, onStep = { m -> log("自动锁车：" + m) })
+                            bleOk = oc.keyOk
+                            bleDetail = oc.detail
+                            if (bleOk) break
+                            val link = com.qinl.car.pub.bluetooth.BleLinkage.isLinkLevelFail(bleDetail)
+                            val elapsed = System.currentTimeMillis() - tBle0
+                            if (!link || attempt >= 2 || elapsed > BLE_RETRY_BUDGET_MS) break
+                            log("自动锁车：蓝牙整链第 $attempt 次失败（链路级，耗时 ${elapsed / 1000}s）" +
+                                "→ 2s 后整链重试一次（总预算 12s）")
+                            delay(2000)
+                        }
                     }
                 } finally {
                     endAction()
+                    // ★★★ 3.15.108（息屏罚站实锤）：GATT 直控刚结束。
+                    //   实测车机被连过之后要静默 ~25s 才恢复广播（13:09:35 断开 → 13:10:00
+                    //   才来帧），旧逻辑干等 ensureScanAlive 的 50s stall 兜底才重挂 ——
+                    //   车边白站 53s。这里标记「待重挂」，主循环 2s 后主动重挂 + 重置 stall
+                    //   基线，车机一恢复广播当轮就能抓到。
+                    onGattSessionFinished()
                 }
                 if (bleOk) {
-                    log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙直控成功（不发云端）")
+                    log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙直控成功（不发云端，5 秒后云端复核一次）")
                     ActionFeedback.report(
                         this@BleScanService, action, true, "蓝牙直控·自动",
                         "RSSI $lastRssi dBm"
                     )
+                    // ★★★ 3.16.37（用户：「自动锁车后 5 秒后调用一次云端检查车辆状态，如果没有执行
+                    //   成功，云端兜底操作」）：**蓝牙自称成功也要复核** —— 蓝牙的"成功"只是拿到
+                    //   执行结果帧，不等于车真锁上了（关窗被跳过的现场就有）。复核拿云端真车况裁决，
+                    //   不达成则云端兜底，并把这条台账改判成最终结论。
+                    val logTs = System.currentTimeMillis()
                     CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
-                        ts = System.currentTimeMillis(), action = action,
+                        ts = logTs, action = action,
                         cn = ActionFeedback.cn(action),
                         via = if (isUnlock) "蓝牙直控"
                         else if (lockChainOn) "蓝牙联动" else "蓝牙锁车",
@@ -3088,17 +3903,20 @@ class BleScanService : Service() {
                         costMs = System.currentTimeMillis() - t0,
                         trigger = trig, rssi = rssiForLog(), phone = phoneSt))
                     setLastReportedState(if (isUnlock) "near" else "far")
+                    if (!isUnlock) markAutoLockAt()
+                    scheduleAutoRecheck(action, isUnlock, claimOk = true, logTs = logTs)
                     return@launch
                 }
                 bleFailWhy = bleDetail
                 log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙直控失败：" +
                     bleDetail + "，转云端兜底")
+                bleLogTs = System.currentTimeMillis()
                 CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
-                    ts = System.currentTimeMillis(), action = action,
+                    ts = bleLogTs, action = action,
                     cn = ActionFeedback.cn(action),
                     via = if (isUnlock) "蓝牙直控·失败"
                     else if (lockChainOn) "蓝牙联动·失败" else "蓝牙锁车·失败",
-                    ok = false, detail = bleDetail,
+                    ok = false, detail = bleDetail + " ｜ 网络=" + netStateText(),
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trig, rssi = rssiForLog(), phone = phoneSt))
             } else {
@@ -3117,22 +3935,29 @@ class BleScanService : Service() {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastCloudActionAt < AUTO_ACTION_COOLDOWN_MS) {
                 log("云端动作冷却中（${(nowMs - lastCloudActionAt) / 1000}s/${AUTO_ACTION_COOLDOWN_MS / 1000}s），本次不下发")
+                // ★ 3.16.14：被挡也要进控车台账
+                logAutoSkipped(action, "cloud_cool",
+                    "云端动作冷却中（${(nowMs - lastCloudActionAt) / 1000}s/${AUTO_ACTION_COOLDOWN_MS / 1000}s），本次不下发")
+                // ★ 3.16.37：被冷却挡下，但蓝牙那次是失败的 ⇒ 仍要 5 秒后拿真车况裁决，
+                //   否则"冷却是为了防止重复"，却变成"没人管车到底锁没锁"。
+                scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
                 return@launch
             }
             if (lastReportedState() == key) {
                 log("云端状态未变（$key 已执行过），跳过以免重复控车")
+                // ★ 3.16.14：被挡也要进控车台账
+                logAutoSkipped(action, "cloud_same",
+                    "云端状态未变（${if (isUnlock) "已解锁" else "已锁车"}过），跳过以免重复控车")
+                scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
                 return@launch
             }
             lastCloudActionAt = nowMs
             reportGate(key, bleFailed = mac.isNotEmpty() && keyOk, bleWhy = bleFailWhy)
 
-            // ★★★ 3.15.48（用户 2026-10-11 指令「自动控车整套控制走完 5 秒后云端复核一次，
-            //   只针对未成功的」）：
-            //   能走到这里 = 本次自动控车**没有**被蓝牙确认成功（成功分支已在上面 return@launch）。
-            //   —— 蓝牙"未回执 / 失败 / 不可用"时云端虽已兜底，但云端本身也常拿不到车端终态
-            //   （见 reportGate 注释），所以再给一次**确定性收口**：5 秒后读真车况，
-            //   目标未达成才补发一次（幂等），已达成则不动。成功路径绝不进这里（= 只针对未成功的）。
-            scheduleAutoRecheck(action, isUnlock)
+            // ★★★ 3.16.37（用户 2026-10-18「自动锁车后 5 秒调用一次云端检查车辆状态，没成功就云端
+            //   兜底」）：**不管蓝牙/云端怎么报，5 秒后一律拿云端真车况裁决一次**。
+            //   复核结果会**改判**上面那条台账（[CmdLogStore.revise]），最终只留一个明确结论。
+            scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
         }
         // 记录本链的 Job 并挂完成回调 —— 只有「自己仍是当前链」时才清方向标记。
         activeActionJob = job
@@ -3142,61 +3967,115 @@ class BleScanService : Service() {
     }
 
     /**
-     * ★★★ 3.15.48（用户 2026-10-11 指令）：**自动控车整套走完 5 秒后，云端复核一次，只针对未成功的**。
+     * ★★★ 3.16.37（用户 2026-10-18 明确要求，取代 3.15.48 的「只针对未成功的」）：
+     *   **自动锁车/解锁后 5 秒，一律调一次云端检查车辆真实状态；没达成就走云端兜底。**
      *
-     *   触发：只由 [autoAction] 的"**未成功**"路径调用（蓝牙确认成功会 `return@launch`，永不进这里）。
-     *   流程：延迟 [AUTO_RECHECK_DELAY_MS] → `BydLocal.brief(force=true)` 拉**新鲜**云端车况 →
-     *     · 目标已达成（解锁 → locked=false / 锁车 → locked=true）→ 不动（云端兜底已生效）；
-     *     · 目标未达成 → **云端补发一次**（幂等：解锁 = 单条 unlock；锁车 = 云端锁车链）；
-     *     · 车况判不出（locked 为 null）→ 不动（宁可不补，也不拿缺字段误判）。
+     *   为什么连"蓝牙自称成功"也要查：蓝牙的成功=拿到车端执行结果帧，不等于车真锁上了
+     *   （现场：`熄火候选✗ → 关车窗⊘跳过 → 锁车✓` 报"成功"，窗其实没关）。
+     *   而 3.15.48 只查失败路径 ⇒ 假成功永远查不出来。
      *
-     *   ⚠ 5 秒是用户指定值；车把状态推上云要 3~6 秒，所以复核**必须** `force=true` 现拉，
-     *     不能读缓存（缓存是控车前的旧状态，会把"其实成了"误判成"没成"）。
-     *   ⚠ 复核补发的两个动作天然幂等（锁/解锁重复发无害），不引入非幂等动作（后备箱/闪灯）。
+     *   流程：延迟 [AUTO_RECHECK_DELAY_MS]（5 秒，用户指定）→ 现拉云端车况（force）→
+     *     · 已达成（解锁 → locked=false / 锁车 → locked=true）→ **改判成功**（不论前面怎么报）；
+     *     · 未达成 → **云端兜底发一次**（解锁单条 / 锁车走云端链）→ 按兜底结果**改判成功/失败**；
+     *     · 车况没取到 / 拿不到门锁字段 → 保留原结论，日志写明"复核未能取到车况"。
+     *
+     *   ⚠ 5 秒是用户指定值；车把状态推上云要 3~6 秒，所以必须现拉、不能读缓存。
+     *   ⚠ 兜底只发幂等动作（锁/解锁），不碰后备箱/闪灯；后备箱开启中仍不补锁车。
+     *   ⚠ 改判走 [CmdLogStore.revise]：台账一条记录只留**最终**结论，不出现"先失败后成功"两条。
      */
-    private fun scheduleAutoRecheck(action: String, isUnlock: Boolean) {
+    private fun scheduleAutoRecheck(action: String, isUnlock: Boolean, claimOk: Boolean, logTs: Long) {
         val word = if (isUnlock) "解锁" else "锁车"
         CoroutineScope(Dispatchers.IO).launch {
             delay(AUTO_RECHECK_DELAY_MS)
             try {
-                val b = try {
-                    com.qinl.car.pub.byd.BydLocal.brief(force = true)
-                } catch (t: Throwable) {
-                    log("自动复核（$word）：拉车况异常 → " + (t.message ?: t.javaClass.simpleName))
+                // ★ 3.16.32：纯扫码取车况（本 App 不走账户登录；失败原因已由 fetch 内部记日志）
+                val b = try { fetchBriefScanOnly() } catch (_: Throwable) { null }
+                if (b == null) {
+                    log("自动复核（$word）：没取到车况（扫码授权不可用 / 超时）→ 保留原结论")
                     return@launch
                 }
                 val locked = b["locked"] as? Boolean
                 val wantLocked = !isUnlock
-                when {
-                    locked == null -> log("自动复核（$word）：车况没取到门锁态，跳过补发")
-                    locked == wantLocked -> log("自动复核（$word）：车况已达成（locked=$locked），无需补发")
-                    else -> {
-                        // ★★★ 3.15.50（用户 2026-10-11「后备箱开启的状态。不进行锁车指令」）：
-                        //   复核补发锁车**同样**守这条 —— 后备箱开启中就绝不补发（与 CarStateGate 同规则，
-                        //   这里独立判是因为复核用自己的 force 车况、不经过 gate）。
-                        if (!isUnlock && b["trunk_open"] == true) {
-                            log("自动复核（锁车）：后备箱开启中 → 不补发锁车")
-                            return@launch
-                        }
-                        log("自动复核（$word）：车况 locked=$locked ≠ 目标 $wantLocked → 云端补发一次")
-                        if (isUnlock) {
-                            CloudCmdQueue.submit("unlock", emptyMap(), object : CloudCmdQueue.Callback {
-                                override fun onQueued(id: Int, ahead: Int) {}
-                                override fun onRunning(id: Int) {}
-                                override fun onDone(
-                                    id: Int, ok: Boolean, note: String, detail: String,
-                                    cancelled: Boolean, costMs: Long
-                                ) {
-                                    log("自动复核补发解锁 → ${if (ok && !cancelled) "成功" else "失败"}：" +
-                                        detail.ifBlank { note })
-                                }
-                            })
-                        } else {
-                            val oc = CloudLockChain.run { m -> log("自动复核补发锁车：" + m) }
-                            log("自动复核补发锁车 → ${if (oc.keyOk) "成功" else "失败"}：${oc.detail}")
-                            if (oc.keyOk) setLastReportedState("far")
-                        }
+                // ★★★ 3.16.38（用户 2026-10-18：「比如说用户选了熄火和关车窗，云端复核会不会复查
+                //   出来没有熄火或者关车窗，然后复执行一次？」）：
+                //   **必须逐项复查，不能只看门锁。** 勾了哪几步就查哪几步：
+                //     · 熄火   → 云端 `engine_on`（powerGear 映射）必须为 false；为 true ⇒ 没熄火；
+                //     · 关车窗 → 云端 `windows_open_n` 必须为 0（且 `windows_known>0` 才算有数据）；>0 ⇒ 窗还开着；
+                //     · 锁车   → `locked` 必须为 true。
+                //   任何一项没达成就走**云端兜底整链再执行一次**（云端链本身按勾选跑 熄火→关窗→锁车）。
+                val picked = if (isUnlock) emptySet() else CredentialManager.lockSteps()
+                val wantOff = picked.contains("off")
+                val wantWin = picked.contains("windows")
+                val engineOn = b["engine_on"] as? Boolean
+                val winOpen = (b["windows_open_n"] as? Number)?.toInt()
+                val winKnown = (b["windows_known"] as? Number)?.toInt() ?: 0
+
+                val unmet = ArrayList<String>(3)
+                if (locked != null && locked != wantLocked) {
+                    unmet.add(if (isUnlock) "没解锁" else "没锁上")
+                }
+                if (wantOff && engineOn == true) unmet.add("没熄火")
+                if (wantWin && winKnown > 0 && (winOpen ?: 0) > 0) unmet.add("窗没关(${winOpen}扇)")
+
+                if (unmet.isEmpty() && (locked != null || wantOff || wantWin)) {
+                    // 全部达成（或门锁未知但勾选项都达成）⇒ 以复核为准记成功
+                    log("自动复核（$word）：云端确认已达成（locked=$locked, engine_on=$engineOn, 窗开=${winOpen ?: "—"}/${winKnown}）→ 成功")
+                    if (logTs > 0) {
+                        CmdLogStore.revise(
+                            this@BleScanService, logTs, true,
+                            if (isUnlock) "蓝牙直控·复核确认" else "蓝牙联动·复核确认",
+                            "5 秒云端复核：车辆已${word}" +
+                                (if (wantOff) "、已熄火" else "") +
+                                (if (wantWin) "、车窗已关" else "") +
+                                "（此前蓝牙报${if (claimOk) "成功" else "失败"}，以复核为准）",
+                        )
                     }
+                    return@launch
+                }
+                if (unmet.isEmpty() && locked == null) {
+                    log("自动复核（$word）：车况没取到门锁态 → 保留原结论")
+                    return@launch
+                }
+                val unmetTxt = unmet.joinToString("、")
+                // ★★★ 3.15.50（用户 2026-10-11「后备箱开启的状态。不进行锁车指令」）：
+                //   复核补发锁车**同样**守这条 —— 后备箱开启中就绝不补发（与 CarStateGate 同规则，
+                //   这里独立判是因为复核用自己的 force 车况、不经过 gate）。
+                if (!isUnlock && b["trunk_open"] == true) {
+                    log("自动复核（锁车）：$unmetTxt，但后备箱开启中 → 不补发锁车")
+                    if (logTs > 0) {
+                        CmdLogStore.revise(
+                            this@BleScanService, logTs, false, "蓝牙联动·失败",
+                            "5 秒云端复核：$unmetTxt（后备箱开启中，按规则不补锁车）",
+                        )
+                    }
+                    return@launch
+                }
+                log("自动复核（$word）：复核发现【$unmetTxt】→ **云端兜底再执行一次**")
+                if (isUnlock) {
+                    val d = CompletableDeferred<Pair<Boolean, String>>()
+                    CloudCmdQueue.submit("unlock", emptyMap(), object : CloudCmdQueue.Callback {
+                        override fun onQueued(id: Int, ahead: Int) {}
+                        override fun onRunning(id: Int) {}
+                        override fun onDone(
+                            id: Int, ok: Boolean, note: String, detail: String,
+                            cancelled: Boolean, costMs: Long
+                        ) {
+                            d.complete((ok && !cancelled) to detail.ifBlank { note })
+                        }
+                    })
+                    val (good, why) = d.await()
+                    log("自动复核兜底解锁 → ${if (good) "成功" else "失败"}：$why")
+                    if (logTs > 0) CmdLogStore.revise(
+                        this@BleScanService, logTs, good, "蓝牙失败→云端兜底", "云端兜底解锁：" + why,
+                    )
+                } else {
+                    val oc = CloudLockChain.run(onStep = { m -> log("自动复核兜底锁车：" + m) })
+                    log("自动复核兜底锁车 → ${if (oc.keyOk) "成功" else "失败"}：${oc.detail}")
+                    if (oc.keyOk) { setLastReportedState("far"); markAutoLockAt() }
+                    if (logTs > 0) CmdLogStore.revise(
+                        this@BleScanService, logTs, oc.keyOk, "蓝牙失败→云端兜底",
+                        "5 秒复核发现【$unmetTxt】→ 云端兜底：" + oc.detail,
+                    )
                 }
             } catch (t: Throwable) {
                 log("自动复核异常（$word）：" + (t.message ?: t.javaClass.simpleName))
@@ -3232,6 +4111,9 @@ class BleScanService : Service() {
     /** ★ 3.14.126：动作链转向时清掉「上次已上报状态」，避免新方向被「状态未变」护栏挡下。 */
     private fun lastReportedStateClear() {
         try { statePrefs.edit().remove(KEY_LAST_REPORTED_STATE).commit() } catch (_: Throwable) {}
+        // ★ 3.15.108：动作链转向（如走近解锁）时一并清掉锁车冷却 ——
+        //   「人走远→锁→人走近→解→人又走远」是完整的新意向，旧冷却不该挡住新的锁车。
+        try { statePrefs.edit().remove(KEY_LAST_AUTO_LOCK_AT).commit() } catch (_: Throwable) {}
     }
 
     /**
@@ -3241,16 +4123,43 @@ class BleScanService : Service() {
      */
     private fun rssiForLog(): Int = if (lastRssi in RSSI_VALID_MIN..-1) lastRssi else 0
 
-    /** 当前锁车阈值（走远判定线；低于它=车不在身边，蓝牙尝试没有意义） */
-    private fun exitThresholdOf(): Int =
-        CredentialManager.getInt(CredentialManager.RSSI_EXIT, DEFAULT_RSSI_EXIT)
-
     private fun setLastReportedState(v: String) {
         try {
             statePrefs.edit().putString(KEY_LAST_REPORTED_STATE, v).commit()
         } catch (t: Throwable) {
             log("状态记忆没能写入（不影响本次控车，但重启后可能重复上报）")
         }
+        // ★ 3.16.54：任何路径上报「已解锁」⇒ 上一次锁车的防重复冷却作废
+        //   （蓝牙直控 / 云端兜底 / 5 秒复核改判，全部汇聚在这个写入口）。
+        if (v == "near") clearAutoLockCooldown()
+    }
+
+    /** ★ 3.15.108：记下「刚刚成功自动锁车」的时刻（[LOCK_COOLDOWN_MS] 冷却的写入侧）。 */
+    /**
+     * ★ 3.16.44：当前手机网络状态（一句话）。
+     *  用途：控车失败台账里写明「蓝牙失败那一刻手机到底有没有网」——
+     *  现场（PLATE_0002 16:32:26）云端兜底 0.0s 报「解析不了域名」，
+     *  文案让用户「检查 WiFi/移动数据」，其实连真实状态都没看就甩锅了。
+     *  有这一条，用户/作者一眼分清「真没网」vs「DNS 没起来（等一下就好）」。
+     */
+    private fun netStateText(): String = try {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        val n = cm?.activeNetwork
+        if (n == null) "无可用网络"
+        else {
+            val cap = cm.getNetworkCapabilities(n)
+            when {
+                cap == null -> "网络未就绪"
+                cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi已连"
+                cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "数据已连"
+                else -> "有网络(其他传输)"
+            }
+        }
+    } catch (_: Throwable) { "网络状态未知" }
+
+    private fun markAutoLockAt() {        try {
+            statePrefs.edit().putLong(KEY_LAST_AUTO_LOCK_AT, System.currentTimeMillis()).commit()
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -3277,7 +4186,7 @@ class BleScanService : Service() {
             //   台账 / 通知标签随之改成"云端锁车"，不再谎称"联动"。
             val lockChainOn = CredentialManager.lockChainEnabled()
             val viaTag = if (lockChainOn) "云端联动" else "云端锁车"
-            val oc = com.qinl.car.pub.CloudLockChain.run { m -> log("自动锁车：" + m) }
+            val oc = com.qinl.car.pub.CloudLockChain.run(onStep = { m -> log("自动锁车：" + m) })
             val good = oc.keyOk
             val d = oc.detail
             log("自动锁车 → ${if (good) "成功" else "失败"}：$d")
@@ -3285,6 +4194,7 @@ class BleScanService : Service() {
             // ★ 锁车**确认成功**才记「已锁」—— 免得没锁上却把状态记成 far，下次走远被静默跳过。
             if (good) {
                 setLastReportedState("far")
+                markAutoLockAt()
             }
             CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = "lock",
@@ -3403,9 +4313,6 @@ class BleScanService : Service() {
         if (kaRuntime != null && !kaRuntime.stable) {
             return "⚠ 后台没保住 · 点这里修复"
         }
-        // ★ 3.14.196：停扫描的文案要**说清"为什么现在不扫了"**，否则用户会以为是坏了。
-        //   口径跟着判定走：运动停止满 30 秒 ⇒ 停扫描省电（一动立刻恢复）。
-        if (sleepMode) return "已静止 ${MotionGate.FRESH_MS / 1000} 秒 · 停扫描省电（一动即恢复）"
         // ★★ 3.14.32 显示层兜底：`ifBlank` 挡不住「未知」（它不是空串）——
         //   只要上游有人把状态写回「未知」，旧文案就会原样漏到通知栏/锁屏/界面。
         //   这里显式把「未知」也映射成「安全区域」，**让这个字从用户可见面上绝迹**。
@@ -3430,8 +4337,7 @@ class BleScanService : Service() {
                 (!com.qinl.car.pub.bluetooth.BydBleKeyManager
                     .getInstance(this).isKeyReady &&
                     !com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()) -> "钥匙未就绪"
-                // ★ 3.14.194：正常态 = 「远离 · 运动中」这两截，就够用户判断了。
-                else -> "$st · ${motionShort()}"
+                else -> st
             }
         } catch (t: Throwable) {
             st
@@ -3459,8 +4365,6 @@ class BleScanService : Service() {
      * ⇒ 通知展开的默认形态从 6 行降到 4 行，出问题时才长出第 5 行。
      */
     private fun scanHealthText(): String {
-        // 休眠是**正常安排**（不是故障），主文案已经说了 —— 这里不再提。
-        if (sleepMode) return ""
         // ★ 3.14.34：注册失败优先报出来 —— 这是「扫不到车」里最容易被误判成
         //   「车不在附近」的一种成因（回调一条都不来，但服务一切正常）。
         if (lastScanFailCode != 0 &&
@@ -3507,10 +4411,8 @@ class BleScanService : Service() {
                 else -> "已守护 ${s} 秒"
             }
         } else "已守护"
-        val lastSeen = if (GattProbe.isConnected()) {
-            "车机：已连接"
-        } else if (lastSeenAt <= 0L) {
-            "车机：未连接 · 低频搜索中（扫 0.5s / 停 3s）"
+        val lastSeen = if (lastSeenAt <= 0L) {
+            "车机：扫描监测中（纯广播）"
         } else {
             val s = (System.currentTimeMillis() - lastSeenAt) / 1000
             "车机：未连接 · " + (if (s < 60) "${s} 秒前扫到" else "${s / 60} 分钟前扫到")
@@ -3518,8 +4420,6 @@ class BleScanService : Service() {
         return buildString {
             append(summary).append('\n')
             append(lastSeen).append('\n')
-            // ★★★ 3.14.194（用户 2026-10-09：「我得知道他是不是在运动状态。通知栏它也得显示」）
-            append(motionText()).append('\n')
             append(up)
             // ★ 仅**异常**时才长出来（正常时 scanHealthText() 返回空串）。
             val warn = scanHealthText()
@@ -3589,41 +4489,6 @@ class BleScanService : Service() {
         ""
     }
 
-    /**
-     * ★★★ 3.14.194 建、3.14.196 改口径：**运动状态**一行（进通知展开视图；主文案另有 [motionShort] 短标）。
-     *
-     * 用户要的：「我得知道他是不是在运动状态」+「通知栏和前端显示都要同步跟上」。
-     * 四种情形都要能一眼分清 —— 它就是「扫描到底开没开、为什么」的答案：
-     *   · 运动：正在走动 · 扫描中        —— 扫描正在跑；
-     *   · 运动：静止 · N 秒后停扫描      —— 还在扫，倒计时中（让"检测在工作"看得见）；
-     *   · 运动：已静止 30 秒 · 扫描已停   —— 这就是"为什么现在不扫了"（一动即恢复）；
-     *   · 本机不支持                     —— 不按运动停扫描（行为与没有本功能时一致）。
-     */
-    private fun motionText(): String = try {
-        when {
-            !MotionGate.isAvailable() -> "运动：本机不支持（不按运动停扫描）"
-            MotionGate.isMoving() -> "运动：正在走动 · 扫描中"
-            sleepMode -> "运动：已静止 ${MotionGate.FRESH_MS / 1000} 秒 · 扫描已停（一动即恢复）"
-            else -> {
-                val left = MotionGate.movingLeftMs() / 1000
-                "运动：静止 · ${left} 秒后停扫描"
-            }
-        }
-    } catch (_: Throwable) {
-        "运动：未知"
-    }
-
-    /** ★ 3.14.194：运动状态**短标**（进通知主文案，通知折叠时也能一眼看到）。 */
-    private fun motionShort(): String = try {
-        when {
-            !MotionGate.isAvailable() -> "无运动传感器"
-            MotionGate.isMoving() -> "运动中"
-            else -> "静止"
-        }
-    } catch (_: Throwable) {
-        "运动未知"
-    }
-
     private var lastNotifAt = 0L
 
     // ═══════════ ★★★ 3.15.88：媒体形态通知（可选）═══════════
@@ -3636,6 +4501,8 @@ class BleScanService : Service() {
 
     /** 懒建的媒体卡片封面位图（512×512，只生成一次）。 */
     private var carCoverArt: android.graphics.Bitmap? = null
+    /** ★ 示波器「息屏取样本」的 CPU 唤醒锁（防 Doze 冻结采样循环）。 */
+    private var diagWakeLock: android.os.PowerManager.WakeLock? = null
 
     private fun mediaStyleOn(): Boolean = AdvancedConfig.bool("notify.mediaStyle")
 
@@ -3755,7 +4622,7 @@ class BleScanService : Service() {
         // MediaStyle：系统据此在锁屏渲染成"媒体卡片"，锁屏才给按钮
         val session = ensureCarMediaSession()
         try {
-            val sub = "▶ 解 · ⏸ 锁 · ⏮ 尾箱 · ⏭ 靠近"
+            val sub = "▶ 解 · ⏸ 锁 · ⏮ 尾箱 · ⏭ 下车"
             val md = android.media.MediaMetadata.Builder()
                 .putString(android.media.MediaMetadata.METADATA_KEY_TITLE, text)
                 .putString(android.media.MediaMetadata.METADATA_KEY_ARTIST, sub)
@@ -3796,7 +4663,7 @@ class BleScanService : Service() {
         val i = Intent(this, CarActionReceiver::class.java).apply {
             this.action = CarActionReceiver.ACTION
             putExtra(CarActionReceiver.EXTRA_ACTION, action)
-            putExtra(CarActionReceiver.EXTRA_TRIGGER, "锁屏")
+            putExtra(CarActionReceiver.EXTRA_TRIGGER, "锁屏卡")
         }
         return PendingIntent.getBroadcast(this, reqCode, i, PI_FLAGS)
     }
@@ -3832,7 +4699,7 @@ class BleScanService : Service() {
         }
     }
 
-    /** 建 / 取常驻 MediaSession（无真实音频，只为让系统认它是"媒体控制"）。 */
+    /** 建 / 取常驻 MediaSession（无真实音频，只为让系统认它是"媒体控制"，锁屏才渲染卡片）。 */
     private fun ensureCarMediaSession(): android.media.session.MediaSession {
         var s = carMediaSession
         if (s == null) {
@@ -3844,6 +4711,12 @@ class BleScanService : Service() {
                         .setActions(carTransportActions())
                         .build()
                 )
+                // ★★★ 3.15.91（用户：「播放器 播放 开锁 暂停锁车」）：
+                //   把媒体会话的**播放 / 暂停回调直接接到控车**。
+                //   系统在锁屏 / 通知栏的媒体卡片上按 PlaybackState 渲染主键：
+                //     暂停态(STATE_PAUSED) → 显示「播放」键 → onPlay() → **解锁**
+                //     播放态(STATE_PLAYING) → 显示「暂停」键 → onPause() → **锁车**
+                //   ⏮ 上一首 → 后备箱；⏭ 下一首 → 临时下车（3.16 起，原「自动化」）。
                 setCallback(object : android.media.session.MediaSession.Callback() {
                     override fun onPlay() = carMediaAct(
                         CarActionRunner.ACTION_UNLOCK,
@@ -3865,7 +4738,7 @@ class BleScanService : Service() {
                     override fun onSkipToPrevious() =
                         carMediaAct(CarActionRunner.ACTION_TRUNK, null)
                     override fun onSkipToNext() =
-                        carMediaAct(CarActionRunner.ACTION_AUTO, null)
+                        carMediaAct(CarActionRunner.ACTION_TEMP_PARK, null)
                 })
                 isActive = true
             }
@@ -3874,7 +4747,16 @@ class BleScanService : Service() {
         return s
     }
 
-    /** 媒体卡片能认的 transport 动作集合（凑出 ⏮ / ▶⏸ / ⏭ 三颗独立键）。 */
+    /**
+     * 媒体卡片能认的 transport 动作集合。
+     *
+     * ★★★ 3.15.94（用户 2026-10-12：「锁屏还是只有一个播放按钮」）：
+     *   原来只声明 PLAY / PAUSE / PLAY_PAUSE / STOP —— 系统把 PLAY 与 PAUSE **合并渲染成
+     *   一个**播放/暂停切换键，STOP 基本不占槽 ⇒ 锁屏上就只看到一个键。这是槽位声明的问题。
+     *   要凑出三颗，必须显式声明**上一首 / 下一首**这两个独立槽位：
+     *     ⏮ 上一首 → 后备箱     ▶/⏸ 播放暂停 → 开锁 / 锁车     ⏭ 下一首 → 临时下车
+     *   锁屏是紧凑态，系统只取前三个槽位 —— 正好三颗。
+     */
     private fun carTransportActions(): Long =
         android.media.session.PlaybackState.ACTION_PLAY or
             android.media.session.PlaybackState.ACTION_PAUSE or
@@ -3883,8 +4765,20 @@ class BleScanService : Service() {
             android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT
 
-    /** 媒体卡片按钮的统一控车入口；newState 非空时同步翻转播放/暂停态。 */
+    /**
+     * ★★★ 3.15.91 / 3.15.94：锁屏 / 通知栏**媒体卡片按钮**的统一控车入口。
+     *   ▶/⏸ 主键 → UNLOCK / LOCK；⏮ 上一首 → TRUNK；⏭ 下一首 → 临时下车（3.16 起）。
+     */
     private fun carMediaAct(action: String, newState: Int?) {
+        // ★★★ 3.15.92：防「凌晨自动解锁」——锁屏媒体回调只认「车在附近」。
+        //   历史事故（3.15.89，实测车三次实测）：系统在蓝牙设备重连/媒体事件时自动触发
+        //   onPlay → 云端解锁。3.15.91 按用户要求把三键接回控车，本门控补上安全边界：
+        //   本车广播 120 秒内命中过（= 人和车在同一片范围）才执行；凌晨车不在身边时一律拦截。
+        //   人在车边用三键不受影响（持续扫描下 lastAdvHitAt 秒级新鲜）。
+        if (System.currentTimeMillis() - lastAdvHitAt > 120_000L) {
+            log("锁屏媒体控车已拦截（$action）：车不在附近（防系统自动触发，3.15.89 凌晨解锁事故）")
+            return
+        }
         try {
             val i = Intent(this, CarActionReceiver::class.java).apply {
                 this.action = CarActionReceiver.ACTION
@@ -3981,22 +4875,31 @@ class BleScanService : Service() {
         carMediaSession = null
         try { carCoverArt?.recycle() } catch (_: Throwable) {}
         carCoverArt = null
-        // ★★★ 3.14.193：把休眠这一套一起收掉 —— 服务都要没了，钩子和兜底闹钟不能留
-        //   （否则它们会握着已销毁实例的引用）。sleepMode 一并清掉，新实例 onCreate 还会再清一次。
-        wakeHook = null
-        sleepMode = false
-        sleepSinceAt = 0L
-        try { handler.removeCallbacks(sleepWatchdog) } catch (_: Throwable) {}
-        try { MotionGate.onMotion = null } catch (_: Throwable) {}
-        try { MotionGate.stop() } catch (_: Throwable) {}
+        diagHook = null
+        diagMode = false
+        try { diagWakeLock?.release() } catch (_: Throwable) {}
+        diagWakeLock = null
+        // ★ 3.16.x 息屏保活锁随服务销毁一并释放（防泄漏）
+        try { screenScanWakeLock?.release() } catch (_: Throwable) {}
+        screenScanWakeLock = null
         // 本地化：服务没了就把小爱语音的 MQTT 一起收掉（线程是 daemon，不收会一直重连）
         try { com.qinl.car.pub.cloud.BemfaMqtt.stop() } catch (_: Throwable) {}
         // 停掉扫描看门狗（Service 都没了，留着它没有意义）
+        // ★ 3.16.x：媒体蓝牙探测随服务一起收 —— 停掉那路无过滤扫描，清掉残值。
+        try { MediaBtProbe.stopProbe() } catch (_: Throwable) {}
+        // ★ 3.16.28：常连探针随服务销毁一并收（else GATT 常连会吊着耗电）
+        try { GattProbe.stop() } catch (_: Throwable) {}
         try { handler.removeCallbacks(scanWatchdog) } catch (_: Throwable) {}
         // ★ 3.14.136：反注册熄屏/亮屏广播
         try { unregisterReceiver(screenReceiver) } catch (_: Throwable) {}
         scanJob?.cancel()
         try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) {}
+        // ★★★ 3.16.x（用户定案「托管扫描」）：注销托管扫描 + 摘掉实例引用 ——
+        //   否则旧实例被静态量持有会泄漏，且新旧实例的判定链会互相打架。
+        //   ⚠ 注意：托管扫描是「划掉后台还能扫」的支点，这里仅在服务真正销毁时注销；
+        //     正常运行时它一直挂着（不随 continuous 档位起停）。
+        stopOffloadScan(bluetoothAdapter)
+        svcRef = null
         // ★★★ 3.14.149（**恢复 3.14.125 删掉的原设计**）：
         //   · 不是用户主动关 → 排一次「2 秒后自动复活」的闹钟：AlarmManager →
         //     PendingIntent.getForegroundService 直指本服务（Android 12+ 官方豁免路径，

@@ -28,13 +28,6 @@ class BydBleKeyManager private constructor(private val context: Context) {
         private const val TAG = "BydBleKeyManager"
         private const val SP_NAME = "byd_ble_key_prefs"
         private const val KEY_KA = "ka_key_bytes"
-        private const val KEY_USER_ID = "key_user_id"
-        private const val KEY_USER_INFO = "key_user_info"
-        // ★★★ 破案39（2026-09-23）：真实 userId = 官方账号 identifier（18 位数字串），不是 int 10。
-        //   来源：官方 App 的 DiLink_SP.xml → accountData.identifier
-        //   ★ 公开发布版：**空串 —— APK 不内置任何账号标识**（见 [getUserInfo]）。
-        //     每个人的 identifier 由扫码授权时官方返回，或用户自己覆盖。
-        const val DEFAULT_USER_INFO = ""
         private const val KEY_VIN = "key_vin"
         private const val KEY_CERT = "key_certificate"
 
@@ -47,7 +40,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
         //   为什么必须删 —— 今天这轮故障的完整因果链：
         //     · 旧版内置了 3 份物料：KA(16B，XOR 混淆)、pwd(14B)、spVehiclieBtDKs(428 字符)；
         //     · seedDefaults() 装机即把内置 KA 写进 BLE_KA_KEY —— **不用扫码就"有钥匙"**；
-        //     · watchBundle() 又拿 KA 兜底上传 ⇒ 一把**过期假 dk** 被托管到服务器；
+        //     · 旧版的钥匙上传逻辑又拿 KA 兜底上传 ⇒ 一把**过期假 dk** 被托管到服务器；
         //     · pullIfMissing() 之后把它当"钥匙"拉回本机 ⇒ 永久顶掉真实钥匙；
         //     · 现象：日志里 `选用 dk=（实机值，不落仓库）（内置）`、`认证帧采用「服务器下发dk」`，
         //       看着像"用了真钥匙"，实际全程在用**过期的混淆常量**，车机恒回 2bd8 60 ——
@@ -250,181 +243,6 @@ class BydBleKeyManager private constructor(private val context: Context) {
             return CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim().isNotEmpty()
         }
 
-    fun getKaBytes(): ByteArray? {
-        val userKa = CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim()
-        // ★ 3.14.2：没钥匙就是 null（不再回落内置常量）。
-        // ★ 3.14.3：连 SharedPreferences 兜底也去掉（那份是旧内置假 KA 的残留，
-        //   全项目已无任何写入方）。只认扫码授权写进 CredentialManager 的那一份。
-        val hex = when {
-            userKa.isNotEmpty() -> userKa
-            else -> return null
-        }
-        // ★ 3.5.9：KA 字串非法（奇数长度/含非 hex）会让 hexStringToByteArray 抛异常；
-        //   更要命的是长度不对时会把非法数组喂给 native。这里统一兜住。
-        return try {
-            val b = hexStringToByteArray(hex)
-            if (b.isEmpty()) null else b
-        } catch (t: Throwable) {
-            Log.e(TAG, "KA 解析失败(hex 非法?): ${t.message}")
-            null
-        }
-    }
-
-    /** KD（与 KA 同值）。★ 3.14.2：无内置兜底，没扫过码就是 null。 */
-    fun getKdBytes(): ByteArray? {
-        val kd = CredentialManager.get(CredentialManager.BLE_KD_KEY, "").trim()
-        if (kd.isEmpty()) return null
-        return try {
-            val b = hexStringToByteArray(kd)
-            if (b.isEmpty()) null else b
-        } catch (t: Throwable) {
-            Log.e(TAG, "KD 解析失败(hex 非法?): ${t.message}")
-            null
-        }
-    }
-
-    // ★★★ 破案7 已推翻。早期误判 userId=10（authNumberKey）。
-    //   ★★★ 破案39（2026-09-23）实测铁证：在车机 App 内直调 native createCtrlCmdFrameWithUserInfo，
-    //       同一 AppRnd 下三组 userId —— "10" / 一个 18 位 identifier / "1234567890" ——
-    //       生成的控制帧密文【三组完全不同】：
-    //         uid=10                  → 5bb5 2eedbb3fb444ab54f452750b8b7e8e60 f5fa
-    //         uid=<18位identifier>    → 5bb5 5735996b77f382dc636830b2ea992e4b f5fa
-    //         uid=1234567890          → 5bb5 19831d33f5440001e1a75ef9c4e7700c f5fa
-    //       ⇒ userId 真实参与密钥/盐派生，是 2bd8 60 拒绝的根因方向。
-    //   正确值 = **本账号自己的**官方 identifier（18 位数字串）。
-    //
-    //   ★ 公开发布版：**不内置任何账号标识**。取值顺序：
-    //     ① 本机 SP（设置页手动覆盖）；
-    //     ② 扫码授权时官方返回、随 saveWatchAuth 写下的 identifier；
-    //     ③ 都没有 → 返回空串（没有就是没有，绝不拿别人的账号凑数）。
-    fun getUserInfo(): String {
-        // ★★★ 3.9.42 加固：官方 identifier 是 18 位纯数字。
-        //   旧版本（<3.9.38）曾把 userId 误当 int 用（"10" / "1234567890"），
-        //   若这些脏值被写进 SP，则后续取值不会生效 → 依旧拿旧值算密钥 → 车机 2bd8 拒。
-        //   这里做自愈：非「15 位以上纯数字」一律视为脏值，清掉。
-        val v = sp.getString(KEY_USER_INFO, null)?.trim().orEmpty()
-        if (v.length >= 15 && v.all { it.isDigit() }) return v
-        if (v.isNotEmpty()) {
-            Log.w(TAG, "userId 脏值 \"$v\"（非 18 位 identifier）→ 清除")
-            sp.edit().remove(KEY_USER_INFO).apply()
-        }
-        // ★ 公开发布版：回落**扫码授权写下的**本人 identifier
-        val w = try {
-            CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID, "").trim()
-        } catch (_: Throwable) { "" }
-        if (w.length >= 15 && w.all { it.isDigit() }) return w
-        // ③ 没有就是没有 —— 调用方须判空并提示「请先扫码授权钥匙」
-        return DEFAULT_USER_INFO
-    }
-
-    /** 用户覆盖 userId（设置页用） */
-    fun setUserInfo(v: String) {
-        sp.edit().putString(KEY_USER_INFO, v.trim()).apply()
-    }
-
-    @Deprecated("破案39 起改用 getUserInfo()（String，18 位 identifier）")
-    fun getUserId(): Int = sp.getInt(KEY_USER_ID, 10)
-
-    /**
-     * 控制帧 kaKey = 云端 blueToothPassword（扫码授权时随钥匙下发，14 字节 hex）。
-     * ★ 3.14.2：**无内置兜底** —— 没扫码就是空串，调用方须自行判空并明确报错。
-     */
-    fun getPwdHex(): String =
-        CredentialManager.get(CredentialManager.BLE_WATCH_PWD, "").trim()
-
-    /**
-     * createAuthenticationFrame 的激活入参（spVehiclieBtDKs 密文）。
-     * ★ 3.14.2：**只返回扫码授权后按真实 dk 组装出来的那一份**，没有就返回空串。
-     *   （内置兜底已删 —— 拿过期常量冒充真钥匙，只会让现象无法判断。）
-     * ★ 3.14.1：带格式体检 —— 3.14.0 组装出的 429 字符（多了 ct.b 档位前缀 'F'）
-     *   是坏件，so 解不开（返回 0 字节）。发现坏件即作废并留日志。
-     */
-    fun getSpVehiclieBtDKs(): String {
-        val real = CredentialManager.get(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "").trim()
-        if (real.isEmpty()) return ""
-        if (isSpDksWellFormed(real)) return real
-        AppLog.add(
-            "⚠ 内置钥匙数据是坏件（长度 ${real.length}，非 4 的倍数或带档位前缀）→ 已作废，" +
-                "请到设置页重新保存账号密码以按真实 dk 重建。"
-        )
-        CredentialManager.put(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "")
-        return ""
-    }
-
-    /**
-     * ★★★ 破案21：钥匙激活流程（方向1 的核心）★★★
-     * 官方手表 App 在握手前会跑激活：白盒解密 spVehiclieBtDKs → 填 GOT[0xd68] 密钥材料。
-     * 之前 qinl-app 从未调用，GOT[0xd68] 全 0 → 控制帧恒定 5bb53950 → 车机 2bd8(60) 拒。
-     * 顺序：setBluetoothVersion(2) → createAuthenticationFrame(spVehiclieBtDKs)
-     * ★ 3.14.2：去掉 checkIkeyValid（它依赖写死的内置 crc，内置物料已删）；
-     *   任何一环缺料（dk / pwd / spDks）都**明确失败并给出下一步**，不做内置兜底。
-     */
-    fun activateBleKey(onLog: (String) -> Unit = {}): Boolean {
-        return try {
-            // dk = 扫码授权写入的 BLE_KA_KEY（32 位大写 hex 会话密钥根）
-            val dk = getKaBytes()?.joinToString("") { "%02X".format(it) }.orEmpty()
-            if (dk.isEmpty()) {
-                onLog("   ✗ 本机没有蓝牙钥匙（未扫码授权）→ 跳过激活。请到设置页填好比亚迪账号密码并保存。")
-                return false
-            }
-            onLog("   · 选用 dk=$dk（扫码授权获得）")
-
-            val pwd = getPwdHex()
-            if (pwd.isEmpty()) {
-                onLog("   ✗ 缺少 blueToothPassword（未随钥匙下发）→ 跳过激活。请到设置页重新保存账号密码。")
-                return false
-            }
-            onLog("   · 选用 pwd=$pwd（云端下发）")
-
-            // 破案6：协议版本 2（ikeyBluetoothVersion="2"）
-            BtJniUtils.setBluetoothVersion(2)
-            onLog("   ✓ setBluetoothVersion(2)")
-
-            // 激活：入参必须是 spVehiclieBtDKs 密文（createAuthenticationFrame 的唯一签名）
-            val sp = getSpVehiclieBtDKs()
-            if (sp.isEmpty()) {
-                onLog("   ✗ 没有可用的内置钥匙数据（未按真实钥匙组装）→ 跳过激活。请到设置页重新保存账号密码。")
-                return false
-            }
-            val r = BtJniUtils.createAuthenticationFrame(sp)
-            onLog(
-                "   · createAuthenticationFrame(真实钥匙组装, ${sp.length}字符)" +
-                    " -> ${r?.size ?: 0} 字节" +
-                    (if (r != null && r.isNotEmpty()) "：" + r.joinToString("") { "%02x".format(it) }.take(64) else "")
-            )
-            if (r == null || r.isEmpty()) {
-                onLog("   ✗ so 对这份内置钥匙数据返回 0 字节 —— 材料不被接受，认证不会通过。")
-                return false
-            }
-            true
-        } catch (t: Throwable) {
-            onLog("   ✗ 激活异常: ${t.javaClass.simpleName}: ${t.message}")
-            false
-        }
-    }
-
-    /**
-     * 基于本地钥匙签名生成控制帧 (纯本地 SO 离线计算)
-     */
-    fun buildSignedControlFrame(cmdCode: Int): ByteArray? {
-        val ka = getKaBytes() ?: return null
-        if (ka.isEmpty()) return null
-        // ★ 公开发布版：identifier 不再内置 —— 本机没有时明确拒绝签名，
-        //   否则会拿空/错误盐生成一帧必然被车机 2bd8 拒绝的密文，把真相掩盖成"钥匙不对"。
-        val uid = getUserInfo()
-        if (uid.isEmpty()) {
-            AppLog.add("控制帧签名中止：本机没有账号 identifier —— 请先到设置页填好比亚迪账号密码并保存")
-            return null
-        }
-        // ★★★ 破案5/21：官方签名 (byte cmdCode, String userId, String kaKey)。
-        //   userId 传真实 identifier，kaKey 传 pwd hex（不是 dk）。
-        return try {
-            BtJniUtils.createCtrlCmdFrameWithUserInfo(cmdCode.toByte(), uid, getPwdHex())
-        } catch (t: Throwable) {
-            Log.e(TAG, "createCtrlCmdFrameWithUserInfo 失败: ${t.javaClass.simpleName}: ${t.message}")
-            null
-        }
-    }
 
     /**
      * 辅助工具：Hex 转 ByteArray

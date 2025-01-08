@@ -15,7 +15,7 @@ import org.json.JSONObject
  *   在车里点几下就生效（绝大部分参数是**每轮现读**，改完下一轮即用，不用重启 App）。
  *
  * ## 怎么生效（这是关键，别以为只有界面）
- *   各模块的常量已从 `const val X = 200` 改成 `val X: Long get() = AdvancedConfig.long("scan.roundMs")`
+ *   各模块的常量已从 `const val X = 200` 改成 `val X: Long get() = AdvancedConfig.long("scan.advFallbackMs")`
  *   —— 即**读常量 = 读这里的 prefs**。所以：
  *     · 界面上改一个值 → 写进 prefs → 下一次代码读该常量时就是新值；
  *     · 恢复默认 = 从 prefs 删掉该键 → getter 自动回落到表里的 `def`（= 代码原本的硬编码值）。
@@ -68,9 +68,8 @@ object AdvancedConfig {
 
     val GROUPS: List<Group> = listOf(
         Group("scan",  "蓝牙扫描"),
-        Group("link",  "连接与让路"),
         Group("cdm",   "CDM 关联"),
-        Group("trend", "靠近/远离判定"),
+        Group("trend", "信号净化与曲率"),
         Group("gate",  "运动与门控"),
         Group("cloud", "云端命令"),
         Group("log",   "日志与上报")
@@ -82,60 +81,69 @@ object AdvancedConfig {
     private val PARAMS: List<Param> = listOf(
 
         // ── 蓝牙扫描（BleScanService）──────────────────────────────────────
-        Param("scan.roundMs", "scan", "判定轮询间隔", "靠近判定的主循环步长（有运动传感器的机器）。调小＝解锁更快但更耗电、野值更多；调大＝省电但解锁迟钝。", Kind.LONG, "200", "ms", "50", "1000", "10"),
-        Param("scan.roundMsNoSensor", "scan", "轮询间隔(无传感器)", "拿不到运动传感器时用的降级轮询步长（这类机器无法靠运动停扫描，只能降频省电）。", Kind.LONG, "500", "ms", "100", "2000", "50"),
         Param("scan.discoverWindowMs", "scan", "发现扫描窗口", "未连接时「扫一下看看车在不在」的单次扫描时长。调小＝更省电、发现变慢。", Kind.LONG, "500", "ms", "100", "5000", "100"),
         Param("scan.discoverGapMs", "scan", "发现扫描间隔", "两次发现扫描之间的停顿。调小＝发现更快但启动扫描更频繁（可能触发系统扫描配额）。", Kind.LONG, "3000", "ms", "500", "30000", "500"),
-        Param("scan.stallMs", "scan", "扫描卡死重建阈值", "距上次收到任何扫描回调超过这么久，就判定「扫描被系统静默掐掉」并重建。调小＝恢复快但更耗电/更频繁 startScan。", Kind.LONG, "50000", "ms", "10000", "600000", "5000"),
+        Param("scan.advFallbackMs", "scan", "广播样本新鲜期", "★★★ 纯广播模式最关键的一个参数：最近一次本车广播的 RSSI 在这么久内都当作有效判定样本。★ 3.15.97 实证（你的车日志）：车机未连接时约每 30 秒才广播一帧（实测 30/32/54s），而旧默认只有 3.5 秒 ⇒ 两次广播之间有 26 秒判定源「无样本」（波形平线、判定断流、易被零星弱帧误判）。默认已改为 45 秒以覆盖广播间隔。调大＝判定更黏（不怕广播稀疏）但人真走远后判锁变慢；调小＝更灵敏但广播一稀疏就断流。0=关闭（判定恒无样本，勿关）。", Kind.LONG, "45000", "ms", "0", "300000", "1000"),
+        // ★ 3.16.x（用户定案）：`scan.stallMs`（扫描卡死重建阈值）已删除 —— 固定 10s（BleScanService.SCAN_STALL_MS），取消用户自定义。
         Param("scan.rebuildMinGapMs", "scan", "重建扫描最小间隔", "两次重建扫描之间的最小间隔（防抖）。太小会变成「重建→失败→再重建」的耗电死循环。", Kind.LONG, "20000", "ms", "2000", "300000", "1000"),
-        Param("scan.warmupMs", "scan", "开扫零回调判定", "刚开扫后这么久内一条广播都没有，就认为「注册没真正投递」并重建。调小＝启动阶段恢复快。", Kind.LONG, "15000", "ms", "3000", "120000", "1000"),
+        // ★ 3.16.x（用户定案）：`scan.warmupMs`（开扫零回调判定）已删除 —— 固定 6s（BleScanService.SCAN_WARMUP_MS），取消用户自定义。
         Param("scan.warmupRebuildMax", "scan", "预热最大重建次数", "同一次进程内「开扫零回调」最多重建几次（防止附近真没设备时无限重建）。", Kind.INT, "5", "次", "1", "50", "1"),
         Param("scan.watchdogMs", "scan", "扫描看门狗周期", "主线程上无条件跑、检查「扫描协程还在不在」的周期。", Kind.LONG, "30000", "ms", "5000", "300000", "1000"),
-        Param("scan.notifRefreshMs", "scan", "通知刷新间隔", "前台通知栏/锁屏上「信号在跳」的刷新频率。调小更实时、更费电。", Kind.LONG, "2000", "ms", "500", "60000", "500"),
-        Param("scan.rssiValidMin", "scan", "有效 RSSI 下限", "弱于这个值的帧按「没扫到」处理（不参与判定）。调高＝更抗噪但可能漏掉真实弱信号。", Kind.INT, "-95", "dBm", "-120", "-40", "1"),
+        Param("scan.notifRefreshMs", "scan", "通知刷新间隔", "前台通知栏/锁屏上「信号在跳」的刷新频率。调小更实时、更费电。★ 3.15.107：默认 2s→5s —— 通知上的信号值 5s 一刷肉眼无差，省电。", Kind.LONG, "5000", "ms", "500", "60000", "500"),
         Param("scan.discoveryTtlMs", "scan", "发现列表有效期", "「附近车机」列表里一项多久算过期（只展示这个窗口内的）。", Kind.LONG, "60000", "ms", "5000", "600000", "5000"),
         Param("scan.autoActionCooldownMs", "scan", "云端自动动作冷却", "靠近/离开**自动**触发的云端动作之间的最小间隔（蓝牙不受它影响）。", Kind.LONG, "15000", "ms", "1000", "300000", "1000"),
-        Param("scan.connLostLockMs", "scan", "断连判锁宽限", "曾经连上过、但失联超过这么久 → 判「人走远」→ 锁车。用来区分「真走远」和「偶尔一次重连」。", Kind.LONG, "30000", "ms", "3000", "600000", "1000"),
-        Param("scan.connWindow", "scan", "中位窗样本数", "连接态 RSSI 的中位数窗口长度（抗单点野值：穿墙/口袋导致的偶发低值）。", Kind.INT, "6", "个", "1", "20", "1"),
-        Param("scan.connNearConfirm", "scan", "解锁确认轮数", "连续这么多轮中位数达标才判「靠近」→ 解锁。调大＝更稳但解锁更慢。", Kind.INT, "2", "轮", "1", "10", "1"),
-        Param("scan.macFilter", "scan", "已认车用MAC过滤", "开启后：当车机用**静态广播地址**（实测广播地址==绑定地址）时，进程内扫描改用「按设备地址(MAC)」单条过滤（入口就干净、不会收进附近别的比亚迪车）；随机地址车型自动回退到服务UUID过滤。", Kind.BOOL, "1"),
-        Param("scan.mfrFilter", "scan", "随机地址用真身过滤", "开启后：当车机用**随机广播地址**（BLE3/U8 等）且已认到「真身 MAC」时，进程内扫描改用「按厂商数据真身」单条过滤——车多场景也只回调本车，不再收附近别的比亚迪车（解决「车多扫描慢」）。ROM 不支持时自动回退服务UUID过滤。", Kind.BOOL, "1"),
-
-        // ── 连接与让路（GattProbe / MainActivity）──────────────────────────
-        Param("gatt.reconnectMs", "link", "GATT 重连间隔", "断开后隔多久尝试重连。调大＝更省电、恢复慢。", Kind.LONG, "2000", "ms", "200", "60000", "100"),
-        Param("gatt.reconnectFastMs", "link", "断链立即重连", "检测到断链后的**立即**重连延迟（不等一个完整周期）。", Kind.LONG, "300", "ms", "50", "10000", "50"),
-        Param("gatt.autoRebuildMs", "link", "autoConnect 重建", "autoConnect 挂载超过这么久还没连上 → 重建客户端重挂一次（不手动 connect）。", Kind.LONG, "90000", "ms", "10000", "600000", "10000"),
-        Param("gatt.alivePollMs", "link", "保活心跳间隔", "读一次设备名喂「24 秒空闲墙」。调大＝漏一次就可能超过 24 秒被判空闲断连。", Kind.LONG, "6000", "ms", "1000", "30000", "500"),
-        Param("gatt.aliveRetryMax", "link", "心跳补发上限", "心跳失败后连续补发几次；连补这么多次仍不通，交给断开通知走重连。", Kind.INT, "2", "次", "0", "10", "1"),
-        Param("gatt.linkStaleMs", "link", "亮屏假活判定", "亮屏时，超过这么久没刷新到活性时间戳 ⇒ 判「连着但已死」（修界面假显示「已连接」）。", Kind.LONG, "5000", "ms", "1000", "120000", "1000"),
-        Param("cdm.pauseMs", "link", "CDM 让路时长", "手动「重新关联」前，断开车机让它恢复广播的时长（车机连着时不广播＝系统框里空）。", Kind.LONG, "150000", "ms", "10000", "900000", "5000"),
+        Param("scan.connLostLockMs", "scan", "广播失联判锁宽限", "曾经扫到过本车、但广播失联超过这么久 → 判「人走远」→ 锁车。用来区分「真走远」和「偶尔丢几帧广播」。★ 3.15.107 修「30s vs 新鲜期 45s 不自洽（一失联立刻锁车）」：实际宽限 = max(本参数, 广播样本新鲜期 + 半个广播周期)，默认 60s —— 样本还新鲜就锁车是逻辑矛盾；本车广播 30s 一帧，偶发丢 1~2 帧（Doze/扫描卡顿/遮挡）不再误锁。真走远由阈值路径（净化值渐弱判锁）负责，不受本参数变慢影响。", Kind.LONG, "60000", "ms", "3000", "600000", "1000"),
+        // ★ 3.16.x（用户 2026-10-15 定案）：`scan.lostStrongRssi` / `scan.lostStrongFactor`
+        //   （失联强信号线 + 强信号宽限倍数）已整体删除 —— 判定无用，失联判锁只看单一门限。
+        Param("scan.lockCooldownMs", "scan", "自动锁车最小间隔", "★★ 3.15.108（车内误锁实锤）：两次**成功**的自动锁车之间至少隔这么久（写入本机存储，跨重启/跨服务实例生效）。09:32:45 现场：一次误锁链（熄火+关窗+锁车）完成后 0 秒又触发第二次——同状态被判定循环重复触发 / START_STICKY 与看门狗拉起两个实例各判一次。本项让「熄火+关窗」这类不可逆动作绝不连做。0＝不限制。", Kind.LONG, "60000", "ms", "0", "600000", "1000"),
+        Param("scan.connWindow", "scan", "信号平均窗样本数", "功率域平均窗长度（界面信号动画 + 诊断对照用；★ 3.15.103 起**不参与判定**——判定只看净化值）。", Kind.INT, "6", "个", "1", "20", "1"),
+        // ★ 3.16.x（息屏保活）：屏灭+车在身边时持 PARTIAL_WAKE_LOCK 保持扫描不断流。
+        //   注意挂 "scan" 组 —— dump() 只导出 GROUPS 里已有组的参数，挂新组名会到不了前端。
+        Param("keepalive.screenScan", "scan", "息屏保活", "锁屏/息屏时只要车在身边（近 1 分钟内收到过本车广播）就持 WakeLock 保持扫描不间断，靠近解锁/离开锁车照常触发。1=开（息屏也可用，一晚多耗约5%~10%电）；0=关（省电，但息屏一段时间后判定会失效）。", Kind.BOOL, "1"),
+        // ★ 3.15.103：`scan.connNearConfirm`（解锁确认轮数）已删除 —— 用户指令「去掉解锁和上锁防抖和轮数」。
+        // ★ 3.16.x（用户定案）：`scan.macFilter` / `scan.mfrFilter` 已删除 —— MAC/真身过滤带
+        //   地址/厂商数据、**无法 offload**，熄屏后零投递（罚站元凶）。进程内扫描已一律改走
+        //   可 offload 的服务 UUID 过滤（见 BleScanService.inAppFilters）。
 
         // ── CDM 关联（CarCompanion）────────────────────────────────────────
+        // ★ 3.15.92：gatt.* 探针参数与 cdm.pauseMs 让路时长随纯广播模式整体移除。
         Param("cdm.namePattern", "cdm", "车机名匹配正则", "系统「配套设备」关联框按它筛车机（全匹配）。写太严会一个都列不出来。", Kind.TEXT, "(?i).*BYD.*BLE.*"),
         Param("cdm.maxAutoFails", "cdm", "自动弹框失败上限", "自动弹关联框连续失败这么多次后停手（防止每次开 App 都弹）。界面手动入口不受影响。", Kind.INT, "3", "次", "1", "99", "1"),
 
-        // ── 靠近/远离判定（BleScanService 趋势方案）────────────────────────
-        Param("trend.groupSamples", "trend", "每组采样数", "趋势方案里，多少个 200ms 采样打成「1 组」（默认 5 个 = 1 秒）。", Kind.INT, "5", "个", "1", "20", "1"),
-        Param("trend.stillStep", "trend", "静止判定步长", "相邻组值差 ≤ 这个值（dB）就记一次「静止」。", Kind.INT, "2", "dB", "0", "30", "1"),
-        Param("trend.stillGroups", "trend", "静止判组数", "连续这么多组都静止 ⇒ 判「人车无相对运动」⇒ 不控车。", Kind.INT, "5", "组", "1", "30", "1"),
-        Param("trend.staleMs", "trend", "组链中断作废", "采样中断超过这么久 ⇒ 整条组链作废重来（防用很久以前的旧值判方向）。", Kind.LONG, "5000", "ms", "500", "120000", "500"),
-        Param("trend.rateMin", "trend", "趋势速率阈值", "判定「正在明显靠近/远离」所需的信号变化速率下限。调高＝更难触发、更稳；调低＝更灵。", Kind.DOUBLE, "2.0", "dB/s", "0.1", "50", "0.1"),
-        Param("trend.hystLock", "trend", "锁车迟滞速率", "已在近处时，再判「远离→锁车」所需的反向速率。挡的是走远途中的野生负向尖峰。", Kind.DOUBLE, "5.0", "dB/s", "0.1", "50", "0.1"),
-        Param("trend.hystUnlock", "trend", "解锁迟滞速率", "已在远处时，再判「靠近→解锁」所需的正向速率。比锁车侧低（走回来时信号梯度本就平缓）。", Kind.DOUBLE, "2.5", "dB/s", "0.1", "50", "0.1"),
+        // ── RSSI 净化 + 曲率闸（ProximityRssiFilter）──
+        //   ★ 3.15.103：这套参数是**防误触发的主力**（连续确认轮数已删，判定=单帧命中即触发）。
+        Param("prox.emaAlpha", "trend", "EMA 平滑系数", "RSSI 指数平滑系数（默认 0.2）。调小＝更平滑更稳但更滞后；调大＝更跟手但更抖。", Kind.DOUBLE, "0.2", "", "0.02", "1", "0.02"),
+        Param("prox.regWindow", "trend", "回归窗口点数", "线性回归外推用的最近样本数（默认 12）。外推预测「当前时刻」的 RSSI，补偿采集延迟。", Kind.INT, "12", "点", "3", "30", "1"),
+        Param("prox.outlierDb", "trend", "野值剔除门限", "实测值与回归预测值相差超过这么多 dB 就判为野值（默认 8dB），用降 alpha 阻尼。", Kind.INT, "8", "dB", "2", "30", "1"),
+        Param("prox.curvFilterDb", "trend", "波形曲率平滑", "★★ 3.16.32 澄清：本项在**净化层**动手，是**唯一会改变判定曲线本身**的曲率项 —— 它把尖峰抹平，所以**会**影响解锁快慢：调小＝抑制更狠，真实走近的爬升被压平，judged 涨得慢，趋势解锁更难达标（等于变严）；调大＝波形更原始，判定更跟手，但毛刺也更容易进曲线。它是「抗噪」旋钮，不是「灵敏度」旋钮——想调解锁灵敏度请改「趋势跨度」。样本不足 3 帧时不生效。", Kind.INT, "12", "dB", "2", "60", "1"),
+        /* ★★★ 3.16.43（用户 2026-10-18）：**曲率只剩一个旋钮**。
+           用户原话：「3 让曲率变成真正的曲率。拦截突变，也不能让太平缓的作为信号。
+           用户只需要设定一个曲率，我们就应该生成一个曲率范围。只动作曲率范围内的，
+           这个范围，并且要大。」
+           ⇒ 原来的三条（走近·曲率准入 8dB / 走远·曲率准入 25dB / 曲率尖峰门 10dB）
+             **全部删除**，改为本项一个基准值，由它按当前趋势跨度自动生成区间：
+               · 最小净涨幅 = max(3dB, 基准 × 0.6)      ← 拦「太平缓」（平线/漂移）
+               · 最缓坡度   = 最小净涨幅 ÷ 跨度(s)      ← 每秒至少涨这么多
+               · 最陡坡度   = 最缓 × 3                  ← 拦「突变」（台阶/断档跳变）
+               · 弯折上限   = 基准 × 2                  ← 拦「掏手机」式拐点
+             区间宽度 = 3 倍坡度 + 2 倍弯折，刻意放宽（范围要大），只排除「根本不是坡」的形态。
+           ⚠ 老用户 prefs 里残留的三个旧键不再被读取，无害。 */
+        Param("prox.curvBaseDb", "trend", "曲率基准（唯一的曲率旋钮）", "★★★ 3.16.43 定案、3.16.51 起真正只有一个旋钮：**调这一个就够**。系统按它自动生成全部曲率判据：<br>· **太缓的不算** —— 窗内净涨幅至少要 基准×0.6（默认 8 → 4.8dB）。平线上 2dB 的抖动、站着漂移，全部不判；<br>· **太陡的不算** —— 每秒涨幅超过「最缓坡度×3」视为突变（台阶、断档跳变、掏手机），拒判；<br>· **拐太急的不算** —— 窗内二阶差分超过 基准×2 拒判；<br>· **绕路的不算** —— 绕路比上限也由基准推导（基准×2，默认 R≤1.6），独立旋钮已删除。<br>全部按「趋势跨度」自动换算，跨度改了不用重调。<br>调大 = 更严（要求信号变化更明确，代价是慢走近可能解不开）；调小 = 更松。默认 8。", Kind.INT, "8", "dB", "3", "30", "1"),
+        Param("prox.stepJumpDb", "trend", "单步跳变门限", "★ 相邻两个净化样本之差超过本值 ⇒ 判为突变并拦掉（手机翻面/反射/旁边别的 BLE 源）。与曲率区间叠加：单步 |dy|、坡度区间、弯折上限都要过。调大＝更宽松（更灵敏，野值更易通过）；调小＝更严（可能把真·快速走近也拦下）。", Kind.INT, "20", "dB", "2", "60", "1"),
+        Param("prox.maxReject", "trend", "连续野值上限", "连续这么多次被判野值后，强制接受并清空回归窗口（默认 3 次，防真实突变被一直当噪声压住）。", Kind.INT, "3", "次", "1", "20", "1"),
+        Param("prox.farConfirmMs", "trend", "锁车持续确认", "★★ 3.15.108（用户在车里被误锁两次·熄火+关窗）：判定信号要**持续**低于离开阈值这么久，才真正锁车。兜里遮挡造成的 10~20s 缓降（-62→-81）单帧超阈 1dB 就会触发——本项让这类「降下去又回来」不再锁车。只加在锁车方向，解锁不受影响（走近该多快还是多快）。调大＝更不怕遮挡，真走远后锁车稍慢；0＝回到单帧即锁。", Kind.LONG, "5000", "ms", "0", "120000", "1000"),
+        // ★★★ 3.16.33（用户定案）：「**趋势解锁**」改为 R=L/D 绕路比判据（速度无关、无 dB 幅度门槛）。
+        //   六条判据：①D>0 ②R≤绕路比门限 ③单步≤stepJump ④judged>动态地板 ⑤空档≤2.5s+两窗确认 ⑥窗内曲率尖峰<尖峰门。
+        //   ⚠ **只在蓝牙页的「趋势解锁」开关打开时生效**（开关默认关；「趋势跨度」输入框也在蓝牙页）。
+        //   ★★★ 3.16.51（用户 2026-10-18 20:05 发火「我要的是一个曲率」）：「绕路比上限」独立旋钮
+        //   **从设置页删除** —— 绕路比门限改为**由「曲率基准」自动推导**（基准×2，默认 8→R≤1.6，
+        //   与原默认完全一致）。用户视角只有一个曲率旋钮；旧 prefs 里残留的 trendBendMaxX10
+        //   自定义值不再被读取（无害）。
 
-        // ── RSSI 净化与自适应迟滞（ProximityRssiFilter，参考咚咚钥匙判定引擎）──
-        Param("prox.emaAlpha", "trend", "EMA 平滑系数", "RSSI 指数平滑系数（咚咚 0.2）。调小＝更平滑更稳但更滞后；调大＝更跟手但更抖。", Kind.DOUBLE, "0.2", "", "0.02", "1", "0.02"),
-        Param("prox.regWindow", "trend", "回归窗口点数", "线性回归外推用的最近样本数（咚咚 12）。外推预测「当前时刻」的 RSSI，补偿采集延迟。", Kind.INT, "12", "点", "3", "30", "1"),
-        Param("prox.outlierDb", "trend", "野值剔除门限", "实测值与回归预测值相差超过这么多 dB 就判为野值（咚咚 8dB），用降 alpha 阻尼。", Kind.INT, "8", "dB", "2", "30", "1"),
-        Param("prox.maxReject", "trend", "连续野值上限", "连续这么多次被判野值后，强制接受并清空回归窗口（咚咚 3 次，防真实突变被一直当噪声压住）。", Kind.INT, "3", "次", "1", "20", "1"),
-        Param("prox.hystOffsetMax", "trend", "动态偏移上限", "自适应迟滞偏移的绝对值上限（咚咚 15dB）。弱边界成功动作后按阈值边界调整、再缓慢衰减回零。", Kind.INT, "15", "dB", "0", "40", "1"),
-        Param("prox.hystDecaySec", "trend", "偏移衰减周期", "动态偏移每隔这么久衰减 1dB 直至归零（咚咚 ≈60s）。", Kind.INT, "60", "s", "5", "600", "5"),
-
-        // ── 运动与门控（MotionGate / CarStateGate / OccupancyCache）────────
-        Param("motion.lockWindowMs", "gate", "自动锁车运动窗", "开「非运动不锁车」后，自动锁车前要求「最近这么久内有运动」，否则挡掉不锁。", Kind.LONG, "1000", "ms", "200", "30000", "100"),
-        Param("motion.freshMs", "gate", "运动停止判定", "停止运动满这么久 ⇒ 判「已静止」（用于停扫描省电/锁车闸门）。", Kind.LONG, "30000", "ms", "3000", "600000", "1000"),
+        // ── 门控（CarStateGate / OccupancyCache）────────
         Param("carstate.freshMs", "gate", "车况新鲜窗", "控车前置校验里，车况数据超过这么久就算「陈旧」不可信。", Kind.LONG, "20000", "ms", "3000", "600000", "1000"),
         Param("carstate.trunkMemoMs", "gate", "后备箱记忆窗", "记住「后备箱刚开过」的时长，用于幂等跳过重复命令。", Kind.LONG, "900000", "ms", "60000", "7200000", "60000"),
+        Param("carstate.engineMemoMs", "gate", "熄火记忆窗（已不参与判定）", "⚠ 3.16.32 更正：**本项当前不影响锁车行为**。3.16.29 起「临时下车」豁免改为「必须真实取到车况」—— 优先用 20 秒新鲜读数，没有就现拉一次扫码车况（8 秒超时），**拉不到就不豁免、照常锁车**（宁可锁上也不盲信）。本项只剩「上次车况上报已熄火」的长时间记忆，供诊断读取；改大改小都不会让它重新变成豁免依据（旧文案「超过则判不出，维持豁免」是已作废的 3.16.13 行为）。", Kind.LONG, "900000", "ms", "60000", "7200000", "60000"),
         Param("occupancy.freshMs", "gate", "座椅占用缓存期", "座椅有人/无人的缓存新鲜期。", Kind.LONG, "600000", "ms", "10000", "7200000", "10000"),
 
         // ── 云端命令（CloudCmdQueue / BydCar）────────────────────────────
@@ -144,7 +152,7 @@ object AdvancedConfig {
         Param("cloud.guardMs", "cloud", "自动动作最小间隔", "**仅自动路径**：同动作短时间内重复会被拦在入队之前（不打云端，避免撞风控）。", Kind.LONG, "10000", "ms", "500", "120000", "500"),
         Param("cloud.riskCooldownMs", "cloud", "风控冷却", "**仅自动路径**：撞上云台风控后，这么久内不再重复打（越打越黑）。到点自动放行。", Kind.LONG, "20000", "ms", "1000", "600000", "1000"),
         Param("cloud.pollTimes", "cloud", "控车确认轮数", "下发控车后轮询「执行结果」的总轮数。实测车端终态回得慢，调大＝白等。（见 BydCar 注释）", Kind.INT, "2", "轮", "1", "20", "1"),
-        Param("cloud.pollMs", "cloud", "控车轮询间隔", "控车确认的轮询间隔（对齐官方 poll_interval 1.5s）。", Kind.LONG, "1500", "ms", "200", "20000", "100"),
+        Param("cloud.pollMs", "cloud", "控车轮询间隔", "控车确认的轮询间隔（默认 1.5s）。", Kind.LONG, "1500", "ms", "200", "20000", "100"),
         Param("cloud.pinTtlMs", "cloud", "PIN 免密缓存", "控车 PIN 的本地免密缓存时长。调小＝更安全但更频繁走 PIN 校验、消耗配额。", Kind.LONG, "600000", "ms", "60000", "3600000", "60000"),
         Param("cloud.realtimePollTimes", "cloud", "车况轮询次数", "刷新车况时的轮询次数。", Kind.INT, "10", "次", "1", "60", "1"),
 
@@ -153,6 +161,7 @@ object AdvancedConfig {
         Param("log.maxLines", "log", "内存日志行数", "内存里保留的最近日志行数（导出/上传的内容窗口）。", Kind.INT, "500", "行", "100", "20000", "100"),
         Param("log.autoPeriodMs", "log", "自动上传周期", "后台自动上传运行日志的周期（默认 24 小时）。", Kind.LONG, "86400000", "ms", "600000", "604800000", "60000"),
         Param("log.autoFirstDelayMs", "log", "首次上传延迟", "启动后多久做第一次自动上传。", Kind.LONG, "90000", "ms", "5000", "900000", "5000"),
+        // ★ 此 key 有专用开关 #swMediaStyle 全链路活（index.html/app.js/setMediaStyle 桥），不走 dump 白名单（挂 "notify" 组、不在 GROUPS），勿删。
         Param("notify.mediaStyle", "notify", "通知改媒体形态", "开启后：常驻通知变成「媒体控制卡片」形态，锁屏直接露出 解锁/上锁/后备箱/自动化 四颗大按钮（部分国产 ROM 后台保活不住时，媒体会话能多拿一层 Doze 豁免）。默认关。⚠ 会顶掉原通知的多行状态仪表盘，且系统媒体面板会把它当「在播放」，介意别开。", Kind.BOOL, "0")
     )
 
@@ -269,27 +278,84 @@ object AdvancedConfig {
                 if (p.group != g.id) continue
                 items.put(JSONObject().apply {
                     put("key", p.key)
-                    put("label", p.label)
-                    put("desc", p.desc)
                     put("kind", p.kind.name)
-                    put("unit", p.unit)
                     put("min", p.min)
                     put("max", p.max)
-                    put("step", p.step)
                     put("def", p.def)
                     put("value", curValue(p))
-                    put("dirty", isDirty(p.key))
                 })
             }
             groupsArr.put(JSONObject().apply {
                 put("id", g.id)
-                put("label", g.label)
                 put("items", items)
             })
         }
         JSONObject().put("groups", groupsArr).toString()
     } catch (t: Throwable) {
         JSONObject().put("error", t.message ?: "dump failed").toString()
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.16.42（用户 2026-10-18）：「日志文件要把用户自定义设置也搭配上。
+    //   并且附上这个配置有什么用。」—— 导出诊断包用，纯文本、给人也给 AI 看。
+    //
+    //   为什么用 desc 原样带：这张表的 desc 本来就是这个用途（"它管什么、调大调小
+    //   各有什么后果"），另写一份必然与界面上的说明不同步。
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 全部参数 → 纯文本（分组 / 显示名 / 当前值 / 默认值 / 范围 / 说明）。
+     * 与 [dump] 的区别：dump 给前端渲染控件（JSON、不含文案），本函数给人读。
+     */
+    fun exportText(): String {
+        val sb = StringBuilder()
+        for (g in GROUPS) {
+            val list = PARAMS.filter { it.group == g.id }
+            if (list.isEmpty()) continue
+            sb.append("【").append(g.label).append("】\n")
+            for (p in list) {
+                sb.append("  · ").append(p.label).append(" = ").append(curValue(p))
+                if (p.unit.isNotEmpty()) sb.append(" ").append(p.unit)
+                sb.append(if (isDirty(p.key)) "   ★已改（默认 " else "   （默认 ")
+                sb.append(p.def)
+                if (p.unit.isNotEmpty() && p.def.isNotEmpty()) sb.append(" ").append(p.unit)
+                sb.append("）")
+                if (p.min.isNotEmpty() || p.max.isNotEmpty()) {
+                    sb.append("   范围 ").append(p.min.ifEmpty { "-∞" })
+                        .append(" ~ ").append(p.max.ifEmpty { "+∞" })
+                }
+                sb.append("\n      说明：").append(p.desc.replace("\n", " ")).append("\n")
+            }
+            sb.append("\n")
+        }
+        return sb.toString()
+    }
+
+    /**
+     * 只列**用户动过的**参数（写过就算，哪怕写成默认值）。
+     *
+     * 排查时的第一顺位：绝大多数"行为跟别人不一样"都来自这里。
+     * 每条后面只附说明的**第一句** —— 完整说明在 [exportText] 的第三节，这里要能一眼扫完。
+     */
+    fun exportDirtyText(): String {
+        val sb = StringBuilder()
+        for (p in PARAMS) {
+            if (!isDirty(p.key)) continue
+            sb.append("  · ").append(p.label).append(" = ").append(curValue(p))
+            if (p.unit.isNotEmpty()) sb.append(" ").append(p.unit)
+            sb.append("（默认 ").append(p.def)
+            if (p.unit.isNotEmpty() && p.def.isNotEmpty()) sb.append(" ").append(p.unit)
+            sb.append("）  ").append(firstSentence(p.desc)).append("\n")
+        }
+        return sb.toString()
+    }
+
+    /** 取一句说明（到第一个句号为止，最长 80 字）—— 用于"只需一句"的场合。 */
+    private fun firstSentence(s: String): String {
+        val t = s.replace("\n", " ").trim()
+        val i = t.indexOf('。')
+        val one = if (i > 0) t.substring(0, i + 1) else t
+        return if (one.length > 80) one.take(80) + "…" else one
     }
 
     private fun curValue(p: Param): String = when (p.kind) {

@@ -67,6 +67,13 @@ object CarStateGate {
      */
     private val TRUNK_MEMO_MS: Long get() = AdvancedConfig.long("carstate.trunkMemoMs")
 
+    /**
+     * ★ 3.16.8：「熄火」状态的**记忆窗口** —— 与 [TRUNK_MEMO_MS] 同理，比 [FRESH_MS] 长得多。
+     *   理由：判定「临时下车豁免是否失效」发生在**人走远那一刻**，车况缓存必已过期；
+     *   用 20 秒新鲜窗会永远判不出 ⇒ 需求落空。默认 15 分钟足够覆盖「买瓶水 / 取个件」。
+     */
+    private val ENGINE_MEMO_MS: Long get() = AdvancedConfig.long("carstate.engineMemoMs")
+
     @Volatile
     private var briefJson: String = ""
 
@@ -81,16 +88,37 @@ object CarStateGate {
     @Volatile
     private var trunkAt: Long = 0L
 
+    /**
+     * ★★★ 3.16.8（用户 2026-10-16）：「车辆是否已熄火」的**独立记忆**。
+     *
+     *   为什么需要它：原话「临时下车勾选后，必须是在**车辆没有熄火**的前提下，才不进行自动上锁；
+     *   如果车辆他自己已经熄火了，这个必须得上锁。」
+     *   ⇒ 锁车豁免要读熄火状态，而它必须在**人已经走远、车况早已停刷**时仍然有效 ——
+     *     20 秒新鲜窗（[FRESH_MS]）根本兜不住，所以照 [trunkOpen] 的办法单独长时间记忆。
+     *   null = 从未上报过；值由 [record] 在车况真带 `engine_on` 时更新。
+     */
+    @Volatile
+    private var engineOff: Boolean? = null
+
+    /** ★ 3.16.8：上面这个读数的时间戳（用于 [engineOffMemo] 判记忆是否过期）。 */
+    @Volatile
+    private var engineOffAt: Long = 0L
+
     /** 车况刷新**成功**时登记（只登记真刷新的；冷启动读盘的旧数据不登记）。 */
     fun record(json: String, atMs: Long) {
         briefJson = json
         briefAt = atMs
-        // ★ 3.15.50：顺带更新后备箱记忆 —— 只在车况**真带了这个字段**时更新（不编）。
+        // ★ 3.15.50 / 3.16.8：顺带更新**独立记忆** —— 只在车况**真带了这个字段**时更新（不编）。
         try {
             val o = JSONObject(json)
             if (!o.isNull("trunk_open")) {
                 trunkOpen = o.optBoolean("trunk_open")
                 trunkAt = atMs
+            }
+            // ★ 3.16.8：`engine_on == false` ⇔ 已熄火 / 下电（口径同 BydLocal 里 `off` 指令的前置判定）。
+            if (!o.isNull("engine_on")) {
+                engineOff = !o.optBoolean("engine_on")
+                engineOffAt = atMs
             }
         } catch (_: Throwable) {
         }
@@ -102,6 +130,8 @@ object CarStateGate {
         briefAt = 0L
         trunkOpen = null
         trunkAt = 0L
+        engineOff = null
+        engineOffAt = 0L
     }
 
     /** 后备箱是否**已知且仍在有效记忆窗口内**开启（null = 判不出 / 过期）。 */
@@ -109,6 +139,43 @@ object CarStateGate {
         if (trunkAt <= 0L) return null
         if (System.currentTimeMillis() - trunkAt > TRUNK_MEMO_MS) return null
         return trunkOpen
+    }
+
+    /**
+     * ★★★ 3.16.13（用户 2026-10-16）：车辆是否**已知处于熄火 / 下电状态**，**只要新鲜读数**。
+     *
+     *   与 [engineOffMemo] 的区别：这个走 [FRESH_MS]（20 秒）新鲜窗，**不**走 15 分钟长记忆。
+     *   用途是给「临时下车」当**第一道判据** —— 新鲜窗内有读数就直接用（省一次云请求）；
+     *   没有 / 过期 ⇒ 调用方**主动拉一次云端车况**（用户原话「获取一次云端车况」），
+     *   现拉也拿不到才回落到 [engineOffMemo] 的长记忆做最后兜底。
+     *
+     * @return true = 已熄火 / false = 未熄火（通电中）/ null = 判不出（从未上报或读数已不新鲜）
+     */
+    fun engineOffFresh(): Boolean? {
+        if (engineOffAt <= 0L) return null
+        if (System.currentTimeMillis() - engineOffAt > FRESH_MS) return null
+        return engineOff
+    }
+
+    /**
+     * ★★★ 3.16.8（用户 2026-10-16）：车辆是否**已知处于熄火 / 下电状态**。
+     *
+     *   判据：`engine_on == false`（等价 `power_gear != 3`）。
+     *   ⚠ 与 [trunkOpenFresh] 同理，走**长记忆窗口**（[ENGINE_MEMO_MS]，默认 15 分钟），
+     *     不用 20 秒的新鲜窗 —— 要判定的场景恰恰是「人已走远、车况早已停刷」，
+     *     20 秒窗必然判不出，「车熄火了就必须上锁」这条需求就落空了。
+     *
+     *   用途：`BleScanService` 里「临时下车」的**不锁车豁免**必须先过这一关 ——
+     *   车已熄火 ⇒ 临时下车场景结束 ⇒ 豁免失效、照常上锁。
+     *
+     *   ★ 3.16.13：现在它是**兜底**（第三道），第一道是 [engineOffFresh]，第二道是现拉云端车况。
+     *
+     * @return true = 已熄火 / false = 未熄火（通电中）/ null = 判不出（从未上报或记忆过期）
+     */
+    fun engineOffMemo(): Boolean? {
+        if (engineOffAt <= 0L) return null
+        if (System.currentTimeMillis() - engineOffAt > ENGINE_MEMO_MS) return null
+        return engineOff
     }
 
     /**
@@ -159,20 +226,19 @@ object CarStateGate {
             return Decision.Block(why)
         }
 
-        // ② / ③ 幂等：目标状态已达成 → 跳过
-        val locked = if (o.isNull("locked")) null else o.optBoolean("locked")
-        when (action) {
-            "unlock" -> if (locked == false) {
-                val why = "车辆已是解锁状态，无需重复解锁"
-                AppLog.add("[车况门控] ○ 跳过 $action：$why")
-                return Decision.Done(why)
-            }
-            "lock" -> if (locked == true) {
-                val why = "车辆已是上锁状态，无需重复上锁"
-                AppLog.add("[车况门控] ○ 跳过 $action：$why")
-                return Decision.Done(why)
-            }
-        }
+        // ② / ③ 「已达成跳过」**已按用户 2026-10-17 指令取消**：
+        //   「蓝牙锁车取消网络验证」「取消自动手动 锁车 解锁前网络验证车辆锁车状态」。
+        //   为什么取消：车机把新锁态推上云有 3~6 秒滞后，控车前查到的常是**旧状态** ——
+        //   车明明没锁上、缓存却报已锁 ⇒ Done 跳过 ⇒ **真没锁上**（用户实锤的丢锁场景）。
+        //   ⇒ 锁车/解锁一律照发：蓝牙指令车机侧幂等，云端重复下发有 lastReportedState
+        //     冷却兜底（cloud_same），防重复不靠这里。
+        //   仍保留的两条 **安全护栏**（与"验证锁车状态"无关，继续生效）：
+        //     · 车辆行驶中一律拒绝任何远程控制（上方 ①）；
+        //     · 后备箱开启中拒绝锁车（上方入口处，3.15.50 防夹）。
+        //
+        //   —— 原实现（3.15.29，已废弃，留档）：
+        //     "unlock" 且 locked==false → Done(「车辆已是解锁状态，无需重复解锁」)；
+        //     "lock"   且 locked==true  → Done(「车辆已是上锁状态，无需重复上锁」)。
         return Decision.Pass
     }
 }

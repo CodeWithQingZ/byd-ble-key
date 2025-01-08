@@ -47,6 +47,8 @@ class CarCompanionService : CompanionDeviceService() {
      */
     override fun onCreate() {
         super.onCreate()
+        // ★ 3.16.39：进程可能只被 CDM 绑起、主界面从未创建 —— 云端通道的 ctx 在这里兜底补上。
+        try { com.qinl.car.pub.cloud.WatchCloud.attach(applicationContext) } catch (_: Throwable) {}
         AppLog.add("[CDM探针] 服务被系统绑定（进程已唤醒）→ 拉起蓝牙服务")
         wakeBleService()
     }
@@ -90,6 +92,15 @@ class CarCompanionService : CompanionDeviceService() {
      *   —— 官方文档把它列为 Android 12+ 后台启动前台服务的豁免条件，并注明「优先用它」。
      */
     private fun wakeBleService() {
+        // ★★★ 3.15.89（修「打开几秒闪退 / 前台服务没及时 startForeground」崩溃）：
+        //   缺蓝牙权限时，startForegroundService 会把 BleScanService 以前台方式拉起，
+        //   而服务在 onStartCommand 里因缺权限直接 stopSelf、没在 5 秒内 startForeground
+        //   ⇒ 系统抛 ForegroundServiceDidNotStartInTimeException 打死整个进程。
+        //   缺权限时拉起 FGS 毫无意义（起来也只会停），在源头拦掉最干净。
+        if (!BleScanService.hasPermissions(this)) {
+            AppLog.add("[CDM探针] 缺少蓝牙权限，跳过拉起前台服务（授权后由界面补拉）")
+            return
+        }
         try {
             val i = Intent(this, BleScanService::class.java)
                 .setAction(BleScanService.ACTION_CDM_WAKE)

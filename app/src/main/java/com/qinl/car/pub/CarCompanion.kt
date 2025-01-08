@@ -212,17 +212,6 @@ object CarCompanion {
         }
     }
 
-    /**
-     * 重置「已询问」标记 —— 仅在用户**主动**要求重新弹出关联框时用。
-     * （正常流程永远不需要调；留着是为了给界面「重新关联」入口留余地。）
-     */
-    fun resetAsked(ctx: Context) {
-        try {
-            prefs(ctx).edit().putBoolean(KEY_ASKED, false).apply()
-        } catch (_: Throwable) {
-        }
-    }
-
     // ══════════════════════════════════════════════════════════════════════
     // ★★★ 3.14.169：**「问了但没成」不再算用掉机会**（用户 2026-10-07 指出的真缺陷）
     //
@@ -446,53 +435,24 @@ object CarCompanion {
         }
     }
 
+    /**
+     * ★ 3.16.x 耗电修复：停掉系统对某 MAC 的观察（换绑时对旧车机调用）。
+     *
+     * [startObservingDevicePresence] 注册后**永不自动过期** —— 换绑别的车后，
+     * 系统仍在后台盯着旧 MAC：旧车一出现就白白 bind 我们的 CarCompanionService
+     * 拉起进程（耗电 + 刷日志）。这里补上对称的 stop。
+     */
     fun stopObserving(ctx: Context, mac: String) {
         if (mac.isBlank() || !canObserve()) return
+        val m = manager(ctx) ?: return
         try {
-            manager(ctx)?.stopObservingDevicePresence(mac.uppercase())
-            AppLog.add("CDM：已停止观察 ${AppLog.maskId(mac)}")
-        } catch (_: Throwable) {
+            m.stopObservingDevicePresence(mac.uppercase())
+            AppLog.add("CDM：已停止观察旧车机 ${AppLog.maskId(mac)}（换绑）")
+        } catch (t: Throwable) {
+            AppLog.add("CDM：停止观察旧车机失败 → " + (t.message ?: t.javaClass.simpleName) + "（忽略，不影响新绑定）")
         }
     }
 
-    /**
-     * 幂等自愈：把「关联 MAC / 观察注册」在任何一次 App 起来时对齐一遍。
-     * 每次 MainActivity onCreate、每次服务启动都可以安全调用。
-     *
-     * ★3.14.45：绝不在这里弹框 —— 只做「已经关联过 → 恢复观察」的动作。
-     * 弹框的唯一入口是 MainActivity 的自动询问（受 everAsked 门控）和用户手动点击。
-     *
-     * @return true = 已关联且已在观察（健康态）
-     */
-    fun ensureObserving(ctx: Context): Boolean {
-        if (!canObserve()) return false
-        val mac = savedMac(ctx).ifBlank {
-            CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
-        }
-        if (mac.isBlank()) return false
-        if (!isAssociated(ctx, mac)) {
-            AppLog.add("CDM：${AppLog.maskId(mac)} 还没关联过（需要用户在界面上点一次「开启后台常驻」）")
-            return false
-        }
-        return startObserving(ctx, mac)
-    }
-
-    /** 给界面 / 日志用的一行状态（当前无界面调用点，仅诊断用）。 */
-    fun statusText(ctx: Context): String {
-        if (!isSupported(ctx)) return "系统不支持"
-        if (!canObserve()) return "系统版本过低（需 Android 13+ 才能后台唤醒）"
-        val mac = savedMac(ctx).ifBlank {
-            CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
-        }
-        return when {
-            mac.isBlank() -> "待开启（先扫码连一次车机）"
-            isAssociated(ctx, mac) -> "已开启 · 系统后台常驻（$mac）"
-            // ★ 3.14.169：闸门已改成「失败累计 MAX_AUTO_FAILS 次才停手」（见 canAutoAsk）。
-            //   走到车旁、切回 App 时会自动再弹一次 ⇒ 这里不承诺任何"手动重开"入口（界面没有）。
-            failCount(ctx) >= MAX_AUTO_FAILS -> "未开启（自动尝试 $MAX_AUTO_FAILS 次未成功，已停手）"
-            else -> "待开启（走到车旁会自动弹系统选择框）"
-        }
-    }
 
     /**
      * ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
@@ -547,12 +507,7 @@ object CarCompanion {
 
         sb.append("附近有车：").append(if (BleScanService.hasNearbyCar()) "是" else "否").append('\n')
         sb.append("扫描过滤器：").append(CAR_NAME_PATTERN).append('\n')
-        sb.append("车机连接：").append(
-            if (GattProbe.isConnected()) "已连接（⚠ 系统框扫不到，需先让路断连）" else "未连接"
-        ).append('\n')
-        sb.append("CDM 让路：").append(
-            if (GattProbe.isPaused()) "进行中（车机已断开、暂停重连；系统框此时才扫得到）" else "未让路"
-        ).append('\n')
+        sb.append("车机连接：纯广播模式（不建连接，车机持续可见）\n")
 
         // ★ 3.15.80（用户「没登录还是扫不到」）：蓝牙扫描**到底有没有在收信** ——
         //   直接区分「扫描根本没工作」和「车机不在广播」，是这次排障的关键可观测点。

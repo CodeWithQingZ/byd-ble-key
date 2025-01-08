@@ -82,10 +82,6 @@ class MainActivity : AppCompatActivity() {
             //   （用户截图为证：同一屏里连刷 6 行同一句，后面的普通日志全被挤掉了）。
             //   现在：本轮只要有任意一项没被允许 → **不再追问**（想开有手动入口，见设置页）。
             val allGranted = results.isNotEmpty() && results.values.all { it }
-            // ★★★ 3.14.196：权限回调回来 ⇒ 让运动门控**重挂一次传感器**。
-            //   刚拿到的 ACTIVITY_RECOGNITION 能立刻把"计步器（灵敏档）"接上，
-            //   否则要等下次服务重建才生效 —— 用户点了「允许」却感觉毫无变化。
-            try { com.qinl.car.pub.MotionGate.refresh(this) } catch (_: Throwable) {}
             if (allGranted) maybeRequestBgLocation()
             else AppLog.add("权限回调：本轮有权限未允许 → 不再追问「后台定位」（避免反复弹框把界面卡死）")
             try {
@@ -220,16 +216,7 @@ class MainActivity : AppCompatActivity() {
             if (!isFinishing && !isDestroyed) ensureCompanion()
         }, 3500)
 
-        // ★★★ 3.14.141（GATT 探针）：App 起来后也主动尝试启动一次。
-        //   另一处启动点在 BleScanService 扫到车机时（那里才拿得到 MAC），两处都是幂等的。
-        web.postDelayed({
-            if (!isFinishing && !isDestroyed) {
-                // ★ 3.14.193：用户打开 App = 要用车 ⇒ 先退出省电休眠（只在休眠中才动作）。
-                //   不加这句的话，休眠期间打开 App 会看到一个"永远没有信号"的界面。
-                try { com.qinl.car.pub.BleScanService.requestWake("打开 App") } catch (_: Throwable) {}
-                GattProbe.ensureStarted(this)
-            }
-        }, 6000)
+        // ★★★ 3.15.92（纯广播模式）：GATT 探针启动块已删除 —— 不再建探针连接。
 
         // ★★★ 2026-10-03：启动自动同步蓝牙钥匙已删除（登录直下发整条链路移除）。
         //   蓝牙钥匙唯一来源 = 扫码授权，不再在启动时用账号态去直查主域。
@@ -338,33 +325,18 @@ class MainActivity : AppCompatActivity() {
             }
             // ① 解死锁：把「失败满 3 次」的闸门清零 —— 否则本次会被 canAutoAsk 挡掉。
             CarCompanion.resetFails(this)
-            // ② 让路：车机被连着 = 不广播 = 系统框空 ⇒ 先断连并压住重连，给它足够时间去广播。
-            //   ★ 3.15.79（用户：「扫描不到任何东西」）：55s → 150s。系统框的扫描列表**填充本身就要
-            //     几秒到几十秒**，再叠加用户找设备/点选的时间；原来 55s 太短，往往**还没列出来就让路
-            //     结束、连接被续回来**（车机一被连上又停播，框里刚出现的东西也会消失）。
-            val _pauseMs = AdvancedConfig.long("cdm.pauseMs")
-            GattProbe.pauseFor(this, _pauseMs)
-            AppLog.add("CDM：手动关联 → 已断开车机让路 ${_pauseMs / 1000}s，弹出系统选择框")
-            toastShort("已断开车机让路，请在系统框里选车机（列表要等几秒才刷出来）")
-            // ③ 兜底：无论用户选了 / 取消 / 划掉，最多 180 秒后一定恢复连接（别让车一直断着）。
-            val h = android.os.Handler(android.os.Looper.getMainLooper())
-            val resume = Runnable {
-                GattProbe.resumeNow()
-                try { GattProbe.ensureStarted(this) } catch (_: Throwable) {}
-            }
-            h.postDelayed(resume, _pauseMs + 30_000L)
+            // ★★★ 3.15.92（纯广播模式）：不再有 GATT 连接 ⇒ 不需要「断连让路」——
+            //   车机永远在广播，CDM 系统框随时都扫得到（「已连=不广播=框空」的根源已拆除）。
+            AppLog.add("CDM：手动关联 → 纯广播模式（车机持续可见），弹出系统选择框")
+            toastShort("请在系统框里选车机（列表要等几秒才刷出来）")
             CarCompanion.associate(
                 this,
                 { m ->
-                    h.removeCallbacks(resume)
                     AppLog.add("CDM：手动关联成功 → 系统开始替我们盯车机进出（$m）")
                     toastShort("已关联：系统开始替我们盯车机进出")
-                    resume.run()
                 },
                 { err ->
-                    h.removeCallbacks(resume)
                     AppLog.add("CDM：手动关联未完成 → $err")
-                    resume.run()
                 }
             )
         } catch (t: Throwable) {
@@ -452,30 +424,6 @@ class MainActivity : AppCompatActivity() {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             } catch (_: Throwable) {}
-        }
-    }
-
-    /**
-     * ★★★ 3.14.196（用户 2026-10-09：「**运动检测要灵敏**」）：
-     *   「运动识别」权限的手动补授入口。
-     *
-     *   Android 10+ 的**计步器**（运动检测的灵敏档）要 ACTIVITY_RECOGNITION；
-     *   授予之后**当场**重挂传感器（见 [launcher] 回调里的 `MotionGate.refresh`）
-     *   ⇒ 用户不用重开 App 就能看到灵敏度上去。
-     */
-    fun requestMotionPermissions() {
-        try {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION)
-                == PackageManager.PERMISSION_GRANTED
-            ) {
-                AppLog.add("运动识别权限：已授权（当前运动源=" + com.qinl.car.pub.MotionGate.modeLabel() + "）")
-                return
-            }
-            AppLog.add("运动识别权限：发起申请（计步器 = 运动检测灵敏档）")
-            launcher?.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION))
-        } catch (t: Throwable) {
-            AppLog.add("运动识别权限：申请异常 " + (t.message ?: t.javaClass.simpleName))
         }
     }
 
@@ -575,15 +523,6 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED
             ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            // ★★★ 3.14.196（用户 2026-10-09：「运动检测要灵敏」）：
-            //   计步器（运动灵敏档）在 Android 10+ 要 ACTIVITY_RECOGNITION，一并要上。
-            //   ⚠ 它**不是功能前提** —— 没给就退回显著运动兜底（见 MotionGate），
-            //     只是灵敏度降一档，所以失败也不影响其它权限。
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION)
-                != PackageManager.PERMISSION_GRANTED
-            ) need.add(Manifest.permission.ACTIVITY_RECOGNITION)
-
             if (need.isEmpty()) {
                 AppLog.add("自动解锁权限：通知/蓝牙/定位 已全部就绪")
                 // ★ 3.14.43：批量权限都齐了也不代表完事 —— 后台定位（始终允许）必须单独查、单独弹。
@@ -772,6 +711,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         uiResumed = false   // ★ 3.14.152：离开前台后，电池授权页的延迟跳转不再执行
+        // ★ 3.16.x 耗电修复：无条件 detach —— WebView 已 pause，diagMode 期间继续推
+        //   onBleState 也是白推（采样由原生 scopeAddPoint 落盘不丢，回前台 onResume
+        //   重新 attach + 补推，示波器波形照常完整）。
         bridge?.detachBleLog()
         super.onPause()
     }

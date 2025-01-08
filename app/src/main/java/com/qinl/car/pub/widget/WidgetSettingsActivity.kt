@@ -1,0 +1,614 @@
+package com.qinl.car.pub.widget
+
+import android.app.Dialog
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import com.qinl.car.pub.R
+import com.qinl.car.pub.ThemeManager
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * ★★★ 2026-10-16（用户：「再搞一个安卓卡片，卡片背景要能自定义替换」）★★★
+ * 桌面小组件设置页 —— 由小组件右上角设置钮（CarWidgetProvider.settingsPi）拉起，
+ * App 主体不必在运行。
+ *
+ * 三项设置：
+ *   ⓪ 小组件实时预览（顶部 [R.id.wsPreviewBox]）—— 用 [CarWidgetProvider.previewView]
+ *      （RemoteViews 真布局 apply）渲染，与桌面**同源**：改背景 / 改功能 / 拖滑条即所见即所得
+ *      （预览内按钮不挂点击，防在设置页误触控车）；
+ *   ① 卡片背景（用户本条需求）——
+ *      ⓵ **选择图片**：系统相册选择器（[Intent.ACTION_GET_CONTENT]，不走任何存储权限）→
+ *        当场 decode 成**卡片尺寸的小图**（≤[BG_MAX_W]px 宽）→ 裁 20dp 圆角 → PNG 落盘到
+ *        App 私有目录（[WidgetCfg.BG_FILE]，不外传）；「恢复默认」= 删图回纯色底；
+ *      ⓶ **不透明度** 0-100：无图时 = 纯色底的 alpha；**有图时 = 图片自身的 alpha**
+ *        （★ 3.16.30 起不再压黑/白遮罩画布 —— 用户原话「透明度不应该是图片的透明度吗？
+ *          你为什么要给他遮挡一个白色的画布呢？」）。100 = 图完全实心，0 = 全透明透出壁纸。
+ *        ⚠ 首次选图时若用户还没动过滑条，落到 [WidgetCfg.ALPHA_AFTER_PICK]（现为 100 = 图完整显示）。
+ *   ② 车控功能 1..4 —— 四个固定键位：每行显示当前绑定功能名 + 右箭头，点击弹出底部单选弹窗
+ *      （条目打勾、底部「保存」落盘、「取消」不改），保存后回显行文字 + 刷预览 + 推桌面。
+ *
+ * 主题：与 App 主体一致 —— super.onCreate() 之前 ThemeManager.applyBeforeCreate。
+ * 行与弹窗条目均由代码按 [WidgetCfg] 动态生成（单一数据源，加功能只改 CATALOG）。
+ */
+class WidgetSettingsActivity : AppCompatActivity() {
+
+    companion object {
+        /** 相册选图返回码（背景） */
+        private const val REQ_PICK_BG = 0x51
+
+        /**
+         * 落盘宽度上限 / 圆角半径统一从 [WidgetCfg] 取（**单一数据源**：渲染侧的 Binder 1MB
+         * 余量估算也在那里注释，两处写死迟早漂移）。
+         */
+        private val BG_MAX_W get() = WidgetCfg.BG_MAX_W
+        private val BG_CORNER_DP get() = WidgetCfg.BG_CORNER_DP
+    }
+
+    /** 「车控功能N」行右侧的当前功能名（下标 = 键位号-1，供弹窗保存后即时回显） */
+    private val slotVals = mutableListOf<TextView>()
+
+    /** 滑条上次预览档位（拖动中档位变化才重渲染预览/落盘） */
+    private var lastBucket = -1
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // 主题与 App 主体一致：必须在 super.onCreate() 之前 setTheme
+        try { ThemeManager.applyBeforeCreate(this) } catch (_: Throwable) {}
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_widget_settings)
+
+        // ⓪ 小组件预览：圆角描边容器模拟桌面边界 + 初始渲染
+        try {
+            findViewById<FrameLayout>(R.id.wsPreviewBox).background = GradientDrawable().apply {
+                cornerRadius = dpF(24f)
+                setStroke(dp(1), colorAttr(com.qinl.car.pub.R.attr.q_stroke))
+            }
+        } catch (_: Throwable) {}
+        refreshPreview()
+
+        // ① 卡片背景 —— ⓵ 选图 / 内置图 / 恢复默认
+        setupBgSection()
+
+        // ① —— ⓶ 不透明度滑条
+        setupAlphaSlider()
+
+        // ① —— ⓷ 卡片主题（白 / 黑 / 跟随系统）
+        setupThemeSection()
+
+        // ② 车控功能 1..4
+        buildSlotRows()
+    }
+
+    // ── ① 卡片背景 ────────────────────────────────────────────────────
+
+    /**
+     * 卡片主题三选一（★ 2026-10-17 用户「做两套主题 白色和黑色」）：
+     * 白 = 白底深字 / 黑 = 黑底白字 / 跟随系统 = 旧行为；选中项 accent 描边 + accent 文字。
+     */
+    private fun setupThemeSection() {
+        val defs = listOf(
+            R.id.wsThemeAuto to WidgetCfg.THEME_AUTO,
+            R.id.wsThemeLight to WidgetCfg.THEME_LIGHT,
+            R.id.wsThemeDark to WidgetCfg.THEME_DARK,
+        )
+        fun sync() {
+            val cur = try { WidgetCfg.theme(this) } catch (_: Throwable) { WidgetCfg.THEME_AUTO }
+            defs.forEach { (id, t) ->
+                try {
+                    findViewById<com.google.android.material.button.MaterialButton>(id).apply {
+                        val sel = cur == t
+                        strokeWidth = dp(if (sel) 2 else 1)
+                        setStrokeColor(android.content.res.ColorStateList.valueOf(colorAttr(if (sel) R.attr.q_accent else R.attr.q_stroke)))
+                        setTextColor(colorAttr(if (sel) R.attr.q_accent else R.attr.q_text))
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+        defs.forEach { (id, t) ->
+            try {
+                findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
+                    WidgetCfg.setTheme(this, t)
+                    sync()
+                    refreshPreview()
+                    CarWidgetProvider.updateAll(this)
+                }
+            } catch (_: Throwable) {}
+        }
+        sync()
+    }
+
+    private fun setupBgSection() {
+        try {
+            findViewById<TextView>(R.id.wsBgPick).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(14f)
+                    setColor(colorAttr(R.attr.q_accent))
+                }
+                setOnClickListener { pickImage(REQ_PICK_BG) }
+            }
+            findViewById<TextView>(R.id.wsBgClear).setOnClickListener {
+                try { WidgetCfg.clearCustomBg(this) } catch (_: Throwable) {}
+                CarWidgetProvider.invalidateBgCache()
+                buildBuiltinBgRow()          // 重建行以清掉勾选高亮
+                syncBgUi()
+                refreshPreview()
+                CarWidgetProvider.updateAll(this)
+                toast("已恢复默认背景")
+            }
+        } catch (_: Throwable) {}
+        buildBuiltinBgRow()
+        syncBgUi()
+    }
+
+    /**
+     * 内置背景缩略图横排（[WidgetCfg.BUILTIN_BG]）：每项 = 96×62dp 圆角缩略图 + 名称，
+     * 点击即落盘生效（走与相册自定义**完全相同**的链路）；当前选中的那张加 accent 描边。
+     */
+    private fun buildBuiltinBgRow() {
+        val box = try { findViewById<LinearLayout>(R.id.wsBgBuiltinBox) } catch (_: Throwable) { null } ?: return
+        box.removeAllViews()
+        val cur = try { WidgetCfg.bgSrc(this) } catch (_: Throwable) { "" }
+        val thumbW = dp(96)
+        val thumbH = dp(62)
+        WidgetCfg.BUILTIN_BG.forEach { b ->
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(4), dp(2), dp(4), dp(2))
+                selectableBackground()?.let { background = it }
+            }
+            val iv = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(thumbW, thumbH)
+                val selected = cur == b.asset
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(10f)
+                    setColor(colorAttr(R.attr.q_surface))
+                    setStroke(dp(if (selected) 2 else 1), colorAttr(
+                        if (selected) R.attr.q_accent else R.attr.q_stroke))
+                }
+                clipToOutline = true
+                setImageBitmap(try {
+                    assets.open(b.asset).use { BitmapFactory.decodeStream(it) }
+                } catch (_: Throwable) { null })
+            }
+            col.addView(iv)
+            col.addView(TextView(this).apply {
+                text = b.label
+                setTextColor(colorAttr(R.attr.q_text_sub))
+                textSize = 11f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(thumbW, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = dp(4) }
+            })
+            col.setOnClickListener { applyBuiltinBg(b) }
+            box.addView(col)
+        }
+    }
+
+    /** 应用内置背景：assets → 缩/裁圆角 → 落盘（与 [persistBg] 共用 [saveBgBitmap]） */
+    private fun applyBuiltinBg(b: WidgetCfg.BuiltinBg) {
+        val ok = try { persistBuiltinBg(b.asset) } catch (_: Throwable) { false }
+        if (!ok) { toast("这张内置图读不出来，选其它试试"); return }
+        CarWidgetProvider.invalidateBgCache()
+        // ★ 3.16.32：语义改成「图片自身不透明度」后，选完图保持 100（图完整显示）即可，
+        //   不再像旧版那样把滑条压到 35 —— 那会把新选的图弄得灰蒙蒙。
+        autoAlphaAfterPick()
+        buildBuiltinBgRow()
+        syncBgUi()
+        refreshPreview()
+        CarWidgetProvider.updateAll(this)
+        toast("已应用内置背景：${b.label}")
+    }
+
+    /** 背景页状态回显：右侧「已设置 / 未设置」+ 滑条下方提示文案（随有无图切换语义） */
+    private fun syncBgUi() {
+        val has = try { WidgetCfg.hasCustomBg(this) } catch (_: Throwable) { false }
+        val src = try { WidgetCfg.bgSrc(this) } catch (_: Throwable) { "" }
+        val builtinName = WidgetCfg.BUILTIN_BG.firstOrNull { it.asset == src }?.label
+        try {
+            findViewById<TextView>(R.id.wsBgState).text = when {
+                !has -> "未设置"
+                builtinName != null -> "内置 · $builtinName"
+                else -> "自定义图片"
+            }
+            findViewById<TextView>(R.id.wsAlphaLab).text =
+                if (has) "图片不透明度（100 = 完全不透明）" else "不透明度（0 = 全透明）"
+            findViewById<TextView>(R.id.wsAlphaTip).text = if (has) {
+                "滑条直接调**图片本身**的透明度 —— 100% 图片完全实心，越低越透（透出桌面壁纸）。" +
+                    "不会压任何白/黑画布，图是什么色就是什么色。" +
+                    "字看不清时往下调低一点、或换成深色/浅色主题。"
+            } else {
+                "没有自定义背景图时：0 = 卡片底完全透明（会看到桌面壁纸），100 = 完全不透明。"
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * 选图：走系统选择器（**不申请任何存储权限** —— URI 由选择器临时授权）。
+     * 优先 `ACTION_GET_CONTENT`（Android 4.4+ 通用，13+ 直接是相册）；
+     * 设备上没有可处理它的应用时退回 `ACTION_PICK` + 相册集。
+     * [req] 用于区分「背景图 / 车模图」两条回流。
+     */
+    private fun pickImage(req: Int) {
+        val getContent = Intent(Intent.ACTION_GET_CONTENT)
+            .setType("image/*")
+            .addCategory(Intent.CATEGORY_OPENABLE)
+        val pick = Intent(Intent.ACTION_PICK, android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            .setType("image/*")
+        try {
+            startActivityForResult(getContent, req)
+        } catch (_: Throwable) {
+            try {
+                startActivityForResult(pick, req)
+            } catch (_: Throwable) {
+                toast("这台设备没有可用的相册 / 文件选择器")
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        when (requestCode) {
+            REQ_PICK_BG -> {
+                val ok = try { persistBg(uri) } catch (_: Throwable) { false }
+                if (!ok) { toast("这张图读不出来，换一张试试"); return }
+                CarWidgetProvider.invalidateBgCache()
+                autoAlphaAfterPick()
+                buildBuiltinBgRow()          // 换成自定义图 → 清掉内置图的高亮
+                syncBgUi()
+                refreshPreview()
+                CarWidgetProvider.updateAll(this)
+                toast("背景已更新（用下面的滑条调明暗）")
+            }
+        }
+    }
+
+    /**
+     * 首次用图（用户还没单独动过滑条）把不透明度落到 [WidgetCfg.ALPHA_AFTER_PICK]。
+     * ★ 3.16.32：该值已改成 100（图完整显示）—— 旧版 35 是"遮罩浓度"语义的遗留。
+     */
+    private fun autoAlphaAfterPick() {
+        try {
+            if (WidgetCfg.alphaTouched(this)) return
+            WidgetCfg.setAlpha(this, WidgetCfg.ALPHA_AFTER_PICK)
+            findViewById<SeekBar>(R.id.wsAlpha).progress = WidgetCfg.ALPHA_AFTER_PICK
+            findViewById<TextView>(R.id.wsAlphaVal).text = "${WidgetCfg.ALPHA_AFTER_PICK}%"
+            lastBucket = WidgetCfg.bucket(WidgetCfg.ALPHA_AFTER_PICK)
+        } catch (_: Throwable) {}
+    }
+
+    /** 相册 URI → 解码（带 inSampleSize 预缩，避免大图 OOM）→ 等比缩到 ≤[maxW] 宽 */
+    private fun decodeScaled(uri: Uri, maxW: Int): Bitmap? {
+        val cr = contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= maxW * 2) sample *= 2
+
+        // ARGB_8888 —— 裁圆角要 alpha 通道；565 会把渐变图劣化出色带
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val src = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
+        if (src.width <= 0 || src.height <= 0) { src.recycle(); return null }
+
+        val tw = src.width.coerceAtMost(maxW)
+        val th = (src.height.toLong() * tw / src.width).toInt().coerceAtLeast(1)
+        val scaled = if (tw != src.width) Bitmap.createScaledBitmap(src, tw, th, true) else src
+        if (scaled !== src) src.recycle()
+        return scaled
+    }
+
+    /**
+     * 相册图 → 卡片背景：解码缩到 [BG_MAX_W] → 裁 [BG_CORNER_DP] 圆角 → PNG 落盘 → 置「图片」模式。
+     */
+    private fun persistBg(uri: Uri): Boolean {
+        // ★ 2026-10-17（用户「卡片自己裁圆角」）：落盘**直角原图**，渲染时按卡片实际尺寸动态裁 20dp 圆角
+        val src = decodeScaled(uri, BG_MAX_W) ?: return false
+        val ok = savePng(WidgetCfg.bgRawFile(this), src)
+        if (ok) {
+            WidgetCfg.markCustomBg(this)
+            WidgetCfg.setBgSrc(this, "custom")
+        }
+        return ok
+    }
+
+    /**
+     * 内置图落盘 —— 与相册图走**完全相同**的链路（解码 → 缩到 [BG_MAX_W] → 裁圆角 → 写 [BG_FILE]）。
+     * 这样渲染侧零分支（只看 bgType）、遮罩语义一致、launcher 拿到的永远是一张小图。
+     */
+    private fun persistBuiltinBg(asset: String): Boolean {
+        val raw = assets.open(asset).use { BitmapFactory.decodeStream(it) } ?: return false
+        if (raw.width <= 0 || raw.height <= 0) { raw.recycle(); return false }
+        val tw = raw.width.coerceAtMost(BG_MAX_W)
+        val th = (raw.height.toLong() * tw / raw.width).toInt().coerceAtLeast(1)
+        val scaled = if (tw != raw.width) Bitmap.createScaledBitmap(raw, tw, th, true) else raw
+        if (scaled !== raw) raw.recycle()
+        // ★ 2026-10-17（用户「卡片自己裁圆角」）：内置图同样落**直角原图**
+        val ok = savePng(WidgetCfg.bgRawFile(this), scaled)
+        if (ok) {
+            WidgetCfg.markCustomBg(this)
+            WidgetCfg.setBgSrc(this, asset)
+        }
+        return ok
+    }
+
+    /** PNG 原子写（先写 .tmp 再替换，避免 widget 中途读到半张图）；无论成败都回收位图 */
+    private fun savePng(dst: File, bmp: Bitmap): Boolean {
+        val tmp = File(dst.parentFile, "${dst.name}.tmp")
+        return try {
+            FileOutputStream(tmp).use { fos ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                fos.flush()
+            }
+            if (dst.exists()) dst.delete()
+            val ok = tmp.renameTo(dst)
+            if (!ok) try { tmp.delete() } catch (_: Throwable) {}
+            ok
+        } catch (_: Throwable) {
+            try { tmp.delete() } catch (_: Throwable) {}
+            false
+        } finally {
+            try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Throwable) {}
+        }
+    }
+
+    /** 裁圆角位图（BitmapShader + drawRoundRect，抗锯齿；输出 ARGB_8888 带 alpha） */
+    private fun roundCorners(src: Bitmap, radiusPx: Float): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        p.shader = android.graphics.BitmapShader(
+            src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP,
+        )
+        val r = RectF(0f, 0f, src.width.toFloat(), src.height.toFloat())
+        c.drawRoundRect(r, radiusPx, radiusPx, p)
+        return out
+    }
+
+    // ── ① —— ⓶ 不透明度滑条 ──────────────────────────────────────────
+
+    private fun setupAlphaSlider() {
+        val alphaVal = findViewById<TextView>(R.id.wsAlphaVal) ?: return
+        val bar = findViewById<SeekBar>(R.id.wsAlpha) ?: return
+        val cur = try { WidgetCfg.alpha(this) } catch (_: Throwable) { WidgetCfg.ALPHA_DEF }
+        bar.progress = cur
+        alphaVal.text = "$cur%"
+        lastBucket = WidgetCfg.bucket(cur)
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                alphaVal.text = "$p%"
+                // 拖动中按「档位」变化落盘 + 刷预览（本地渲染，轻量）；
+                // 推桌面留给松手（onStopTrackingTouch），避免拖动中高频 updateAll。
+                val bucket = WidgetCfg.bucket(p)
+                if (fromUser && bucket != lastBucket) {
+                    lastBucket = bucket
+                    try { WidgetCfg.setAlpha(this@WidgetSettingsActivity, p) } catch (_: Throwable) {}
+                    refreshPreview()
+                }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                try {
+                    WidgetCfg.setAlpha(this@WidgetSettingsActivity, bar.progress)
+                    CarWidgetProvider.updateAll(this@WidgetSettingsActivity)
+                } catch (_: Throwable) {}
+            }
+        })
+    }
+
+    // ── ② 卡片车模 —— ★★★ 2026-10-17（用户：「取消小图片显示，设置里面也移除」）：
+    //   setupCarSection / syncCarUi / persistCar 整块删除。卡片不再有车模小图。
+
+    // ── ⓪ 预览 ───────────────────────────────────────────────────────
+
+    /** 刷新顶部预览卡：RemoteViews 真布局重建 —— 改背景 / 改功能 / 拖滑条后调用 */
+    private fun refreshPreview() {
+        val box = findViewById<FrameLayout>(R.id.wsPreviewBox) ?: return
+        box.removeAllViews()
+        // ★ 预览也按容器真实尺寸渲染（背景圆角与桌面同一套换算）
+        box.post {
+            try {
+                val den = resources.displayMetrics.density
+                val wDip = if (box.width > 0) (box.width / den).toInt() else 320
+                val hDip = if (box.height > 0) (box.height / den).toInt() else 180
+                val pv = CarWidgetProvider.previewView(this, wDip, hDip) ?: return@post
+                box.addView(
+                    pv,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            } catch (_: Throwable) {}
+        }
+    }
+
+    // ── ② 车控功能 1..4 ──────────────────────────────────────────────
+
+    /** 生成 4 行「车控功能N  ›  当前功能名」（行间细分隔线）；行数 = [WidgetCfg.SLOT_N] */
+    private fun buildSlotRows() {
+        val box = findViewById<LinearLayout>(R.id.wsSlotBox) ?: return
+        slotVals.clear()
+        val ids = try { WidgetCfg.slotIds(this) } catch (_: Throwable) { WidgetCfg.SLOTS_DEF }
+        for (i in 0 until WidgetCfg.SLOT_N) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                selectableBackground()?.let { background = it }
+                setPadding(0, dp(15), 0, dp(15))
+            }
+            row.addView(TextView(this).apply {
+                text = "车控功能${i + 1}"
+                setTextColor(colorAttr(R.attr.q_text))
+                textSize = 15f
+            })
+            val valTv = TextView(this).apply {
+                text = WidgetCfg.labelOf(ids.getOrElse(i) { "" })
+                setTextColor(colorAttr(R.attr.q_text_sub))
+                textSize = 14f
+                gravity = Gravity.END
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            slotVals += valTv
+            row.addView(valTv)
+            row.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_w_chevron)
+                setColorFilter(colorAttr(R.attr.q_text_muted))
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(6) }
+            })
+            row.setOnClickListener { openPicker(i) }
+            box.addView(row)
+            if (i < WidgetCfg.SLOT_N - 1) box.addView(divider())
+        }
+    }
+
+    /**
+     * 「车控功能N」单选弹窗：点条目切换勾选（**不落盘**），
+     * 「保存」= 落盘 + 回显行文字 + 刷预览 + 推桌面；「取消」/ 返回键 = 关闭不改。
+     */
+    private fun openPicker(index: Int) {
+        val ids = try { WidgetCfg.slotIds(this) } catch (_: Throwable) { WidgetCfg.SLOTS_DEF }
+        var sel = ids.getOrElse(index) { WidgetCfg.SLOTS_DEF[index] }
+
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val view = layoutInflater.inflate(R.layout.dialog_widget_slot, null)
+        dlg.setContentView(view)
+
+        // 卡片底：主题 surface 色 + 仅顶部圆角（底部贴屏）
+        view.findViewById<LinearLayout>(R.id.pickCard).background = GradientDrawable().apply {
+            cornerRadii = floatArrayOf(dpF(22f), dpF(22f), dpF(22f), dpF(22f), 0f, 0f, 0f, 0f)
+            setColor(colorAttr(R.attr.q_surface))
+        }
+        view.findViewById<TextView>(R.id.pickTitle).text = "车控功能${index + 1}"
+
+        // 条目列表（WidgetCfg.CATALOG 全量；当前选中项右侧显示勾）
+        val listBox = view.findViewById<LinearLayout>(R.id.pickList)
+        val checks = mutableListOf<ImageView>()
+        val syncChecks: () -> Unit = {
+            WidgetCfg.CATALOG.forEachIndexed { k, d ->
+                checks[k].visibility = if (d.id == sel) View.VISIBLE else View.INVISIBLE
+            }
+        }
+        WidgetCfg.CATALOG.forEachIndexed { idx, def ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                setPadding(0, dp(15), 0, dp(15))
+            }
+            row.addView(TextView(this).apply {
+                text = def.label
+                setTextColor(colorAttr(R.attr.q_text))
+                textSize = 16f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            checks += ImageView(this).apply {
+                setImageResource(R.drawable.ic_w_check)
+                setColorFilter(colorAttr(R.attr.q_accent))
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+                visibility = View.INVISIBLE
+            }
+            row.addView(checks.last())
+            row.setOnClickListener { sel = def.id; syncChecks() }
+            listBox.addView(row)
+            if (idx < WidgetCfg.CATALOG.size - 1) listBox.addView(divider())
+        }
+        syncChecks()
+
+        // 「保存」按钮：主题 accent 圆角底（文字色 = XML 里 ?attr/q_accent_on）
+        view.findViewById<TextView>(R.id.pickSave).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(14f)
+                setColor(colorAttr(R.attr.q_accent))
+            }
+            setOnClickListener {
+                try {
+                    WidgetCfg.setSlot(this@WidgetSettingsActivity, index, sel)
+                    slotVals.getOrNull(index)?.text = WidgetCfg.labelOf(sel)
+                    CarWidgetProvider.updateAll(this@WidgetSettingsActivity)
+                    refreshPreview()
+                } catch (_: Throwable) {}
+                dlg.dismiss()
+            }
+        }
+        view.findViewById<TextView>(R.id.pickCancel).setOnClickListener { dlg.dismiss() }
+
+        dlg.show()
+        // 贴底、全宽、约 72% 屏高（条目多时可滚动）
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(0x00000000))
+            setGravity(Gravity.BOTTOM)
+            setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.72f).toInt(),
+            )
+        }
+    }
+
+    // ── 小工具 ───────────────────────────────────────────────────────
+
+    /** 行间 1dp 分隔线（主题描边色） */
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(colorAttr(R.attr.q_stroke))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+    }
+
+    private fun selectableBackground(): Drawable? {
+        val tv = TypedValue()
+        return if (theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true) &&
+            tv.resourceId != 0
+        ) getDrawable(tv.resourceId) else null
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun dpF(v: Float): Float = v * resources.displayMetrics.density
+
+    private fun toast(s: String) {
+        try { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() } catch (_: Throwable) {}
+    }
+
+    /** 读主题 attr 颜色（跟随 App 主题，见 themes.xml 的 q_* 语义色） */
+    private fun colorAttr(attr: Int): Int {
+        val tv = TypedValue()
+        theme.resolveAttribute(attr, tv, true)
+        return tv.data
+    }
+}

@@ -53,6 +53,13 @@ class QinlApp : Application() {
             AdvancedConfig.init(this)
         } catch (_: Throwable) {
         }
+        // ★ 3.16.x：蓝牙手表算法自检（回归哨兵，原设计「装好第一件事」缺的挂载点在此补上）。
+        //   失败仅 Log.w 一条带返回值；成功不打日志（别刷屏）。
+        try {
+            val wq = com.qinl.car.pub.bluetooth.WatchBleCrypto.selfTest()
+            if (wq != null) android.util.Log.w("QinlApp", "WatchBleCrypto.selfTest FAIL: " + wq)
+        } catch (_: Throwable) {
+        }
         // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
         //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
         //   用户要日志是为了排障，能力保留、落点换成本机。
@@ -110,12 +117,12 @@ class QinlApp : Application() {
         try {
             com.qinl.car.pub.cloud.WatchChan.init(this)
             AppLog.add(
-                "启动⓪：白盒加密通道 " +
+                "启动⓪：加密通道 " +
                     (if (com.qinl.car.pub.cloud.WatchChan.isReady) "已就绪（蓝牙钥匙可正常重建）"
                     else "初始化失败 → " + com.qinl.car.pub.cloud.WatchChan.lastError)
             )
         } catch (e: Throwable) {
-            AppLog.add("启动⓪：白盒加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
+            AppLog.add("启动⓪：加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
         }
         // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
         AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
@@ -182,43 +189,5 @@ class QinlApp : Application() {
         } catch (_: Throwable) {
         }
 
-        // ★★★ 3.15.1（用户 2026-10-09）：「3 APP 在前台。不用判断运动状态。长扫描。」
-        //   运动门控（[BleScanService.maybeEnterSleep]）需要一个「App 在不在前台」的读数：
-        //   用户正开着界面看的时候绝不能把扫描停掉（否则界面显示"已停扫描"、点啥都没反应）。
-        //
-        //   为什么放 Application 而不是 MainActivity：
-        //     · 其它 Activity（如 KeepAliveFixActivity）也会进前台，只盯 MainActivity 会漏；
-        //     · 进程被后台拉起、Activity 根本没起来时，这里**不会**被设成 true（这正是我们要的）。
-        //   用 onActivityStarted/Stopped 计数而不是 Resumed/Paused —— 后者会被权限框、
-        //   对话框、下拉通知栏误触发成"已退到后台"。
-        try {
-            registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-                private var started = 0
-                override fun onActivityStarted(activity: Activity) {
-                    started++
-                    appInForeground = true
-                }
-                override fun onActivityStopped(activity: Activity) {
-                    started--
-                    if (started <= 0) { started = 0; appInForeground = false }
-                }
-                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-                override fun onActivityResumed(activity: Activity) {}
-                override fun onActivityPaused(activity: Activity) {}
-                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-                override fun onActivityDestroyed(activity: Activity) {}
-            })
-        } catch (_: Throwable) {
-        }
-    }
-
-    companion object {
-        /**
-         * ★★★ 3.15.1：App 是否在前台（有任意 Activity 处于 started）。
-         *
-         * 只有 [BleScanService.maybeEnterSleep] 读它 —— 前台时**一律不按运动停扫描**。
-         */
-        @Volatile
-        var appInForeground = false
     }
 }

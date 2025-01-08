@@ -75,6 +75,16 @@ object BrandOverride {
      *   ② 取不到就退回**第一个非空键**；
      *   ③ 一个键都没有 → 不覆盖（回落本地配置，行为退化为「未打补丁」）。
      *
+     * ★ 3.15.90（拆职责，修复「非王朝车控车 246」）：rel 表是**账号**维度的绑定表，
+     *   品牌键的权威是**车辆**维度（[setBrandOverrideByVehicle] / [setBrandOverrideByModel]）。
+     *   实机 rel 表 **5 个键 userId 全非空**（1:8位 2:8位 3:19位 4:19位 5:19位）⇒
+     *   「第一个 userId 非空键」恒 = `1`（王朝）⇒ 原逻辑**每次登录**都把按车型名
+     *   校正好的品牌覆盖回王朝 ⇒ 钛3/U8/腾势车控车第一步 `246 云服务未开通`。
+     *   实锤（钛3，2026-10-12）：21:18 车辆列表判成 5/fangchengbao →
+     *   21:20 重新登录覆盖回 1/dynasty → 21:22 控车 verifyControlPassword 回 246。
+     *   ⇒ 现在**只在 brandKey 为空**（首次登录 / 刚 [reset]）时用 rel 表设初始值；
+     *     非空 = 车辆维度已校正过，一律保留。
+     *
      * @return 被选中品牌键对应的 **value**（`parseCnLoginResponse` 要的是那张子表）；
      *         没挑到 → null。
      */
@@ -106,21 +116,30 @@ object BrandOverride {
             }
         }
         AppLog.add("[品牌诊断] 各品牌键 userId 非空情况 → $diag")
-        // ① 账号真正归属的品牌：rel 里只有自己品牌那行的 userId 非空。
-        if (uidKey != null) {
-            setBrandOverride(uidKey)
-            return uidVal
+        // ★ 3.15.90（拆职责）：品牌键权威在车辆维度，rel 表只给「空 brandKey」当初始值。
+        if (brandKey.isEmpty()) {
+            // ① 账号真正归属的品牌（初始猜法）：rel 里第一个 userId 非空的键。
+            if (uidKey != null) {
+                setBrandOverride(uidKey)
+                return uidVal
+            }
+            // ② 全空 → 保底取 key "1"（王朝网，最常见）。
+            if (key1 != null) {
+                setBrandOverride(key1)
+                return map[key1]
+            }
+            // ③ 再保底：第一个键。
+            if (firstKey != null) {
+                setBrandOverride(firstKey)
+                return firstVal
+            }
+        } else {
+            AppLog.add("[品牌诊断] 保留车辆维度品牌键=$brandKey/$brandName（登录 rel 表不再覆盖）")
         }
-        // ② 全空 → 保底取 key "1"（王朝网，最常见）。
-        if (key1 != null) {
-            setBrandOverride(key1)
-            return map[key1]
-        }
-        // ③ 再保底：第一个键。
-        if (firstKey != null) {
-            setBrandOverride(firstKey)
-            return firstVal
-        }
+        // 返回值仍按原优先级挑行（登录解析 userId 用），只是**不再**顺手设品牌键。
+        if (uidKey != null) return uidVal
+        if (key1 != null) return map[key1]
+        if (firstKey != null) return firstVal
         return null
     }
 
@@ -205,6 +224,23 @@ object BrandOverride {
     }
 
     /**
+     * ★ 3.16.x（用户「品牌获取之后还要获取车型和年份」）：品牌键 → **中文名**（界面显示用）。
+     *
+     * 与 [mapBrandFlag]（英文名，供 BrandFlag 头）同源成对：
+     * 1=王朝网 / 2=海洋网 / 3=腾势 / 4=仰望 / 5=方程豹
+     * （官方 _mqtt.py 的 4=yangwangEmqBroker、5=fangchengbaoEmqBroker 亦佐证）。
+     * 未知键 / null → 返回 null（**不猜**，调用方按「无品牌」处理，绝不编造）。
+     */
+    fun brandCn(key: String?): String? = when (key) {
+        "1" -> "王朝网"
+        "2" -> "海洋网"
+        "3" -> "腾势"
+        "4" -> "仰望"
+        "5" -> "方程豹"
+        else -> null
+    }
+
+    /**
      * 诊断：把服务端下发的品牌键原样记一行。
      *
      * 为什么必要：品牌键「长什么样」以前从没被记录过 —— 万一某天服务端改了下发结构，
@@ -219,5 +255,32 @@ object BrandOverride {
     fun reset() {
         brandKey = ""
         brandName = ""
+        ownerKey = ""
+    }
+
+    /** 当前品牌覆盖归属的账号（打码键），供 [resetIfAccountChanged] 判断换号。 */
+    @Volatile
+    private var ownerKey: String = ""
+
+    /**
+     * ★ 3.15.90：登录时按账号清品牌 —— **同账号重登不清**。
+     *
+     * 为什么：原 `login()` 无条件 [reset] ⇒ 每次会话重建品牌都归零 ⇒ rel 表初始值
+     * （第一个 userId 非空键 = 王朝）再次生效 ⇒ 把车辆维度校正好的品牌覆盖回王朝
+     * （钛3 实锤：21:18 判成 5 → 21:20 重登清空+设回 1 → 21:22 控车 246）。
+     * 同账号重登时车辆没变，品牌键保留才是对的；**换账号**仍必须清（防跨号污染）。
+     */
+    fun resetIfAccountChanged(accountKey: String?) {
+        val k = accountKey?.trim().orEmpty()
+        if (ownerKey.isEmpty()) {
+            ownerKey = k
+            return
+        }
+        if (k.isNotEmpty() && k != ownerKey) {
+            brandKey = ""
+            brandName = ""
+            ownerKey = k
+            AppLog.add("[品牌诊断] 账号已切换 → 品牌覆盖已清空")
+        }
     }
 }

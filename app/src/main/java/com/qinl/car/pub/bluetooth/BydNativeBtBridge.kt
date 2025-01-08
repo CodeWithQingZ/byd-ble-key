@@ -21,21 +21,6 @@ object BydNativeBtBridge {
         }
     }
 
-    fun isReady(): Boolean = isLoaded
-
-    /**
-     * 读取比亚迪车机原厂 BLE 核心 UUID
-     */
-    fun getBleUuids(): Map<String, String> {
-        if (!isLoaded) return emptyMap()
-        return mapOf(
-            "ServiceUUID" to (runCatching { BtJniUtils.getServiceUUID() }.getOrNull() ?: ""),
-            "SendCharacteristicUUID" to (runCatching { BtJniUtils.getSendCharacteristicUUID() }.getOrNull() ?: ""),
-            "ReceiveCharacteristicUUID" to (runCatching { BtJniUtils.getReceiveCharacteristicUUID() }.getOrNull() ?: ""),
-            "ObdReadServiceUUID" to (runCatching { BtJniUtils.getObdReadServiceUUID() }.getOrNull() ?: ""),
-            "ObdWriteServiceUUID" to (runCatching { BtJniUtils.getObdWriteServiceUUID() }.getOrNull() ?: "")
-        )
-    }
 
     /**
      * 获取标准指令编码

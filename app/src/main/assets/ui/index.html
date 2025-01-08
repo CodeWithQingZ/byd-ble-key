@@ -26,9 +26,9 @@
            3.15.26：「所有的自定义设置 / 日志权限申请，放到右上角切换主题旁边…」
            3.15.31：「第四个标签页不能取消。改名为账户。里面的内容 账户 小爱 操作日志。」
            ⇒ 底部第 4 格恢复为「账户」（#page-account：账号 / 小爱卡片 / 操作日志）；
-             而低频设置（自定义音效 / 自动化 / 自动控车 / 保活 / 关于）收在这颗 ⚙️ 进入的
+             而低频设置（自动化 / 保活 / 关于）收在这颗 ⚙️ 进入的
              #page-settings 里。再点一次 ⚙️（或点底部任一标签）即离开设置页。 -->
-      <button class="icon-btn" id="btnSettings" title="设置（音效 / 自动化 / 保活 / 关于）">
+      <button class="icon-btn" id="btnSettings" title="设置（耗电分析 / 后台保活 / 关于 / 更新日志）">
         <svg viewBox="0 0 24 24"><path fill-rule="evenodd" d="M10.61 5.75A6.4 6.4 0 0 1 13.39 5.75L13.46 3.73A8.4 8.4 0 0 1 16.82 5.12L15.44 6.6A6.4 6.4 0 0 1 17.4 8.56L18.88 7.18A8.4 8.4 0 0 1 20.27 10.54L18.25 10.61A6.4 6.4 0 0 1 18.25 13.39L20.27 13.46A8.4 8.4 0 0 1 18.88 16.82L17.4 15.44A6.4 6.4 0 0 1 15.44 17.4L16.82 18.88A8.4 8.4 0 0 1 13.46 20.27L13.39 18.25A6.4 6.4 0 0 1 10.61 18.25L10.54 20.27A8.4 8.4 0 0 1 7.18 18.88L8.56 17.4A6.4 6.4 0 0 1 6.6 15.44L5.12 16.82A8.4 8.4 0 0 1 3.73 13.46L5.75 13.39A6.4 6.4 0 0 1 5.75 10.61L3.73 10.54A8.4 8.4 0 0 1 5.12 7.18L6.6 8.56A6.4 6.4 0 0 1 8.56 6.6L7.18 5.12A8.4 8.4 0 0 1 10.54 3.73L10.61 5.75ZM12 8.7A3.3 3.3 0 1 1 12 15.3A3.3 3.3 0 1 1 12 8.7Z"/></svg>
       </button>
       <!-- ★★★ 3.14.176 → 3.14.177（用户 2026-10-08：「右上角的刷新按钮取消。
@@ -124,16 +124,20 @@
            · 蓝牙 —— 手机与车钥匙已连上，本地直控，不经过云端、不受风控
            · 云端 —— App 直连比亚迪云下发（本地化后不再经过任何服务器） -->
       <div class="sec-title">车辆控制<span class="chan-tag" id="chanTag">通道检测中</span></div>
-      <div class="grid4">
-        <button class="ctl" data-act="unlock">
+      <!-- ★ 3.16（用户指定布局）：5×2 = 10 钮 ——
+           第一行：解锁 / 关车窗 / 开后备箱 / 闪灯 / 启动
+           第二行：锁车 / 车窗透气 / 关后备箱 / 寻车 / 熄火
+           熄火指令已统一为关空调（WatchCloud.CMD_TYPE：off → CLOSEAIR）。 -->
+      <div class="grid5">
+<button class="ctl" data-act="unlock">
           <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10.5" rx="3"/><path d="M8 10.5V7.6a3.6 3.6 0 0 1 6.9-1.4"/><circle cx="12" cy="15.8" r="1.4"/></svg>
           <span class="ctl-t">解锁</span>
         </button>
-        <button class="ctl" data-act="lock">
-          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10.5" rx="3"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.8" r="1.4"/></svg>
-          <span class="ctl-t">锁车</span>
+<button class="ctl" data-act="windows">
+          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 8h11v8H4.5z"/><path d="M6.5 12h13"/></svg>
+          <span class="ctl-t">关车窗</span>
         </button>
-        <!-- ★★★ 3.15.68（用户 2026-10-11）：**取消** 3.15.62 的「一个按钮开/关两态」。
+<!-- ★★★ 3.15.68（用户 2026-10-11）：**取消** 3.15.62 的「一个按钮开/关两态」。
              本按钮恢复为**固定「开后备箱」**（永远只发 trunk_open）。
              支持电动尾门（车况字段 power_trunk=true）的车型 → 由 app.js 的 syncTrunkBtns()
              把下面的**「闪灯」按钮变成「关后备箱」**（发 trunk_close）；不支持的车仍显示「闪灯」。
@@ -142,25 +146,38 @@
           <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 15V11.3l4.4-1.2 2.4-2.7h4.4l5.2 3.5V15z"/><path d="M6 15a1.9 1.9 0 0 0 3.8 0"/><path d="M14.6 15a1.9 1.9 0 0 0 3.8 0"/><path d="M18.2 9.3 19.4 7.1 20.9 8.2"/></svg>
           <span class="ctl-t">开后备箱</span>
         </button>
-        <button class="ctl" data-act="windows">
-          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 8h11v8H4.5z"/><path d="M6.5 12h13"/></svg>
-          <span class="ctl-t">关车窗</span>
-        </button>
-        <!-- ★ 3.15.68：这个「闪灯」位是**后备箱关按钮的宿主** —— 见上方 btnTrunk 注释。
-             JS 会按车况（power_trunk）把它的 data-act / 文案 / 图标在「闪灯」与「关后备箱」之间切。 -->
+<!-- ★ 3.15.68 起的「闪灯位 = 关后备箱宿主」设计 3.15.114 起作废（关后备箱已独立成钮）——
+             本按钮固定「闪灯」，JS 不再按车况改写它。 -->
         <button class="ctl" id="btnFlash" data-act="flash">
           <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="7.2" cy="12" rx="3.4" ry="5"/><path d="M13.4 9.6h4.2"/><path d="M13.4 12h6"/><path d="M13.4 14.4h4.2"/></svg>
           <span class="ctl-t">闪灯</span>
         </button>
-        <button class="ctl" data-act="find">
-          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 16.2v-2.6c0-.3.1-.6.2-.9l1.5-3.6c.3-.7 1-1.2 1.8-1.2h4.8c.8 0 1.5.5 1.8 1.2l1.5 3.6c.1.3.2.6.2.9v2.6"/><circle cx="6" cy="16.2" r="1.7"/><circle cx="11.6" cy="16.2" r="1.7"/><path d="M17.2 9.9a4.3 4.3 0 0 1 0 5.6"/><path d="M19.6 7.3a7.7 7.7 0 0 1 0 10.8"/></svg>
-          <span class="ctl-t">寻车</span>
-        </button>
-        <button class="ctl" data-act="start">
+<button class="ctl" data-act="start">
           <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.4 2.6 5.6 13.4h4.9l-.9 8 7.8-10.8h-4.9l.9-8z"/></svg>
           <span class="ctl-t">启动</span>
         </button>
-        <button class="ctl" data-act="off">
+<button class="ctl" data-act="lock">
+          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10.5" rx="3"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.8" r="1.4"/></svg>
+          <span class="ctl-t">锁车</span>
+        </button>
+<!-- ★ 3.15.114 新增：车窗透气（留缝换气） -->
+        <button class="ctl" data-act="air_vent">
+          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 8.5h11v7.5H4.5z"/><path d="M6.5 12.2h13"/><path d="M12 2.6v3.4"/><path d="M10.1 4.3 12 2.2l1.9 2.1"/></svg>
+          <span class="ctl-t">车窗透气</span>
+        </button>
+<!-- ★ 3.15.114 新增：关后备箱 —— 独立按钮，不再借闪灯位变身。
+             支持电动尾门（车况 power_trunk）的车型才关得上；不支持的车型点了会由云端如实报错。 -->
+        <button class="ctl" data-act="trunk_close">
+          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 15V11.3l4.4-1.2 2.4-2.7h4.4l5.2 3.5V15z"/><path d="M6 15a1.9 1.9 0 0 0 3.8 0"/><path d="M14.6 15a1.9 1.9 0 0 0 3.8 0"/><path d="M16.9 7.2 18.6 8.9 20.3 7.2"/></svg>
+          <span class="ctl-t">关后备箱</span>
+        </button>
+<button class="ctl" data-act="find">
+          <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 16.2v-2.6c0-.3.1-.6.2-.9l1.5-3.6c.3-.7 1-1.2 1.8-1.2h4.8c.8 0 1.5.5 1.8 1.2l1.5 3.6c.1.3.2.6.2.9v2.6"/><circle cx="6" cy="16.2" r="1.7"/><circle cx="11.6" cy="16.2" r="1.7"/><path d="M17.2 9.9a4.3 4.3 0 0 1 0 5.6"/><path d="M19.6 7.3a7.7 7.7 0 0 1 0 10.8"/></svg>
+          <span class="ctl-t">寻车</span>
+        </button>
+<!-- ★ 3.15.114：熄火指令统一为关空调（用户拍板）—— watch 云端 VPDREMOTEPOWER
+             实测不可靠（code=2 繁忙 / 车况不满足），CLOSEAIR 云端认、车真执行。 -->
+        <button class="ctl" data-act="off" title="熄火指令已统一为关空调（云端实测最可靠）">
           <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8v7.4"/><path d="M8.4 5.9a6 6 0 1 0 7.2 0"/></svg>
           <span class="ctl-t">熄火</span>
         </button>
@@ -300,117 +317,165 @@
     <!-- ═══════════════════ ② 蓝牙 ═══════════════════ -->
     <section class="page" id="page-ble">
 
-      <div class="card ble-hero">
-        <div class="ble-ring" id="bleRing">
-          <div class="ble-ring-in">
-            <!-- ★ 3.14.21 用户要求：圆环要「动起来，类似液体充满」。
-                 两层不规则圆（border-radius 40% / 44%，**不是正圆**）持续反向旋转，
-                 露在液面以上的那部分边缘就会像浪一样上下涌 ⇒ 纯 CSS 波浪。
-                 水位 --ble-lvl 与环上弧长 --ble-sweep 都由 JS 按 RSSI 写入，
-                 信号越强 → 液面越高、圆环也绕得越满。 -->
-            <div class="ble-liquid" id="bleLiquid" aria-hidden="true">
-              <i class="w1"></i><i class="w2"></i>
-            </div>
-            <!-- ★ 3.14.21 用户要求：去掉原来的大 emoji 图标（🔑/🔓），
-                 改为**小线性图标 + 动态文字**的组合；图标由 JS 切 .on 控制显隐。 -->
-            <div class="ble-ring-ico" id="bleRingIco">
-              <svg class="ble-ico-shut" viewBox="0 0 24 24"><rect x="4" y="10.5" width="16" height="10.5" rx="3"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15.8" r="1.4"/></svg>
-              <svg class="ble-ico-open" viewBox="0 0 24 24"><rect x="4" y="10.5" width="16" height="10.5" rx="3"/><path d="M8 10.5V7.6a3.6 3.6 0 0 1 6.9-1.4"/><circle cx="12" cy="15.8" r="1.4"/></svg>
-            </div>
-            <div class="ble-ring-txt" id="bleRingTxt">未连接</div>
-            <!-- ★ 3.14.21 用户要求：把页尾的「立即连接 / 断开」两个按钮
-                 移植到动态文字下方（页尾那一整块已删除）。 -->
-            <div class="ble-ring-btns">
-              <button class="ble-rb primary" id="btnBleConn">立即连接</button>
-              <button class="ble-rb" id="btnBleDisc">断开</button>
-            </div>
-          </div>
-        </div>
-        <!-- ★★★ 3.14.195（用户 2026-10-09：「这个蓝牙界面排布有问题。第一个卡片这样竖排，太大了。
-             比亚迪车机 和 mac 地址处于同一排。运动状态和信号值处于第二排。明确一下名称」）：
-             由**四行竖排**改为**两行两列**（每行「标签 + 值」，左右分列），并给每个值补齐明确的中文名：
-               第 1 行： 车机 <名称>            MAC <地址>
-               第 2 行： 运动 <状态>            信号 <-xx dBm>
-             ⚠ 旧结构是 4 个**块级 div**（.ble-mac 带 margin-top:5px、.ble-rssi 带 margin-top:8px、
-               #bleMotion 靠 inline 覆盖 monospace）—— 那是写死的「单行竖排」假设；改两列后这些
-               margin 会把基线顶偏，故整块换成 .ble-info / .ble-info-row / .ble-info-cell（见 styles.css）。
-             ⚠ 3.14.194 的「运动状态必须能在界面看到」这一条要求不受影响：值仍写在 #bleMotion，
-               只是标签从「运动：」前缀改成了独立的 .ble-info-k「运动」。 -->
-        <div class="ble-info">
-          <div class="ble-info-row">
-            <div class="ble-info-cell">
-              <span class="ble-info-k">车机</span>
-              <span class="ble-info-v" id="bleName">BYD 车钥匙</span>
-            </div>
-            <div class="ble-info-cell">
-              <span class="ble-info-k">MAC</span>
-              <span class="ble-info-v mono" id="bleMac">未发现设备</span>
-            </div>
-          </div>
-          <div class="ble-info-row">
-            <div class="ble-info-cell">
-              <span class="ble-info-k">运动</span>
-              <span class="ble-info-v" id="bleMotion">--</span>
-            </div>
-            <div class="ble-info-cell">
-              <span class="ble-info-k">信号</span>
-              <span class="ble-info-v accent" id="bleRssi">-- dBm</span>
-            </div>
-          </div>
-        </div>
-        <!-- ★★★ 3.14.177（用户 2026-10-08：「把蓝牙信号距离尺放到蓝牙信号球下面。
-             信号球上面的已连接变成已远离或者是已接近或者是安全区域，
-             然后就可以去掉当前状态这个了」）：
-             ① 距离尺整块**从原独立卡片并进这张卡**（信号球的正下方，去掉它的卡片标题）；
-             ② 环形文字（#bleRingTxt）改说**靠近判定结果**（已靠近 / 已远离 / 安全区域）；
-             ③ 原「当前状态」行（#bleStateTxt）**删除** —— 与 ② 说的是一件事，留着只是重复。
-             ⚠ 连接与否不丢：「立即连接 / 已连接」按钮 + 圆环的 .on 视觉仍在表达它。 -->
-        <!-- ★★★ 3.15.22（#235，用户 2026-10-10「远近标尺呢？」）：3.15.7 随「阈值判定」一起
-             删掉的「进入 / 离开」两个刻度标记 (#rulerEnter / #rulerExit) **还原** ——
-             阈值判定**永远生效**（3.15.49 起不再有二选一）⇒ 两个标记**恒显示**，标出两阈值
-             在尺上的位置（左=进入阈值、右=离开阈值，实时跟随滑条）。
-             ⚠ 尺子必须留出上方空间：`.ruler-mark` 是 `top:-28px` 绝对定位（文字画在尺条**上方**），
-               并进本卡后上方紧贴「-62 dBm」那行 ⇒ margin-top 从 10px 改回 **36px**（3.15.7 前的原值）。 -->
-        <div class="ruler" style="margin-top:36px">
-          <div class="ruler-bar">
-            <div class="ruler-fill" id="rulerFill"></div>
-            <div class="ruler-mark" id="rulerEnter" style="left:20%"><span>进入</span></div>
-            <div class="ruler-mark" id="rulerExit" style="left:75%"><span>离开</span></div>
-          </div>
-          <div class="ruler-scale"><span>近</span><span>中</span><span>远</span></div>
-        </div>
-      </div>
-
-      <!-- 钥匙状态 -->
+      <!-- ★★★ 3.15.94（用户）：蓝牙页重构为三张卡 —— ①示波器 ②示波器采样调整 ③控车设置。
+           原信号圆环卡 / 蓝牙钥匙卡 / 车机卡一并撤销，功能分别并入：
+           连接与信号 → 示波器卡实时状态行；扫码授权 / 钥匙状态 → 控车设置卡。
+           阈值滑条取消 —— 改为在波形上长按对应阈值线拖动设定。 -->
+      <!-- ① 示波器 -->
       <div class="card">
-        <div class="sec-inline">蓝牙钥匙</div>
-        <div class="kv"><span class="kv-k">本机钥匙</span><span class="kv-v" id="bleKeyReady">--</span></div>
-        <!-- ★★★ 3.15.40：原「蓝牙直连·一键准备」按钮删除（钥匙改为登录后自动准备）。 -->
-        <!-- ★★★ 2026-10-11（用户要求「恢复扫码入口」）：恢复「🔑 扫码授权钥匙」按钮 ——
-             它是「登录直取」之外的**第二条拿钥匙路径**（DK 车 / 挖不到车主号时的兜底）。
-             点它 → 弹出出码弹层 → 用比亚迪官方 App 扫码确认 → 钥匙写入本机。 -->
+        <div class="sec-inline">蓝牙信号波形<span class="sec-now" id="scopeMac">--</span></div>
+        <div class="scope-chart no-swipe">
+          <canvas id="scopeCanvas"></canvas>
+          <div class="scope-legend">
+            <span class="lg lg-raw"><i></i>原始采样</span>
+            <span class="lg lg-sig"><i></i>判定曲线</span>
+            <!-- ★★★ 3.16.22（用户）：开启「趋势解锁」后，解锁不再看这条进入阈值线 ⇒ 图例整条隐藏
+                 （由 app.js 回显时控制 display）。id 供 JS 定位。 -->
+            <span class="lg lg-enter" id="lgEnter"><i></i>进入阈值</span>
+            <span class="lg lg-exit"><i></i>离开阈值</span>
+          </div>
+          <div class="scope-hint" id="scopeHint">双指缩放 15 秒 ~ 10 分钟 · 单指左右拖动看历史 · 双击还原 · 长按 绿/橙 阈值线上下拖动设定</div>
+        </div>
+        <div class="scope-live">
+          <div class="scope-live-item"><span class="scope-live-k">连接</span><span class="scope-live-v" id="scopeConn">--</span></div>
+          <div class="scope-live-item"><span class="scope-live-k">信号</span><span class="scope-live-v accent" id="scopeRssi">--</span></div>
+          <div class="scope-live-item"><span class="scope-live-k">判定</span><span class="scope-live-v" id="scopeState">--</span></div>
+        </div>
         <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-ghost" id="btnKeySync">🔑 扫码授权钥匙</button>
+          <button class="btn btn-primary" id="btnBleConn">立即连接</button>
+          <button class="btn btn-ghost" id="btnBleDisc">断开</button>
         </div>
       </div>
 
-      <!-- ★★★ 2026-10-12（用户要求「不能让用户手动选择蓝牙地址，跟老版本一样自动选」）：
-           撤销 3.14.164 的「手动选车机」入口 —— 车机地址一律**由蓝牙钥匙自动带下来**：
-             · 走「登录直取」⇒ 用云端返回的 bluetoothMacAddress（云端权威值）自动绑定；
-             · 走「扫码授权」⇒ 用扫码拿到的车机地址自动绑定；
-             · 两者都没有时，扫到车机并**握手验证通过**（密码学互证是本车）也会自动绑定。
-           用户不再需要（也不能）在列表里点选。 -->
-      <div class="card">
-        <div class="sec-inline">车机</div>
-        <div class="kv"><span class="kv-k">当前车机</span><span class="kv-v" id="carBound">未绑定</span></div>
-        <div class="hint" id="carHint">车机会自动绑定你的车（用蓝牙钥匙带下来的车机地址），不需要手动选择。</div>
+      <!-- ② 采样调整：只保留「调了真有区别」的参数，分「信号」「自动灵敏度」两模块，每项一句说明 -->
+      <div class="card foldable folded">
+        <div class="sec-inline fold-head">波形采样调整</div>
+        <div class="fold-body">
+          <div class="kv switch-row"><span class="kv-k">息屏取样本</span>
+            <span class="switch" id="swDiagKeep"><i></i></span></div>
+          <div id="scopeTuneBody">
+            <div class="tune-sec">
+              <div class="tune-sec-t">信号</div>
+              <div id="tuneSig"><div class="empty">读取中…</div></div>
+            </div>
+            <div class="tune-sec">
+              <div class="tune-sec-t">自动灵敏度</div>
+              <div class="tune-tip sec-tip">进入 / 离开阈值：在上方波形上长按对应虚线上下拖动设定。<b>开启「趋势解锁」后进入阈值线会隐藏</b>，解锁不再看它（锁车仍看离开阈值）。</div>
+              <div id="tuneSens"><div class="empty">读取中…</div></div>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <!-- ★ 3.14.21：原页尾的「立即连接 / 断开」两个大按钮已**整块移入上方圆环内**
-           （用户要求移植到动态文字下方），此处不再保留。
-           注：解锁/上锁/尾箱/寻车仍在主界面点 —— 自动「蓝牙优先、远程兜底」。 -->
-
-      <!-- ★ 3.14.6：日志卡已按用户要求移除 -->
+      <!-- ③ 控车设置 -->
+      <div class="card foldable folded">
+        <div class="sec-inline fold-head">控车设置</div>
+        <div class="fold-body">
+          <div class="kv switch-row"><span class="kv-k">走近自动解锁</span>
+            <span class="switch" id="swNear"><i></i></span></div>
+          <div class="kv switch-row"><span class="kv-k">离开自动锁车</span>
+            <span class="switch" id="swFar"><i></i></span></div>
+          <!-- ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关（**默认关**）+「趋势跨度」输入框。
+               起因：手机**揣兜 / 被身体遮挡**会让同一物理位置的蓝牙信号整体弱 10~15dB，
+               而判定窗只有 10dB（进 -70 / 离 -80）⇒ 部分用户揣兜贴到车边也不解锁（罚站）。
+               ★ 用户原话：「好多人是可以用的呀，只是有部分人出现了这个问题，**你不能一刀直接切**。」
+                 ⇒ 必须做成**用户自选**，不许内置默认开（3.16.21 的内置默认开已作废）。
+               开关语义：
+                 · 关（默认）⇒ 判定 100% 走原来的绝对阈值，存量用户零变化；
+                 · 开 ⇒ 解锁方向改用「**趋势 + 曲率**」：判据 = 「[趋势跨度] 窗内信号是持续走近的坡
+                   （绕路比 R = 路程÷净涨幅 ≤ 绕路比上限），**不要求涨多少 dB**」，不再上穿绝对阈值线；
+                   同时**示波器上的绿色进入阈值线隐藏**（那条线对趋势判定已无意义）；
+                   下方放出自定义的「趋势跨度」秒数输入框。
+                 · **离开（锁车）方向完全不受影响** —— 仍走阈值 + 持续确认，防误锁一点没松。 -->
+          <div class="kv switch-row"><span class="kv-k">常连模式</span>
+            <span class="switch" id="swAlwaysConn"><i></i></span></div>
+          <div class="hint" id="alwaysConnHint">
+            <b>默认关（广播模式）</b>。若你的手机<b>连不上车机 / 连上约 20 秒就断 / 重连无效</b>
+            （多见于一加、ColorOS 等把后台蓝牙扫描限流的机型），把这个开关<b>打开</b>。<br>
+            开启后改成<b>常驻连接</b>：由系统底层直接连车机读信号，<b>不再依赖广播扫描</b>，
+            受限机型也能正常走近解锁。<br>
+            代价：常连比纯扫描略耗电（约每小时 1%~2%），<b>信号正常就不用开</b>。
+          </div>
+          <div class="kv switch-row"><span class="kv-k">趋势解锁</span>
+            <span class="switch" id="swNearTrend"><i></i></span></div>
+          <div class="hint" id="nearTrendHint">
+            手机<b>揣在兜里 / 被身体遮挡</b>时，蓝牙信号会整体弱 10~15dB，导致人贴到车边也不解锁（罚站）。<br>
+            打开本开关后：解锁改用<b>「趋势 + 曲率」判定</b> —— 只要在「趋势跨度」这段时间内信号是<b>一路走近的坡</b>（绕路比合格）、
+            且这一步不是突变窜过来的，就认走近；<b>不要求信号强到那条固定的「进入阈值线」</b>
+            （所以那条绿线会自动隐藏），揣兜也能解。<br>
+            <b>速度无关</b>：慢蹭走近照样解锁；「手机从兜里掏出来」的台阶式跳变会被<b>曲率尖峰检查</b>拦住，不会误解。<br>
+            <b>只放宽解锁</b>（安全方向）；离开自动锁车的防误锁确认<b>完全不受影响</b>。<br>
+            信号正常、解锁一切正常的机器<b>不用开</b>。
+          </div>
+          <div class="kv" id="nearTrendWinRow" style="display:none">
+            <span class="kv-k">趋势跨度（秒）</span>
+            <input class="tune-input" id="inNearTrendWin" type="number" inputmode="numeric"
+                   min="5" max="300" step="5" value="10">
+          </div>
+          <div class="hint" id="nearTrendWinHint" style="display:none">
+            往回看多久内的信号作为判定窗（<b>时间旋钮</b>）。<b>5~300 秒</b>，默认 <b>10</b> 秒。<br>
+            调大 = 窗更长、看更多历史 = <b>更稳更不灵敏</b>；调小 = 更跟手但更易抖。<br>
+            解锁灵敏度 = 本「跨度（时间）」+ 高级设置里的「<b>绕路比上限</b>（形状）」两个旋钮一起调；改动即时生效。
+          </div>
+          <div class="kv" style="margin-bottom:2px"><span class="kv-k">锁车动作</span>
+            <span class="kv-v" style="font-size:13px;color:var(--muted)">锁车必选 · 其余可多选</span></div>
+          <!-- ★★★ 3.16.15（用户 2026-10-16：「把熄火和熄火候选也加进去，但熄火和熄火候选只能选一个，
+               保持这几个按钮在同一排」）：
+               四项 —— 锁车（必选）/ 熄火 / 熄火候选 / 关车窗，永远挤在同一排（.locksteps 用 nowrap）。
+               · 「熄火」     = 发车机熄火帧；
+               · 「熄火候选」 = 发关空调指令来熄火（部分车型只认这个）；
+               · **两者互斥** —— 勾一个自动取消另一个（逻辑见 app.js 的 LOCK_STEP_EXCL）。
+               ⚠ 顺序不能改：云端关车窗要求车已熄火（否则 code=283），熄火 / 熄火候选必须排在关车窗前。 -->
+          <div class="locksteps" id="lockSteps">
+            <label class="lstep locked"><input type="checkbox" data-step="lock" checked disabled><span>锁车（必选）</span></label>
+            <label class="lstep"><input type="checkbox" data-step="off"><span>熄火</span></label>
+            <label class="lstep"><input type="checkbox" data-step="ac_off"><span>熄火候选</span></label>
+            <label class="lstep"><input type="checkbox" data-step="windows"><span>关车窗</span></label>
+          </div>
+          <div class="hint" id="lockChainHint"></div>
+          <!-- ★ 3.15.114 新增「临时下车」（用户：「如果用户勾选了，临时下车选项 车辆在不熄火的
+               情况下，不进行自动控制。这个按钮下方要进行文字说明。」）：
+               勾选 = 暂停「走近自动解锁 / 离开自动锁车」，不动用户原来的两个开关设置，
+               取消勾选即恢复；手动控车不受影响，也不熄火。
+               ★★★ 3.16.21（用户 2026-10-16）：「临时下车」**只豁免锁车，不再拦解锁** ——
+               勾着它走近车边也要能开门（旧行为会把人拦在门外罚站）。 -->
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">临时下车</span>
+            <span class="switch" id="swTempPark"><i></i></span></div>
+          <div class="hint" id="tempParkHint">
+            勾选后，<b>仅在确认车辆未熄火时</b>：人离开<b>不会自动锁车</b>；
+            走近<b>照常自动解锁</b>（3.16.21 起不再拦解锁 —— 揣着手机回来、在车边站定就该开门）。<br>
+            —— 适合临时下车买瓶水、取个件，回来取消勾选即恢复原来的自动控制。<br>
+            <b>车辆一旦已熄火，本豁免立即失效</b>；<b>读不到车辆状态时也不豁免</b>
+            （按正常流程走，宁可锁上也不盲信）。<br>
+            手动点「锁车 / 解锁」按钮始终不受影响。
+          </div>
+          <!-- ★ 3.15.103：去抖次数输入框已删除（用户指令「去掉解锁和上锁防抖和轮数」）。
+               解锁/锁车阈值仍在示波器波形上长按拖动设定。 -->
+          <!-- ★★★ 3.16.12（用户 2026-10-16：「只保留媒体蓝牙抑制开关。
+               **如果媒体蓝牙已连接，就不执行自动解锁**，这样不就好了吗？」）：
+               · 开关默认**关** —— 不让存量用户被动开启；
+               · 开 → 判据只有一个布尔量：手机**此刻是否连着绑定的那台车机**的媒体蓝牙(A2DP/HFP)；
+                 连着 ⇒ **不执行自动解锁**；
+               · **不再做任何信号检测**，示波器上也没有媒体曲线 / 媒体阈值线；
+               · 需先绑定「车机媒体蓝牙」：系统蓝牙里跟车机配好「媒体音频(A2DP)」，再从这里选。 -->
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">媒体蓝牙抑制</span>
+            <span class="switch" id="swBtSup"><i></i></span></div>
+          <div class="hint" id="btSupHint">
+            开启后：<b>媒体蓝牙（车机）已连接时不执行自动解锁</b>。只看连接状态，不读信号值。<br>
+            <b>只拦自动解锁，不影响自动锁车</b>（车机通电不等于门锁着，锁车方向一律不做抑制）。<br>
+            需先在下面绑定车机媒体蓝牙。
+          </div>
+          <div id="btSupBind" hidden>
+            <div class="kv"><span class="kv-k">已绑定</span><span class="kv-v" id="btSupBound">未绑定</span></div>
+            <div class="kv"><span class="kv-k">连接</span><span class="kv-v" id="btSupConn">--</span></div>
+            <div class="ble-actions" style="margin-top:8px">
+              <button class="btn btn-ghost" id="btnBtSupPick">选择车机蓝牙</button>
+              <button class="btn btn-ghost" id="btnBtSupClear">清除绑定</button>
+            </div>
+            <div id="btSupList" hidden style="margin-top:8px"></div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ═══════════════════ ③ 行程 ═══════════════════ -->
@@ -482,7 +547,7 @@
             <button class="mini-btn" id="btnEnRefresh">刷新</button>
           </div>
           <div class="en-bars" id="enTrend"><span class="empty">正在查询…</span></div>
-          <div class="hint" id="enHint">进本页时自动查询（需已登录比亚迪账号）</div>
+          <div class="hint" id="enHint">进本页时自动查询（<b>扫码授权即可，不用登录账号</b>）</div>
         </div>
       </div>
     </section>
@@ -495,10 +560,21 @@
            现在的账户页就四件事：比亚迪账号 / 密码 / 控制 PIN / 巴法云 UID（车辆 VIN 登录后云端自动下发），
            外加两条实时状态（云直连、小爱语音），填完点保存会真的登录一次并读车况。 -->
       <div class="card">
-        <div class="sec-inline">比亚迪云直连<span class="chan-tag" id="tagLocal">本机直连</span></div>
+        <div class="sec-inline">钥匙授权<span class="chan-tag" id="tagKeyAuth">扫码即用</span></div>
         <div class="hint" style="margin-bottom:8px">
-          不需要任何服务器 —— App 直接跟比亚迪官方云端通信，资料只存在你手机里。
+          用「比亚迪官方 App」扫一次码即完成授权，不需要账号密码 —— 蓝牙控车钥匙直接到手，
+          云端车况与云端控车同时打通。
         </div>
+        <div class="kv"><span class="kv-k">本机钥匙</span><span class="kv-v" id="bleKeyReady">--</span></div>
+        <div class="kv"><span class="kv-k">当前车机</span><span class="kv-v" id="carBound">未绑定</span></div>
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-primary" id="btnKeySync">🔑 扫码授权钥匙</button>
+        </div>
+        <!-- ★★★ 3.15.110（用户要求「登录界面隐藏所有关于账户的登录入口」）：
+             比亚迪账号/密码/控制 PIN/保存按钮/四步登录/云直连状态全部收进下面的隐藏容器 ——
+             代码整段保留（登录直连是扫码打不开时的备援取钥匙通道，删码不如藏码）；
+             需要恢复显示时，删掉 acctLoginBox 上的 hidden 属性即可。 -->
+        <div id="acctLoginBox" hidden>
         <div class="kv" id="cfgCloud"><span class="kv-k">比亚迪云</span><span class="kv-v">--</span></div>
         <div class="kv" id="cfgMqtt"><span class="kv-k">小爱语音</span><span class="kv-v">--</span></div>
         <div class="kv" id="cfgQueue"><span class="kv-k">控车队列</span><span class="kv-v">--</span></div>
@@ -556,6 +632,7 @@
              相关代码已删除。只记录日志供上传」）：整块诊断按钮 + 结果回填逻辑**全部删除**。
              车况取不到这件事已由「日志自动上传」覆盖 —— 失败现场会自动进作者端，
              不再需要用户手动点一下再把文本复制出来发出来。 -->
+        </div>
       </div>
 
       <!-- ★★★ 2026-10-02（用户：「巴法云 ID 配置之后下面应该有个设置界面，他想点配置几个卡片，
@@ -583,6 +660,25 @@
             <b>卡名固定不变</b>（改了小爱自定义训练里的绑定就全废）。关闭会删掉卡片，再开启按原名字重建。
           </div>
           <div id="cardList"></div>
+
+          <!-- ★★★ 3.16.30（用户 2026-10-17）：「开启巴法云自定义卡片。可以自定义名称和执行命令。
+               名称做成输入框，执行命令做成选择框。」
+               固定 12 张卡一个都不动（小爱训练绑的就是那些名字），自定义卡是**追加**的：
+                 · topic 自动生成 `carxNNN006`（末三位 006 = 开关类型，米家才有按钮语义）；
+                 · 名称由用户填（= 他以后在小爱里喊的那个名字）；
+                 · 执行命令从下拉里选（与固定卡共用同一套动作名）。 -->
+          <div class="sec-inline" style="margin-top:16px">自定义卡片
+            <span class="chan-tag ghost" id="tagCustom">0 张</span>
+          </div>
+          <div class="hint">
+            自己起名字、选一条执行命令。名字就是你在小爱同学里喊的那个名字 ——
+            <b>建好后别乱改</b>，改了要在小爱训练里重新绑定。
+          </div>
+          <div id="customList"></div>
+          <div class="ble-actions" style="margin-top:8px">
+            <button class="btn btn-ghost" id="btnCustomAdd">+ 添加自定义卡片</button>
+          </div>
+
           <div class="ble-actions" style="margin-top:10px">
             <button class="btn btn-primary" id="btnCardsOn">开启所选</button>
             <button class="btn btn-ghost" id="btnCardsOff">关闭（删除）</button>
@@ -616,8 +712,7 @@
            设置页**第一张卡** = 耗电分析。汇总"这个 App 到底在哪耗电"的可观测事实：
              · 后台运行时长 / 今日被系统清理次数（KeepAliveHelper.runtime）；
              · 电池优化白名单 / 系统省电模式；
-             · 蓝牙服务启动次数 + 最近一次被拉起的时间与原因（keepAliveReport）；
-             · 蓝牙前台扫描 / 车况刷新 的当前频率（3.15.51：1 秒 / 5 秒）。
+             · 蓝牙服务启动次数 + 最近一次被拉起的时间与原因（keepAliveReport）。
            ⚠ 全部取**原生已上报的真实事实**，没有的就不显示（不编数据、不估耗电占比）。 -->
       <div class="card foldable folded">
         <div class="sec-inline fold-head">耗电分析</div>
@@ -633,89 +728,7 @@
         <div class="kv" id="pwPowerSave"><span class="kv-k">系统省电模式</span><span class="kv-v">--</span></div>
         <div class="kv" id="pwSvcBoot"><span class="kv-k">蓝牙服务启动</span><span class="kv-v">--</span></div>
         <div class="kv" id="pwLastStart"><span class="kv-k">最近拉起</span><span class="kv-v">--</span></div>
-        <div class="kv" id="pwWake"><span class="kv-k">运动唤醒</span><span class="kv-v">--</span></div>
-        <div class="kv" id="pwScan"><span class="kv-k">刷新频率</span><span class="kv-v">蓝牙 1 秒 · 车况 5 秒</span></div>
         <div class="hint" id="pwHint">耗电主要来自「后台蓝牙扫描」与「云端车况轮询」。取不到的项显示 --（不估算、不编造）。</div>
-        </div><!-- /fold-body -->
-      </div>
-
-      <!-- 自动化 -->
-      <div class="card foldable folded">
-        <div class="sec-inline fold-head">自动化</div>
-        <div class="fold-body">
-        <div class="kv switch-row"><span class="kv-k">走近自动解锁</span>
-          <span class="switch" id="swNear"><i></i></span></div>
-        <div class="kv switch-row"><span class="kv-k">离开自动锁车</span>
-          <span class="switch" id="swFar"><i></i></span></div>
-        <!-- ★★★ 3.15.73（用户 2026-10-11「非运动状态下禁止锁车」）：
-             有些用户把手机落在车里、人走了，App 仍会触发「离开自动锁车」。开启本开关后，
-             自动锁车前必须过一次**运动闸门**：最近 **1 秒内**有运动才锁；没有运动就**挡掉**（不锁车）。
-             只作用于「离开自动锁车」；手动点锁车不受影响（人要主动锁车时手机常在支架上静止，
-             计步器/显著运动都不会触发，拦了会变成「点锁车没反应」）。默认关闭。 -->
-        <div class="kv switch-row"><span class="kv-k">非运动不锁车</span>
-          <span class="switch" id="swNeedMotion"><i></i></span></div>
-        <div class="hint" id="needMotionHint">开启后：离开自动锁车前要求 <b>1 秒内有运动</b>；手机静止（如落在车里）时挡掉，不锁车。</div>
-        <!-- ★★★ 3.15.62（用户 2026-10-11「部分车型熄火命令他执行不了，只有关空调命令才能熄火。
-             所以恢复了关空调那个选项，名称改成熄火候选。默认不勾，所有车型都显示」）：
-             **「关空调」项恢复**（3.14.194 曾以"熄火即关空调"为由删掉），显示名改为「**熄火候选**」：
-             部分车型发「熄火」帧无效，只有发「关空调」才能真正熄火 ⇒ 这一步实为另一种熄火手段。
-             · 默认**不勾**（保持 3.14.194 以来的三联动体感）；
-             · **所有车型都显示**（不做条件显隐）；
-             · 位置在「熄火」之后、「关车窗」之前 —— 与三通道执行顺序一致。
-             这一组同时决定**三条控制通道**的锁车行为，三边读的是同一份配置：
-               · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]
-               · 云端 —— [com.qinl.car.pub.CloudLockChain.chain]
-               · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006。 -->
-        <div class="kv" style="margin-bottom:2px"><span class="kv-k">锁车动作</span>
-          <span class="kv-v" style="font-size:13px;color:var(--muted)">锁车必选 · 其余可多选</span></div>
-        <div class="locksteps" id="lockSteps">
-          <label class="lstep locked"><input type="checkbox" data-step="lock" checked disabled><span>锁车（必选）</span></label>
-          <label class="lstep"><input type="checkbox" data-step="off"><span>熄火</span></label>
-          <label class="lstep"><input type="checkbox" data-step="ac_off"><span>熄火候选</span></label>
-          <label class="lstep"><input type="checkbox" data-step="windows"><span>关车窗</span></label>
-        </div>
-        <div class="hint" id="lockChainHint"></div>
-        <!-- ★ 3.15.17（#228，用户 2026-10-10「删除上锁失败警告」）：
-             原「锁车失败告警音」开关行（#swLockAlarmSound / #lockAlarmSoundHint）已删除 ——
-             整条「上锁后 60 秒云端复核 → 没锁上就循环响铃 + 告警通知」链路一并移除。 -->
-        </div><!-- /fold-body -->
-      </div>
-
-      <!-- ═══ ★★★ 3.15.49（用户 2026-10-11「趋势做成可选，阈值不可取消；一个串一个并；
-           两个卡片合二为一；去掉趋势防抖条与所有趋势描述」）═══
-           判定方案**二选一已取消** —— 阈值方案（进入/离开阈值 + 去抖次数）**永远生效、不可取消**；
-           趋势判定改为叠加在阈值之上的**两个可选开关**：
-             · 解锁趋势判定（串联）：阈值达标 **且** 趋势递增，才判靠近 → 解锁；
-             · 离开趋势判定（并联）：阈值达标 **或** 趋势递减，任一成立即判远离 → 锁车。
-           两开关默认关 ⇒ 行为 = 3.15.6 阈值方案。
-           ⚠ 全局长按 0.35s 才能拖（[initRangeLocks] 统一套的）。 -->
-      <div class="card foldable folded">
-        <div class="sec-inline fold-head"><span>自动控车 · 靠近判定</span></div>
-        <div class="fold-body">
-        <div class="ac-hint" style="margin:10px 0 12px">滑条要<b>长按</b>住才能拖动（避免滑动页面时误碰改值）。</div>
-        <div class="ac-hint" style="margin:0 0 12px">按<b>信号强度</b>判断：比「进入」强 → 靠近（解锁）；比「离开」弱 → 远离（上锁）。</div>
-        <div class="ac-row">
-          <div class="ac-label">进入 <b id="lbEnter">-70</b> dBm</div>
-          <input type="range" id="rgEnter" min="-90" max="-30" step="1" value="-70"
-                 class="range" aria-label="进入阈值（dBm）">
-        </div>
-        <div class="ac-row">
-          <div class="ac-label">离开 <b id="lbExit">-80</b> dBm</div>
-          <input type="range" id="rgExit" min="-100" max="-40" step="1" value="-80"
-                 class="range" aria-label="离开阈值（dBm）">
-        </div>
-        <div class="ac-row">
-          <div class="ac-label">去抖次数 <b id="lbDeb">5</b> 次</div>
-          <input type="range" id="rgDeb" min="3" max="15" step="1" value="5"
-                 class="range" aria-label="去抖次数">
-        </div>
-        <div class="kv switch-row"><span class="kv-k">解锁趋势判定</span>
-          <span class="switch" id="swTrendUnlock"><i></i></span></div>
-        <div class="kv switch-row"><span class="kv-k">离开趋势判定</span>
-          <span class="switch" id="swTrendLeave"><i></i></span></div>
-        <div class="kv"><span class="kv-k">判定依据</span><span class="kv-v">信号强度（dBm）</span></div>
-        <div class="kv"><span class="kv-k">信号 ≥ 进入</span><span class="kv-v">靠近 → 自动解锁</span></div>
-        <div class="kv"><span class="kv-k">信号 ≤ 离开</span><span class="kv-v">远离 → 自动锁车</span></div>
         </div><!-- /fold-body -->
       </div>
 
@@ -729,20 +742,6 @@
                <b>蓝牙/云端解锁失败</b>若当天还没传过则提前传那一次（3.14.173 起覆盖**所有用户**）；
              · 上传内容照常在服务端 sanitize（手机号 / 车架号打码）。
            ⇒ 用户看不到、也不用管这一块，出问题时作者端照样拿得到现场。 -->
-
-      <!-- ★★★ 3.15.51（用户 2026-10-11「音效卡片移动到倒数第三 默认折叠」）：
-           音效卡从设置页最上面**下移到倒数第三**（保活之前），且**默认折叠**、点标题展开 ——
-           不常用的设置不再占首屏。 -->
-      <div class="card foldable folded">
-        <div class="sec-inline fold-head">自定义控车音效</div>
-        <div class="fold-body">
-          <!-- ★★★ 3.15.32（用户 2026-10-10）：「给自定义音效里面放上几十种音效，并且可以自定义」：
-               每个槽位三选一 —— 官方音 / 内置音效库（45 种）/ 手机里的自定义音频。
-               优先级：自定义 > 内置 > 官方。 -->
-          <div class="hint">不设置就用比亚迪官方音。<b>点一下</b> = 打开音效库（几十种可试听 + 手机音频）；<b>长按</b> = 还原成官方音。</div>
-          <div id="sndList"><div class="empty">正在读取…</div></div>
-        </div>
-      </div>
 
       <div class="card foldable folded">
         <div class="sec-inline fold-head">后台保活设置</div>
@@ -768,11 +767,6 @@
              息屏 / 锁屏上什么都看不到（用户只会觉得"解锁了却没反应"）。
              启动时会自动要一次；这一行就是**当时点了「拒绝」之后的补授入口**。 -->
         <div class="kv" id="keepNotif"><span class="kv-k">通知权限（息屏）</span><span class="kv-v">--</span></div>
-        <!-- ★★★ 3.14.196（用户 2026-10-09：「**运动检测要灵敏**」）：
-             Android 10+ 的**运动识别**权限 —— 有它才能用**计步器**判运动（走一步就触发），
-             没有只能用「显著运动」兜底（要走好几步 / 明显位移才触发 ⇒ 观感上"不灵敏"）。
-             缺了不影响功能，只是灵敏度降一档（自动退回兜底档）。 -->
-        <div class="kv" id="keepMotion"><span class="kv-k">运动识别</span><span class="kv-v">--</span></div>
         <!-- ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：**开机自启**这一项。
              华为 / 荣耀「应用启动管理」的三个开关（允许自启动 / 关联启动 / 后台活动）
              **没有公开 API 可查**，所以这里的读数是**间接判定**：
@@ -788,7 +782,6 @@
           <button class="btn btn-ghost" id="btnPerm">申请蓝牙权限</button>
           <!-- ★★★ 3.14.196：两枚补授按钮（上面对应的读数行会说明"缺了会怎样"）。 -->
           <button class="btn btn-ghost" id="btnNotifPerm">通知权限</button>
-          <button class="btn btn-ghost" id="btnMotionPerm">运动识别</button>
           <button class="btn btn-ghost" id="btnOpenAutoStart">打开启动管理</button>
         </div>
         <!-- ★★★ 3.14.174：分厂商的「怎么开自启动」步骤（原生 autoStartSteps 提供）——
@@ -821,9 +814,32 @@
       <!-- ★ 2026-10-09 废弃清理：原「双闪测试」卡片（3.15.0 临时物，过测即撤）已删除。
            结论：双闪状态全链路不可得。 -->
 
+      <!-- ══════════════════════════════════════════════════════════════════
+           ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮。导出日志的时候，
+           顺便把示波器真实的渲染图也导出一张。用户可以直接把图和日志文件给 ai
+           让用户可以自己去诊断问题。日志文件要把用户自定义设置也搭配上。
+           并且附上这个配置有什么用。」
+
+           导出内容 = ① 诊断正文（环境 + 你改过的设置 + 全部参数含说明 + 运行日志）
+                     ② 示波器**当前画面**（canvas 直接 toDataURL，所见即所得）
+                     ③ 一个 zip（一次发全）
+           落盘位置：/sdcard/Android/data/com.qinl.car.pub/files/diag/
+           生成后原生会弹选择框：发图片 / 发日志 / 发 zip。 -->
       <div class="card">
-        <!-- ★★★ 3.15.82（用户 2026-10-11）：「连点关于 5 次」调出高级设置 —— 给标题一个 id 供入口绑定。 -->
-        <div class="sec-inline" id="abTitle">关于</div>
+        <div class="sec-inline">导出诊断包</div>
+        <div class="hint">
+          一键把 <b>运行日志</b> + <b>示波器当前画面</b> + <b>你改过的所有设置（含每项是干什么的）</b>
+          打包导出，可以直接发给 AI 帮你看问题。<br>
+          想复现问题：先把示波器调到出问题的那个时间点（双指缩放 / 单指拖动），再点导出 —— 导出的就是你看到的这一屏。
+        </div>
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-primary" id="btnExportDiag">📤 导出诊断包</button>
+        </div>
+        <div class="hint" id="diagExportHint">还没导出过。文件会存在「Android/data/com.qinl.car.pub/files/diag/」里。</div>
+      </div>
+
+      <div class="card">
+        <div class="sec-inline">关于</div>
         <div class="kv"><span class="kv-k">版本</span><span class="kv-v" id="abVersion">--</span></div>
         <!-- ★★★ 3.14.155：手动「检查更新」入口（自动检查之外的第二条路）。
              自动检查有没有新版本，由作者端放不放 update.json 决定；这里只是让用户想查就查。 -->
@@ -832,7 +848,7 @@
         </div>
         <div class="hint" id="updateHint">启动时自动检查一次；有新版本会在这里和通知里提示（<b>不强制更新</b>）。</div>
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
-        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">用户</span></div>
+        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
         <!-- ★★★ 3.14.177（用户 2026-10-08：「关于作者这个标签页设置成一个按钮。
              点击关于作者之后再弹出下面整个一长串的这些文字」）：
@@ -843,28 +859,18 @@
         </div>
       </div>
 
-      <!-- ★★★ 3.15.55（用户 2026-10-11「加个历史回退 184版本」）：历史版本回退入口。
-           ⚠ 安卓**不允许**用更低 versionCode 覆盖安装（会报 INSTALL_FAILED_VERSION_DOWNGRADE /
-           「应用未安装」），所以这里只做**下载引导**：下载旧包 → 用户先在系统里卸载本 App → 再安装。
-           回退目标 3.14.184（versionCode 286）= 最后一个「扫码授权即用」的稳定版。 -->
-      <div class="card">
-        <div class="sec-inline">历史版本</div>
-        <div class="kv"><span class="kv-k">3.14.184 · 扫码授权版</span><span class="kv-v" id="rb184Tag">可回退</span></div>
-        <div class="ble-actions">
-          <button class="btn btn-ghost" id="btnRollback184">⬇ 下载 3.14.184 安装包</button>
-        </div>
-        <div class="hint">回退须<b>先在系统里卸载本 App，再安装这个包</b>（安卓不允许直接降级覆盖，否则会提示「未安装」）。卸载会清掉本地登录与车机绑定，装好后请重新登录。</div>
-      </div>
-
       <!-- ★★★ 3.15.56（用户 2026-10-11「加入更新日志吧。更新完之后就不显示更新公告。用户好多都不懂了」）：
            设置页新增「更新日志」卡 —— 把原来只塞在更新弹层里的内容，改成**随时可查、离线可看**。
            ★★★ 3.15.61（用户「以后发布历史更新公告里面。添加进去。累计添加：最上面是最新的。最下面是最旧的」）：
-           改为**累计版本历史**列表（新→旧），内容来自前端常量 APP_CHANGELOG（数组头部=最新版）。 -->
+           改为**累计版本历史**列表（新→旧），内容来自前端常量 APP_CHANGELOG（数组头部=最新版）。
+           ★★★ 3.15.90（用户 2026-10-13「取消历史版本下载卡片，改成每条日志下面附带下载」）：
+           原来的「历史版本」独立卡片已删；下载能力并入本卡 —— 服务器上有安装包的版本，
+           日志条下面自动露出「⬇ 下载」按钮（当前版本 / 没包的版本不显示）。 -->
       <div class="card">
         <div class="sec-inline">更新日志</div>
         <div class="kv"><span class="kv-k">当前版本</span><span class="kv-v" id="chgVer">--</span></div>
         <div class="log chg" id="chgBody">--</div>
-        <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。</div>
+        <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。<b>想装回老版本，点日志条下面的「⬇ 下载」</b>（安卓需先在系统里卸载本 App 再装）。</div>
       </div>
 
     </section>
@@ -896,13 +902,16 @@
     <!-- ★★★ 3.15.31（用户 2026-10-10）：「第四个标签页不能取消。改名为账户。」
          底部导航**恢复第 4 格 = 账户**（车辆 / 蓝牙 / 行程 / 账户）。
          账户页（#page-account）= 账户（比亚迪账号登录）/ 小爱（小爱卡片）/ 操作日志（控车台账）；
-         「自定义控车音效 / 自动化 / 自动控车 / 保活 / 关于」仍收在顶栏 ⚙️（#btnSettings）
+         「自动化 / 自动控车 / 保活 / 关于」仍收在顶栏 ⚙️（#btnSettings）
          进入的 #page-settings 里，平时不占底部一格。 -->
     <button class="nav-item" data-page="account">
       <svg viewBox="0 0 24 24"><g class="nav-ico" transform="translate(12,12) scale(1.05) translate(-11.955,-11.955)"><path d="M12 12.6a4.3 4.3 0 100-8.6 4.3 4.3 0 000 8.6zm0 1.8c-4.3 0-7.7 2.3-7.7 5.1 0 .8.6 1.3 1.4 1.3h12.6c.8 0 1.4-.5 1.4-1.3 0-2.8-3.4-5.1-7.7-5.1z"/></g></svg>
       <span>账户</span>
     </button>
   </nav>
+  <!-- ★★★ 3.16.x（用户 2026-10-15 要求「主界面账户标签底下显示当前版本」）：
+       常驻行，不随标签切换消失；用户截图报问题时一眼可辨版本。 -->
+  <div id="appVer" style="flex:none;text-align:center;color:#8a8f98;font-size:10.5px;line-height:1;padding:5px 0 6px;background:var(--bg2);border-top:1px solid var(--line)">版本 --</div>
 </div>
 
 <!-- ★★★ 2026-10-11（用户要求「恢复扫码入口」）：恢复「🔑 蓝牙钥匙授权」出码弹层
@@ -942,10 +951,29 @@
     <div class="sheet-title">🚗 自定义车型名称</div>
     <div class="sheet-sub">起个你喜欢的名字，只显示在本机（不影响车况与控车）。</div>
     <label class="fld"><span>车型名称</span><input id="cfCarName" maxlength="24" placeholder="例如：我的小迪 / 秦L / 小白" autocomplete="off"></label>
-    <div class="hint" id="carNameHint">最多 24 个字；留空保存 = 用云端下发的车型名。</div>
+    <div class="hint" id="carNameHint">最多 24 个字；留空保存 = 自动显示「车型 + 年份款」（例如 秦PLUS DM-i 24款）。</div>
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="btnCarNameCancel">取消</button>
       <button class="btn btn-primary" id="btnCarNameSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ★★★ 3.16.30（用户 2026-10-17）：「可以自定义名称和执行命令，名称做成输入框，
+     执行命令做成选择框。」新建 / 编辑自定义巴法云卡片的弹层。
+     ⚠ 用页面内 .sheet 而不是 window.prompt —— WebView 没实现 onJsPrompt，
+       系统 prompt 会直接返回 null（这类机型必踩）。 -->
+<div class="sheet" id="sheetCustomCard" hidden>
+  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
+    <div class="sheet-title" id="customSheetTitle">➕ 自定义卡片</div>
+    <div class="sheet-sub">填一个名字、选一条命令。点「建立卡片」后这张卡会出现在下面的列表里，
+      勾上它再点「开启所选」，才会真正建到巴法云。</div>
+    <label class="fld"><span>卡片名称</span><input id="cfCustomName" maxlength="12" placeholder="例如：回家模式 / 提前开空调" autocomplete="off"></label>
+    <label class="fld"><span>执行命令</span><select id="cfCustomCmd"></select></label>
+    <div class="hint" id="customHint">最多 10 张自定义卡片；名称最多 12 个字。</div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnCustomCancel">取消</button>
+      <button class="btn btn-primary" id="btnCustomSave">建立卡片</button>
     </div>
   </div>
 </div>
@@ -956,8 +984,8 @@
 <div class="sheet" id="sheetCdm" hidden>
   <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
     <div class="sheet-title">📶 系统级唤醒（CDM）</div>
-    <div class="sheet-sub">App 被划掉 / 进程被杀时，靠系统盯车机进出把 App 唤醒 —— 「走近自动解锁」依赖它。</div>
-    <div class="hint" style="margin:12px 0">关联要求车机正在<b>广播</b>。点「重新关联」会先断开车机让路（约 150 秒），请在弹出的系统框里选中车机 —— <b>列表要等几秒才刷出来，别急着取消</b>。</div>
+    <div class="sheet-sub">App 被划掉 / 进程被杀时，靠系统盯车机进出把 App 唤醒 —— 让「走近自动解锁」在被清理后还能继续工作（不关联也能用，只是划掉后台后可能不再唤醒）。</div>
+    <div class="hint" style="margin:12px 0">点「重新关联」会弹出系统选择框，请在框里选中车机 —— <b>列表要等几秒才刷出来，别急着取消</b>。<br>车机一直在广播，<b>不需要等它断开或让路</b>。</div>
     <pre class="log" id="cdmText">读取中…</pre>
     <div class="sheet-actions" style="grid-template-columns:1fr 1fr 1fr">
       <button class="btn btn-ghost" id="btnCdmClose">关闭</button>
@@ -1020,45 +1048,7 @@
   </div>
 </div>
 
-<!-- ★★★ 3.15.32（用户 2026-10-10）：「给自定义音效里面放上几十种音效，并且可以自定义」：
-     音效库面板 = 45 种随包发布的内置音（可逐个试听、点一下即选中并生效）
-     + 「从手机选择音频…」（SAF 选择器，无需任何存储权限，拷进私有目录）
-     + 「恢复官方音」。优先级 自定义 > 内置 > 官方，判定在原生 ActionFeedback。 -->
-<div class="sheet" id="sheetSound" hidden>
-  <div class="sheet-card" style="max-height:90vh;overflow-y:auto">
-    <div class="sheet-title" id="sndSheetTitle">🔊 选音效</div>
-    <div class="sheet-sub" id="sndSheetSub">点条目即选中并试听。</div>
-    <div class="snd-lib" id="sndLib"><div class="empty">音效库载入中…</div></div>
-    <div class="sheet-actions" style="grid-template-columns:1fr;margin-top:4px">
-      <button class="btn btn-ghost" id="sndPickFile">📁 从手机选择音频…</button>
-      <button class="btn btn-ghost" id="sndReset">恢复官方音</button>
-      <button class="btn btn-primary" id="sndClose">关闭</button>
-    </div>
-  </div>
-</div>
 
-<!-- ═══════════════════════════════════════════════════════════════════════════
-     ★★★ 3.15.82（用户 2026-10-11）：「整一个高级设置。把所有能调的参数放出来，
-     并且附上说明。连点关于 5 次才能调出。」
-       · 入口：设置页「关于」卡片标题**连点 5 次**（普通用户不会误入）；
-       · 内容：全 App 可调参数，按组折叠；每项 = 名称 + 当前输入 + 默认值 + 一句话说明；
-       · 落点：原生 AdvancedConfig（普通 prefs），改完即生效（多数参数每轮现读、无需重启）；
-       · 原生侧每次改动后回推全量（onAdvParams），这里整块重渲染 —— 回显必然与原生一致。 -->
-<div class="sheet" id="sheetAdv" hidden>
-  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
-    <div class="sheet-title">⚙️ 高级设置</div>
-    <div class="sheet-sub">现场调参 · 改完即生效 · 只影响本机</div>
-    <div class="hint" style="margin:10px 0;color:var(--danger)">
-      这些是排查/调试用的参数，<b>改错可能让解锁、锁车不灵</b>。不确定就点该项的「默认」或底部「全部恢复默认」。<br>
-      每项下面的灰字写了它管什么、调大调小各有什么后果。带单位的是毫秒(ms)/秒(s)/次/dBm 等。
-    </div>
-    <div id="advBody"><div class="empty">读取中…</div></div>
-    <div class="sheet-actions" style="grid-template-columns:1fr 1fr;margin-top:10px">
-      <button class="btn btn-ghost" id="btnAdvResetAll">全部恢复默认</button>
-      <button class="btn btn-primary" id="btnAdvClose">关闭</button>
-    </div>
-  </div>
-</div>
 
 <div class="toast" id="toast"></div>
 

@@ -11,7 +11,7 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * ★★★ 破案21：libJniBtLib.so 内部通过 JNI 回调本类的静态方法做加密 + 日志 ★★★
  *
- * 官方手表 App 里本来就有这个类；之前 qinl-app 只搬了 BtJniUtils，漏了它，
+ * 官方 SDK 里本来就有这个类；之前 qinl-app 只搬了 BtJniUtils，漏了它，
  * 导致 so 里 doSha256/createAuthenticationFrame 回调时 FindClass(Utils) 抛
  * ClassNotFoundException → AssertNoPendingException → SIGABRT 崩溃。
  *

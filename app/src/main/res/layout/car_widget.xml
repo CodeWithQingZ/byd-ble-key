@@ -1,0 +1,339 @@
+<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 2026-10-15 七改（用户）★★★
+     ① 右上角：「更新时间：HH:mm」前放刷新钮，最右侧（原刷新钮位置）改设置钮
+        → 打开小组件设置页（WidgetSettingsActivity）；
+     ② 数据策略（用户定稿）：**只有点刷新钮 / 点控车钮才从云端拉取**，
+        其余时间（30 分钟兜底重绘、App 推送）一律只读 App 写入的 last_brief 缓存；
+     ③ 控车按钮区 = **4 个固定键位**（八改：设置页「车控功能1..4」各自选定功能，
+        恒 4 枚不隐藏）；默认四键 = 智能车门锁 / 开后备箱 / 智能空调 / 一键熄火；
+     ④ 卡片背景透明度由设置页滑条控制（0-100）—— render 时切到对应档位 drawable
+        （widget_bg_a00 .. a100，见 WidgetCfg.bgResOf）；
+     ⑤ 四格宽度按内容分配（六改）＋三行空隙弹性均分（五改）保持不变。
+     ⚠ 全部控件均为 RemoteViews 兼容类型；弹性空隙用空 LinearLayout
+       （Space / View 不在 RemoteViews 白名单，会拒绝 inflate）。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/w_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <!-- ★★★ 2026-10-16（用户「卡片背景要能自定义替换」）：
+         **背景图** —— 只有设置页里选过自定义图片时才可见（代码 setImageViewBitmap + 置 VISIBLE）。
+         位图在代码里已按卡片实际像素缩放并**裁好 20dp 圆角**（见 CarWidgetProvider.carBgBitmap），
+         所以这里 centerCrop 直接铺满、四角与底色 shape 严丝合缝，旧 launcher 也不会露直角。
+         ⚠ ImageView 在 RemoteViews 白名单内；传的是缩小后的小图（≤512px 宽），
+           避免 Binder 事务超 1MB 抛 TransactionTooLargeException。 -->
+    <ImageView
+        android:id="@+id/w_bg_img"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
+    <!-- 内容层 / 卡片底色 —— 由 CarWidgetProvider 用 setBackgroundResource 切档：
+         · 无自定义图 = 纯色档位（day 白 / night 深蓝）——与旧版观感**完全一致**；
+         · 有自定义图 = 同档位不透明度的**黑色遮罩**（滑条 0% 图全显、100% 图被全遮），
+           在图片上再压一层可控遮罩，保证车况文字在任何壁纸下都读得清。 -->
+    <LinearLayout
+        android:id="@+id/w_card"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/widget_bg"
+        android:orientation="vertical"
+        android:padding="11dp">
+
+    <!-- 行1：车型 + 车牌（左）　刷新钮 + 更新时间 + 设置钮（右上角） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/w_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="BYD云控"
+            android:textColor="@color/w_val"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <!-- 刷新钮（七改：挪到更新时间文字前）：主动从云端拉一次车况并回写缓存 -->
+        <ImageView
+            android:id="@+id/w_refresh"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="0dp"
+            android:padding="5dp"
+            android:contentDescription="刷新车况（从云端拉取）"
+            android:src="@drawable/ic_w_refresh" />
+
+        <TextView
+            android:id="@+id/w_time"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:maxLines="1"
+            android:text="更新时间：--:--"
+            android:textColor="@color/w_label"
+            android:textSize="13sp" />
+
+        <!-- 设置钮（七改：占原刷新钮位置）：打开小组件设置页 -->
+        <ImageView
+            android:id="@+id/w_settings"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_marginStart="5dp"
+            android:contentDescription="小组件设置"
+            android:src="@drawable/ic_w_settings" />
+    </LinearLayout>
+
+    <!-- 弹性空隙 A（与空隙 B weight 相同 → 上下两段空隙自动等分对齐） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <!-- 行2：车况四格（电量 / 续航 / 总里程 / 充电·能耗）
+         ★★★ 2026-10-17（用户：「取消小图片显示」）：右侧的「车模小图」已整块撤掉。 -->
+    <!-- ★★★ 十二改（2026-10-15，用户：「蓝牙信号不要了」「有充电显示充电信息，不充电显示能耗」）：
+         第 4 格改**智能切换格**（原蓝牙信号，GattProbe 读数彻底退场）——
+         充电中 = 标签「充满」+ 剩余时长（45分 / 2时30分）；已插枪 = 「充电」+「已插枪」；
+         其余 = 标签「能耗」+ **最近能耗**（brief.consumption_num，会随行程变化）。
+         标签文本由 render 动态 setTextViewText（w_lab_energy），故此处默认「能耗」。 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <!-- ★ 六改：四格宽度**按内容分配**（weight 不再等分）。
+             原理：weight ∝ 标签宽 + c（c≈28dp）→ 标签居中后相邻标签空隙≈c 全等；
+             电量/续航（2 字标签）窄，总里程（3 字）略宽；第 4 格标签在
+             「能耗 / 充满 / 充电」间动态切换、值最长「2时30分」→ 取 50 折中。 -->
+        <LinearLayout
+            android:id="@+id/w_cell_battery"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:layout_weight="44"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:id="@+id/w_lab_battery"
+                android:text="电量"
+                android:textColor="@color/w_label"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/w_battery"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:autoSizeMaxTextSize="18sp"
+                android:autoSizeMinTextSize="12sp"
+                android:autoSizeStepGranularity="1sp"
+                android:layout_marginTop="2dp"
+                android:autoSizeTextType="uniform"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="--"
+                android:textColor="@color/w_val"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/w_cell_range"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:layout_weight="44"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:id="@+id/w_lab_range"
+                android:text="续航"
+                android:textColor="@color/w_label"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/w_range"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:autoSizeMaxTextSize="18sp"
+                android:autoSizeMinTextSize="12sp"
+                android:autoSizeStepGranularity="1sp"
+                android:layout_marginTop="2dp"
+                android:autoSizeTextType="uniform"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="--"
+                android:textColor="@color/w_val"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/w_cell_mileage"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:layout_weight="52"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:id="@+id/w_lab_mileage"
+                android:text="总里程"
+                android:textColor="@color/w_label"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/w_mileage"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:autoSizeMaxTextSize="18sp"
+                android:autoSizeMinTextSize="12sp"
+                android:autoSizeStepGranularity="1sp"
+                android:layout_marginTop="2dp"
+                android:autoSizeTextType="uniform"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="--"
+                android:textColor="@color/w_val"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/w_cell_energy"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:layout_weight="50"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/w_lab_energy"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:text="能耗"
+                android:textColor="@color/w_label"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/w_energy"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:autoSizeMaxTextSize="18sp"
+                android:autoSizeMinTextSize="12sp"
+                android:autoSizeStepGranularity="1sp"
+                android:layout_marginTop="2dp"
+                android:autoSizeTextType="uniform"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="1"
+                android:text="--"
+                android:textColor="@color/w_val"
+                android:textSize="18sp" />
+        </LinearLayout>
+
+    </LinearLayout>
+
+    <!-- 弹性空隙 B（与空隙 A 等分） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <!-- 行3：控车按钮区 —— 八改：**4 个固定键位**（设置页「车控功能1..4」各选功能）。
+         每槽 weight=1 恒等分；图标/命令由 render 按配置逐槽渲染。
+         初始图标 = 默认四键（智能车门锁→解锁档 / 开后备箱 / 智能空调 / 一键熄火）。 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:id="@+id/w_btn_1"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_bg"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/w_btn_1_ico"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_w_unlock" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/w_btn_2"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_bg"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/w_btn_2_ico"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_w_trunk" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/w_btn_3"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_bg"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/w_btn_3_ico"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_w_ac" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/w_btn_4"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_bg"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/w_btn_4_ico"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_w_off" />
+        </LinearLayout>
+    </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

@@ -15,7 +15,6 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.qinl.car.pub.R
-import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -81,13 +80,6 @@ object ActionFeedback {
     fun notifEnabled(ctx: Context): Boolean =
         try { ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_NOTIF, true) } catch (_: Throwable) { true }
 
-    fun setNotifEnabled(ctx: Context, on: Boolean) {
-        try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_NOTIF, on).apply()
-        } catch (_: Throwable) {}
-    }
-
     /** 操作中文名（与 WebBridge.ACT_CN / 服务端语义一致） */
     fun cn(action: String): String = when (action) {
         "unlock", "near" -> "解锁"
@@ -97,13 +89,26 @@ object ActionFeedback {
         "find", "findcar" -> "寻车"
         "flash" -> "闪灯"
         "windows" -> "关车窗"
+        "air_vent" -> "车窗透气"
         "start" -> "启动"
         "off" -> "熄火"
         "ac_on" -> "开空调"
         "ac_off" -> "关空调"
-        "booking_air" -> "预约空调"
+        "temp_park_toggle" -> "临时下车"
         else -> action
     }
+
+    /**
+     * ★ 3.16.44（用户 2026-10-18「解了又锁」截图）：最近一次**解锁成功**的时刻（任何通道：
+     *   蓝牙直控 / 云端 / 手动）。0 = 本进程内还没成功解锁过。
+     *   用途：BleScanService 的锁车判据在解锁后 8 秒内不启动锁车计时（[BleScanService] 的
+     *   `UNLOCK_LOCK_SUPPRESS_MS`）—— 解锁动作会打断判定链，judged 短暂沿用旧低值，
+     *   「≤离开阈值 持续 5s」会假成立，把刚解的车又锁上（现场：解锁后 6 秒即上锁，
+     *   而信号还在 -48 往上冲）。放在这里是因为**所有成功路径都经过 [report]**。
+     */
+    @Volatile
+    var lastUnlockOkAt: Long = 0L
+        private set
 
     /**
      * 统一入口：发通知 + 播音效。
@@ -113,179 +118,16 @@ object ActionFeedback {
      * @param detail  补充信息（失败原因/服务器备注）
      */
     fun report(ctx: Context, action: String, ok: Boolean, via: String, detail: String) {
+        // ★ 3.16.44：解锁成功（任何通道）→ 记时刻，供锁车方向的抑制窗用
+        if (ok && (action == "unlock" || action == "near")) {
+            lastUnlockOkAt = System.currentTimeMillis()
+        }
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
         if (notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
         // 音效：官方音频优先，失败回退合成音
         if (soundEnabled(ctx)) playOfficial(ctx, action, ok)
     }
-
-    /* ═══════════ ★ 3.15.17（#229，用户 2026-10-10「添加自定义控车音效」）═══════════
-       用户可给每个动作的「成功 / 失败」各换一段自己的音频（手机里的 mp3 / m4a / wav…）。
-       存法与优先级：
-         · 用 SAF（ACTION_GET_CONTENT）选文件 —— **不需要任何存储权限**；
-           选中的音频被**拷进 App 私有目录** `filesDir/qinl_sounds/<key>.custom`，
-           之后就算原文件被删/换机也照样能播（不依赖外部 URI 的读取授权）。
-         · 播放时**先看有没有自定义文件** —— 有就播它；没有才播官方原声。
-           自定义文件损坏/解码失败 → 自动回落官方音，再不行才 ToneGenerator。
-       key 的粒度 = 「听感动作组 + 成败」：unlock / lock / windows / find /
-       engine(启动·熄火) / ac / trunk / other × _ok / _fail ⇒ 16 个槽位。
-       为什么按"组"而不按每个原始 action：用户听感上「解锁」和「走近自动解锁」是同一个声音，
-       分开设置只会让人困惑。映射见 [soundSlot]。 */
-
-    private const val SOUND_DIR = "qinl_sounds"
-
-    /** 原始 action → 音效槽位前缀（同一"听感动作"归一组）。 */
-    fun soundSlot(action: String): String = when (action) {
-        "near" -> "unlock"
-        "far" -> "lock"
-        "findcar", "flash" -> "find"
-        "start", "off" -> "engine"
-        "ac_on", "ac_off", "booking_air" -> "ac"
-        "trunk_open", "trunk_close" -> "trunk"
-        "unlock", "lock", "windows", "find", "trunk" -> action
-        else -> "other"
-    }
-
-    /** 槽位键：<slot>_ok / <slot>_fail */
-    fun soundKey(action: String, ok: Boolean): String =
-        soundSlot(action) + if (ok) "_ok" else "_fail"
-
-    /** 允许自定义的全部槽位（顺序即前端界面顺序，8 组 × 成败 2）。 */
-    val SOUND_SLOTS: List<String> =
-        listOf("unlock", "lock", "windows", "find", "engine", "ac", "trunk", "other")
-
-    val SOUND_KEYS: List<String> = SOUND_SLOTS.flatMap { listOf(it + "_ok", it + "_fail") }
-
-    /* ═══════════ ★ 3.15.32（用户 2026-10-10）：「给自定义音效里面放上几十种音效，并且可以自定义」═══════════
-       在原有「手机里的自定义文件」之外，新增一套**内置音效库**（45 种合成音，随包发布，无版权问题）。
-       每个槽位现在三选一：官方原声 / 内置某音 / 手机自定义文件。
-       播放优先级：**自定义文件 > 内置选中 > 官方原声 > 合成兜底**。
-       选择存 SharedPreferences("qinl_runtime") 的 `snd_builtin_<槽位键>`（值 = 内置 id；空 = 未选）。 */
-
-    /** 内置音效：id（前端用）/ 中文名（界面显示）/ 音频资源 */
-    data class BuiltinSound(val id: String, val name: String, val res: Int)
-
-    /** 内置音效库（顺序即界面顺序）。 */
-    val BUILTIN: List<BuiltinSound> = listOf(
-        BuiltinSound("alarm2", "警报×2", R.raw.qinl_s_alarm2),
-        BuiltinSound("beep", "哔", R.raw.qinl_s_beep),
-        BuiltinSound("bell", "铃音", R.raw.qinl_s_bell),
-        BuiltinSound("bell_low", "低铃", R.raw.qinl_s_bell_low),
-        BuiltinSound("blip", "嘀", R.raw.qinl_s_blip),
-        BuiltinSound("boop", "啵", R.raw.qinl_s_boop),
-        BuiltinSound("bubble", "气泡", R.raw.qinl_s_bubble),
-        BuiltinSound("cgc", "C-G-C", R.raw.qinl_s_cgc),
-        BuiltinSound("chime", "风铃", R.raw.qinl_s_chime),
-        BuiltinSound("chirp", "啾（上滑）", R.raw.qinl_s_chirp),
-        BuiltinSound("chord_am", "Am 和弦", R.raw.qinl_s_chord_am),
-        BuiltinSound("chord_c", "C 大三和弦", R.raw.qinl_s_chord_c),
-        BuiltinSound("chord_f", "F 和弦", R.raw.qinl_s_chord_f),
-        BuiltinSound("chord_g", "G 和弦", R.raw.qinl_s_chord_g),
-        BuiltinSound("click2", "咔哒", R.raw.qinl_s_click2),
-        BuiltinSound("coin", "金币", R.raw.qinl_s_coin),
-        BuiltinSound("ding", "叮", R.raw.qinl_s_ding),
-        BuiltinSound("dingdong", "叮咚", R.raw.qinl_s_dingdong),
-        BuiltinSound("dong", "咚", R.raw.qinl_s_dong),
-        BuiltinSound("dongding", "咚叮", R.raw.qinl_s_dongding),
-        BuiltinSound("fail_dn", "失败（降）", R.raw.qinl_s_fail_dn),
-        BuiltinSound("fall2", "下行×2", R.raw.qinl_s_fall2),
-        BuiltinSound("fall3", "下行×3", R.raw.qinl_s_fall3),
-        BuiltinSound("fall5", "下行×5", R.raw.qinl_s_fall5),
-        BuiltinSound("gcg", "G-C-G", R.raw.qinl_s_gcg),
-        BuiltinSound("laser", "激光", R.raw.qinl_s_laser),
-        BuiltinSound("music5", "小曲（5 音）", R.raw.qinl_s_music5),
-        BuiltinSound("music8", "八音盒", R.raw.qinl_s_music8),
-        BuiltinSound("nack", "否定", R.raw.qinl_s_nack),
-        BuiltinSound("pip3", "三连嘀", R.raw.qinl_s_pip3),
-        BuiltinSound("pulse2", "脉冲×2", R.raw.qinl_s_pulse2),
-        BuiltinSound("rise2", "上行×2", R.raw.qinl_s_rise2),
-        BuiltinSound("rise3", "上行×3", R.raw.qinl_s_rise3),
-        BuiltinSound("rise5", "上行×5", R.raw.qinl_s_rise5),
-        BuiltinSound("siren", "警笛", R.raw.qinl_s_siren),
-        BuiltinSound("sparkle", "闪亮", R.raw.qinl_s_sparkle),
-        BuiltinSound("suc3", "成功三连", R.raw.qinl_s_suc3),
-        BuiltinSound("sweep_dn", "扫频下", R.raw.qinl_s_sweep_dn),
-        BuiltinSound("sweep_up", "扫频上", R.raw.qinl_s_sweep_up),
-        BuiltinSound("tada", "完成（哒哒）", R.raw.qinl_s_tada),
-        BuiltinSound("tick", "咔", R.raw.qinl_s_tick),
-        BuiltinSound("tock", "嗒", R.raw.qinl_s_tock),
-        BuiltinSound("warm", "温暖", R.raw.qinl_s_warm),
-        BuiltinSound("water", "水滴", R.raw.qinl_s_water),
-        BuiltinSound("wood", "木鱼", R.raw.qinl_s_wood),
-    )
-
-    private fun cbKey(key: String) = "snd_builtin_$key"
-
-    fun builtinById(id: String): BuiltinSound? = BUILTIN.firstOrNull { it.id == id }
-
-    /** 该槽位当前选中的内置音（未选 → null）。 */
-    fun builtinOf(ctx: Context, key: String): BuiltinSound? = try {
-        val id = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(cbKey(key), "") ?: ""
-        if (id.isEmpty()) null else builtinById(id)
-    } catch (_: Throwable) { null }
-
-    /** 选中 / 清除某槽位的内置音（[id] 为空 = 清除）。返回是否成功。 */
-    fun setBuiltin(ctx: Context, key: String, id: String): Boolean = try {
-        if (id.isNotEmpty() && builtinById(id) == null) false else {
-            val e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            if (id.isEmpty()) e.remove(cbKey(key)) else e.putString(cbKey(key), id)
-            e.apply(); true
-        }
-    } catch (_: Throwable) { false }
-
-    /** 内置音效库 → JSON（前端面板用）：[{"id":"ding","name":"叮"},...] */
-    fun builtinLibJson(): String = try {
-        val a = JSONArray()
-        BUILTIN.forEach { s ->
-            a.put(JSONObject().apply { put("id", s.id); put("name", s.name) })
-        }
-        a.toString()
-    } catch (_: Throwable) { "[]" }
-
-    private fun soundDir(ctx: Context) = java.io.File(ctx.filesDir, SOUND_DIR)
-
-    /** 某槽位已设的自定义音频；没有 / 空文件 → null。 */
-    fun customSoundFile(ctx: Context, key: String): java.io.File? = try {
-        val f = java.io.File(soundDir(ctx), key + ".custom")
-        if (f.isFile && f.length() > 0) f else null
-    } catch (_: Throwable) { null }
-
-    /** 把 [src] 拷进槽位 [key]（先写 .tmp 再改名，避免写一半被打断留下坏文件）。 */
-    fun saveCustomSound(ctx: Context, key: String, src: java.io.InputStream): Boolean = try {
-        val dir = soundDir(ctx)
-        if (!dir.exists()) dir.mkdirs()
-        val tmp = java.io.File(dir, key + ".tmp")
-        val dst = java.io.File(dir, key + ".custom")
-        tmp.outputStream().use { out -> src.use { it.copyTo(out) } }
-        if (dst.exists()) dst.delete()
-        tmp.renameTo(dst)
-    } catch (_: Throwable) { false }
-
-    /** 该槽位是否已自定义。 */
-    fun hasCustomSound(ctx: Context, key: String): Boolean = customSoundFile(ctx, key) != null
-
-    /** 还原成官方音。 */
-    fun clearCustomSound(ctx: Context, key: String): Boolean = try {
-        java.io.File(soundDir(ctx), key + ".custom").delete()
-        true
-    } catch (_: Throwable) { false }
-
-    /** 全部槽位状态 → JSON（前端回显）。★ 3.15.32：每槽位升级为 {mode,custom,builtin,builtinName}。 */
-    fun soundStateJson(ctx: Context): String = try {
-        val o = JSONObject()
-        SOUND_KEYS.forEach { k ->
-            val custom = hasCustomSound(ctx, k)
-            val b = builtinOf(ctx, k)
-            o.put(k, JSONObject().apply {
-                put("custom", custom)
-                put("builtin", b?.id ?: "")
-                put("builtinName", b?.name ?: "")
-                put("mode", if (custom) "custom" else if (b != null) "builtin" else "official")
-            })
-        }
-        o.toString()
-    } catch (_: Throwable) { "{}" }
 
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */
     private fun officialRes(action: String, ok: Boolean): Int {
@@ -296,7 +138,7 @@ object ActionFeedback {
             "windows" -> R.raw.byd_closewin
             "find", "findcar", "flash" -> R.raw.byd_findcar
             "start", "off" -> R.raw.byd_flame                 // 点火 / 熄火同音（官方就这么一个）
-            "ac_on", "ac_off", "booking_air" -> R.raw.byd_air
+            "ac_on", "ac_off" -> R.raw.byd_air
             else -> R.raw.byd_succeed                          // 后备箱等：官方无专属音 → 通用成功音
         }
     }
@@ -307,30 +149,12 @@ object ActionFeedback {
      *   BLE 回调线程没有 Looper → 回调永远不来 → 实例泄漏。这里统一 post。
      */
     private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
+        // ★★★ 3.15.94（用户）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
         val resId = officialRes(action, ok)
-        // ★ 3.15.17（#229）：用户自定义音频优先 —— 在这里（可能非主线程）先查好文件，
-        //   post 进去后直接用，避免在主线程里做文件 IO。
-        val custom = customSoundFile(ctx, soundKey(action, ok))
-        // ★ 3.15.32：内置库选中的音（自定义文件优先于它；必须在进主线程前查好）
-        val builtinSnd = if (custom != null) null else builtinOf(ctx, soundKey(action, ok))
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null
             try {
-                mp = when {
-                    custom != null -> try {
-                        MediaPlayer().apply {
-                            setAudioStreamType(AudioManager.STREAM_MUSIC)
-                            setDataSource(custom.absolutePath)
-                            prepare()
-                        }
-                    } catch (_: Throwable) {
-                        // 自定义文件坏了 / 格式不支持 → 回落内置/官方音（不静默丢声音）
-                        if (builtinSnd != null) MediaPlayer.create(ctx.applicationContext, builtinSnd.res)
-                        else MediaPlayer.create(ctx.applicationContext, resId)
-                    }
-                    builtinSnd != null -> MediaPlayer.create(ctx.applicationContext, builtinSnd.res)
-                    else -> MediaPlayer.create(ctx.applicationContext, resId)
-                }
+                mp = MediaPlayer.create(ctx.applicationContext, resId)
                 if (mp == null) { playTone(ctx, action, ok); return@post }
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
                 mp.setOnCompletionListener { p ->
@@ -621,22 +445,6 @@ object ActionFeedback {
         }.start()
     }
 
-    /**
-     * ★ 3.15.32：试听内置音效（音效库面板里点「试听」）。
-     * **不受「操作音效」总开关限制** —— 用户主动点的试听就该响；同样必须在主线程播。
-     */
-    fun previewBuiltin(ctx: Context, id: String) {
-        val s = builtinById(id) ?: return
-        Handler(Looper.getMainLooper()).post {
-            try {
-                val mp = MediaPlayer.create(ctx.applicationContext, s.res) ?: return@post
-                mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
-                mp.setOnCompletionListener { p -> try { p.release() } catch (_: Throwable) {} }
-                mp.start()
-            } catch (_: Throwable) {}
-        }
-    }
-
     /** 各动作专属音效（后台线程；ToneGenerator 实例用完必须 release） */
     private fun playTone(ctx: Context, action: String, ok: Boolean) {
         Thread {
@@ -664,7 +472,7 @@ object ActionFeedback {
                     "trunk_open", "trunk_close" -> {  // 后备箱：三连短音
                         repeat(3) { beep(ToneGenerator.TONE_CDMA_PIP, 90, 110) }
                     }
-                    "ac_on", "ac_off", "booking_air" -> { // 空调：长确认音
+                    "ac_on", "ac_off" -> { // 空调：长确认音
                         beep(ToneGenerator.TONE_PROP_ACK, 400, 80)
                     }
                     "find", "findcar", "flash" -> {       // 寻车/闪灯：三连双音

@@ -162,9 +162,36 @@ object BemfaMqtt {
     /**
      * ★ 3.14.177：取某主题要执行的动作表。
      * 只有锁车那条 topic 是**动态**的（因为它受界面多选配置控制），其余查静态表。
+     *
+     * ★ 3.16.30：**自定义卡**排最后 —— 用户自己选的动作，一条链只有一个动作。
+     *   ⚠ 查不到就是 null（[handlePublish] 会如实记「未配置的主题」）。
      */
-    private fun actsFor(topic: String): List<Map<String, String>>? =
-        if (topic == TOPIC_LOCK) lockChainActs() else TOPIC_ACTIONS[topic]
+    private fun actsFor(topic: String): List<Map<String, String>>? {
+        if (topic == TOPIC_LOCK) return lockChainActs()
+        TOPIC_ACTIONS[topic]?.let { return it }
+        val ctx = appCtx ?: return null
+        val c = try {
+            BemfaCards.customByTopic(ctx, topic)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val m = LinkedHashMap<String, String>()
+        m["action"] = c.action
+        for ((k, v) in c.args) m[k] = v
+        return listOf(m)
+    }
+
+    /** ★ 3.16.30：当前该订阅的全部主题 = 静态 11 条 + 锁车 1 条 + 自定义卡。 */
+    private fun subscribeTopics(): List<String> {
+        val base: List<String> = TOPIC_ACTIONS.keys.toList() + TOPIC_LOCK
+        val ctx = appCtx ?: return base
+        val custom = try {
+            BemfaCards.customs(ctx).map { it.topic }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        return base + custom
+    }
 
     /**
      * ★ 3.14.102：**只认「开」**。
@@ -243,14 +270,34 @@ object BemfaMqtt {
      * ⚠ 调用方应把它挂在已有的常驻前台服务上（BleScanService），
      *   不要自己再起一个服务 —— 多一个常驻进程就多一份耗电。
      */
+    /**
+     * ★★★ 3.16.30 修复（用户 2026-10-17：「新版本巴法云离线的」）：
+     *   这里的门控原来**只认比亚迪账号+密码**（`BydLocal.isConfigured()`），
+     *   但只走「扫码 / 手表」通道的车（有 watch 会话、没填账号密码）一样能控车 ——
+     *   [CloudCmdQueue] 早就把 `WatchQrService.hasSession()` 当有效通道了（3.15.111），
+     *   唯独这一处漏判 ⇒ MQTT 一个线程都不起 ⇒ 巴法云/米家**全部卡片永久离线**。
+     *
+     *   实证（PLATE_0001 · 2026-10-17）：
+     *     18:19:34 / 18:20:11 两行「小爱语音：未登录账户，不启动 MQTT」
+     *     19:22:06 「自动锁车：… 但**未配云端账号** —— 仍试蓝牙」
+     *     ⇒ 该车根本没账号，只有扫码会话；而 3.16.29 界面显示车况正常（走 WatchCloud）。
+     *
+     *   修法：门控与 [CloudCmdQueue] **对齐** —— 账号 或 扫码会话，有其一即启动。
+     *   ⚠ 两个都没有仍是一个线程都不起（零耗电、零收发），这条底线不动。
+     */
     @Synchronized
     fun start(ctx: Context): Boolean {
-        // ★★★ 3.15.35（用户 2026-10-10）：「没有登录账户 / 退出了账号 → 不自动进行任何网络收发」。
-        //   小爱语音 MQTT 是**后台常驻长连接**（订阅 + 30s 心跳），是"自动网络接收"的典型代表 ——
-        //   未登录时**一个线程都不起**（零耗电、零收发）；退出账户时由 WebBridge.logoutAccount() 主动 stop()。
-        //   重新登录后 WebBridge.saveConfig 里的 restart() 会再把它拉起。
-        //   ⚠ 已在跑（running=true）但账号被清时，这里顺手 stop()，确保不会"残留一条长连接"。
-        if (!com.qinl.car.pub.byd.BydLocal.isConfigured()) {
+        val hasAccount = try {
+            com.qinl.car.pub.byd.BydLocal.isConfigured()
+        } catch (_: Throwable) {
+            false
+        }
+        val hasQr = try {
+            WatchQrService.hasSession()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!hasAccount && !hasQr) {
             if (running) stop()
             AppLog.add("小爱语音：未登录账户，不启动 MQTT（已停止任何网络收发）")
             return false
@@ -419,7 +466,8 @@ object BemfaMqtt {
                 //           ③ 单主题仍失败 ⇒ **如实记录该卡片离线、继续订阅其余主题**；
                 //           ④ 只有**一个主题都没订上**才抛异常重连。
                 //   ⚠ 底线不变（3.14.168）：**如实报在线数，绝不谎报**。
-                val topics = TOPIC_ACTIONS.keys + TOPIC_LOCK
+                // ★ 3.16.30：订阅清单多了**自定义卡**（见 [subscribeTopics]）。
+                val topics = subscribeTopics()
                 val okTopics = mutableListOf<String>()
                 for (t in topics) {
                     var subOk = false
@@ -809,5 +857,4 @@ object BemfaMqtt {
         return Pair(off + 2 + n, String(b, off + 2, n, Charsets.UTF_8))
     }
 
-    private fun readStr(b: ByteArray, off: Int): String? = readStr2(b, off)?.second
 }

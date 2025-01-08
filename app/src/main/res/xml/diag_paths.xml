@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ★★★ 3.16.42：诊断包导出的 FileProvider 路径白名单。
+
+  只开放诊断包所在的两个位置 —— 都通过 DiagExport 落盘，其他任何 App 私有文件都不暴露：
+    · external-files-path：`/sdcard/Android/data/<pkg>/files/diag/`（正常路径）
+    · files-path        ：`/data/data/<pkg>/files/diag/`（外部存储不可用时的兜底，见 DiagExport）
+  对应实现：com.qinl.car.pub.DiagExport。
+-->
+<paths>
+    <external-files-path name="diag" path="diag/" />
+    <files-path name="diag_internal" path="diag/" />
+</paths>

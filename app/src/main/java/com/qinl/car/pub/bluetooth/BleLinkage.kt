@@ -52,14 +52,16 @@ object BleLinkage {
     /**
      * 联动链里的一步。
      *
-     * ★ 3.15.11（合并自测试版线）：`tolerantNoAck` —— 车机**不回执行结果帧**也算「跳过」而非「失败」。
-     *   只给「熄火」这一步打开，理由见 [runLockChain]：车**已熄火**时车机对熄火帧幂等无回执。
+     * ★★★ 3.16.37（用户：「失败就是失败，成功就是成功」）：**删掉了 `tolerantNoAck`**。
+     *   旧版给「熄火」开宽容，把"车机没回执"记成「跳过 / 视为已熄火」—— 既含糊又不成立
+     *   （同一条 0x09，实机里有回 1、回 65(0x41)、完全不回三种，返回码反推不了车辆状态）。
+     *   现在：没拿到执行结果就是**失败**；但「未回执行结果」不算链路级失败，
+     *   **不会连坐后面的关车窗和锁车**（见 [isLinkLevelFail]）。
      */
     data class Step(
         val action: String,
         val label: String,
         val code: Int,
-        val tolerantNoAck: Boolean = false
     )
 
     /** 一次联动的执行结果。 */
@@ -78,6 +80,37 @@ object BleLinkage {
         } catch (_: Throwable) {
             null
         }
+
+    /**
+     * ★★★ 3.16.35：**这条失败是不是「链路级」**（连不上 / 握手不过 / 服务发现失败 / 超时 / 断开）。
+     *
+     * 只有链路级失败才值得短路后续步骤 —— 链路都不通，后面每步都要重新建连握手，
+     * 只会重复失败、白等（每步最长 45s）。而**业务级失败**（指令发出去了、车机没回执 /
+     * 码不认识 / 动作被拒）说明链路是好的，后面该发的照发：
+     * 用户 2026-10-18 截图里 `熄火候选✗ → 关车窗⊘跳过` 就是被业务失败连坐的窗口。
+     *
+     * 判定用异常文案关键字（[BydBleSignClient] 的原文案，改动那边要同步这里）：
+     *   · 链路级：连接断开 / 服务发现失败 / 无匹配车控通道 / 握手 / 超时 / GATT /
+     *            蓝牙不可用 / 蓝牙未开启 / 未激活 / 未配置 MAC / 没有蓝牙钥匙材料
+     *   · 业务级：「指令已发出，车机未回执行结果」「软件与原厂都没产出控制帧」等 ⇒ 返回 false
+     */
+    /**
+     * ★ 3.16.44（用户 2026-10-18 修「链路级失败没被识别」）：改为 **public** ——
+     *   BleScanService 的自动动作重试（3.16.44）要用同一份分类，两处口径必须一致。
+     *
+     *   ⚠ 漏匹配实锤（diag-20261018-164035 / 16:39:16）：「车机蓝牙连接**已**断开」
+     *   不含旧关键词「连接断开」（中间多个「已」字）⇒ isLinkLevelFail 误判为业务级
+     *   ⇒ 联动链没短路，关车窗/锁车每步干等 23~24 秒，总 69.7s。
+     */
+    fun isLinkLevelFail(why: String): Boolean {
+        val s = why.lowercase()
+        val linkKeys = listOf(
+            "连接断开", "连接已断开", "断开（蓝牙链路）", "服务发现失败", "无匹配车控通道", "未找到匹配",
+            "握手", "超时", "timeout", "gatt", "status=133", "status=8",
+            "蓝牙不可用", "蓝牙未开启", "未激活", "未配置目标车机", "没有蓝牙钥匙材料",
+        )
+        return linkKeys.any { s.contains(it) }
+    }
 
     /**
      * 锁车联动链：**熄火 → 关车窗 → 锁车**（★3.14.194 起为**三联动**）。
@@ -104,20 +137,24 @@ object BleLinkage {
         val steps = CredentialManager.lockSteps()
         return buildList {
             // ★ 3.14.194：`ac_off`（关空调）曾从链里移除（"熄火即关空调"）。
-            // ★ 3.15.11：车**已熄火**时车机对熄火帧(0x09)**零应答**（同会话 0x05/0x0c/0x07 都秒回），
-            //   会误报「熄火失败」。这里把熄火标记为「宽容无回执」——只对"未回执行结果"宽容，
-            //   连接断开/认证不通/码被拒仍照常报失败（真故障不能被吞）。
-            if (steps.contains("off")) codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it, tolerantNoAck = true)) }
+            // ★ 3.15.11 起的旧注释保留背景：部分车在**已熄火**时对熄火帧(0x09)零应答
+            //   （同会话 0x05/0x0c/0x07 都秒回），会显示「熄火失败」。
+            // ★ 3.16.37（用户）：不再用宽容去掩盖 —— 没回执就记失败；不连坐后续靠 isLinkLevelFail。
+            if (steps.contains("off")) codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
             // ★★★ 3.15.62（用户 2026-10-11「部分车型熄火命令执行不了，只有关空调命令才能熄火」）：
             //   恢复 `ac_off` 这一步，界面显示名「熄火候选」—— 发的仍是**关空调**蓝牙码（TURN_OFF_AC）。
-            if (steps.contains("ac_off")) codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "熄火候选", it)) }
+            if (steps.contains("ac_off")) codeOf("TURN_OFF_AC")?.let {
+                // ★★★ 3.16.36（用户质疑「返回值是不是一样」后撤回上版改动）：
+                //   上一版（3.16.35）给这一步加了 tolerantNoAck，前提是「车已熄火时车机零回执」。
+                //   实机打脸：车已熄火时有的车**回 65(0x41) 车端操作失败**，不是不回；
+                //   拿"没回执"或"非 1 的码"推"已熄火"都是错的 ⇒ **不加宽容**，如实报。
+                //   关车窗不再被连坐，靠的是下面 isLinkLevelFail 的短路收紧（那条与返回码无关）。
+                add(Step("ac_off", "熄火候选", it))
+            }
             if (steps.contains("windows")) codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
             add(Step("lock", "锁车", 0x07))     // ★ 必选：永远在
         }
     }
-
-    /** 仅用于展示：本机可用的联动链描述（不含码值）。 */
-    fun lockChainLabels(): List<String> = lockChain().map { it.label }
 
     /**
      * 逐条执行锁车联动链。
@@ -125,13 +162,19 @@ object BleLinkage {
      * @param ctx    Android Context
      * @param mac    已绑定的车机 MAC
      * @param onStep 每完成一步回调一行人话（写日志 / 通知用），可空
+     * @param manual ★★★ 3.16.52（用户 2026-10-18：「手动只锁车 自动保持联动」——
+     *   3.16.44 那轮只改了云端腿、蓝牙腿漏改，本参数补上）：
+     *   true = 手动点「锁车」⇒ **只发单条 0x07**，忽略 LOCK_STEPS 里的熄火/关窗多选
+     *   （与官方 APP、云端 manual 路径同一口径）；false（默认）= 自动路径，照读配置联动。
      */
     suspend fun runLockChain(
         ctx: Context,
         mac: String,
-        onStep: ((String) -> Unit)? = null
+        onStep: ((String) -> Unit)? = null,
+        manual: Boolean = false
     ): Outcome {
-        val chain = lockChain()
+        // ★ 3.16.52：手动 ⇒ 单条锁车（0x07 恒在，等价于「都不勾」的链）。
+        val chain = if (manual) listOf(Step("lock", "锁车", 0x07)) else lockChain()
         val client = BydBleSignClient.getInstance(ctx)
         var okCount = 0
         var lockOk = false
@@ -195,10 +238,12 @@ object BleLinkage {
             val good = r.isSuccess && r.getOrNull()?.isNotBlank() == true
             val why = r.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: r.exceptionOrNull()?.message ?: "未知"
-            // ★ 3.15.11（合并自测试版线）：车**已熄火**时车机对熄火帧**幂等无回执**（不是故障）——
-            //   判据**收紧**为：这一步宽容 + 失败原因确为「未回执行结果」（控制帧已发出、车机没回结果帧）。
-            //   ⚠ 连接断开 / 认证不通 / 码被拒（why 是别的）**仍走 else 报失败**，真故障绝不能被吞。
-            val noAckSkipped = !good && step.tolerantNoAck && why.contains("未回执行结果")
+            // ★ 3.15.11：这一步宽容 + 失败原因确为「未回执行结果」（控制帧已发出、车机没回结果帧）。
+            // ⚠ 连接断开 / 认证不通 / 码被拒（why 是别的）**仍走 else 报失败**，真故障绝不能被吞。
+            // ★★★ 3.16.37（用户：「失败就是失败，成功就是成功」）：
+            //   取消「宽容无回执 ⇒ 记跳过」这一档 —— 没拿到车端执行结果就是**失败**，如实记 ✗。
+            //   它**不会**再连坐后面（短路只看 isLinkLevelFail，「未回执行结果」不属于链路级），
+            //   所以关车窗/锁车照常执行。
             when {
                 good -> {
                     okCount++
@@ -206,19 +251,21 @@ object BleLinkage {
                     notes.add(step.label + "✓")
                     onStep?.invoke("${step.label} 完成")
                 }
-                noAckSkipped -> {
-                    notes.add(step.label + "⊘")
-                    onStep?.invoke("${step.label} 跳过：车机未回执（车已熄火时车机不回执，视为已熄火）")
-                }
                 else -> {
                     notes.add("${step.label}✗")
                     onStep?.invoke("${step.label} 失败：$why")
-                    // ★★★ 3.14.181（改法「A」）：**第一步失败即中止整条链**。
-                    //   实测联动全超时会白等到 123 秒（当时四步 × 45s），而链路已不通时后面几步
-                    //   只会重复同样的失败 —— 立刻收手，让上层尽快走云端兜底把车锁上。
-                    if (i < chain.lastIndex) {
+                    // ★★★ 3.14.181（改法「A」）：**链路不通即中止整条链**（省掉白等）。
+                    // ★★★ 3.16.35（用户 2026-10-18 截图：`熄火候选✗ → 关车窗⊘跳过 → 锁车✓`）：
+                    //   **短路判据收紧为「链路级失败」** —— 旧实现是"任何失败都短路"，
+                    //   于是一步业务失败（车机对某条指令零回执 / 码被拒）就把后面**关车窗**
+                    //   一起吃掉，用户看到"锁上了、窗没关"。业务失败 = 这一步没做成，
+                    //   不代表链路不通 ⇒ 后面该发的照发（与云端链的语义对齐：
+                    //   CloudLockChain 里也只有「超时取消」才短路）。
+                    if (i < chain.lastIndex && isLinkLevelFail(why)) {
                         aborted = true
                         onStep?.invoke("蓝牙链路已不通，后面 ${chain.size - i - 1} 步不再白等，立即转云端兜底")
+                    } else if (i < chain.lastIndex) {
+                        onStep?.invoke("${step.label} 是单步失败（链路正常），继续执行后续步骤")
                     }
                 }
             }
@@ -228,10 +275,11 @@ object BleLinkage {
 
         // ★ 3.14.150 / 3.14.177：**没勾**的步骤不该报"码未取到，本步跳过"
         //   （那会让人误以为漏做了联动）。只有勾了、且码确实缺失时才如实说明。
-        // ★ 3.14.194：`ac_off` 已从联动链移除，这里不再判它（[lockSteps] 也过滤掉了）。
+        // ★ 3.16.15：`ac_off`（熄火候选）已加回联动链，它缺码时同样要如实说明。
         val want = CredentialManager.lockSteps()
         val skipped = buildList {
             if (want.contains("off") && codeOf("STALL_VEHICLE") == null) add("熄火")
+            if (want.contains("ac_off") && codeOf("TURN_OFF_AC") == null) add("熄火候选")
             if (want.contains("windows") && codeOf("RISE_AUTO_WINDOW") == null) add("关车窗")
         }
         val detail = buildString {

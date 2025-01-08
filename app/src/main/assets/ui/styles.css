@@ -136,12 +136,12 @@ b{font-weight:600}
   --warn:#FFB454; --warn-bg:rgba(255,180,84,.14); --warn-line:rgba(255,180,84,.30);
 }
 .hero-bg{
-  position:absolute;inset:0;overflow:hidden;
+  position:absolute;top:0;right:0;bottom:0;left:0;overflow:hidden;
   background:linear-gradient(160deg,#101827,#080C14);   /* 图片尚未加载时的兜底底色 */
 }
 /* ★ 3.14.21：卡片背景图铺满整卡（默认图 / 用户上传图共用同一套样式） */
 .hero-bg-img{
-  position:absolute;inset:0;width:100%;height:100%;
+  position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;
   object-fit:cover;object-position:center;display:block;
 }
 /* ★ 3.14.42（用户）：两张**内置**背景图加宽 30px、右边 30px 被裁掉 ——
@@ -153,7 +153,7 @@ b{font-weight:600}
 }
 /* 可读性遮罩：左侧信息区压暗、右侧留亮露出车 —— 保证任何照片上文字都清晰 */
 .hero-bg::after{
-  content:'';position:absolute;inset:0;
+  content:'';position:absolute;top:0;right:0;bottom:0;left:0;
   background:linear-gradient(100deg,rgba(6,10,18,.94) 0%,rgba(6,10,18,.76) 40%,rgba(6,10,18,.24) 100%);
 }
 .hero-body{position:relative;padding:18px 16px}
@@ -284,6 +284,14 @@ html[data-theme="light"] .hero-metric{border-top-color:rgba(0,0,0,.07)}
 .grid4{
   display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px
 }
+/* ★ 3.15.114：车辆控制卡 5 列 × 2 行 = 10 钮（用户「5*2 对应的功能放到一起」） */
+.grid5{
+  display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:12px
+}
+/* 5 列下按钮略收窄：图标 33→29、文字 13→12，窄屏不挤爆 */
+.grid5 .ctl{padding:14px 3px 11px;gap:7px;min-height:80px;border-radius:15px}
+.grid5 .ctl-svg{width:29px;height:29px}
+.grid5 .ctl-t{font-size:12px}
 .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
 
 /* ── 控制按钮（3.14.19 车机风格重做）──
@@ -307,7 +315,7 @@ html[data-theme="light"] .ctl{
   box-shadow:inset 0 1px 0 #FFFFFF, 0 2px 8px rgba(22,40,70,.10);
 }
 .ctl::before{
-  content:'';position:absolute;inset:0;
+  content:'';position:absolute;top:0;right:0;bottom:0;left:0;
   background:linear-gradient(180deg,rgba(255,255,255,.05) 0%,transparent 46%);
   pointer-events:none;
 }
@@ -331,6 +339,8 @@ html[data-theme="light"] .ctl::before{background:none}
 .ctl[data-act="unlock"]     .ctl-svg{color:#3FD07F}
 .ctl[data-act="lock"]       .ctl-svg{color:#4C9DFF}
 .ctl[data-act="trunk_open"] .ctl-svg{color:#E3A857}
+.ctl[data-act="trunk_close"] .ctl-svg{color:#D0873A}
+.ctl[data-act="air_vent"]   .ctl-svg{color:#6FD3C4}
 .ctl[data-act="windows"]    .ctl-svg{color:#93A9C4}
 .ctl[data-act="flash"]      .ctl-svg{color:#FFC845}
 .ctl[data-act="find"]       .ctl-svg{color:#4DD0FF}
@@ -341,6 +351,8 @@ html[data-theme="light"] .ctl::before{background:none}
 html[data-theme="light"] .ctl[data-act="unlock"]     .ctl-svg{color:#178A4C}
 html[data-theme="light"] .ctl[data-act="lock"]       .ctl-svg{color:#1466C0}
 html[data-theme="light"] .ctl[data-act="trunk_open"] .ctl-svg{color:#A96E15}
+html[data-theme="light"] .ctl[data-act="trunk_close"] .ctl-svg{color:#8A5A12}
+html[data-theme="light"] .ctl[data-act="air_vent"]   .ctl-svg{color:#0E7F72}
 html[data-theme="light"] .ctl[data-act="windows"]    .ctl-svg{color:#4E6B85}
 html[data-theme="light"] .ctl[data-act="flash"]      .ctl-svg{color:#A87B00}
 html[data-theme="light"] .ctl[data-act="find"]       .ctl-svg{color:#0277BD}
@@ -729,7 +741,7 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
    于是露在液面以上的轮廓就上下起伏 ⇒ 看起来就是水在涌。
    水位只改 top，不用动画布，纯 transform 动画，GPU 友好。 */
 .ble-liquid{
-  position:absolute;inset:0;border-radius:50%;overflow:hidden;z-index:0;pointer-events:none;
+  position:absolute;top:0;right:0;bottom:0;left:0;border-radius:50%;overflow:hidden;z-index:0;pointer-events:none;
   opacity:0;transition:opacity .5s ease;
   box-shadow:inset 0 0 26px var(--ble-glow);
 }
@@ -856,6 +868,15 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .chg-item::before{
   content:"·";position:absolute;left:2px;top:0;color:var(--accent);font-weight:700;
 }
+/* ★★★ 3.15.90：更新日志里每条版本下方的「⬇ 下载」按钮 */
+.chg-dl{
+  margin:6px 0 4px 13px;
+  background:var(--card2);border:1px solid var(--line);color:var(--accent);
+  border-radius:8px;padding:6px 14px;font-size:12px;font-family:inherit;cursor:pointer;
+  display:inline-flex;align-items:center;gap:4px;
+  transition:all .12s;min-height:32px;
+}
+.chg-dl:active{transform:scale(.95)}
 .mini-btn{
   background:var(--card2);border:1px solid var(--line);color:var(--muted);
   border-radius:8px;padding:5px 12px;font-size:12px;font-family:inherit;cursor:pointer;
@@ -867,6 +888,11 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .stat{text-align:center;padding:18px 12px;transition:transform .1s}
 .stat:active{transform:scale(.98)}
 .stat-v{font-size:24px;font-weight:700;color:var(--accent)}
+/* ★★★ 3.15.113（用户 2026-10-14：「行程页四个卡片文字大小不一样，好别扭」）：
+   平均能耗是云端原样串（DM-i 如「(6.7度+2.6升)/百公里」），24px 必换行成两行，
+   视觉上比旁边三卡的大一号。长值自动降字号（JS 按长度挂 .long），单行放得下、
+   四张卡重新回到同一档视觉重量。 */
+.stat-v.long{font-size:16px;line-height:1.3;word-break:keep-all}
 .stat-k{font-size:12px;color:var(--muted);margin-top:6px}
 .trip-list{max-height:300px;overflow-y:auto}
 .trip-item{
@@ -908,6 +934,19 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   transition:border-color .15s;
 }
 .fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+/* ★★★ 3.16.30（用户 2026-10-17）：「执行命令做成选择框」 —— 自定义卡片的 <select>。
+   与 .fld input 同一套观感；原生下拉箭头在深色主题下是浅灰方块，换成自绘 SVG 细箭头。
+   ⚠ option 的配色由系统渲染，同色系设一遍只是尽量减少割裂（安卓各家表现不一）。 */
+.fld select{
+  flex:1;background:var(--bg2);border:1px solid var(--line);border-radius:12px;
+  padding:12px 34px 12px 14px;color:var(--txt);font-size:14px;font-family:inherit;
+  outline:none;min-width:0;appearance:none;-webkit-appearance:none;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%238b93a7' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 13px center;
+  transition:border-color .15s;
+}
+.fld select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+.fld select option{background:var(--bg2);color:var(--txt)}
 /* ★ 3.14.184：控制 PIN 的「显示/隐藏」小控件。
    ⚠ 它是 .fld 内的绝对定位小图标，**绝不能带 .btn 类**（.btn 有 width:100%，
      会把这一行撑坏 —— 车机名被挤成竖排那次事故就是这个原因）。 */
@@ -949,7 +988,7 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 
 /* ═══════════════════ 弹层 / Toast ════════════════════════════════════ */
 .sheet{
-  position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:90;
+  position:fixed;top:0;right:0;bottom:0;left:0;background:rgba(0,0,0,.72);z-index:90;
   display:flex;align-items:center;justify-content:center;padding:20px;
   backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
   animation:sheetIn .2s ease-out;
@@ -1155,6 +1194,13 @@ html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
    （既不是成功、也不是失败）。以前这类记录走 `.bad` 红字 ⇒ 一排「解锁｜失败」，
    把"只是没回执"报成了"没解锁"，正是用户 2026-10-10 反馈的现象。 */
 .cmdlog-row.unc{border-left-color:var(--warn-line)}
+/* ★★★ 3.16.14（用户 2026-10-16「如果被挡了，为什么被挡的控车日志里面应该有显示才对吧？」）：
+   **未执行**档 —— 本该动作（波形上的上锁/解锁竖线就是"判定达成"标注，与是否发起控车解耦），
+   但被一道门槛挡下（服务重建静默期 / 车况门控 / 锁车冷却 / 临时下车 / 开关关 / 云端冷却…），
+   **压根没发起控车**。既非成功、也非失败 ⇒ 用**灰**，与红(失败)/黄(未确认)三者互不混淆。 */
+.cmdlog-row.skip{border-left-color:var(--muted)}
+.cmdlog-row.skip .cl-res{color:var(--muted)}
+.cl-via.skip{background:rgba(160,170,190,.14);color:var(--muted)}
 .cl-l{min-width:0}
 .cl-t{font-size:10.5px;color:var(--sub)}
 .cl-m{font-size:13px;font-weight:500;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1231,13 +1277,15 @@ body.ble-live .ble-badge{
 /* ═══ ★ 3.14.177 锁车动作多选（锁车必选 · 关空调/熄火/关车窗可多选）═══ */
 /* 用户 2026-10-08：「这个按钮不要做成简单的开启和关闭。要做成多选项 ——
    锁车是必选项，剩下的三个按钮是多选项。」
-   · .locksteps 一行放不下就自动换行（窄屏也不挤）；
+   ★ 3.16（用户「三个选择做成同一排」）：flex 改 **nowrap + 均分**，永远挤在同一行，不换行。
+   ★ 3.16.15（用户「把熄火和熄火候选也加进去……保持这几个按钮在同一排」）：
+   变成四项 锁车（必选）/ 熄火 / 熄火候选 / 关车窗 —— 仍 nowrap 均分，gap/padding/字号一并收紧。
    · .locked（锁车那项）用弱化色 + disabled，一眼看出"取消不了"。
    ⚠ 判据/落盘全在原生侧（CredentialManager.lockSteps），这里只管长什么样。 */
-.locksteps{display:flex;flex-wrap:wrap;gap:9px 20px;margin:7px 0 3px;padding:1px 0}
-.lstep{display:flex;align-items:center;gap:8px;font-size:14px;
-  color:var(--txt);cursor:pointer;-webkit-user-select:none;user-select:none}
-.lstep input[type=checkbox]{width:18px;height:18px;flex:none;margin:0;
+.locksteps{display:flex;flex-wrap:nowrap;gap:5px;margin:7px 0 3px;padding:1px 0}
+.lstep{flex:1 1 0;min-width:0;justify-content:center;display:flex;align-items:center;gap:5px;font-size:13px;
+  color:var(--txt);cursor:pointer;-webkit-user-select:none;user-select:none;white-space:nowrap}
+.lstep input[type=checkbox]{width:17px;height:17px;flex:none;margin:0;
   accent-color:#3b82f6;cursor:pointer}
 .lstep.locked{color:var(--muted);cursor:default}
 .lstep.locked input[type=checkbox]{cursor:default;opacity:.7}
@@ -1292,3 +1340,243 @@ body.ble-live .ble-badge{
 }
 .adv-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
 .adv-desc{font-size:12px;color:var(--muted);line-height:1.6;margin-top:7px}
+
+/* ═══════════════ 蓝牙示波器（车机信号稳定性检查）══════════════ */
+/* 入口按钮：车机卡片标题右侧 */
+.sec-link{
+  font-size:12px;font-weight:600;color:var(--accent);
+  background:rgba(59,158,255,.12);border:1px solid rgba(59,158,255,.30);
+  border-radius:999px;padding:3px 10px;cursor:pointer;
+  flex:0 0 auto;margin-left:8px;white-space:nowrap;
+}
+.sec-link:active{transform:scale(.96);opacity:.8}
+
+/* 弹层主体：左对齐（sheet-card 默认居中） */
+.scope-card{text-align:left}
+
+/* 示波器画布容器 */
+.scope-chart{
+  margin:14px 0 2px;background:rgba(255,255,255,.02);
+  /* ★ 3.16.47（用户「底部是不是你又绘制了一层」）：容器边框删除 ——
+     canvas 内部现在自己画了「绘图区边框」（X/Y 轴范围），容器再套一圈就是双层框；
+     只留 canvas 内那一圈，范围感由坐标轴自己表达。 */
+  border:none;border-radius:14px;padding:8px;
+}
+#scopeCanvas{display:block;width:100%;height:150px}
+.scope-scale{
+  display:flex;justify-content:space-between;
+  font-size:10.5px;color:var(--sub);margin-top:4px;padding:0 2px;
+}
+
+/* 实时状态行：3.16.4 起统一由下方「蓝牙页三卡视觉升级」块定义（2×2 栅格），
+   此处旧版 2 列定义已删，避免与生效规则冲突。 */
+
+/* 弹层内的卡片：左对齐、收紧 */
+.scope-set{margin-top:12px;text-align:left}
+.scope-set .fold-body{text-align:left}
+
+/* 示波器图例（原 scope-scale 已删，刻度改由 canvas 绘制） */
+.scope-legend{
+  display:flex;gap:16px;flex-wrap:wrap;
+  font-size:11px;color:var(--sub);margin-top:8px;
+}
+.scope-legend .lg{display:inline-flex;align-items:center;gap:5px}
+.scope-legend .lg i{
+  display:inline-block;width:16px;height:0;
+  border-top:2px solid transparent;
+}
+.scope-legend .lg-raw i{border-top-color:rgba(120,170,255,.35)}
+.scope-legend .lg-sig i{border-top-color:rgba(59,158,255,.95)}
+.scope-legend .lg-enter i{border-top-color:rgba(63,208,127,.9)}
+.scope-legend .lg-exit i{border-top-style:dashed;border-top-color:rgba(255,180,84,.9)}
+
+
+/* ══════════════════════════════════════════════════════════════
+   ★★★ 3.15.95（用户）：蓝牙页三卡视觉升级
+   · 示波器卡 = 仪表屏风格（渐变屏 + 网格 + 悬浮数据块）
+   · 采样调整卡 = 参数清单（右对齐数值输入、聚焦发光）
+   · 控车设置卡 = 开关 / 多选 / 数值分区清晰
+   纯视觉改动：不触碰任何 DOM 结构与交互逻辑。
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── 蓝牙页卡片：更厚的玻璃质感 + 顶部微渐变 ── */
+#page-ble > .card{
+  position:relative;overflow:hidden;
+  background:linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.012) 42%, transparent 100%),
+             var(--card);
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  box-shadow:var(--shadow);
+}
+/* 左上角一道极淡的高光，卡片不至于平得像纸 */
+#page-ble > .card::before{
+  content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
+  background:radial-gradient(560px 180px at 12% -40%, rgba(59,158,255,.10), transparent 70%);
+}
+
+/* ── ① 示波器：画布做成一块「仪表屏」── */
+/* ★★★ 3.16.49（用户「底部的那个网格还是没有去掉」+「分隔线不随拖动」）：
+   本条「仪表屏」样式里有 **repeating-linear-gradient 的 CSS 固定网格**（90deg 每 10%、
+   0deg 每 20% 一条线）——它画在容器背景上，**永不随拖动/缩放变化**，还会从 canvas
+   透明区（时间标签区）透出来，就是用户反复指的「底部网格」「不动的分隔线」。
+   网格现在**全部由 canvas 内 scopeDraw 绘制**（随拖动移动、随缩放换档），容器只留纯底色。 */
+.scope-chart{
+  margin:12px 0 0;
+  padding:6px;
+  border:none;
+  border-radius:var(--radius-xs);
+  background:rgba(255,255,255,.02);
+  box-shadow:none;
+}
+html[data-theme="light"] .scope-chart{
+  border:none;
+  background:rgba(255,255,255,.6);
+  box-shadow:none;
+}
+#scopeCanvas{
+  display:block;width:100%;height:174px;
+  border-radius:8px;
+  background:transparent;
+  /* ★ 3.15.104：竖向滑动仍交给页面滚动（pan-y）；横向拖动/捏合由 JS 手势接管，
+     拖动阈值时再靠 touchmove 拦一层，避免长按过程中被浏览器滚动判走导致断触。 */
+  touch-action:pan-y;
+  -webkit-user-select:none;user-select:none;
+}
+.scope-hint{
+  font-size:11px;line-height:1.5;color:var(--muted);
+  margin-top:8px;padding-left:2px;opacity:.85;
+}
+
+/* ★ 3.16.4（用户「界面对齐 / 字体可以缩放一点」）：
+   图例 6 项 + 状态 4 项在手机窄屏下自由折行 → 参差不齐。
+   改为固定栅格：图例 3 列 × 2 行、状态 2 列 × 2 行，逐格等宽对齐。 */
+.scope-legend{
+  display:grid;
+  grid-template-columns:repeat(3,1fr);
+  gap:6px 8px;margin-top:10px;
+  font-size:12px;color:var(--sub);
+}
+.scope-legend .lg{
+  padding:4px 10px;border-radius:999px;
+  background:rgba(255,255,255,.05);
+  border:1px solid var(--line);
+  font-size:12px;letter-spacing:.2px;color:var(--muted);
+  justify-content:center;min-width:0;
+}
+.scope-legend .lg i{flex:0 0 auto}
+html[data-theme="light"] .scope-legend .lg{background:rgba(25,118,210,.05)}
+
+/* 实时状态：三格等宽（连接 / 信号 / 判定）；★ 3.16.12 删除「媒体」格 */
+.scope-live{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:1px;
+  margin:12px 0 2px;
+  background:var(--line);border-radius:var(--radius-xs);overflow:hidden;
+  border:1px solid var(--line);
+}
+.scope-live-item{
+  display:flex;flex-direction:column;align-items:center;gap:5px;
+  padding:11px 6px;background:var(--card);min-width:0;
+}
+.scope-live-k{font-size:12px;color:var(--sub);letter-spacing:.4px}
+.scope-live-v{
+  font-size:16px;font-weight:700;line-height:1.15;text-align:center;
+  font-variant-numeric:tabular-nums;letter-spacing:.2px;
+}
+.scope-live-v.accent{color:var(--accent)}
+
+/* ── ②③ 采样参数 / 数值行：清单式两栏 ── */
+.tune-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:11px 2px;
+  border-bottom:1px solid var(--line);
+}
+.tune-row:last-child{border-bottom:0}
+.tune-k{
+  font-size:13px;color:var(--muted);flex:1 1 auto;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.tune-input{
+  flex:0 0 118px;width:118px;
+  padding:8px 10px;text-align:right;
+  font-family:inherit;font-size:14px;font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:var(--txt);
+  background:var(--card2);
+  border:1px solid var(--line);
+  border-radius:10px;
+  outline:none;
+  transition:border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.tune-input:focus{
+  border-color:var(--accent);
+  background:rgba(59,158,255,.08);
+  box-shadow:0 0 0 3px rgba(59,158,255,.18);
+}
+html[data-theme="light"] .tune-input:focus{background:rgba(25,118,210,.07)}
+
+/* ★★★ 3.16.22（用户）：「趋势解锁」的「趋势跨度」输入行。
+   只在开关打开时由 JS 显示（display:''），默认 display:none 由行内样式控制。
+   复用 .tune-input 的外观，只是收窄一点、右对齐，和上面的开关行保持同一节奏。 */
+#nearTrendWinRow{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 0 4px;
+}
+#nearTrendWinRow .tune-input{flex:0 0 96px;width:96px}
+
+/* ── ③ 控车设置：锁车动作多选做成可点的「选项片」── */
+.locksteps{gap:5px;margin:9px 0 4px}
+.lstep{
+  padding:6px 8px;gap:6px;
+  border:1px solid var(--line);border-radius:999px;
+  background:var(--card2);
+  font-size:12.5px;font-weight:500;color:var(--txt);
+  transition:border-color .16s ease, background .16s ease, color .16s ease;
+  user-select:none;
+}
+.lstep:active{transform:scale(.97)}
+.lstep input[type=checkbox]{accent-color:var(--accent)}
+.lstep.locked{
+  color:var(--sub);
+  background:transparent;border-style:dashed;
+}
+
+/* 开关行：更松的呼吸 + 选中时标题提亮 */
+.switch-row{padding:13px 2px;border-bottom:1px solid var(--line)}
+.switch-row:last-of-type{border-bottom:0}
+.switch-row .kv-k{font-size:14px}
+
+/* 折叠卡展开后标题把手与正文之间留一道淡分隔 */
+.card.foldable:not(.folded) > .fold-head{
+  border-bottom:1px solid var(--line);
+  border-radius:var(--radius) var(--radius) 0 0;
+}
+
+/* 卡片标题把手：微微加粗 + 缩进对齐 */
+#page-ble .sec-inline{
+  font-size:14.5px;font-weight:600;letter-spacing:.3px;color:var(--txt);
+}
+
+/* ── 3.15.98：采样调整两模块（信号 / 自动灵敏度）+ 每项一句说明 ── */
+.tune-sec{margin-top:14px}
+.tune-sec:first-child{margin-top:6px}
+.tune-sec-t{
+  font-size:12px;font-weight:700;letter-spacing:1px;color:var(--accent);
+  text-transform:none;margin:0 0 8px;padding-left:2px;
+}
+.tune-line{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+}
+.tune-tip{
+  margin-top:5px;font-size:11.5px;line-height:1.55;color:var(--sub);
+  padding-left:2px;
+}
+.tune-sec .tune-row{
+  display:block;padding:11px 2px;border-bottom:1px solid var(--line);
+}
+.tune-sec .tune-row:last-child{border-bottom:0}
+.tune-tip.sec-tip{
+  margin:0 0 8px;padding:7px 10px;border-radius:9px;
+  background:rgba(59,158,255,.08);border:1px solid rgba(59,158,255,.16);
+  color:var(--muted);font-size:11.5px;
+}
+html[data-theme="light"] .tune-tip.sec-tip{background:rgba(25,118,210,.06)}

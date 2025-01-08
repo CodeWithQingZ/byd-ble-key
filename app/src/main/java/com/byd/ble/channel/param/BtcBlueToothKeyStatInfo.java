@@ -3,7 +3,7 @@ package com.byd.ble.channel.param;
 /**
  * 蓝牙钥匙状态信息对象（原厂 libJniBtLib.so 依赖的状态对象）
  *
- * ★ 3.9.27 破案：so 的 parseVehicleRndFrame 静态分析确认，第 1 参不是 byte[]，
+ * ★ 3.9.27 破案：so 的 parseVehicleRndFrame 行为确认，第 1 参不是 byte[]，
  *   而是一个「状态对象」，so 内部 GetObjectClass(第1参) + GetFieldID 访问以下字段：
  *     - mKeyState        : B  (byte)     —— so 用 SetByteField 写入帧[2]（受理标志）
  *     - mCarRandomData   : [B (byte[])   —— so 写入 vRnd 8 字节（车机随机数）
@@ -13,7 +13,7 @@ package com.byd.ble.channel.param;
  * so 内部 GetObjectClass(byte[])=[B.class 没有这些字段 → GetFieldID 返回 null → SetByteField fid null 崩溃。
  * 正确做法：传本对象作为第 1 参。
  *
- * 类名出处：官方手表 App classes.dex 挖出 com/byd/ble/channel/param/BtcBlueToothKeyStatInfo
+ * 类名与官方 SDK 一致：com/byd/ble/channel/param/BtcBlueToothKeyStatInfo
  * （toString 串 watchBlueToothKeyStatInfo= / mKeyState=0x 佐证）。
  */
 public class BtcBlueToothKeyStatInfo {

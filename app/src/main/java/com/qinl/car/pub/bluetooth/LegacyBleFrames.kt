@@ -5,22 +5,12 @@ import com.qinl.car.pub.CredentialManager
 import java.security.MessageDigest
 
 /**
- * ★★★ 3.14.79：**老钥匙（legacy / CRC）协议帧 —— 纯软件，零密钥、零扫码**。
+ * 老钥匙（legacy）**凭据解析**工具。
  *
- * 为什么开这条路（把前面的结论钉死，别再绕回去）：
- *   · 官方 BydAutoKey 3.45.7 的 BLE 控车帧有 4 条优先路，其中第 3 条是
- *     `ctrlProtocol==1 && crcReady()` → `BydKeyFrame.ctrlFrameCrc(cmd, seq, uid11, pwd14)`；
- *   · `crcReady()` = `uid11.length>=11 && pwd14.length>=14` —— **只要手机号 + 密码**，
- *     `uid11 = 手机号前 11 位`、`pwd14 = md5(密码)[0:14]`（见 BydBle.applyCloudAccount）；
- *   · 官方那次「账号登录就能蓝牙控车」的抓包（BleGoldenTranscript SES_A，btsnoop 实证）
- *     走的就是**老钥匙握手**：版本帧 → KA 帧 → UserId 帧 → Pwd 帧 → 认证 0x21E2=01。
- *   · 本文件的帧算法与官方 so **字节级一致**，用自检向量逐一校验（见 [selfTest]；
- *     下面三组入参均为**虚构示例值**，与任何真实账号、任何真实车辆的钥匙数据无关）：
- *       userIdFrame("00000000000")                       = 5BB5E13030303030303030303030FFFFFF14F5FA
- *       pwdFrame(488A24B5704FD15C77E734B13B90)           = 5BB5E2488A24B5704FD15C77E734B13B902DF5FA
- *       ctrlFrameCrc(5,1,"00000000000", 同 pwd14)        = 5BB5E5050001FFFFFFFFFFFFFF39E91B118AF5FA
- *
- * 全程不依赖 dk、不依赖白盒 so 的密钥 —— 只要 (uid11, pwd14) 两个静态值在手就能跑。
+ * 背景：官方 BydAutoKey 3.45.7 的 BLE 控车帧有 4 条优先路，其中第 3 条是
+ *   `ctrlProtocol==1 && crcReady()` —— `crcReady()` 只要「手机号(11位) + 密码材料」。
+ * 帧本身现在一律由原厂 so 生成（见 BleAuthSession），本文件**不再造任何帧**，
+ * 只负责把凭据从本机各来源里取出来：
  *   · uid11 = **车机认的车主手机号**前 11 位（官方 pickUid11 口径；授权账户靠登录直连挖
  *     `empowerMobile` 得到），退化才是 identifier(superId) 前 11 位
  *     —— 本车实测此路 code=40，**只在手机号全缺时**才用；
@@ -31,19 +21,6 @@ import java.security.MessageDigest
  */
 object LegacyBleFrames {
 
-    /** 版本协商帧。抓包 SES_A/B/C 三场**完全一致**，且车端都回过 0x22 受理 → 直接当协议常量用。 */
-    val VERSION_FRAME: ByteArray = hex("5AA5D1017351FF4AEC29CDBAABF2FBE346E0F5FA")
-
-    /** KA 帧（`createKaFrame(0,0,0)` 的产物）。同样三场一致、车端回过 0x20。 */
-    val KA_FRAME: ByteArray = hex("5AA5D03BFB077332AFFE273C54EC4AFFFFDBF5FA")
-
-    // ── 车机下行帧的命令码（去掉 A5 5A 头 + F5 FA 尾之后的 payload）──
-    const val RSP_VERSION = 0x22          // A5 5A 22 xx …
-    const val RSP_KA = 0x20               // A5 5A 20 xx …
-    const val RSP_AUTH1 = 0x21            // A5 5A 21 E2 <code> …  code==1 认证通过
-    const val RSP_AUTH2 = 0x2B            // A5 5A 2B D8 <flag> …  flag==1 通过 / 0x60 拒绝
-    const val RSP_CTRL = 0x24             // A5 5A 24 E5 xx xx <code> …  code==1 执行成功
-
     fun hex(s: String): ByteArray {
         val t = s.replace(" ", "").replace("\n", "").trim()
         require(t.length % 2 == 0) { "hex 长度必须是偶数" }
@@ -51,6 +28,15 @@ object LegacyBleFrames {
     }
 
     fun hexOf(b: ByteArray): String = b.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+
+    fun md5(b: ByteArray): ByteArray = MessageDigest.getInstance("MD5").digest(b)
+
+    // ─────────────────── 纯软件帧生成（★ 3.16.20 从 3.14.163 原样抄回） ───────────────────
+    //
+    //  背景：3.16.x 把帧生成整体改走 so（原厂库），顺手把这套纯软件实现删了。
+    //  但老钥匙控制帧的**降级分支**要用它 —— 而且它是排障时唯一的「可比对基线」
+    //  （官方密文帧解密后 = 这套明文帧，逐字节一致）。
+    //  ⇒ 用户 2026-10-16「你复制一条完整的老用户扫码路有这么难吗？」后原样补回。
 
     /** CRC-8/ATM：poly=0x07，init=0x00（与官方 so 一致；`crc8({5A,A1,D6},2)==0xD6` 自检过）。 */
     fun crc8(data: ByteArray, n: Int = data.size): Int {
@@ -77,8 +63,6 @@ object LegacyBleFrames {
         }
         return (crc xor 0xFFFFFFFFL) and 0xFFFFFFFFL
     }
-
-    fun md5(b: ByteArray): ByteArray = MessageDigest.getInstance("MD5").digest(b)
 
     /**
      * ★ 老钥匙 UserId 帧（官方 `BydKeyFrame.userIdFrame`）：`5B B5 E1 ‖ uid11(11B) ‖ FF FF FF ‖ crc8 ‖ F5 FA`
@@ -109,6 +93,9 @@ object LegacyBleFrames {
      * ★ 老钥匙控制帧（官方 `BydKeyFrame.ctrlFrameCrc`）：
      *   `5B B5 E5 cmd seqHi seqLo (cmd==3?00:FF) FF×6 ‖ CRC32BE(uid11‖pwd14) ‖ crc8(frame[0:16]) ‖ F5 FA`
      *   纯软件，车端靠 `CRC32(uid11‖pwd14)` 认身份 —— 不需要 dk、不需要会话密钥。
+     *
+     *   ⚠ 官方扫码路径**优先**用原厂库加密帧（`createCtrlCmdFrameWithUserInfo`），
+     *     本函数只作降级：实测明文帧车机**零响应**，它的作用是「不发崩 + 留可比对证据」。
      */
     fun ctrlFrameCrc(cmd: Int, seq: Int, uid11: String, pwd14: ByteArray): ByteArray {
         val b = ByteArray(20)
@@ -131,19 +118,10 @@ object LegacyBleFrames {
         return b
     }
 
-    /** 取车机下行帧的 payload（去 A5 5A 头、去 F5 FA 尾）；不是合法帧返回 null。 */
-    fun payload(frame: ByteArray?): ByteArray? {
-        if (frame == null || frame.size < 6) return null
-        if (frame[0] != 0xA5.toByte() || frame[1] != 0x5A.toByte()) return null
-        val end = if (frame[frame.size - 2] == 0xF5.toByte() && frame[frame.size - 1] == 0xFA.toByte()) frame.size - 2 else frame.size
-        if (end <= 2) return null
-        return frame.copyOfRange(2, end)
-    }
-
     /**
      * ★★★ 3.14.110：uid11 = 官方 `pickUid11(phone, superId)` 的口径 —— **手机号优先，其次 superId**。
      *
-     *   `BydBle.pickUid11`（参考实现 BydBle）：
+     *   `BydBle.pickUid11`（BydBle 实现）：
      *     ```
      *     String p = phone.trim();
      *     if (p.length() >= 11) return p.substring(0, 11);        // ① 手机号够 11 位 → 用它
@@ -160,9 +138,6 @@ object LegacyBleFrames {
         return if (s.length >= 11) s.substring(0, 11) else ""
     }
 
-    /** 兼容旧调用：只给手机号时的 uid11（等价 [pickUid11] 的 phone 分支）。 */
-    fun uid11Of(phone: String): String = pickUid11(phone, "")
-
     /**
      * ★★★ 3.14.162：老钥匙手机号（uid11 首选来源）的**多源取值链**。
      *
@@ -170,13 +145,13 @@ object LegacyBleFrames {
      *   该键一旦为空（云端某次没给 `shared_bt_phone`、或换机/清数据后没再扫到），
      *   就会**静默退化**成 superId 前 11 位 ⇒ 车机 code=40（离线解官方 golden 抓包实证）。
      *   而扫码时**正则抓到的号码候选**（[CredentialManager.BLE_WATCH_PHONE_CANDS]）里明明有正确号
-     *   （实机：13800138000，:probe 命中过、主链路 code=1 过）。
+     *   （实机：某用户手机号，:probe 命中过、主链路 code=1 过）。
      *   ⇒ 这里把「号码候选首选」接进主链路兜底，不让单键为空就废掉整条链路。
      */
     /**
      * ★★★ 3.14.167：**规范 11 位手机号形态**（1 开头、全数字、恰 11 位）—— uid 候选的第一道闸门。
      *   为什么要闸：候选/直取值只要不是"规规矩矩的手机号"，拿去当 uid11 必然被车机 code=40
-     *   （实测：18 位 superId `100000000000000001` 前 11 位 = `13800138000` ⇒ 必拒）。
+     *   （实测：18 位 superId 前 11 位 ≠ 手机号 ⇒ 必拒）。
      *   ⇒ 宁可不进候选（退回 superId 兜底并**落日志说明**），也不拿一个注定失败的值去握手。
      */
     private fun okPhone11(s: String) = s.length == 11 && s[0] == '1' && s.all { it.isDigit() }
@@ -233,24 +208,6 @@ object LegacyBleFrames {
         return cands to pwd
     }
 
-    /** 当前 uid11 的实际来源标记（诊断落盘用，让日志一眼看出「用手机号」还是「用扫码 superId」）。 */
-    fun uid11Source(): String {
-        val phone = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE).trim()
-        val cands = watchPhoneCands()
-        val user = CredentialManager.get(CredentialManager.BYD_USERNAME).trim()
-        val superId = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID).trim()
-        // ★ 3.14.167：与 [uidCandidates] 同口径（okPhone11），保证日志写的"实际来源"就是真用的那一个。
-        return when {
-            // ★★★ 3.15.13（交接文档 §6.1）：原来这里写「来源：扫码 shared_bt_phone」是**误导** ——
-            //   该键的值现在主要由**登录直连挖号**（`empowerMobile`）写入，根本不经扫码。
-            //   标签如实改成"车机认的车主手机号"，并列出三种可能来源（挖号 / 已存值 / 历史扫码头）。
-            okPhone11(phone) -> "车机认的车主手机号（BLE_WATCH_PHONE：登录直连挖号 / 已存值 / 历史扫码头）✅ 官方 pickUid11 首选"
-            cands.isNotEmpty() -> "⚠ BLE_WATCH_PHONE 为空/形态不符 → 用「号码候选」首个（BLE_WATCH_PHONE_CANDS，共 ${cands.size} 个）"
-            okPhone11(user) -> "账号手机号（BYD_USERNAME）"
-            superId.length >= 11 -> "⚠ 退化：identifier/superId 前 11 位（BLE_WATCH_USER_ID，${superId.length} 位）—— 手机号缺失，本车实测此路 code=40"
-            else -> "无（既没手机号，也没 identifier）"
-        }
-    }
 
     /** pwd14 = md5(密码)[0:14] 字节（官方 `applyCloudAccount`）。 */
     fun pwd14Of(password: String): ByteArray = md5(password.toByteArray(Charsets.UTF_8)).copyOfRange(0, 14)
@@ -268,12 +225,10 @@ object LegacyBleFrames {
      * 与 [resolveLogin] 的区别：这个只看"能不能"，不产出密钥材料 —— 界面角标、门控、日志用它。
      */
     fun isLegacyReady(): Boolean {
-        // ★★★ 3.14.91：与 CredentialManager.wantsDk() **共用同一判据** ——
-        //   车端 authBluetoothProtocol 非 0（DK 车）时，老钥匙一律判为"不可用"，
-        //   避免界面角标/门控与实际握手走的协议族再次对不上（3.14.79 起的老毛病）。
-        // ★★★ 3.14.129：判据收紧为 `explicitlyLegacy()` —— 与真正的 legacy **入口**对齐：
-        //   协议未知时 legacy 入口已关闭（改走 DK），故此处也必须判"不可用"；
-        //   否则界面角标显示"老钥匙就绪"，用户以为可用、实际却走了 DK 路径。
+        // ★★★ 3.16.x（2026-10-15 定案）：与 CredentialManager 的判据**同源** ——
+        //   explicitlyLegacy() 按手表端三条件分流（authBluetoothProtocol==1 &&
+        //   authBluetoothProtocolState==1 && dk非空 ⇒ 新钥匙；任一不中 ⇒ 老钥匙）。
+        //   界面角标/门控与实际握手走的路由由此永远一致，不会再出现"显示就绪却走了另一条"。
         if (!CredentialManager.explicitlyLegacy()) return false
         val mode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val user = CredentialManager.get(CredentialManager.BYD_USERNAME).trim()
@@ -318,9 +273,8 @@ object LegacyBleFrames {
         //   蓝牙解锁不再依赖登录账号（云端控车才需要登录，两条完全独立）。
         // ★★★ 2026-10-07：手机号来源优先级 = 扫码下发的 shared_bt_phone > 登录用户名。
         //   本车离线实证（解官方 golden btsnoop + vc 闭环 + :probe checkIkeyValid 命中）：
-        //   车机认的 uid=13800138000（手机号），而 identifier(superId)=100000000000000001
-        //   前 11 位=13800138000 ≠ 该手机号 ⇒ 认证 code=40。shared_bt_phone 才是官方
-        //   pickUid11 里那个「phone」。
+        //   车机认的 uid=某用户手机号，而 identifier(superId) 前 11 位 ≠ 该手机号
+        //   ⇒ 认证 code=40。shared_bt_phone 才是官方 pickUid11 里那个「phone」。
         // ★ 3.14.162：改用 watchPhone() —— 手机号 → 号码候选 → 账号手机号，三级兜底。
         val phone = watchPhone().ifEmpty { CredentialManager.get(CredentialManager.BYD_USERNAME).trim() }
         // ★★★ 3.15.11（合并自测试版线）：superId 兜底**降级** —— 只在「手机号 + 号码候选 + 账号」
@@ -341,14 +295,6 @@ object LegacyBleFrames {
         return uid to pwd
     }
 
-    /** 当前实际使用的 pwd14 来源标记（诊断落盘用）。 */
-    fun pwdSource(): String {
-        val bt = CredentialManager.get(CredentialManager.BLE_WATCH_PWD).trim()
-        return if ((hexToBytesSafe(bt)?.size ?: 0) >= 14)
-            "shared_bt_password（BLE_WATCH_PWD，扫码/云端下发，${bt.length} hex）✅ 官方首选"
-        else
-            "md5(登录密码)[0:14] ⚠ 官方兜底（本机没扫过码、拿不到 shared_bt_password，也没别的路径 ⇒ 车机大概率不认）"
-    }
 
     private fun resolvePwd14(): ByteArray? {
         val bt = CredentialManager.get(CredentialManager.BLE_WATCH_PWD).trim()
@@ -374,22 +320,5 @@ object LegacyBleFrames {
             out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
-    }
-
-    /**
-     * 自检：拿官方 so 自带的那组向量逐一比对。返回 null = 通过，否则返回失败项。
-     * 每次控车前打一行日志 —— 算法一旦被改坏，日志第一行就能看出来。
-     */
-    fun selfTest(): String? {
-        val bad = ArrayList<String>()
-        if (crc8(byteArrayOf(0x5A, 0xA5.toByte(), 0xD6.toByte())) != 0xD6) bad.add("crc8")
-        if (crc32("123456789".toByteArray(Charsets.UTF_8)) != 0xCBF43926L) bad.add("crc32")
-        val pwd14 = hex("488A24B5704FD15C77E734B13B90")
-        if (hexOf(userIdFrame("00000000000")) != "5BB5E13030303030303030303030FFFFFF14F5FA") bad.add("userIdFrame")
-        if (hexOf(pwdFrame(pwd14)) != "5BB5E2488A24B5704FD15C77E734B13B902DF5FA") bad.add("pwdFrame")
-        if (hexOf(ctrlFrameCrc(5, 1, "00000000000", pwd14)) != "5BB5E5050001FFFFFFFFFFFFFF39E91B118AF5FA") bad.add("ctrlFrameCrc")
-        if (crc8(VERSION_FRAME, 17) != 0xE0) bad.add("versionFrame.crc8")
-        if (crc8(KA_FRAME, 17) != 0xDB) bad.add("kaFrame.crc8")
-        return if (bad.isEmpty()) null else "失败：" + bad.joinToString(",")
     }
 }

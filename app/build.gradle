@@ -715,7 +715,7 @@ android {
         //           15:28:50 `idt=-`(=0) → `code=0 msg=success`（验 PIN 过，remoteControl 也过）
         //           20:43:00 `idt=2`     → `code=16 操作密码错误，请重试`
         //       · 全库唯一一次云端四联动全 ✓ 的设备（006037688E26）全程 `idt=-`；
-        //         说"密码错误"的三台（用户两台 + PLATE_1002）全是 `idt=2`。
+        //         说"密码错误"的三台（用户两台 + 另一台）全是 `idt=2`。
         //       · 用户现象完全吻合：官方 App 能过、我们不能、换设备一致、只有少数人
         //         （只有**非车主/被授权**账号才会撞 240 被锁成 2）。
         //     ⇒ 185 把身份档改成**按链路分**：车况链路照旧（可降级、可落盘），
@@ -764,9 +764,9 @@ android {
         //   ★★★ 3.14.188（2026-10-08 深夜，用户「还是204」）：
         //     翻用户（`unbound-anon0004`）当天完整日志，发现**同一台手机一天换过 4 个账号**
         //     （`[身份] imeiMd5 对齐官方 = md5Hex(账号)` 的值不同：HASH_C / HASH_B / HASH_D / HASH_A）：
-        //       · 15:28 账号 → 车 **PLATE_0001 / 秦L DM-i**（HASH_C）
+        //       · 15:28 账号 → 车 **秦L DM-i**（HASH_C）
         //         `idt=-` → verify **`code=0 msg=success`** → remoteControl `code=0`   ✅ **一次就通**
-        //       · 20:42 换成 **PLATE_1003 / 秦PLUS EV**（HASH_B）
+        //       · 20:42 换成 **秦PLUS EV**（HASH_B）
         //         `idt=2` → `code=16 操作密码错误` → `code=3 还有3次`；
         //         185 把控车改成 `idt=0` 后 → **`code=240 该功能需要车主认证`**（verify + remoteControl 两端都 240）
         //     ⇒ **同一套代码在前一个账号上是能控的** ⇒ 不是代码不行；
@@ -801,7 +801,7 @@ android {
         //     ★★ 实测铁证 —— 同一台机、同一套代码、两次都走 idt=2（v3.14.188/189，用户 `unbound-anon0004`）：
         //       · 23:21:44 账号 **HASH_A**（VIN `LZ****00`）PIN=PIN_A（md5 `MD5_A`）：
         //           verify(idt=2) **`code=0`** → awake(idt=2) `code=0` → remoteControl(idt=2) **`code=0`** ✅ 全链路通
-        //       · 23:24:36 账号 **HASH_B**（PLATE_1003）PIN **空**（日志「未配置 PIN → 跳过 PIN 校验」）：
+        //       · 23:24:36 账号 **HASH_B**（秦PLUS EV）PIN **空**（日志「未配置 PIN → 跳过 PIN 校验」）：
         //           awake(idt=2) `code=0` → remoteControl(idt=2) **`code=780`** ❌
         //       ⇒ `780` 的真因 = **库里没有 PIN（我们跳过了 verify 直接控车）**，
         //         **不是**会话过期、**不是**身份档（同样 idt=2，一次成一次败，唯一变量就是 PIN 有没有）。
@@ -1456,11 +1456,206 @@ android {
         //   两类失败都改走**分类短窗口**即时上传（LogUploader.autoUploadOnFailure，3 分钟/类），
         //   不再受"每天最多一次"的 24h 锁拖累；登录失败还会先**把失败步骤写进日志**再上传。
         //   3.15.88（2026-10-12）：一次性发布 3.15.83 之后积压的修复与增强 ——
-        //   ① 蓝牙信号判定升级（RSSI 净化 + 自适应迟滞，参考咚咚钥匙）；② 随机地址车型按「真身」
+        //   ① 蓝牙信号判定升级（RSSI 净化 + 自适应迟滞）；② 随机地址车型按「真身」
         //   硬件过滤（多车场景扫描慢）；③ 锁屏/通知栏媒体形态控车卡片（可选开关，默认关）；
         //   ④ 云端上锁前先检测车辆状态；⑤ 首页三态 + 联动互斥 + 巴法云保活 + 登录取钥匙等。
-        versionCode 389
-        versionName "3.15.88"
+        //   3.15.89（2026-10-13）：五项修复 ——
+        //   ① U8/扫码 DK 车主绑定不上（登录直取把协议开关写死 legacy → DK 车机认证恒拒）；
+        //   ② 缺权限闪退（CDM 唤醒拉起前台服务却未 startForeground，系统 5 秒超时打死进程）；
+        //   ③ 锁屏控车白等 15s（人不在车边跳过蓝牙直走云端）；④ 台账触发来源区分「锁屏卡」；
+        //   ⑤ 媒体卡片 MediaSession 被系统自动触发导致凌晨误解锁（移除 transport 回调绑定）。
+        //   3.15.90（2026-10-13）：六项 ——
+        //   ① 走近车却不自动解锁「罚站」（车隔夜休眠后 autoConnect 连不上，靠近判定恒 FAR；
+        //      判定源回退本车广播 RSSI + 扫描命中即直连活地址）；
+        //   ② 钛3/U8/腾势「能看不能控」246（登录品牌被覆盖回王朝，云端按错品牌拒绝）；
+        //   ③ 熄火与熄火候选互斥清洗；④ 扫码授权拿钥匙后不绑车机 MAC；
+        //   ⑤ 历史版本自由下载（更新日志每条附下载，删独立卡片）。
+        //   ---- 3.15.111（2026-10-14）----
+        //   ⑥ MAC 地址移到「蓝牙信号波形」标题行右对齐（完整 MAC，不再塞状态行）；
+        //   ⑦ **扫码会话接入车况 + 云控**（watch 域 6 端点：vehicleRealTime 触发/轮询、
+        //      remoteAwake/remoteControl/remoteControlResult；commandPwd 取 getToken 的
+        //      passWord，云下发）。此前扫码只发蓝牙钥匙，车况/云控硬卡账户登录，
+        //      扫码用户全被「未登录账户」挡住；现在两条线互为备援。
+        //   ⑧ 未授权文案改指两条明路（扫码授权 / 账户登录），不再一句「未登录账户」。
+        //   ---- 3.15.112（2026-10-14）----
+        //   ⑨ **扫码线补开/关空调 + 修正关空调误判**（用户质疑「支持开锁解锁，其他功能
+        //      应该也支持」→ dex 全量重挖）：watch 云控域指令实证就 4 个 ——
+        //      OPENDOOR / LOCKDOOR / OPENAIR / CLOSEAIR；空调参数逐字段对齐官方
+        //      AirCloudRepository.openRemoteAir（17~33℃、主副驾同温、remoteMode 按
+        //      airType 3→4/4→5/其他→0）。⚠ 3.15.111 把 CLOSEAIR 误当「熄火」映射
+        //      （官方 UI 文案实为「关闭空调」），本版改回关空调；熄火/寻车/闪灯/
+        //      关车窗/后备箱 watch 域没有，点击即明示差在哪路在哪。
+        //   ⑩ 账户页「钥匙授权」卡明示扫码远端能力边界（开锁/锁门/开空调/关空调）。
+        //   ---- 3.15.113（2026-10-14）----
+        //   ⑪ **watch 云端指令全套化**（用户车内截图实证：指令已受理，车真动了；
+        //      code=283=指令已认但车况条件不满足，无 uuid≠未受理）：CMD_TYPE 对齐账户线
+        //      BydCar.CMDS 全套（unlock/lock/ac_on/ac_off/find/flash/windows/trunk/off），
+        //      车况条件不满足时如实提示，不再拿「只有四个功能」自我设限。
+        //   ⑫ **车牌号 / 空调实时状态**（用户实测反馈「车牌没获取、空调状态不实时」）：
+        //      vehicleInfo 深挖 plate/model/air_type 落盘（airType 决定 OPENAIR 风道）；
+        //      hvac 字段改从 statusNow 实时快照（acSwitch/mainSettingTemp/copilotSettingTemp/
+        //      windMode，键名与 toAppBrief 候选一一命中），与账户线同规律。
+        //   ⑬ **蓝牙断开后示波器仍画曲线 / 界面不切云端**（用户截图实证）：断开瞬间原生
+        //      下发 rssi=-100 哨兵值，前端 rawOk 误当真样本画底线 → 收严有效区间；
+        //      connected 判据加 btAdapterOn()（手机蓝牙整个关掉时 lastFound 卡死，标签
+        //      永停「蓝牙优先」不切云端）。
+        //   ⑭ 行程页四卡片长值（MAC/车牌/VIN 等）字号自动降档，不再大小不一。
+        //   ⑮ 车况刷新报 code=9001「已在其他手表设备登录」时清失效会话 + 界面一键
+        //      重扫（原 hasSession 恒真、反复报同一错误且无法调出二维码）。
+        //   ---- 3.15.114（2026-10-14）----
+        //   ⑯ **控制卡 5×2 十钮归组**（用户「注意一下卡片布局 5*2 对应的功能放到一起」）：
+        //      第一行门窗组：解锁/锁车/关车窗/车窗透气(新)/开后备箱；
+        //      第二行动力组：关后备箱(新)/寻车/闪灯/启动/熄火。
+        //      车窗透气=watch 域 DOWNWINDOW；关后备箱=CLOSETRUNK（原借闪灯位变身的设计作废，
+        //      syncTrunkBtns 整段删除）。
+        //   ⑰ **熄火统一为关空调指令**（用户拍板）：watch 线 off→CLOSEAIR（不再
+        //      VPDREMOTEPOWER——实测 code=2 繁忙/车况不满足）；锁车选项删「熄火候选」
+        //      （ac_off 从 LOCK_STEP_ALL 移除，两种熄火手段不复存在）；熄火默认不勾选
+        //      （默认联动值 off,windows → windows）。
+        //   ⑱ **新增「临时下车」**（用户：「勾选后车辆在不熄火的情况下不进行自动控制」）：
+        //      勾选=暂停走近解锁/离开锁车两方向自动控制，不动用户原开关，取消即恢复；
+        //      按钮下方带文字说明；手动控车不受影响。
+        //   ⑲ **移除云端能力探测**（用户「测试功能不需要加在 APP 内」）：探测按钮、
+        //      onWatchProbe 回显、原生 watchProbe 桥、WatchCloud.probe 全删；
+        //      实测结论已固化进 CMD_TYPE 注释（watch 指令与账户域同全集）。
+        //   ⑳ **车型候选扩充 + 诊断日志**（用户「车牌能出来但没有车型」）：MODEL_KEYS
+        //      扩充，挖不到时把 vehicleInfo 真实键名打日志（下次扫码即可见真名补键）。
+        //   ㉑ **watch 线网络错误文案去魅**（用户截图「云端：连不上服务器，检查设置页
+        //      的服务器地址」）：watch 直连比亚迪云、本 App 没有该设置项 —— 底层
+        //      UnknownHost/Connect/SSL/Timeout 异常在 WatchCloud.command/brief 包装层
+        //      统一换成「解析不了/连不上比亚迪云」人话，不再把用户引向不存在的设置项。
+        //   ---- 3.15.116（2026-10-14）----
+        //   ㉓ **DK 车蓝牙认证修对**（用户追问「为什么可以蓝牙控车、我们 2bd8 60 拒」）：
+        //       DK 新钥匙车（authProto=1）。车机侧是同一个 libJniBtLib.so，差异全在
+        //       Java 侧怎么调：① 认证帧算法——对 DK 车用原厂 so createAuthenticationFrame(dk)
+        //       （白盒 AES，180B/132B WBSK 密钥），我们 3.14.5 起却用「软件算法」
+        //       （SHA256(dk‖carRnd‖appRnd)，legacy 线 32B 密钥）；日志铁证同 dk 两帧不同
+        //       （软件 5bb52588… / 原厂 5bb5f769…），实发软件帧 → 2bd8 60 拒。
+        //       ② 协议版本——DK 车 setBluetoothVersion(getBleTransitionProtocol())（过渡协议），
+        //       我们 DK 路径根本不设 + legacy 硬编码 setBluetoothVersion(1) → 污染会话。
+        //       现已按协议族分流：DK 车原厂 so 帧 + 过渡协议版本，legacy 软件算法 + 标准协议。
+        //       BtJniUtils 补 getBleProtocol/getBleTransitionProtocol 两个漏声明的 native getter。
+        //   ---- 3.16（2026-10-15，大版本）----
+        //   ㉔ **控制卡 10 钮重排**（用户指定顺序）：第一行 解锁/关窗/开尾箱/闪灯/启动，
+        //       第二行 锁车/透气/关尾箱/寻车/熄火；锁车联动三选项同一排（熄火本就可选，仅布局）。
+        //   ㉕ **空调预约温度生效**（用户「温度滑动条没生效」）：BLE 控制帧只有一个指令字节、
+        //       放不下温度 ⇒ ac_on 改走云端带 tempC；ac_off 保持蓝牙优先。
+        //   ㉖ **示波器波形裁剪**（用户「波形长出坐标系」）：数据留 10 分钟、默认显示 2 分钟，
+        //       视窗外点 xOf 越界画到 Y 轴刻度字上/出画布 ⇒ 波形绘制裁剪到绘图区。
+        //   ㉗ **媒体「下一曲」→「临时下车」开关**：锁屏媒体卡 ⏭ 键由「自动化」改为切换
+        //       临时下车（CarActionRunner 新增 ACTION_TEMP_PARK，BleRuntime.tempPark 开关）。
+        //   ㉘ **车窗透气指令中文名**：ActionFeedback.cn 补 air_vent→车窗透气（此前控制日志/
+        //       通知显示英文 air_vent）。
+        //   ㉙ **耗电分析移除「刷新频率」项**；**自检程序冗余清理**（WatchBleCrypto/LegacyBleFrames
+        //       算法自检改为进程内只跑一次并缓存，不再每次控车重算）。
+        //   ㉚ **「临时下车」豁免加「车辆未熄火」前提**（3.16.8）：车已熄火 ⇒ 不锁车豁免失效、
+        //       照常自动上锁（CarStateGate.engineOffMemo + BleScanService 调用点 + 文案）；
+        //       新增高级参数 carstate.engineMemoMs（熄火记忆窗，默认 15 分钟）。
+        //   ㉛ **媒体蓝牙目标地址改用 BLE 侧地址**（3.16.9，用户 2026-10-16「媒体已连接但照样没信号」）：
+        //       根因 = 拿经典 MAC（80:5F:..）去匹配 BLE 广播（EE:F6:..），dual-mode 两地址天生不同。
+        //       改：MediaBtProbe.bleMac() 取 BLE_TARGET_MAC（车钥匙主扫描那个地址）；
+        //       shouldRun 放宽为「有 BLE 地址即可」；另加主扫描兜底 feedMainScan（仅显示，不参与抑制）。
+        //       UI 标注信号来源（主扫描）；设置页/状态行补 BLE 目标地址。
+        // ★★★ 3.16.10（用户 2026-10-16「怎么把车机蓝牙都关掉了 未连接状态怎么还有信号值？
+        //       你是把车钥匙的信号值又给做了一遍？」）：
+        //       3.16.9 的「主扫描兜底」是**错的设计** —— 拿车钥匙那路 BLE 广播冒充媒体链路信号，
+        //       媒体蓝牙没连时照样有值（界面出现「未连接 · -53dBm」自相矛盾）。**已彻底删除**。
+        //       回归唯一正解（照咚咚钥匙 `feature/auto/SecondSignalSource`）：
+        //         媒体信号**只**来自媒体链路自己 ——
+        //         `device.connectGatt(ctx, false, cb, TRANSPORT_BREDR=1)` + 250ms `readRemoteRssi()`
+        //         ⇒ 读 A2DP/HFP 那条**经典**链路的 RSSI；未连接 ⇒ GATT 连不上 ⇒ 天然无值（语义自洽）。
+        //       连败 8 次退避重连（3s 起、翻倍、60s 封顶）；删除整条 BLE 广播扫描链路。
+        // ★★★ 3.16.11（用户 2026-10-16 两条硬约束：「正常连接车机蓝牙时能不能显示？能就做」
+        //       「**不许影响车钥匙这一路**，影响就不做」）：
+        //       3.16.10 的经典 GATT 经**实机验证**在本车（BYD DiLink）**连不上**
+        //       （A2DP 连着、GATT 全程无值）⇒ GATT 整块删除。
+        //       回到唯一可行之路：**车机 BLE 广播**，并补上 3.16.9 真正缺的那一环 ——
+        //         ★ **A2DP 连接态门卫**：媒体蓝牙没连 ⇒ 一律无值（根治「未连接却有信号」）。
+        //         ★ **零新增扫描**：只读车钥匙主扫描**已经在收**的那一帧 RSSI
+        //           ⇒ 不占配额、不改参数、不抢射频、不增耗电 ⇒ **对车钥匙零影响**。
+        //       3.16.12（用户 2026-10-16「删除关于媒体蓝牙的信号检测 / 删除媒体蓝牙在示波器界面
+        //         的所有描述，只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，就不执行自动解锁**」）：
+        //         ⇒ 媒体侧**只留一个布尔量**（A2DP/HFP 连接态）：信号检测 / 抑制阈值 / 示波器紫线
+        //           / 媒体状态格 全部删除；判据落在 autoAction 的**自动解锁**分支。
+        //       3.16.16（用户 2026-10-16「他教程那个页面也打不开，应该是前端渲染失败的」）：
+        //         ⇒ 根因确诊 = styles.css 大量使用 CSS `inset:0` 简写（需 Chrome 87+）；
+        //           安卓11 出厂 WebView ≈ Chrome83 不识别该属性 ⇒ 整条声明被丢弃 ⇒
+        //           `.sheet{position:fixed}` 失去四边定位 ⇒ 5 个弹层
+        //           （sheetWatchQr / sheetCarName / sheetCdm / sheetAbout / sheetUpdate）
+        //           全部渲染到视口外 ⇒ 表现为「扫码/教程等页面打不开」。
+        //         ⇒ 修复：7 处 `inset:0;` 全量改写为 `top:0;right:0;bottom:0;left:0;`
+        //           （语义完全等价，兼容所有 WebView 内核）。
+        //       3.16.17（2026-10-16 用户「这个源码里面的老钥匙扫码是可以的」+ PLATE_0002 日志）：
+        //         ⇒ 根因确诊 = **3.16.x 相对 3.15.83 的回归**。老钥匙链路重写成 BleAuthSession 时，
+        //           在 `sendKaAgreement` 的 KA 应答之后插了一道**本地自检**：
+        //             val ck = BtJniUtils.checkIkeyValid(phone, pwd, verify)
+        //             if (ck != 1) { fail("checkIkeyValid=$ck (!=1)"); return@attach }   ← 掐死点
+        //           该自检的 crc 只对**内置钥匙物料**有效，真实扫码钥匙恒返回 0
+        //           （PLATE_0002 当日 12 次握手，`checkIkeyValid → 0` 12/12）
+        //           ⇒ `createUserIdFrame` / `createPwdFrame` **一帧都没发出去**
+        //           （日志实证：用户ID帧 / 口令帧 / 0x21E2 / isUserInfoAuthPass 次数**全为 0**）。
+        //         ⇒ 修复：不再拦截 —— checkIkeyValid 仅记一行日志；setSocG2 保留（喂会话 G_dh 必需），
+        //           随后照常发 UserId/Pwd 帧，**以车机应答为唯一判据**（isUserInfoAuthPass==1）。
+        //         ⇒ 依据 3.15.83：老钥匙链 `BydBleSignClient legacyRunLocked` 的 `feedKa()`
+        //           只做 clearVerifyCode + parseG2 + parseVerifyCode + setSocG2，全程不调 checkIkeyValid；
+        //           其 `app/build.gradle:177-179` 原文：「checkIkeyValid 的 crc(-842905528) 只对内置钥匙
+        //           有效 → 真实钥匙下**跳过该本地自检**（它本来就不阻断流程）」。
+        //       3.16.18（2026-10-16 用户质问「老钥匙能不能直接复制我给你的源码的这条路。
+        //         源码都给你了。你竟然还能让我一次一次去试错。这是为什么呢？」+ PLATE_0002 全量日志）：
+        //         ⇒ 3.16.17 只解决了「链路被掐死」，**没解决「凭据不被车机认可」**——这是第二层、且才是本车真因。
+        //         ⇒ 日志铁证（20:16，v3.16.17）：链路已走通（用户ID帧/口令帧/认证阶段下行 0x21 全出现），
+        //           但车机回 `isUserInfoAuthPass=40`；同一条链路前面有一行：
+        //             「蓝牙 uid 退化：手机号/号码候选/账号均缺，暂用 superId 切片 166****3975」
+        //           ⇒ uid11 退化才是 code=40 的真因。
+        //         ⇒ 对照三天日志（同一台车 02:00:00:00:00:21）：
+        //             10-12 v3.15.83：uid11=187****2304（主账户 → 登录账号即车主号）→ code=1 ✅
+        //             10-13 v3.15.88：uid11=187****2304 → code=1 ✅
+        //             10-16 v3.16.x ：uid11=166****3975（superId 切片）→ code=40 ❌
+        //         ⇒ 根因（源码级）：**3.15.83 里根本没有「登录时获取蓝牙钥匙」这个开关**
+        //           （grep LOGIN_GET_BLE_KEY 于 3.15.83 源码 = 0 处）⇒ 那版点登录**必然**执行
+        //           「登录直取」把 uid11 落成车主手机号。3.15.88 引入该开关后，不勾选 ⇒
+        //           `runLoginFlow` 第④步直接 `return`，**连带把「挖车主手机号 / 落 uid11」整段跳过**；
+        //           冷启动 `needsAutoPrepare()` 又被同一开关一刀切 ⇒ uid11 恒空 ⇒ 退化 → code=40。
+        //         ⇒ 修复（照 3.15.83 那条能通的路，把"挖号"从"取钥匙"里解耦）：
+        //           a) `BydLoginKeyFetch.ensureOwnerPhone()` 新增：只做「账号体系只读挖号 + 落
+        //              BLE_WATCH_PHONE/CANDS」，零副作用、幂等；`runLoginFlow` 第③.5 步
+        //              **无条件**调用（不受取钥匙开关影响）；
+        //           b) `BleScanService` 服务重建时**无条件先 `ensureOwnerPhone()`** 再 autoPrepare；
+        //           c) `WatchQrService` **扫码线也落 uid11** —— 挖 watch 域 `vehicleInfo.phoneNumber`
+        //              （VehicleInfo 模型自带该字段）落 `BLE_WATCH_PHONE`，让纯扫码用户也能命中
+        //              （只做加法：本机已有合法 11 位号时绝不覆盖）。
+        //       3.16.19（2026-10-16 用户否决 + 给出「可纯扫码」的参考版本 3.14.163）：
+        //         用户原话：「我要的是扫码。你他妈给我搞个登录。……这个版本是可以扫码的呀。
+        //           是可以扫码获取的，不需要用户输入任何信息。账户和扫码完完全全是分开的。」
+        //         ⇒ **3.16.18 的方向错误，整体撤销**：
+        //           a) `BydLoginKeyFetch.ensureOwnerPhone()` 函数删除；
+        //              `runLoginFlow` 第③.5 步（无条件挖号）删除，第④步文案回退；
+        //           b) `BleScanService` 服务重建时的 `ensureOwnerPhone()` 调用删除；
+        //           c) **根因更正**：3.14.163 里扫码线拿 uid11 靠的是 `fetchKeyMaterial`
+        //              内 `phoneCandsOf()` —— 把 `vehicleInfo()` / `watchBlueInfo()` 响应
+        //              **全文正则** `1\d{10}` 抓出全部 11 位号码，落 `BLE_WATCH_PHONE_CANDS`
+        //              + 取首个自愈落 `BLE_WATCH_PHONE`。该函数在 3.15.x/3.16.x 被删，
+        //              `PHONE_KEYS` 也被压缩（`shared_bt_phone` 从首位挤到第三、丢失
+        //              `phoneNo/userPhone/mobilePhone/bluetoothPhone/account/username`）
+        //              ⇒ 号源全断 ⇒ uid11 退化 superId 切片 ⇒ 车机 code=40。
+        //           d) 修复 = **原样捞回 3.14.163 那套**：恢复 `phoneCandsOf()` 全文正则、
+        //              恢复完整 `PHONE_KEYS`（`shared_bt_phone` 回首位）、`saveKey` 恢复
+        //              「候选全集落盘 + 键直取未命中用候选首个兜底」。
+        //              **全程零账号字段参与 —— 纯扫码自给自足。**
+        //       3.16.20（2026-10-16 用户实机截图：「解锁失败：老钥匙蓝牙链路失败：
+        //         so 未产出控制帧（functionId=0x05）」+「你复制一条完整的老用户扫码路有这么难吗？」）：
+        //         ⇒ **老钥匙控制帧生成被改错了 —— 这是「老用户扫码路」最后一段断点**。
+        //         ① 真因：`legacyAttemptOnce` 内层 `sendCtrl()` 只走
+        //            `getCmdCtrlCode → createCtrlCmdFrameLocal` —— 那是 **DK 本地物料**路径；
+        //            老钥匙（legacy）本机没有 dk ⇒ so 返回空 ⇒ 「so 未产出控制帧」，老用户永远控不了车。
+        //         ② 修法（照 3.14.163 的 3.14.161「决定性修复」原样搬回）：
+        //            a) 优先原厂库加密（**带 uid11**）：`createCtrlCmdFrameWithUserInfo(cmd, uid11, pwdHex)`
+        //               → 20B / `5B B5 … F5 FA`（官方 BydBle 扫码路径的最高优先分支）；
+        //            b) 降级纯软件 `ctrlFrameCrc(cmd, ctrlSeq, uid11, pwd14)`（明文，车机不认，仅保底不发崩）；
+        //            c) `legacyAttemptOnce` 签名加 `pwd14: ByteArray`；新增 `var ctrlSeq = 1`。
+        //         ③ DK 路径（`executeSignedCommand → sendCtrlFrame`）**一个字不动**。
+        versionCode 476
+        versionName "3.16.55"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

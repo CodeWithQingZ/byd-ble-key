@@ -38,7 +38,6 @@ class BydException(
      *   只有后者才会抛本异常（见 postTokenJson），所以这里加 22 是安全的。
      */
     val isSessionExpired: Boolean get() = code in SESSION_EXPIRED_CODES
-    val isAuthFailed: Boolean get() = code == "3008"
 
     companion object {
         private val SESSION_EXPIRED_CODES = setOf("1002", "1005", "1010", "22")
@@ -102,7 +101,7 @@ internal object BydCloud {
     //     来自 pybyd 参考实现，**官方 App 里没有这个路径** —— 本机官方 `_byd.apk` 的 dex 中，
     //     `getLatestConfig` 只出现在 **`app/config/getLatestConfig`**（retrofit 注解路径）
     //     与 `VehicleRequest$finishGetVehicle$3$getLatestConfig$1`（取车流程里的调用点）。
-    //     旧路径实测（00603768508A-PLATE_1005 / v3.15.72）**15 次调用 0 次成功**，
+    //     旧路径实测（00603768508A / v3.15.72）**15 次调用 0 次成功**，
     //     异常被静默吞掉 ⇒ 能力永远判不出 ⇒ 「闪灯」永远不变「关后备箱」。
     const val EP_LATEST_CONFIG = "/app/config/getLatestConfig"
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
@@ -400,7 +399,10 @@ internal object BydCloud {
         //   另一辆车）设下的覆盖会残留 ⇒ 登录请求会拿着别人的品牌去签名、打 BrandFlag 头。
         //   而**读接口只认「账号 + VIN」，不受品牌影响** ⇒ 用本地默认品牌登录总是可行的；
         //   真正的品牌自适应在**登录响应解析出来之后**才生效（见 [parseCnLoginResponse]）。
-        BrandOverride.reset()
+        //   ★ 3.15.90：改为「**账号变了才清**」。原来无条件 reset ⇒ 每次会话重建
+        //     品牌都归零 ⇒ pickBrandValue 的 rel 表初始值（王朝）再次生效 ⇒ 把
+        //     车辆维度校正好的品牌覆盖回王朝 ⇒ 钛3/U8/腾势控车 246（见 BrandOverride）。
+        BrandOverride.resetIfAccountChanged(config.username)
         val outer = buildCnLoginRequest(config, nowMs, randomHex, serviceTimeMs)
         val response = postSecure(http, config, EP_LOGIN, outer)
         return parseCnLoginResponse(response, config.password, config.targetBrand)
@@ -569,7 +571,7 @@ internal object BydCloud {
         tr("→ $endpoint")
         tr("   请求：serial=$ser ts=$nowMs random=${inner["random"]} identifierType=${idtUsed ?: "默认(有VIN→0)"}")
         AppLog.add("[云] → ${endpoint.substringAfterLast('/')} serial=${ser.take(8)} idt=${idtUsed ?: "-"}" +
-            if (controlPath) "（控车·官方口径）" else "")
+            if (controlPath) "（控车）" else "")
 
         // ★★ 3.14.62 请求量减半（用户「界面从来没能取到过车况」的治理之一）：
         //   原实现每次都是「先发默认 identifierType → 被 240 拒 → 再发一次 2」，
@@ -606,9 +608,9 @@ internal object BydCloud {
         // ★★★ 3.14.188（2026-10-08 深夜）：但**必须让控车链路也能回落到 2** —— 185 只做了前一半。
         //
         //   铁证（`unbound-anon0004`，同一台手机、同一套代码，一天里换过 4 个账号）：
-        //     · 15:28  账号 → 车 PLATE_0001 / 秦L DM-i（imeiMd5 前6 **HASH_C**）
+        //     · 15:28  账号 → 车 秦L DM-i（imeiMd5 前6 **HASH_C**）
         //              `idt=-` → verify **`code=0 msg=success`** → remoteControl `code=0`   ✅ **一次就通**
-        //     · 20:42  换成 PLATE_1003 / 秦PLUS EV（imeiMd5 前6 **HASH_B**）
+        //     · 20:42  换成 秦PLUS EV（imeiMd5 前6 **HASH_B**）
         //              `idt=2` → `code=16 操作密码错误` → `code=3 还有3次`
         //              185 把控车改成 `idt=0` 后 → **`code=240 该功能需要车主认证`**（verify + remoteControl 两端都 240）
         //   ⇒ **这台设备用前一个账号是能控的** ⇒ 不是我们的代码不行；
