@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- ★★★ 2026-10-16（用户）：桌面小组件（4×2）**深色 / 夜间档** ——
+    <!-- ★★★ 2026-10-16（需求方）：桌面小组件（4×2）**深色 / 夜间档** ——
          与 values/colors.xml 的 w_* 同名切换（系统深色模式自动生效，桌面上深浅壁纸都协调）。 -->
     <color name="w_bg">#E6141C2A</color>            <!-- 卡片底：深蓝 90% -->
     <color name="w_stroke">#1FFFFFFF</color>        <!-- 卡片描边：白 12% -->

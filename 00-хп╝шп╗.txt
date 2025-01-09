@@ -1,0 +1,27 @@
+qinl-car 源码分享包（脱敏版） 2026-10-18
+==========================================
+
+一、这是什么
+Android 车辆控制 App（Kotlin）源码工程，可直接用 Android Studio 打开编译。
+核心模块：
+  app/src/main/java/.../ble/     蓝牙数字钥匙链路（扫描/常连/控车时序）
+  app/src/main/java/.../cloud/   云端控车（签名、远程指令）
+  app/src/main/assets/ui/        车机 Web 前端（index.html + app.js + styles.css）
+版本：3.16.55（versionCode 476）
+
+二、怎么编译
+1. Android Studio 打开根目录，等 Gradle sync 完成。
+2. 签名：需自建 keystore，并在 app/build.gradle 里替换签名配置
+   （或先注释掉签名块直接出 debug 包验证功能）。
+3. 首次联调需要填的配置项见《脱敏说明.md》第三节「接收方待填项」。
+
+三、包内文件
+  00-导读.txt      本文件
+  脱敏说明.md      改了什么 / 你还要填什么 / 自检数字
+  app/             主工程源码
+  build.gradle / settings.gradle / gradle.properties / gradle/  工程构建文件
+  README.md        原工程说明
+
+四、注意
+- 本包已做个人信息脱敏，不含任何真实车牌 / VIN / 服务器地址 / 凭据。
+- 对照分析与修改仅限自有设备使用。

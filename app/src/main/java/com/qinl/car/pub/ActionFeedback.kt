@@ -99,7 +99,7 @@ object ActionFeedback {
     }
 
     /**
-     * ★ 3.16.44（用户 2026-10-18「解了又锁」截图）：最近一次**解锁成功**的时刻（任何通道：
+     * ★ 3.16.44（需求方 2026-10-18「解了又锁」截图）：最近一次**解锁成功**的时刻（任何通道：
      *   蓝牙直控 / 云端 / 手动）。0 = 本进程内还没成功解锁过。
      *   用途：BleScanService 的锁车判据在解锁后 8 秒内不启动锁车计时（[BleScanService] 的
      *   `UNLOCK_LOCK_SUPPRESS_MS`）—— 解锁动作会打断判定链，judged 短暂沿用旧低值，
@@ -149,7 +149,7 @@ object ActionFeedback {
      *   BLE 回调线程没有 Looper → 回调永远不来 → 实例泄漏。这里统一 post。
      */
     private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
-        // ★★★ 3.15.94（用户）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
+        // ★★★ 3.15.94（需求方）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
         val resId = officialRes(action, ok)
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null

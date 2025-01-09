@@ -167,7 +167,7 @@ class BleAuthSession(
     }
 
     /**
-     * ★★★ 3.16.31（2026-10-17，PLATE_0013 02:00:00:00:00:13 实机日志铁证）：
+     * ★★★ 3.16.31（2026-10-17，测试车H 02:00:00:00:00:13 实机日志铁证）：
      *   **keyNo 脏值自愈** —— 车机回 keyState=0x00 时不再直接判死，换槽位重试。
      *
      *   证据：同一台车、同一把 dk（15DB4A…C443）
@@ -219,7 +219,7 @@ class BleAuthSession(
             val goodAppRnd = curAppRnd
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
-                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车B 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
                 //   同一把 dk（指纹 E58434…），两版走出相反结果：
                 //     · 3.15.103 实发「软件手表算法」帧 → 车机 2bd8 payload=[1,255] 通过 → 控车成功；
                 //     · 3.16.1  实发「原厂 so」帧     → 车机 2bd8=60(96) 拒绝。
@@ -320,7 +320,7 @@ class BleAuthSession(
                 if (st != 0 && st != 0xFF) { fail("KA 应答 status[9]=0x${st.toString(16)}"); return@attach }
             }
             if (phone.isNullOrEmpty() || pwd.isNullOrEmpty()) { fail("KA 后需用户鉴权：缺 phone/pwd"); return@attach }
-            // ★★★ 3.16.17（2026-10-16 PLATE_0002 实锤）★
+            // ★★★ 3.16.17（2026-10-16 测试车A 实锤）★
             //   老钥匙链路**不做** checkIkeyValid 本地自检拦截 —— 它的 crc 只对内置钥匙物料有效，
             //   真实扫码钥匙恒返回 0（当日日志 12/12 全 0）。在 KA 之后 fail+return 会把随后的
             //   「用户ID帧 / 口令帧」整条掐掉 ⇒ 车机永远收不到认证帧

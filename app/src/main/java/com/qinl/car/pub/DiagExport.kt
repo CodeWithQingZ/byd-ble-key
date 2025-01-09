@@ -15,7 +15,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮。导出日志的时候，
+ * ★★★ 3.16.42（需求方 2026-10-18）：「做一个导出日志的按钮。导出日志的时候，
  *   顺便把示波器真实的渲染图也导出一张。用户可以直接把图和日志文件给 ai
  *   让用户可以自己去诊断问题。日志文件要把用户自定义设置也搭配上。
  *   并且附上这个配置有什么用。」
@@ -245,7 +245,7 @@ object DiagExport {
      *
      * 为什么不并进 AdvancedConfig：那些是「用户天天点的开关」，这里是「导出来给人看」的快照，
      * 两者的生命周期不同（开关跟着 BleRuntime / CredentialManager 走）。
-     * 每条都写清「开/关分别意味着什么」—— 用户要的就是这个。
+     * 每条都写清「开/关分别意味着什么」—— 需求方要的就是这个。
      */
     private fun businessSettingsText(ctx: android.content.Context): String {
         val sb = StringBuilder()

@@ -88,7 +88,7 @@ object WatchQrService {
     /**
      * 启动一次扫码授权。
      *
-     * ★★★ 3.16.3 修（用户 2026-10-16「安卓11为什么弹不出扫码」）：
+     * ★★★ 3.16.3 修（需求方 2026-10-16「安卓11为什么弹不出扫码」）：
      *   旧实现第一行是 `if (running) return` —— **静默丢弃**。只要上一次流程卡在某个
      *   网络 await 上没退出（弱网 / 出码请求挂住时很常见），[running] 就一直是 true，
      *   此后无论点多少次「扫码授权钥匙」都走这条 return：授权弹层能打开、但一张码都不出，
@@ -384,7 +384,7 @@ object WatchQrService {
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
         // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是判新钥匙的关键第三条件
         //   （官方参考实现 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
-        //   此前从没挖过这个字段 ⇒ PLATE_0010 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
+        //   此前从没挖过这个字段 ⇒ 测试车G 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
         val STATE_KEYS = arrayOf("authBluetoothProtocolState", "bluetoothAuthProtocolState")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")
@@ -411,7 +411,7 @@ object WatchQrService {
         val BRAND_KEYS = arrayOf("vehicleBrand", "vehicle_brand", "brandFlag")
         val ENERGY_KEYS = arrayOf("energyType")
         val TBOX_KEYS = arrayOf("tboxVersion")
-        // ★★★ 3.16.19（用户 2026-10-16 铁证追问：「这个版本（3.14.163）是可以扫码的呀。
+        // ★★★ 3.16.19（需求方 2026-10-16 铁证追问：「这个版本（3.14.163）是可以扫码的呀。
         //   是可以扫码获取的，不需要用户输入任何信息。账户和扫码完完全全是分开的。」）：
         //   **扫码线自己就能拿 uid11，不许碰账号体系**。
         //   §根因§：3.14.162 的「全文正则抓号候选」（见下 phoneCandsOf）在后续版本被删掉了，
@@ -546,14 +546,14 @@ object WatchQrService {
         CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "扫码授权")
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd.trim())
 
-        // ★★★ 3.16.18（用户 2026-10-16「老钥匙能不能直接复制 3.15.83 那条路」）：
+        // ★★★ 3.16.18（需求方 2026-10-16「老钥匙能不能直接复制 3.15.83 那条路」）：
         //   **扫码线也落 uid11** —— 这是老钥匙认证真正的命门。
         //    uid11 取值链（LegacyBleFrames.pickUid11）= BLE_WATCH_PHONE → 号码候选
         //      → 登录账号(BYD_USERNAME) → superId 切片。
         //   3.15.83 那条能通的路靠「登录直取」落号（本车 10-12/10-13 日志：
         //      uid11=187****2304「主账户 → 登录账号即车主号」→ 车机 code=1）。
         //   纯扫码用户三个来源都缺 ⇒ 退化 superId 切片 ⇒ 车机 code=40
-        //      （10-16 PLATE_0002 日志原文：「蓝牙 uid 退化：手机号/号码候选/账号均缺」）。
+        //      （10-16 测试车A 日志原文：「蓝牙 uid 退化：手机号/号码候选/账号均缺」）。
         //   ⇒ 扫码时把 watch 域挖到的 phoneNumber 落成 uid11 首选。
         //   ⚠ 只做加法：本机已有合法 11 位号时**绝不覆盖**（守「拿来路不明的值清好号」铁律）。
         // ★★★ 3.16.19（对齐 3.14.163「纯扫码即可拿 uid11」的原实现）：

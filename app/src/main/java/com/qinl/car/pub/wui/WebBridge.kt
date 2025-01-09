@@ -1276,7 +1276,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     private fun saveBrief(json: String) {
         try { briefPrefs().edit().putString("last_brief", json).putLong("last_brief_at", System.currentTimeMillis()).apply() }
         catch (_: Throwable) {}
-        // ★★★ 2026-10-16（用户「再搞一个安卓卡片」）：桌面小组件与本界面**车况同源** ——
+        // ★★★ 2026-10-16（需求方「再搞一个安卓卡片」）：桌面小组件与本界面**车况同源** ——
         //   App 每刷到一次车况，顺手推一次小组件重渲染（只读缓存 + RemoteViews，不联网；
         //   没有 widget 实例时内部直接返回，零开销）。
         try {
@@ -1455,7 +1455,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *   ★ 后端能力预留：界面入口已删（app.js 有说明），勿删。
      */
     /**
-     * ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮。导出日志的时候，
+     * ★★★ 3.16.42（需求方 2026-10-18）：「做一个导出日志的按钮。导出日志的时候，
      *   顺便把示波器真实的渲染图也导出一张…日志文件要把用户自定义设置也搭配上。
      *   并且附上这个配置有什么用。」
      *
@@ -1634,7 +1634,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 try {
                     if (action == "lock") {
                         // ── 蓝牙锁车 ──
-                        // ★★★ 3.16.52（用户 2026-10-18：「手动只锁车 自动保持联动」——
+                        // ★★★ 3.16.52（需求方 2026-10-18：「手动只锁车 自动保持联动」——
                         //   3.16.44 那轮只改了云端腿（CloudLockChain manual=true），
                         //   **蓝牙优先这条腿漏了**：这里原来照走 runLockChain 默认链，
                         //   把 LOCK_STEPS 勾选的熄火/关车窗一起发 ⇒ 蓝牙通道下手动锁车仍联动。
@@ -1724,7 +1724,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         if (bleNoAck && (action == "off" || action == "start")) {
                             val cn = ActionFeedback.cn(action)
                             if (action == "off") {
-                                // ★★★ 3.16.37（用户 2026-10-18：「失败就是失败，成功就是成功。
+                                // ★★★ 3.16.37（需求方 2026-10-18：「失败就是失败，成功就是成功。
                                 //   你这个含糊不清的是啥意思？」）：
                                 //   **去掉「未确认」这一档**。没拿到车端执行结果帧 ⇒ 就记**失败**，
                                 //   并在说明里写清"指令已发出、车机没回执"。不再用"未确认"含糊过去。
@@ -1933,11 +1933,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 //   ⚠ 3.14.177 起不再叫"四联动"：步骤是**多选**的，可能只有一两步。
                 //     文案统一成"联动 / 锁车"两态，与蓝牙侧 BleScanService 的
                 //     "蓝牙联动 / 蓝牙锁车" 保持同一个口径。
-                // ★★★ 3.16.44（用户 2026-10-18：「手动只锁车 自动保持联动」）：
+                // ★★★ 3.16.44（需求方 2026-10-18：「手动只锁车 自动保持联动」）：
                 //   手动点「锁车」= 单条 LOCKDOOR（与官方一致），不再带熄火/关车窗联动；
                 //   联动语义只保留在自动路径（BleScanService）。viaLabel 相应固定为「云端锁车」。
                 val viaLabel = "云端锁车"
-                // ★★★ 3.16.34（用户：「手动控制为什么要报错，不是取消拦截了吗」）：
+                // ★★★ 3.16.34（需求方：「手动控制为什么要报错，不是取消拦截了吗」）：
                 //   手动路径传 guarded=false —— 手动点按钮绝不被自动路径的风控/频控拦截。
                 val oc = com.qinl.car.pub.CloudLockChain.run(
                     onStep = { m -> nativeLog("锁车联动：" + m) },
@@ -2071,7 +2071,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   rssiAvg = null（JSON null）表示当前窗内没有有效样本 → 界面显示「--」。
             val _avg = com.qinl.car.pub.BleScanService.lastRssiAvg
             put("rssiAvg", if (_avg.isNaN()) JSONObject.NULL else _avg)
-            // ★★★ 3.15.104（用户：「自动控车判断为什么用的不是处理后的曲线值？」）：
+            // ★★★ 3.15.104（需求方：「自动控车判断为什么用的不是处理后的曲线值？」）：
             //   把**判定实际用的净化值（judged）**一并下发 —— 示波器「判定曲线」实时那段
             //   原来取的是 rssiAvg（功率域平均窗 med，不参与判定）⇒ 曲线和判决依据对不上
             //   （只有从原生历史读回的那段才是 judged）。现在曲线 = 判定值，同源。
@@ -2167,7 +2167,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             put("year", carTitleYear)
             put("rssiEnter", CredentialManager.getInt(CredentialManager.RSSI_ENTER, -70))
             put("rssiExit", CredentialManager.getInt(CredentialManager.RSSI_EXIT, -80))
-            // ★★★ 3.16.12（用户「只保留媒体蓝牙抑制开关 / 删除关于媒体蓝牙在示波器界面的所有描述」）：
+            // ★★★ 3.16.12（需求方「只保留媒体蓝牙抑制开关 / 删除关于媒体蓝牙在示波器界面的所有描述」）：
             //   媒体侧下发字段**只留开关 + 绑定 + 连接态**三个（供设置页那一行回显）：
             //   · mediaSuppress = 抑制开关（设置页开关状态）
             //   · mediaBound    = 绑定的车机媒体蓝牙经典 MAC（空 = 未绑定）
@@ -2184,14 +2184,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             put("sound", com.qinl.car.pub.ActionFeedback.soundEnabled(act))
             put("autoNear", rt.getBoolean(BleRuntime.AUTO_NEAR, true))
             put("autoFar", rt.getBoolean(BleRuntime.AUTO_FAR, true))
-            // ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关 + 趋势跨度。
+            // ★★★ 3.16.22（需求方 2026-10-16）：「趋势解锁」开关 + 趋势跨度。
             //   开 = 解锁方向改用「**趋势 + 曲率**」判定（不看绝对信号强度）、示波器隐藏解锁阈值线、
             //        设置页放出「趋势跨度」输入框；关 = 回到纯阈值判定（默认）。
-            //   为什么要开关而不是内置：用户原话「好多人是可以用的呀，只是有部分人出现了这个问题，
+            //   为什么要开关而不是内置：需求方原话「好多人是可以用的呀，只是有部分人出现了这个问题，
             //   你不能一刀直接切」—— 只让「揣兜/遮挡罚站」的用户自己开。
             put("nearTrend", BleRuntime.nearTrend(act))
             put("nearTrendWinMs", BleRuntime.nearTrendWinMs(act))
-            // ★★★ 3.16.28（用户 2026-10-16）：「常连模式」开关（字段 alwaysConn）。
+            // ★★★ 3.16.28（需求方 2026-10-16）：「常连模式」开关（字段 alwaysConn）。
             //   0 = 纯广播模式（默认，3.16.x 现行）；1 = GATT 常连模式（3.15.83 那套）。
             //   受限机型（一加/ColorOS）应用层扫描被限流 ⇒ 广播模式连不上/20s 被踢，切这个即可。
             put("alwaysConn", BleRuntime.alwaysConnected(act))
@@ -2204,9 +2204,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   两者**同源**（都由 CredentialManager.lockSteps() 推导），不会互相打架。
             put("lockChain", CredentialManager.lockChainEnabled())
             put("lockSteps", CredentialManager.lockSteps().joinToString(","))
-            // ★★★ 3.15.88（用户）：通知「媒体形态」开关回显（字段 media_style，'1'=开，默认关）。
+            // ★★★ 3.15.88（需求方）：通知「媒体形态」开关回显（字段 media_style，'1'=开，默认关）。
             put("media_style", if (AdvancedConfig.bool("notify.mediaStyle")) "1" else "0")
-            // ★★★ 3.15.91（用户）：示波器触发标注（判定达成的解锁/上锁时刻）—— 前端画竖线用。
+            // ★★★ 3.15.91（需求方）：示波器触发标注（判定达成的解锁/上锁时刻）—— 前端画竖线用。
             put("triggers", JSONArray(com.qinl.car.pub.BleScanService.scopeTriggersJson()))
             // ★ 3.15.17（#228）：原界面回显字段 lockAlarmSound 已删除（锁车告警整条链路移除）。
         }.toString()
@@ -2313,8 +2313,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         nativeLog("离开阈值已更新")
     }
 
-    // ═══════════════ ★★★ 3.16.12（用户 2026-10-16）：媒体蓝牙抑制 ═══════════════
-    //   用户原话：「只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，就不执行自动解锁**，
+    // ═══════════════ ★★★ 3.16.12（需求方 2026-10-16）：媒体蓝牙抑制 ═══════════════
+    //   需求方原话：「只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，就不执行自动解锁**，
     //              这样不就好了吗？」
     //   ⇒ 信号检测 / 抑制阈值（setRssiMediaSuppress）/ 示波器媒体曲线**全部删除**；
     //     下面只剩三个入口：开关（setCarBtSuppress）、状态回显（carBtState）、
@@ -2377,7 +2377,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.16.22（用户 2026-10-16）：**趋势解锁**开关。
+     * ★★★ 3.16.22（需求方 2026-10-16）：**趋势解锁**开关。
      *
      *  开 = 解锁方向改用「**趋势 + 曲率**」判定：
      *    · 判据从「绝对信号强度上穿进入阈值」换成「[趋势跨度] 内信号提升了多少」；
@@ -2398,7 +2398,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.16.22（用户）：**趋势跨度**（单位：秒，5~300，**默认 10**，2026-10-16 定）。
+     * ★★★ 3.16.22（需求方）：**趋势跨度**（单位：秒，5~300，**默认 10**，2026-10-16 定）。
      *  含义 = 往回看多久内的最低净化值，作为算「提升量」的基准。
      *  调大 = 更容易触发（窗口更长，基准更容易取到远处的低值）；调小 = 更严。
      */
@@ -2412,7 +2412,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.16.28（用户 2026-10-16）：「**常连模式**」开关 —— 两套 BLE 连接模型并存，用户自选。
+     * ★★★ 3.16.28（需求方 2026-10-16）：「**常连模式**」开关 —— 两套 BLE 连接模型并存，用户自选。
      *
      *  背景（真机日志实证）：3.15.92 起公版改成纯广播模式（判定源 = 车机广播 RSSI）。
      *  但一加 PLR110 / Android 16 这类机型把**应用层 BLE 扫描**整段限流：
@@ -2449,14 +2449,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setTempPark(v: String) {
         BleRuntime.setTempPark(act, v == "1")
         // ★ 3.16.31：文案纠正 —— 3.16.21 起临时下车**只暂停锁车**，解锁方向完全不受管辖
-        //   （用户原话「临时下车不应该只拦截上锁，解锁功能不能被拦截吧」）。
+        //   （需求方原话「临时下车不应该只拦截上锁，解锁功能不能被拦截吧」）。
         //   旧文案「暂停自动解锁/自动锁车」会让人以为走近也不解，站门外罚站时更困惑。
         nativeLog("临时下车：" + (if (v == "1") "已勾选（暂停自动锁车；走近仍会正常解锁）" else "已取消（恢复自动控制）"))
         try { push("onBleState", bleState()) } catch (_: Throwable) {}
     }
 
     /**
-     * ★★★ 3.15.88（用户 2026-10-12：「部分用户后台保活不下来，让他们可选去测试」）：
+     * ★★★ 3.15.88（需求方 2026-10-12：「部分用户后台保活不下来，让他们可选去测试」）：
      *   通知「媒体形态」开关 —— 开启后常驻通知变成媒体控制卡片（锁屏大按钮 + MediaSession
      *   多一层 Doze 豁免）。落点 [AdvancedConfig.notify.mediaStyle]，由 BleScanService.buildNotification
      *   读取；切完立即让前台服务刷一次通知（渠道/样式当场生效）。
@@ -2879,7 +2879,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.15.9x（用户）：示波器「息屏取样本」开关。
+     * ★★★ 3.15.9x（需求方）：示波器「息屏取样本」开关。
      *   开 = 持 PARTIAL_WAKE_LOCK + 跳过运动门控恒扫，息屏也持续采 RSSI；
      *   关 = 释放锁、恢复省电逻辑。只采样、不发任何控制指令。
      */
@@ -2891,7 +2891,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.15.91（用户）：示波器波形历史 + 触发标注拉取。
+     * ★★★ 3.15.91（需求方）：示波器波形历史 + 触发标注拉取。
      *   返回 {"buf":[{t,raw,filt}...], "triggers":[{t,action}...]} —— 原生侧持久化，
      *   划掉后台也不丢；前端打开示波器时一次性拉回，再叠加实时采样。
      */
@@ -2998,7 +2998,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ── 自定义卡片（3.16.30）─────────────────────────────────────────────
     //
-    //  用户 2026-10-17：「开启巴法云自定义卡片。可以自定义名称和执行命令。
+    //  需求方 2026-10-17：「开启巴法云自定义卡片。可以自定义名称和执行命令。
     //  名称做成输入框，执行命令做成选择框。」
     //
     //  ⚠ 这三个方法**只写本机配置**（prefs），不碰云端 —— 建卡/删卡仍走

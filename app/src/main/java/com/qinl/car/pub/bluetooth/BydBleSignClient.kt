@@ -284,7 +284,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         var gattBusy: Boolean = false
 
         /**
-         * ★★★ 3.16.54（用户 2026-10-18「不管是哪个模式，控制前必须断开重连」）：
+         * ★★★ 3.16.54（需求方 2026-10-18「不管是哪个模式，控制前必须断开重连」）：
          * 等**上一条 GATT 会话**真正收尾（[gattBusy] 落回 false）。控车连接「用完即断」
          * （finish 里 disconnect+close），收尾是异步的 —— 新动作链若抢跑，connectGatt
          * 会撞上还没断干净的旧连接（与常连探针撞车同机理）。
@@ -692,7 +692,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         // ★★★ 3.16.x（2026-10-15 定案）：走哪条握手由 explicitlyLegacy() 按**手表端三条件**决定
         //   （authBluetoothProtocol==1 && authBluetoothProtocolState==1 && dk非空 ⇒ 新钥匙；
         //     任一不中 ⇒ 老钥匙）。三个字段全部来自云端同一次扫码/登录下发，不猜、不降级。
-        //   实测定性：PLATE_0001 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0010 state 未下发 ⇒ 老钥匙。
+        //   实测定性：测试车B proto=1+state=1+dk ⇒ 新钥匙；测试车G state 未下发 ⇒ 老钥匙。
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
         val carProtoState = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO_STATE).trim()
@@ -836,7 +836,7 @@ class BydBleSignClient private constructor(private val context: Context) {
              */
             fun sendCtrlFrame(tag: String) {
                 if (ctrlSent) return
-                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：控制帧改回「软件手表算法优先」，
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车B 实机日志铁证）：控制帧改回「软件手表算法优先」，
                 //   与认证帧同源 —— 整链照抄 3.15.103 那条唯一被实机验证成功过的链，不做混合链。
                 //   铁证：3.15.103 认证帧+控制帧都用软件手表算法 → 认证 2bd8=[1,255] 通过 +
                 //         控制帧回 24e5 执行结果=1 控车成功；3.16.1 两者都用原厂 so → 认证 2bd8=60 拒绝。
@@ -1134,7 +1134,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                 lastDetail = r.exceptionOrNull()?.message ?: "未知"
                 writeDiag("   ✗ uid=$uid11 本轮失败：$lastDetail")
             }
-            // ★★★ 3.16.13（用户 2026-10-16「部分用户扫码无法使用蓝牙」）：
+            // ★★★ 3.16.13（需求方 2026-10-16「部分用户扫码无法使用蓝牙」）：
             //   所有 uid 候选都被车机**明确拒掉**（认证帧 code=40/41、isUserInfoAuthPass=0）
             //   —— 这是「凭据不被车机认可」，不是链路故障。典型人群 = **授权账户**
             //   （非车主本人账号：云端挖到的手机号/密码与车机认的车主号对不上，见日志
@@ -1221,7 +1221,7 @@ class BydBleSignClient private constructor(private val context: Context) {
 
         /**
          * ★★★ 3.16.20（照 3.14.163 的 3.14.161「决定性修复」原样搬回）：
-         *   触发 = 用户 2026-10-16 实机截图
+         *   触发 = 需求方 2026-10-16 实机截图
          *   「解锁失败：老钥匙蓝牙链路失败：so 未产出控制帧（functionId=0x05）」
          *   + 「你复制一条完整的老用户扫码路有这么难吗？」
          *

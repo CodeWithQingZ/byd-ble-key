@@ -96,7 +96,7 @@ object CredentialManager {
     const val BLE_KEY_NO = "ble_key_no"                 // empowerBluetoothKeyNo（进 appRnd 帧）
     // ★★★ 3.16.31：keyNo 的**归属指纹**（写入时那把 dk 的前 8 位）。
     //   keyNo 是「这台车上这把钥匙的槽位号」，换车/换钥匙后旧值必须作废 ——
-    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0013 实证）。
+    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（测试车H 实证）。
     const val BLE_KEY_NO_FP = "ble_key_no_fp"
     const val BLE_WATCH_MAC = "ble_watch_mac"           // 服务器登记 MAC（伪地址，仅供参考）
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
@@ -311,7 +311,7 @@ object CredentialManager {
      *     ③ 老配置里遗留的 `ac_off` 由 [lockSteps] 的 `LOCK_STEP_ALL.filter`
      *        自动丢弃（读时就自愈），不需要任何迁移代码。
      *
-     *   ★★★ 3.16.15（用户 2026-10-16：「把熄火和熄火候选也加进去，但熄火和熄火候选只能选一个，
+     *   ★★★ 3.16.15（需求方 2026-10-16：「把熄火和熄火候选也加进去，但熄火和熄火候选只能选一个，
      *     保持这几个按钮在同一排」）：
      *     **「熄火候选」(ac_off) 加回可选步骤**，顺序 熄火 → 熄火候选 → 关车窗
      *     （关车窗有"车必须先熄火"的前置校验，必须排在两种熄火之后）。
@@ -374,14 +374,14 @@ object CredentialManager {
      *   （WatchBlueToThKeyStatInfo 同源 22 字段），不猜、不降级。
      *
      * ── 2026-10-15 实机定性（用户亲口 + 日志铁证）──
-     *   PLATE_0001（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
+     *   测试车B（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
      *     2bd8 payload=[1,255] 认证通过，实证）
-     *   PLATE_0010（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
+     *   测试车G（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
      *
      * ── 作废的中间方向（勿回退）──
      *   3.16.x 曾试过「按物料分流」（有蓝牙密码+手机号就走老钥匙，出自手机端参考实现
      *   BydBle.watchKeyMaterialReady）。该判据把手表端场景套到我们链路上，把 DK 车
-     *   （PLATE_0001 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
+     *   （测试车B 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
      *   用户定性 + 两台日志反证：手表端三条件才是本链路的正确路由。
      */
     fun isNewBtKeyAuthMode(): Boolean {
@@ -433,7 +433,7 @@ object CredentialManager {
         }
         encryToken?.let { put(BLE_ENCRY_TOKEN, it.trim()) }
         signToken?.let { put(BLE_SIGN_TOKEN, it.trim()) }
-        // ★★★ 3.16.31（PLATE_0013 keyState=0x00 根因）：
+        // ★★★ 3.16.31（测试车H keyState=0x00 根因）：
         //   旧代码 `keyNo?.let { put(...) }` —— 云端**不给** keyNo 时不动旧值，
         //   历史残留（如登录直取写的 2）就永远压着，而重建 spVehiclieBtDKs 用的是
         //   `keyNo ?: 0` ⇒ AppRnd 发 2、spDks 记 0，两处打架，车机直接 keyState=0。

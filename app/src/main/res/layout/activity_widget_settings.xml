@@ -42,11 +42,11 @@
             android:layout_width="match_parent"
             android:layout_height="146dp" />
 
-        <!-- ② 卡片背景（★★★ 2026-10-16 用户：「卡片背景要能自定义替换」）：
+        <!-- ② 卡片背景（★★★ 2026-10-16 需求方：「卡片背景要能自定义替换」）：
              ⓵ 背景图片 —— 从相册选一张图铺满卡片（底层 ImageView，代码裁圆角）；
              ⓶ 不透明度 —— 无图时 = 纯色底的 alpha（与旧版一致）；
                              有图时 = **图片自身**的 alpha（100% 图完全实心、越低越透），
-                             不再压任何白/黑画布（★3.16.32 用户改）。 -->
+                             不再压任何白/黑画布（★3.16.32 需求方改）。 -->
         <TextView style="@style/SectionHeader"
             android:text="卡片背景" />
 
@@ -115,7 +115,7 @@
                     android:textColor="?attr/q_text_muted"
                     android:textSize="12sp" />
 
-                <!-- ⓵b 内置背景（★ 用户 2026-10-17：「内置几张，做几张 SUV 的，做几张轿跑的」）：
+                <!-- ⓵b 内置背景（★ 需求方 2026-10-17：「内置几张，做几张 SUV 的，做几张轿跑的」）：
                      缩略图横排，点击即落盘生效（走与相册自定义**完全相同**的落盘链路）。
                      子项由 WidgetSettingsActivity.buildBuiltinBgRow 按 WidgetCfg.BUILTIN_BG 生成。 -->
                 <TextView
@@ -139,7 +139,7 @@
                         android:orientation="horizontal" />
                 </HorizontalScrollView>
 
-                <!-- 自定义图片规格说明（★ 用户：「在设置里面给用户说明自定义的时候 需要的图片大小、图片格式」） -->
+                <!-- 自定义图片规格说明（★ 需求方：「在设置里面给用户说明自定义的时候 需要的图片大小、图片格式」） -->
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -203,7 +203,7 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- ②c 卡片主题（★ 用户 2026-10-17：「做两套主题 白色和黑色」）：
+        <!-- ②c 卡片主题（★ 需求方 2026-10-17：「做两套主题 白色和黑色」）：
              背景（纯色档/图片遮罩）与文字色绑成一套，保证任何背景下文字都看得清。 -->
         <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
 

@@ -11,7 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
- * ★★★ 3.15.86（用户 2026-10-12）：「锁屏控车卡片」的执行器。
+ * ★★★ 3.15.86（需求方 2026-10-12）：「锁屏控车卡片」的执行器。
  *
  * ## 它解决什么
  * 锁屏/通知栏按钮**没有 Activity** —— 主界面那套 `WebBridge`（构造需要 Activity + WebView）
