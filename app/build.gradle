@@ -450,8 +450,17 @@ android {
         //       ③ BleScanService.onTaskRemoved / onDestroy 安排一次性「秒级自愈」闹钟
         //          （AlarmManager + PendingIntent.getForegroundService，官方豁免路径；30s 节流）；
         //       ④ start() 不再静默吞异常 —— 后台启动被拒时落日志，便于下次核对。
-        versionCode 251
-        versionName "3.14.149"
+        //   ★ 150 加「**锁车四联动开关**」（用户 2026-10-06：「把上锁4联动做个开关 用户可以自由选择。
+        //     如果打开 那么上锁指令，蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」）：
+        //     新增 CredentialManager.LOCK_CHAIN（默认开 = 保持 3.14.116 起的既有行为），
+        //     界面「自动化」卡片加一枚「锁车四联动」开关，两条上锁链共用它：
+        //       · BleLinkage.lockChain()（蓝牙）      · CloudLockChain.chain()（云端）
+        //       开 → 关空调 → 熄火 → 关车窗 → 锁车（蓝牙/云端一致）；
+        //       关 → 只发一条上锁指令，不关空调 / 不熄火 / 不关窗。
+        //     四条上锁路径（手动蓝牙 / 手动云端 / 自动离开·蓝牙 / 自动离开·云端兜底）
+        //     的台账与通知标签同步跟随开关，关掉时不再谎称"联动"。
+        versionCode 252
+        versionName "3.14.150"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

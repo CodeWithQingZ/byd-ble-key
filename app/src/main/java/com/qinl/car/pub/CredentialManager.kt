@@ -109,6 +109,18 @@ object CredentialManager {
     const val CAR_BT_MAC = "car_bt_mac"
     const val CAR_BT_NAME = "car_bt_name"
 
+    // ★★★ 3.14.150（用户 2026-10-06：「把上锁4联动做个开关 用户可以自由选择。
+    //   如果打开 那么上锁指令，蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」）
+    //
+    //   锁车四联动**总开关**，同时作用于两条上锁通道：
+    //     · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.runLockChain]
+    //     · 云端 —— [CloudLockChain.run]
+    //   开（默认）：关空调 → 熄火 → 关车窗 → 锁车
+    //   关：只发一条上锁指令，不关空调 / 不熄火 / 不关窗
+    //
+    //   值语义："1" / 空 = 开；"0" = 关。默认开 = 保持既有行为，老用户升级后体感不变。
+    const val LOCK_CHAIN = "lock_chain"
+
     private lateinit var prefs: SharedPreferences
 
     /** init 失败原因（供日志/界面提示）；null = 正常。 */
@@ -173,6 +185,17 @@ object CredentialManager {
     fun get(key: String, default: String = ""): String = p()?.getString(key, default) ?: default
     fun putInt(key: String, value: Int) { p()?.edit()?.putInt(key, value)?.apply() }
     fun getInt(key: String, default: Int = 0): Int = p()?.getInt(key, default) ?: default
+
+    /**
+     * ★ 3.14.150：锁车四联动是否开启（默认开）。
+     *
+     * 两条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain]）**共用**本判据，
+     * 保证界面那一个开关同时决定两边的行为，不会一边四联动一边单锁。
+     *
+     * 只有显式存过 "0" 才算关；空串 / 读不到（加密存储降级）一律按**开**处理 ——
+     * 与 [get] 的默认值语义一致，且避免存储故障让功能静默退化。
+     */
+    fun lockChainEnabled(): Boolean = get(LOCK_CHAIN, "1") != "0"
 
     /**
      * ★★★ 3.14.91：**唯一的协议族判据** —— 全部调用点必须共用，杜绝再次分叉。

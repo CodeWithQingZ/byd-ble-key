@@ -1278,29 +1278,32 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 com.qinl.car.pub.BleScanService.beginAction()
                 try {
                     if (action == "lock") {
-                        // ── 蓝牙锁车 = 联动链：熄火 → 关窗 → 锁车 ──
+                        // ── 蓝牙锁车 = 上锁链：开关开 = 关空调 → 熄火 → 关车窗 → 锁车；关 = 只锁车 ──
+                        // ★ 3.14.150：文案 / 台账标签随「锁车四联动」开关走（关掉时不能再叫"联动"）。
+                        val chainOn = CredentialManager.lockChainEnabled()
+                        val viaLabel = if (chainOn) "蓝牙联动" else "蓝牙锁车"
                         val oc = com.qinl.car.pub.bluetooth.BleLinkage.runLockChain(act, mac) { m ->
-                            nativeLog("锁车联动：" + m)
+                            nativeLog("锁车：" + m)
                         }
                         if (oc.keyOk) {
                             push("onCmd", JSONObject().apply {
                                 put("action", action)
                                 put("ok", true)
-                                put("note", "蓝牙联动完成")
+                                put("note", if (chainOn) "蓝牙联动完成" else "蓝牙已锁车")
                                 put("detail", oc.detail)
                             }.toString())
-                            nativeLog("控车 lock → 蓝牙联动成功（${oc.okCount}/${oc.total}）：${oc.detail}")
-                            ActionFeedback.report(act, action, true, "蓝牙联动", oc.detail)
+                            nativeLog("控车 lock → $viaLabel 成功（${oc.okCount}/${oc.total}）：${oc.detail}")
+                            ActionFeedback.report(act, action, true, viaLabel, oc.detail)
                             // ★ 2026-09-29：控制日志（用户要求）—— 蓝牙通道也要进台账
                             CmdLogStore.add(act, CmdLogStore.Item(
                                 ts = System.currentTimeMillis(), action = action,
-                                cn = ActionFeedback.cn(action), via = "蓝牙联动", ok = true,
+                                cn = ActionFeedback.cn(action), via = viaLabel, ok = true,
                                 detail = oc.detail, costMs = System.currentTimeMillis() - tStart,
                                 trigger = "手动", rssi = logRssi(),
                                 phone = CmdLogStore.phoneState(act)))
                             return@launch
                         }
-                        nativeLog("控车 lock → 蓝牙联动未锁上（${oc.detail}），自动转远程")
+                        nativeLog("控车 lock → $viaLabel 未锁上（${oc.detail}），自动转远程")
                     } else {
                         val ble = BydBleSignClient.getInstance(act).executeSignedCommand(mac, bleCode!!)
                         val bleOk = ble.isSuccess && ble.getOrNull()?.isNotBlank() == true
@@ -1450,24 +1453,33 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 // ★★★ 3.14.116（用户 2026-10-04 定案「关空调 → 熄火 → 关窗 → 锁车 四联动」）：
                 //   云端锁车不再是单条 LOCKDOOR —— 串行跑四联动链（见 CloudLockChain）。
                 //   每一步都等云端回执（车端执行确认）才发下一步，中间不加任何 sleep。
+                // ★ 3.14.150：这个分支的文案要跟着「锁车四联动」开关走 ——
+                //   关掉时 CloudLockChain.chain() 只返回一条 lock（单上锁），
+                //   再报"云端四联动完成"就是假消息，通知/台账都会误导用户。
+                val chainOn = CredentialManager.lockChainEnabled()
+                val viaLabel = if (chainOn) "云端四联动" else "云端锁车"
                 val oc = com.qinl.car.pub.CloudLockChain.run { m -> nativeLog("锁车联动：" + m) }
                 val good = oc.keyOk
                 push("onCmd", JSONObject().apply {
                     put("action", "lock")
                     put("ok", good)
                     put("confirmed", good)
-                    put("note", if (good) "云端四联动完成" else "未锁上")
+                    put("note", when {
+                        good && chainOn -> "云端四联动完成"
+                        good -> "已锁车"
+                        else -> "未锁上"
+                    })
                     put("detail", oc.detail)
-                    put("via", "云端联动")
+                    put("via", viaLabel)
                 }.toString())
-                ActionFeedback.report(act, "lock", good, "云端联动", oc.detail)
+                ActionFeedback.report(act, "lock", good, viaLabel, oc.detail)
                 CmdLogStore.add(act, CmdLogStore.Item(
                     ts = System.currentTimeMillis(), action = "lock",
-                    cn = ActionFeedback.cn("lock"), via = "云端联动", ok = good,
+                    cn = ActionFeedback.cn("lock"), via = viaLabel, ok = good,
                     detail = oc.detail, costMs = System.currentTimeMillis() - tStart,
                     trigger = "手动", rssi = logRssi(),
                     phone = CmdLogStore.phoneState(act)))
-                nativeLog("控车 lock → 云端四联动（${oc.okCount}/${oc.total}）：${oc.detail}")
+                nativeLog("控车 lock → $viaLabel（${oc.okCount}/${oc.total}）：${oc.detail}")
             } else if (action == "windows" && briefBool("engine_on") == true) {
                 nativeLog("关窗：车况显示车辆已启动 → 先排一条「熄火」，完成后再关窗")
                 push("onCmdChain", JSONObject().apply {
@@ -1638,6 +1650,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             put("sound", com.qinl.car.pub.ActionFeedback.soundEnabled(act))
             put("autoNear", rt.getBoolean(BleRuntime.AUTO_NEAR, true))
             put("autoFar", rt.getBoolean(BleRuntime.AUTO_FAR, true))
+            // ★ 3.14.150：锁车四联动开关（界面「自动化」卡片回显用）。
+            //   同一个开关同时决定**蓝牙**与**云端**两条上锁链走四联动还是单上锁。
+            put("lockChain", CredentialManager.lockChainEnabled())
         }.toString()
     } catch (_: Throwable) {
         // ★ JavaBridge 线程抛异常 = 进程崩溃（JS 启动必调本方法），失败给安全空状态
@@ -1685,6 +1700,26 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setAutoFar(v: String) {
         act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean(BleRuntime.AUTO_FAR, v == "1").apply()
+    }
+
+    /**
+     * ★ 3.14.150：锁车四联动开关。
+     *
+     * 用户 2026-10-06 原话：「把上锁4联动做个开关 用户可以自由选择。如果打开 那么上锁指令，
+     *   蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」
+     *
+     * 落点：写 [CredentialManager.LOCK_CHAIN]，由
+     *   · [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]（蓝牙通道）
+     *   · [com.qinl.car.pub.CloudLockChain.chain]（云端通道）
+     * 共同读取 —— 所以一个开关同时管两条通道，不会一边四联动一边单锁。
+     */
+    @JavascriptInterface
+    fun setLockChainEnabled(v: String) {
+        CredentialManager.put(CredentialManager.LOCK_CHAIN, if (v == "1") "1" else "0")
+        nativeLog(
+            if (v == "1") "锁车四联动已开启（关空调 → 熄火 → 关车窗 → 锁车）"
+            else "锁车四联动已关闭（上锁只发一条锁车指令）"
+        )
     }
 
     /** 音效开关（主页右上角 🔊/🔇） */

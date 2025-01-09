@@ -3,6 +3,8 @@ package com.qinl.car.pub.bluetooth
 import android.content.Context
 import android.util.Log
 
+import com.qinl.car.pub.CredentialManager
+
 /**
  * ★★★ 3.14.38：蓝牙侧「锁车联动」。
  *
@@ -75,12 +77,20 @@ object BleLinkage {
      *
      * 关空调 / 熄火 / 关窗的码缺失时会自动从链中剔除（并在 [Outcome.detail] 里说明），
      * 但**锁车这一步永远在**（0x07 已真机标定）。
+     *
+     * ★ 3.14.150：受「锁车四联动」总开关（[CredentialManager.LOCK_CHAIN]）控制 ——
+     *   关掉时**直接退化成单条上锁**（只有 0x07），与云端侧 [com.qinl.car.pub.CloudLockChain]
+     *   共用同一个开关，保证蓝牙/云端行为一致。
      */
-    fun lockChain(): List<Step> = buildList {
-        codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "关空调", it)) }
-        codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
-        codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
-        add(Step("lock", "锁车", 0x07))
+    fun lockChain(): List<Step> {
+        // 用户在界面关掉「锁车四联动」→ 单上锁：不关空调、不熄火、不关窗。
+        if (!CredentialManager.lockChainEnabled()) return listOf(Step("lock", "锁车", 0x07))
+        return buildList {
+            codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "关空调", it)) }
+            codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
+            codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
+            add(Step("lock", "锁车", 0x07))
+        }
     }
 
     /** 仅用于展示：本机可用的联动链描述（不含码值）。 */
@@ -130,10 +140,15 @@ object BleLinkage {
                 .format(step.code))
         }
 
+        // ★ 3.14.150：开关关掉时链里**本来就只有锁车**，不该报"码未取到，本步跳过"
+        //   （那会让人误以为漏做了联动）。只有开关开着、且码确实缺失时才如实说明。
+        val chainOn = CredentialManager.lockChainEnabled()
         val skipped = buildList {
-            if (codeOf("TURN_OFF_AC") == null) add("关空调")
-            if (codeOf("STALL_VEHICLE") == null) add("熄火")
-            if (codeOf("RISE_AUTO_WINDOW") == null) add("关车窗")
+            if (chainOn) {
+                if (codeOf("TURN_OFF_AC") == null) add("关空调")
+                if (codeOf("STALL_VEHICLE") == null) add("熄火")
+                if (codeOf("RISE_AUTO_WINDOW") == null) add("关车窗")
+            }
         }
         val detail = buildString {
             append(notes.joinToString(" → "))

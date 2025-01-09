@@ -1048,6 +1048,12 @@
     $('swNear').classList.toggle('on', !!st.autoNear);
     $('swFar').classList.toggle('on', !!st.autoFar);
     $('swKeeper').classList.toggle('on', !!st.running);
+    /* ★ 3.14.150：锁车四联动开关回显。
+       后端 bleStatus 的 lockChain 恒为布尔（CredentialManager.lockChainEnabled()），
+       默认开 —— 所以用 !== false 兜底，只有明确 false 才算关。 */
+    var lcOn = st.lockChain !== false;
+    $('swLockChain').classList.toggle('on', lcOn);
+    setLockChainHint(lcOn);
 
     /* ★★★ 3.14.96：钥匙来源直接决定蓝牙能不能用 ——
        「扫码授权」= 车机唯一认证通过过的那把（09-30 成功 dk=E58434）；
@@ -1172,6 +1178,28 @@
     call('setSoundEnabled', on ? '0' : '1');
     renderSound({ sound: !on });
     toast(on ? '操作音效已关闭' : '操作音效已开启', 'ok');
+  });
+
+  /* ★★★ 3.14.150：锁车四联动说明文案 —— 开关两种状态共用一份，避免两处文案漂移。
+     （函数声明会提升，renderBle 里可以安全调用到。） */
+  function setLockChainHint(on) {
+    var el = $('lockChainHint');
+    if (!el) return;
+    el.className = 'hint';
+    el.textContent = on
+      ? '上锁 = 关空调 → 熄火 → 关车窗 → 锁车（蓝牙与云端一致）'
+      : '上锁只发一条锁车指令，不关空调 / 不熄火 / 不关窗';
+  }
+
+  /* ★★★ 3.14.150：锁车四联动总开关 —— 一枚开关同时作用于蓝牙与云端两条上锁通道。
+     开：BleLinkage / CloudLockChain 都走四联动；关：两边都只发单条上锁。 */
+  $('swLockChain').addEventListener('click', function () {
+    var on = !this.classList.contains('on');
+    this.classList.toggle('on', on);
+    haptic(on ? 'light' : 'medium');
+    call('setLockChainEnabled', on ? '1' : '0');
+    setLockChainHint(on);
+    toast(on ? '锁车四联动已开启' : '锁车四联动已关闭（只锁车）', 'ok');
   });
 
   [['swNear', 'setAutoNear'], ['swFar', 'setAutoFar']].forEach(function (p) {

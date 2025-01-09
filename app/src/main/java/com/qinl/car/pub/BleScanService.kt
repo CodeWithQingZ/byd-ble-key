@@ -1503,6 +1503,9 @@ class BleScanService : Service() {
                 beginAction()
                 var bleOk = false
                 var bleDetail = ""
+                // ★ 3.14.150：锁车四联动开关 —— 关掉时上锁只发单条 0x07，台账/通知标签也要跟着改
+                //   （再写"蓝牙联动"会让人以为空调 / 发动机 / 车窗都处理过了）。
+                var lockChainOn = true
                 try {
                     if (isUnlock) {
                         val r = try {
@@ -1514,9 +1517,10 @@ class BleScanService : Service() {
                         bleOk = r.isSuccess && r.getOrNull()?.isNotBlank() == true
                         bleDetail = r.getOrNull() ?: r.exceptionOrNull()?.message ?: "未知"
                     } else {
-                        // 自动锁车走联动链（熄火 → 关窗 → 锁车），与手动锁车一致。
+                        // 自动锁车走上锁链：开关开 = 关空调 → 熄火 → 关车窗 → 锁车；关 = 只发锁车。
+                        lockChainOn = CredentialManager.lockChainEnabled()
                         val oc = com.qinl.car.pub.bluetooth.BleLinkage
-                            .runLockChain(this@BleScanService, mac) { m -> log("自动锁车联动：" + m) }
+                            .runLockChain(this@BleScanService, mac) { m -> log("自动锁车：" + m) }
                         bleOk = oc.keyOk
                         bleDetail = oc.detail
                     }
@@ -1532,7 +1536,8 @@ class BleScanService : Service() {
                     CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                         ts = System.currentTimeMillis(), action = action,
                         cn = ActionFeedback.cn(action),
-                        via = if (isUnlock) "蓝牙直控" else "蓝牙联动",
+                        via = if (isUnlock) "蓝牙直控"
+                        else if (lockChainOn) "蓝牙联动" else "蓝牙锁车",
                         ok = true, detail = bleDetail,
                         costMs = System.currentTimeMillis() - t0,
                         trigger = trig, rssi = rssiForLog(), phone = phoneSt))
@@ -1546,7 +1551,8 @@ class BleScanService : Service() {
                 CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                     ts = System.currentTimeMillis(), action = action,
                     cn = ActionFeedback.cn(action),
-                    via = if (isUnlock) "蓝牙直控·失败" else "蓝牙联动·失败",
+                    via = if (isUnlock) "蓝牙直控·失败"
+                    else if (lockChainOn) "蓝牙联动·失败" else "蓝牙锁车·失败",
                     ok = false, detail = bleDetail,
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trig, rssi = rssiForLog(), phone = phoneSt))
@@ -1743,7 +1749,11 @@ class BleScanService : Service() {
         if (state == "far") {
             val phoneSt = CmdLogStore.phoneState(this@BleScanService)
             val t0 = System.currentTimeMillis()
-            val oc = com.qinl.car.pub.CloudLockChain.run { m -> log("自动锁车联动：" + m) }
+            // ★ 3.14.150：受「锁车四联动」开关控制 —— 关掉时 CloudLockChain 只发一条 lock，
+            //   台账 / 通知标签随之改成"云端锁车"，不再谎称"联动"。
+            val lockChainOn = CredentialManager.lockChainEnabled()
+            val viaTag = if (lockChainOn) "云端联动" else "云端锁车"
+            val oc = com.qinl.car.pub.CloudLockChain.run { m -> log("自动锁车：" + m) }
             val good = oc.keyOk
             val d = oc.detail
             log("自动锁车 → ${if (good) "成功" else "失败"}：$d")
@@ -1755,10 +1765,10 @@ class BleScanService : Service() {
             }
             CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = "lock",
-                cn = ActionFeedback.cn("lock"), via = "云端联动", ok = good,
+                cn = ActionFeedback.cn("lock"), via = viaTag, ok = good,
                 detail = d, costMs = System.currentTimeMillis() - t0,
                 trigger = "自动·离开", rssi = rssiForLog(), phone = phoneSt))
-            ActionFeedback.report(this@BleScanService, "lock", good, "云端联动·自动", d)
+            ActionFeedback.report(this@BleScanService, "lock", good, "$viaTag·自动", d)
             return
         }
         val action = if (state == "near") "unlock" else "lock"

@@ -45,13 +45,23 @@ object CloudLockChain {
         val keyOk: Boolean
     )
 
-    /** 四联动链定义。顺序即执行顺序。 */
-    fun chain(): List<Step> = listOf(
-        Step("ac_off", "关空调"),
-        Step("off", "熄火"),
-        Step("windows", "关车窗"),
-        Step("lock", "锁车"),
-    )
+    /**
+     * 四联动链定义。顺序即执行顺序。
+     *
+     * ★ 3.14.150：受「锁车四联动」总开关（[CredentialManager.LOCK_CHAIN]）控制 ——
+     *   关掉时退化成**单条锁车**（只发 `lock`），与蓝牙侧
+     *   [com.qinl.car.pub.bluetooth.BleLinkage.lockChain] 共用同一开关。
+     */
+    fun chain(): List<Step> {
+        // 用户在界面关掉「锁车四联动」→ 单上锁：不关空调、不熄火、不关窗。
+        if (!CredentialManager.lockChainEnabled()) return listOf(Step("lock", "锁车"))
+        return listOf(
+            Step("ac_off", "关空调"),
+            Step("off", "熄火"),
+            Step("windows", "关车窗"),
+            Step("lock", "锁车"),
+        )
+    }
 
     /** 仅用于展示：本链的中文步骤名（不含码值）。 */
     fun labels(): List<String> = chain().map { it.label }
