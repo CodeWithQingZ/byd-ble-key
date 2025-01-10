@@ -37,6 +37,18 @@ class BydBleSignClient private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "BydBleSignClient"
+
+        /**
+         * ★★★ 3.14.151：老钥匙「进程内逐步诊断」总开关。**出厂一律 false。**
+         *
+         *   libJniBtLib.so 是进程级全局有状态的黑盒（createKaFrame 覆写会话 G_dh，
+         *   setSocG2/checkIkeyValid 改会话态），而这些态**跨握手持久** ⇒ 诊断一旦跑过，
+         *   后续握手会连环失败（10-04 真机：跑过诊断的 134 次挂 130 次，没跑过的 34 次过 33 次）。
+         *   官方 BydAutoKey 把同类自检放进 `:probe` 独立进程（NativeProbeService）正是这个原因。
+         *   ⇒ 只在**专门排查**时把它改成 true，并务必用独立进程跑；生产构建永远 false。
+         */
+        private const val LEGACY_INPROC_DIAG = false
+
         // ★ 3.8.5：20s → 45s。前置序列本身就是 3 帧×2 遍 = 6 次写，
         //   其中 WakeUp 两遍都不应答、各要等满 FRAME_WAIT_MS(3s)，最坏 18s；
         //   之后还有 AppRnd(最多两遍) → AuthKa → authResult → 控制帧。
@@ -1720,15 +1732,32 @@ class BydBleSignClient private constructor(private val context: Context) {
                             2 -> "车机对 UserId/Pwd 帧无应答 —— 版本帧/KA 帧都通了、只有认证不通 ⇒ 属「凭据/密文输入」问题，见上方 [0]~[14] 逐步诊断"
                             else -> "车机未回执行结果"
                         }
-                        // ★ 2026-10-04：就在这里跑**完整诊断**（含 [14] 凭据枚举自检）——
-                        //   此时真实握手已放弃，诊断再怎么搅动 so 会话态都无所谓；
-                        //   而真实握手全程走的是纯净官方顺序（诊断已从 feedKa 中移除）。
-                        try {
-                            LegacyBleDiag.run(object : LegacyBleDiag.ICollector {
-                                override fun add(line: String) = writeDiag(line)
-                            }, uid11, pwd14, pwdHex, lastKaPl)
-                        } catch (t: Throwable) {
-                            writeDiag("   ⚠ 诊断异常：${t.javaClass.simpleName}: ${t.message}")
+                        // ★★★ 3.14.151（2026-10-06）：**生产路径彻底停用进程内诊断**。
+                        //
+                        //   铁证 = phone-20261004.log 真实车机、171 次老钥匙握手（10-04 全天）：
+                        //     · 本轮和上一轮都没跑过诊断 → 33/34 通过（97%）
+                        //     · 只要本轮或上一轮跑过诊断 → 130/134 失败（97%）
+                        //     · 15:48:28~16:12:15 出现过连续 37 次 100% 通过 —— 那一段全程零诊断
+                        //   原因：libJniBtLib.so 是**进程级全局有状态**的黑盒：
+                        //     createKaFrame 覆写会话 G_dh；setSocG2 / checkIkeyValid /
+                        //     createUserIdFrame 都改会话态；而这些状态**跨握手持久**——
+                        //     下一轮开头只做 setBluetoothVersion(1)+clearVerifyCode+createKaFrame，
+                        //     并不能把被搅乱的态完整复位。
+                        //   ⇒ 一次失败触发诊断 ⇒ 污染下一轮 ⇒ 下一轮必失败 ⇒ 又触发诊断……
+                        //     形成**失败自锁**（这正是 15:22~15:48 连挂 80 次、16:17~16:19 连挂 13 次的样子）。
+                        //   官方 BydAutoKey 就是为此把原厂库自检放进**独立进程**：
+                        //     AndroidManifest.xml → NativeProbeService，`android:process=":probe"`。
+                        //   ⇒ 结论：握手进程里**一个诊断调用都不许跑**。要看诊断，另起独立进程看。
+                        if (LEGACY_INPROC_DIAG) {
+                            try {
+                                LegacyBleDiag.run(object : LegacyBleDiag.ICollector {
+                                    override fun add(line: String) = writeDiag(line)
+                                }, uid11, pwd14, pwdHex, lastKaPl)
+                            } catch (t: Throwable) {
+                                writeDiag("   ⚠ 诊断异常：${t.javaClass.simpleName}: ${t.message}")
+                            }
+                        } else {
+                            writeDiag("   · 进程内诊断已停用（3.14.151）—— 它会把 so 会话态搅乱并让后续握手连挂；如需排查请走独立进程")
                         }
                         fin(Result.failure(Exception("老钥匙链路失败：$why")))
                         return

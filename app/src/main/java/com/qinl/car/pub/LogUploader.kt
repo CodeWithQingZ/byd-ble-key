@@ -230,7 +230,19 @@ object LogUploader {
         //   实测「19:50 蓝牙失败 → 19:54 点上传」传上来的只有 19:54 的靠近诊断，
         //   失败过程一行都看不到（实机踩到，白跑一轮）。
         //   改读文件：readRecent(600) 覆盖最近数百行，含 [蓝牙] 握手/认证细节。
-        val lines = try {
+        // ★★★ 3.14.152：把「最近一次崩溃栈」并入上传内容（**放最前面**）。
+        //   历史坑：AppLog.lastCrash 只在 reportBody()（导出/邮件）里被拼接，而上传走的是
+        //   readRecent()（读日志文件尾部）—— 于是从上传功能上线起，崩溃堆栈**一次都没传上来过**。
+        //   用户报「打开几秒就闪退」，我们手上却只有它死之前的普通日志，根本判不了真因。
+        //   现在直接读 CrashHandler 的 crash.log 前置几行，接收端一眼可见。
+        val crashLines = try {
+            val c = appCtx?.let { com.qinl.car.pub.CrashHandler.lastCrash(it) }.orEmpty()
+            if (c.isBlank()) emptyList() else
+                listOf("==== 最近一次崩溃记录（crash.log）====") +
+                    c.split("\n").filter { it.isNotBlank() } +
+                    listOf("==== 崩溃记录结束 ====")
+        } catch (_: Throwable) { emptyList() }
+        val lines = crashLines + try {
             readRecent(600).split("\n").filter { it.isNotBlank() }
         } catch (_: Throwable) { emptyList() }
         if (lines.isEmpty()) {

@@ -138,9 +138,29 @@ class MainActivity : AppCompatActivity() {
         web.loadUrl("file:///android_asset/ui/index.html")
         AppLog.add("启动③：界面 index.html 已加载")
 
-        // 启动即拉起蓝牙守护（走近解锁依赖它；没权限时服务自己会记录原因并退出）
-        com.qinl.car.pub.BleScanService.start(this)
-        AppLog.add("启动④：蓝牙守护服务已拉起 → onCreate 全部完成")
+        // 启动即拉起蓝牙守护（走近解锁依赖它）。
+        // ★★★ 3.14.152（修「打开几秒就闪退」）：**先看权限，再决定拉不拉**。
+        //   以前是无条件 startForegroundService → 服务进去必抛（缺 BLUETOOTH_*）→ stopSelf
+        //   → onDestroy 排 2 秒自愈 → 再抛 …… 变成每 2 秒一轮的自杀循环；
+        //   且每一轮都在走 startForegroundService，一旦某轮没能在 5 秒内进前台，
+        //   系统就抛 "did not start in time" 把进程杀掉 —— 用户看到的就是「打开几秒自己闪退」。
+        //   现在缺权限**不拉服务**（只提示去授权），从源头上没有这条循环。
+        if (com.qinl.car.pub.BleScanService.hasPermissions(this)) {
+            com.qinl.car.pub.BleScanService.start(this)
+            AppLog.add("启动④：蓝牙守护服务已拉起 → onCreate 全部完成")
+        } else {
+            AppLog.add(
+                "启动④：缺少蓝牙权限 → **不拉起**蓝牙服务（避免 2 秒自杀循环）；" +
+                    "请在系统设置里允许「附近的设备」后重开 App"
+            )
+            try {
+                android.widget.Toast.makeText(
+                    this,
+                    "缺少「附近的设备」权限，自动解锁不可用 —— 请到「系统设置 → 应用 → BYD 控车 → 权限」允许后重开 App",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            } catch (_: Throwable) {}
+        }
 
         // ★ 3.14.21（用户指令「把自动解锁权限放开」）：启动后自动把「走近自动解锁」依赖的
         //   全部权限一次要齐（通知 / 附近的设备 / 定位 / 电池优化白名单），
@@ -343,6 +363,10 @@ class MainActivity : AppCompatActivity() {
      *     直到真正加进白名单为止。
      */
     private var batteryAsked = false
+
+    /** ★ 3.14.152：界面是否在前台 —— 电池授权页只在前台时才自动跳（避免在后台把设置页顶到用户脸上）。 */
+    private var uiResumed = false
+
     private fun ensureBatteryWhitelist() {
         if (batteryAsked) return
         try {
@@ -366,9 +390,24 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             batteryAsked = true
-            KeepAliveHelper.markBatteryPrompted(this)   // ★3.14.46：落盘，保证只自动弹一次
-            AppLog.add("自动解锁权限：不在电池优化白名单 → 直接拉起系统授权页（仅此一次）")
-            KeepAliveHelper.requestIgnoreBatteryOptimizations(this)
+            // ★★★ 3.14.152（修「打开几秒自己就跳走 / 像闪退」）：
+            //   原来这里是**同步 startActivity**，而它由启动后 700ms 的
+            //   autoGrantAutoUnlockPermissions() 末尾直接调用 —— 于是启动 0.7 秒内
+            //   「系统权限框 + 3.5 秒的 CDM 关联框 + 系统设置页」挤在一起连轴弹，
+            //   用户观感就是「App 刚打开自己就没了」（设备日志 08:57:49 实证：
+            //   权限申请与「直接拉起系统授权页」发生在同一秒）。
+            //   现在：① 延后 12 秒，等权限框 / CDM 框先处理完；
+            //        ② 只在本界面**仍在前台**时才跳；
+            //        ③ 没跳成**不落 prompted 标记** → 下次启动还会提醒，功能不退化。
+            web.postDelayed({
+                if (uiResumed && !isFinishing && !isDestroyed) {
+                    KeepAliveHelper.markBatteryPrompted(this)   // ★3.14.46：真正跳了才落盘
+                    AppLog.add("自动解锁权限：不在电池优化白名单 → 延后拉起系统授权页（仅此一次）")
+                    KeepAliveHelper.requestIgnoreBatteryOptimizations(this)
+                } else {
+                    AppLog.add("自动解锁权限：界面不在前台 → 跳过自动弹电池授权页（设置页「申请电池白名单」可手动补）")
+                }
+            }, 12_000)
         } catch (t: Throwable) {
             AppLog.add("电池白名单授权异常 " + (t.message ?: t.javaClass.simpleName))
         }
@@ -376,6 +415,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        uiResumed = true   // ★ 3.14.152：电池授权页的自动跳转只在前台时执行（见 ensureBatteryWhitelist）
         bridge?.attachBleLog()
         web.postDelayed({
             bridge?.pushBleState()
@@ -391,6 +431,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        uiResumed = false   // ★ 3.14.152：离开前台后，电池授权页的延迟跳转不再执行
         bridge?.detachBleLog()
         super.onPause()
     }

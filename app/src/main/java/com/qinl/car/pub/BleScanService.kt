@@ -590,6 +590,22 @@ class BleScanService : Service() {
             if (!isRunning) stopSelf()
             return START_STICKY
         }
+        // ★★★ 3.14.152（修「打开几秒就闪退」）：**缺权限就当场收工，绝不尝试进前台**。
+        //   证据（用户 unbound-anon0001 / 20261007.log，App 3.14.151）：
+        //     08:57:48 服务创建（第 1 次）→ ✗ 缺蓝牙权限 → 进前台失败（FGS 权限校验）
+        //       → 服务被回收 → 排 2 秒自动复活 → 第 2 次 …… 第 4 次，48 秒里一直在连轴转。
+        //   危害不止刷日志：
+        //     · 每一轮都要走 startForegroundService；只要有一轮没能在 5 秒内进前台，
+        //       系统就抛 "did not start in time" 把进程打死 ⇒ 用户看到的「打开几秒自己闪退」；
+        //     · 2 秒一轮的闹钟会不停唤醒进程，白耗电。
+        //   现在：缺权限 → 记一条可执行的指引 → 立即 stopSelf（没进前台就踩不到 5 秒契约），
+        //   并且 onDestroy 那边也不再排自愈（见那里的同款判断）。
+        //   ⚠ 权限属于"等人去授权"的状态，重试没有意义 —— 所以这里**不做任何退避/重试**。
+        if (!hasPermissions(this)) {
+            log("✗ 缺少蓝牙权限，服务无法启动 —— 请到「系统设置 → 应用 → BYD 控车 → 权限」里允许「附近的设备」（授权后重开 App 即可；本次不再自动重试）")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         // ★★★ 3.14.141（CDM 探针）：系统唤醒通道到达 —— **只记日志，不做任何判定/动作**。
         //   能走到这里本身就证明「系统在后台合法拉起前台服务」这条通道是通的
         //   （凭 Manifest 的 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND 豁免）。
@@ -1636,6 +1652,13 @@ class BleScanService : Service() {
         } catch (t: Throwable) {
             log("告警通知发送失败：${t.message ?: t.javaClass.simpleName}")
         }
+        // ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
+        //   铃声受开关门控 —— 静音时**只保留上面那条通知**（车没锁上的事实不能瞒着用户，
+        //   否则就变成了"静音=假装锁好了"）。用户随时能在设置页把这枚开关打开。
+        if (!lockAlarmSoundAllowed()) {
+            log("告警：按设置静音（通知照常保留，点通知栏「停止告警」可关）")
+            return
+        }
         if (alarmPlayer == null) {
             try {
                 val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
@@ -1660,6 +1683,21 @@ class BleScanService : Service() {
                 alarmPlayer = null
             }
         }
+    }
+
+    /**
+     * ★ 3.14.152：告警铃声是否允许响 —— **两个开关同时满足**才响：
+     *   · 本版新增的「锁车失败告警音」（[CredentialManager.LOCK_ALARM_SOUND]），默认开；
+     *   · 主页那个全局音效开关（[com.qinl.car.pub.ActionFeedback.soundEnabled]），默认开。
+     * 这样 🔇 一键静音对"所有声音"都成立（符合用户直觉），
+     * 而新开关让"只想干掉告警铃、保留其它操作音"的用户也能单独关。
+     * 任一步读值失败 → 按**开**处理（安全类提醒不因存储故障静默失效）。
+     */
+    private fun lockAlarmSoundAllowed(): Boolean = try {
+        com.qinl.car.pub.CredentialManager.lockAlarmSoundEnabled() &&
+            com.qinl.car.pub.ActionFeedback.soundEnabled(this)
+    } catch (_: Throwable) {
+        true
     }
 
     /** 停告警：停铃声 + 撤通知。 */
@@ -2067,8 +2105,17 @@ class BleScanService : Service() {
         //     "广播中转"那条旧写法在 Android 12+ 必然失败）。
         //   · 用户主动关 → **必须撤掉已排的闹钟**，否则到点它会违背用户意愿把服务拉回来。
         if (!userStopped) {
-            log("服务被系统回收 → 排定自动复活（2 秒后）")
-            try { ServiceWatchdogReceiver.schedule(this, 2000L) } catch (_: Throwable) {}
+            // ★★★ 3.14.152（修「打开几秒就闪退」的循环）：**没权限就别排自愈**。
+            //   以前这里无条件是「2 秒后复活」—— 可每复活一次又会因为没权限立刻 stopSelf，
+            //   于是成了 2 秒一轮的自杀循环（用户日志 08:57:48~08:58:36 实证：第 1~4 次连轴转）。
+            //   权限缺失是**等用户去授权**的状态，重试没有任何意义，只会把进程反复唤醒、
+            //   并反复触碰 startForegroundService 的 5 秒契约（那才是真会杀进程的雷）。
+            if (!hasPermissions(this)) {
+                log("服务被回收，但缺少蓝牙权限 → 不排自愈（避免 2 秒一次的自杀循环；授权后重开 App 即可）")
+            } else {
+                log("服务被系统回收 → 排定自动复活（2 秒后）")
+                try { ServiceWatchdogReceiver.schedule(this, 2000L) } catch (_: Throwable) {}
+            }
         } else {
             log("服务停止（用户主动关闭）→ 撤销自动复活闹钟")
             try { ServiceWatchdogReceiver.cancel(this) } catch (_: Throwable) {}

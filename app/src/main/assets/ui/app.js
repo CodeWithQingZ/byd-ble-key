@@ -1055,6 +1055,11 @@
     $('swLockChain').classList.toggle('on', lcOn);
     setLockChainHint(lcOn);
 
+    /* ★★★ 3.14.152：锁车失败告警音开关回显（后端 lockAlarmSound 恒为布尔，默认开）。 */
+    var laOn = st.lockAlarmSound !== false;
+    $('swLockAlarmSound').classList.toggle('on', laOn);
+    setLockAlarmSoundHint(laOn);
+
     /* ★★★ 3.14.96：钥匙来源直接决定蓝牙能不能用 ——
        「扫码授权」= 车机唯一认证通过过的那把（09-30 成功 dk=E58434）；
        「主域直查」给的 dk 车机一律回 2bd8 0x60 拒绝（10-01 全天实测）。
@@ -1200,6 +1205,27 @@
     call('setLockChainEnabled', on ? '1' : '0');
     setLockChainHint(on);
     toast(on ? '锁车四联动已开启' : '锁车四联动已关闭（只锁车）', 'ok');
+  });
+
+  /* ★★★ 3.14.152：锁车失败告警音说明 —— 只关铃声、不关通知，这点必须写清楚，
+     否则用户会以为"关了就等于不会被提醒车没锁上"。 */
+  function setLockAlarmSoundHint(on) {
+    var el = $('lockAlarmSoundHint');
+    if (!el) return;
+    el.className = 'hint';
+    el.textContent = on
+      ? '上锁后云端复核发现没锁上时，循环响铃 + 通知栏告警'
+      : '已静音：只留通知栏「⚠ 车没锁上」，不再循环响铃';
+  }
+
+  /* ★★★ 3.14.152：锁车失败告警音开关（只管那声循环铃，通知照发）。 */
+  $('swLockAlarmSound').addEventListener('click', function () {
+    var on = !this.classList.contains('on');
+    this.classList.toggle('on', on);
+    haptic(on ? 'light' : 'medium');
+    call('setLockAlarmSoundEnabled', on ? '1' : '0');
+    setLockAlarmSoundHint(on);
+    toast(on ? '锁车失败告警音已开启' : '锁车失败告警音已关闭（仍发通知）', 'ok');
   });
 
   [['swNear', 'setAutoNear'], ['swFar', 'setAutoFar']].forEach(function (p) {

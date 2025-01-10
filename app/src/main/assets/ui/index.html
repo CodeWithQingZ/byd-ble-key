@@ -383,6 +383,12 @@
         <div class="kv switch-row"><span class="kv-k">锁车四联动</span>
           <span class="switch" id="swLockChain"><i></i></span></div>
         <div class="hint" id="lockChainHint"></div>
+        <!-- ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
+             只管「上锁后云端复核发现没锁上」那条**循环告警铃**。
+             关掉只静音铃声，通知栏「⚠ 车没锁上」照常显示（提醒不丢）。 -->
+        <div class="kv switch-row"><span class="kv-k">锁车失败告警音</span>
+          <span class="switch" id="swLockAlarmSound"><i></i></span></div>
+        <div class="hint" id="lockAlarmSoundHint"></div>
         <div class="kv switch-row"><span class="kv-k">后台守护运行</span>
           <span class="switch" id="swKeeper"><i></i></span></div>
 

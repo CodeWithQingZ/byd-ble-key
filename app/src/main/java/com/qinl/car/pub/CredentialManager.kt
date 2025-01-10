@@ -121,6 +121,19 @@ object CredentialManager {
     //   值语义："1" / 空 = 开；"0" = 关。默认开 = 保持既有行为，老用户升级后体感不变。
     const val LOCK_CHAIN = "lock_chain"
 
+    // ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
+    //   锁车「失败持续告警」的**铃声**开关。默认开 = 保持既有行为，老用户升级后体感不变。
+    //
+    //   为什么单独做一枚、而不是复用主页那个全局 🔊：
+    //     · 全局音效开关（[com.qinl.car.pub.ActionFeedback.soundEnabled]）管的是"每个动作
+    //       success / fail 各一声"的短提示音；
+    //     · 这里管的是**循环铃**（MediaPlayer isLooping=true）—— 车没锁上时会一直响下去。
+    //     用户要的是"别一直吵"，但**不等于连提醒都不要**。
+    //   ⇒ 关掉它：只静音铃声；通知栏那条「⚠ 车没锁上」（含「停止告警」按钮）照常显示。
+    //
+    //   值语义："1" / 空 = 开；"0" = 关。默认开。
+    const val LOCK_ALARM_SOUND = "lock_alarm_sound"
+
     private lateinit var prefs: SharedPreferences
 
     /** init 失败原因（供日志/界面提示）；null = 正常。 */
@@ -196,6 +209,15 @@ object CredentialManager {
      * 与 [get] 的默认值语义一致，且避免存储故障让功能静默退化。
      */
     fun lockChainEnabled(): Boolean = get(LOCK_CHAIN, "1") != "0"
+
+    /**
+     * ★ 3.14.152：锁车失败「持续告警铃声」是否允许（默认开）。
+     *
+     * 语义与 [lockChainEnabled] 一致：只有显式存过 "0" 才算关；
+     * 空串 / 读不到（加密存储降级）一律按**开**处理 ——
+     * 「车没锁上」是安全类提醒，不能因为存储故障就静默失效。
+     */
+    fun lockAlarmSoundEnabled(): Boolean = get(LOCK_ALARM_SOUND, "1") != "0"
 
     /**
      * ★★★ 3.14.91：**唯一的协议族判据** —— 全部调用点必须共用，杜绝再次分叉。

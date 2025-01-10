@@ -1653,6 +1653,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★ 3.14.150：锁车四联动开关（界面「自动化」卡片回显用）。
             //   同一个开关同时决定**蓝牙**与**云端**两条上锁链走四联动还是单上锁。
             put("lockChain", CredentialManager.lockChainEnabled())
+            // ★ 3.14.152：锁车失败告警音开关（界面「自动化」卡片回显用）。
+            //   只影响那声**循环告警铃**；该响不响由 ActionFeedback + CredentialManager 共同判定。
+            put("lockAlarmSound", CredentialManager.lockAlarmSoundEnabled())
         }.toString()
     } catch (_: Throwable) {
         // ★ JavaBridge 线程抛异常 = 进程崩溃（JS 启动必调本方法），失败给安全空状态
@@ -1727,6 +1730,24 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setSoundEnabled(v: String) {
         com.qinl.car.pub.ActionFeedback.setSoundEnabled(act, v == "1")
         nativeLog("操作音效 " + (if (v == "1") "开" else "关"))
+    }
+
+    /**
+     * ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）。
+     *
+     * 「锁车失败告警音」开关 —— **只作用于那声循环告警铃**：
+     *   · 关：`startLockAlarm()` 不再起 MediaPlayer（见 BleScanService.lockAlarmSoundAllowed）；
+     *   · 通知栏那条「⚠ 车没锁上」（带「停止告警」按钮）**照常显示** ——
+     *     静音 ≠ 不提醒，车没锁上这件事用户必须知道。
+     * 与主页 🔊 的关系：两者**都为开**时才响铃（🔇 一键静音对全部声音生效）。
+     */
+    @JavascriptInterface
+    fun setLockAlarmSoundEnabled(v: String) {
+        CredentialManager.put(CredentialManager.LOCK_ALARM_SOUND, if (v == "1") "1" else "0")
+        nativeLog(
+            if (v == "1") "锁车失败告警音已开启（没锁上时循环响铃 + 通知）"
+            else "锁车失败告警音已关闭（只留通知，不再循环响铃）"
+        )
     }
 
     /**
