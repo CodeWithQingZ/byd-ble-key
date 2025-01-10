@@ -31,7 +31,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * ★★★ 2026-10-16（需求方：「再搞一个安卓卡片，卡片背景要能自定义替换」）★★★
+ * ★★★ 2026-10-16（用户：「再搞一个安卓卡片，卡片背景要能自定义替换」）★★★
  * 桌面小组件设置页 —— 由小组件右上角设置钮（CarWidgetProvider.settingsPi）拉起，
  * App 主体不必在运行。
  *
@@ -39,12 +39,12 @@ import java.io.FileOutputStream
  *   ⓪ 小组件实时预览（顶部 [R.id.wsPreviewBox]）—— 用 [CarWidgetProvider.previewView]
  *      （RemoteViews 真布局 apply）渲染，与桌面**同源**：改背景 / 改功能 / 拖滑条即所见即所得
  *      （预览内按钮不挂点击，防在设置页误触控车）；
- *   ① 卡片背景（需求方本条需求）——
+ *   ① 卡片背景（用户本条需求）——
  *      ⓵ **选择图片**：系统相册选择器（[Intent.ACTION_GET_CONTENT]，不走任何存储权限）→
  *        当场 decode 成**卡片尺寸的小图**（≤[BG_MAX_W]px 宽）→ 裁 20dp 圆角 → PNG 落盘到
  *        App 私有目录（[WidgetCfg.BG_FILE]，不外传）；「恢复默认」= 删图回纯色底；
  *      ⓶ **不透明度** 0-100：无图时 = 纯色底的 alpha；**有图时 = 图片自身的 alpha**
- *        （★ 3.16.30 起不再压黑/白遮罩画布 —— 需求方原话「透明度不应该是图片的透明度吗？
+ *        （★ 3.16.30 起不再压黑/白遮罩画布 —— 用户原话「透明度不应该是图片的透明度吗？
  *          你为什么要给他遮挡一个白色的画布呢？」）。100 = 图完全实心，0 = 全透明透出壁纸。
  *        ⚠ 首次选图时若用户还没动过滑条，落到 [WidgetCfg.ALPHA_AFTER_PICK]（现为 100 = 图完整显示）。
  *   ② 车控功能 1..4 —— 四个固定键位：每行显示当前绑定功能名 + 右箭头，点击弹出底部单选弹窗
@@ -104,7 +104,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
     // ── ① 卡片背景 ────────────────────────────────────────────────────
 
     /**
-     * 卡片主题三选一（★ 2026-10-17 需求方「做两套主题 白色和黑色」）：
+     * 卡片主题三选一（★ 2026-10-17 用户「做两套主题 白色和黑色」）：
      * 白 = 白底深字 / 黑 = 黑底白字 / 跟随系统 = 旧行为；选中项 accent 描边 + accent 文字。
      */
     private fun setupThemeSection() {
@@ -335,7 +335,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
      * 相册图 → 卡片背景：解码缩到 [BG_MAX_W] → 裁 [BG_CORNER_DP] 圆角 → PNG 落盘 → 置「图片」模式。
      */
     private fun persistBg(uri: Uri): Boolean {
-        // ★ 2026-10-17（需求方「卡片自己裁圆角」）：落盘**直角原图**，渲染时按卡片实际尺寸动态裁 20dp 圆角
+        // ★ 2026-10-17（用户「卡片自己裁圆角」）：落盘**直角原图**，渲染时按卡片实际尺寸动态裁 20dp 圆角
         val src = decodeScaled(uri, BG_MAX_W) ?: return false
         val ok = savePng(WidgetCfg.bgRawFile(this), src)
         if (ok) {
@@ -356,7 +356,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
         val th = (raw.height.toLong() * tw / raw.width).toInt().coerceAtLeast(1)
         val scaled = if (tw != raw.width) Bitmap.createScaledBitmap(raw, tw, th, true) else raw
         if (scaled !== raw) raw.recycle()
-        // ★ 2026-10-17（需求方「卡片自己裁圆角」）：内置图同样落**直角原图**
+        // ★ 2026-10-17（用户「卡片自己裁圆角」）：内置图同样落**直角原图**
         val ok = savePng(WidgetCfg.bgRawFile(this), scaled)
         if (ok) {
             WidgetCfg.markCustomBg(this)
@@ -429,7 +429,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
         })
     }
 
-    // ── ② 卡片车模 —— ★★★ 2026-10-17（需求方：「取消小图片显示，设置里面也移除」）：
+    // ── ② 卡片车模 —— ★★★ 2026-10-17（用户：「取消小图片显示，设置里面也移除」）：
     //   setupCarSection / syncCarUi / persistCar 整块删除。卡片不再有车模小图。
 
     // ── ⓪ 预览 ───────────────────────────────────────────────────────

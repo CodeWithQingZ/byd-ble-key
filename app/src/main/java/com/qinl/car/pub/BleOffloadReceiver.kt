@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * ★★★ 3.16.x（需求方定案「托管扫描」）：**offloaded 托管扫描结果接收器**。
+ * ★★★ 3.16.x（用户定案「托管扫描」）：**offloaded 托管扫描结果接收器**。
  *
  *  托管扫描 = `BluetoothLeScanner.startScan(filters, settings, PendingIntent)`，
  *  它的注册归**系统**、匹配由**蓝牙芯片**执行 ⇒ 熄屏 / Doze / 进程被杀仍持续投递。

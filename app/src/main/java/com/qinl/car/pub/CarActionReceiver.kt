@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * ★★★ 3.15.86（需求方 2026-10-12）：**锁屏 / 通知栏 控车按钮**的落点。
+ * ★★★ 3.15.86（用户 2026-10-12）：**锁屏 / 通知栏 控车按钮**的落点。
  *
  * 为什么需要它：通知里的 action 按钮只能挂 PendingIntent，而 PendingIntent 起不了
  * 我们自己的「执行逻辑」——必须落在一个 BroadcastReceiver / Service / Activity 上。

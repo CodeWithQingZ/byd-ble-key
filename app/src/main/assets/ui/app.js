@@ -71,7 +71,7 @@
      日志条下面自动露出「⬇ 下载」按钮（当前正在用的版本不显示，没包的版本也不显示）。
      APK_VERS = 服务器 /home/ubuntu/qinl-relay/apk/ 下真实存在的 qinl-car 安装包版本。
      新增历史安装包时：上传到服务器 + 在这里加一行即可，无需改渲染逻辑。 */
-  var APK_BASE = 'http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN/apk/qinl-car-pub-VER-release.apk';
+  var APK_BASE = 'http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN/apk/qinl-car-pub-VER-release.apk';
   var APK_VERS = {
     '3.14.184': 1,
     '3.15.63': 1, '3.15.64': 1, '3.15.65': 1, '3.15.66': 1, '3.15.67': 1,
@@ -81,8 +81,41 @@
     '3.16.27': 1, '3.16.31': 1, '3.16.42': 1, '3.16.43': 1, '3.16.50': 1, '3.16.51': 1, '3.16.52': 1, '3.16.53': 1, '3.16.54': 1, '3.16.55': 1
   };
   var APP_CHANGELOG = [
+    { v: '3.16.60', items: [
+      '【改版·仙魔双修（黑底为魔，白底为仙）】主题开启后，<b>深色=魔道「血月玄冥」，浅色=仙道「素云青黛」</b>：黑底是血月、枯山、紫雾；白底是素绢、青黛、祥云、霞光。切深浅即切仙魔，外观 / 图标 / 按钮文字 / 页面标题 / 整份文案整套跟着换。',
+      '【改版·图标全部重画】旧版细线条太素 —— 12 枚控车图标（钥匙 / 镇锁 / 窗 / 匣 / 血光 / 唤铃 / 剑 / 剑鞘 / 风）、4 枚导航（殿阁 / 灵脉 / 行卷 / 塔）、3 枚顶栏（编钟 / 日月 / 阴阳鱼）全部改成<b>实心剪影</b>，随仙魔换配色。',
+      '【改版·文字全仙魔两套词表】魔道：破封 / 镇魂 / 启匣 / 摄魂 / 魂火 / 冥途 / 魔印 / 施咒 / 咒成；仙道：破禁 / 封印 / 开匣 / 唤车 / 灵力 / 御程 / 灵脉 / 施法 / 功成。设置、权限、通知、唤醒、灵敏度、通道、网络等<b>说明性文字也一并换</b>，页面里看不到现代词。',
+      '【改版·两套水墨背景】魔道用暗夜山月图、仙道用青黛仙山云海图（各一张，随深浅自动切换）。',
+      '【新增·桌面卡片仙魔两套】小组件跟随主题：魔道玄青玉底 + 米绢字（魂火 / 冥途 / 总幽程 / 纳煞），仙道素绢底 + 墨字（灵力 / 御程 / 总行迹 / 纳灵）。',
+    ]},
+    { v: '3.16.59', items: [
+      '【改版·御剑行换装「玄青云雾」】主题整体告别浅色：<b>青冥玄底、深青玉卡、鎏金月华描边</b>；全局背景<b>云雾缥缈缓移</b> + 深青远山两叠 + 星点仙鹤，彻底告别纯色底。',
+      '【新增·水墨月夜背景】首页背景换<b>暗色水墨仙山图</b>：鎏金明月、金鹤掠月、云海瀑布、深青远山（AI 绘、约 220KB）。',
+      '【改版·修仙话术大扩表】日志→见闻录、操作→施法、成功→功成、失败→失手、登录→叩门、账号→名帖、刷新→重探、保存→封存、监控→守望、系统→天时……设置/状态/提示等全域文本均换修仙话术；<b>数字、指令码、阈值数值不动</b>。',
+      '【新增·顶栏法器图标】音效→<b>编钟</b>、主题→<b>日月</b>、设置→<b>阴阳鱼</b>；示波器渲染色同步换玄青调色板。',
+      '【修复·主题词二次替换】开启主题后 toast「破禁解锁」会被全文替换引擎二改成「破禁破禁」—— 动作文案全部改为不含词表键的说法（法禁已破 / 封印已落 / 宝匣已启…）。',
+      '【改版·桌面卡片玄青玉化】小组件跟随主题：<b>玄青玉底 + 鎏金描边</b>，米绢文字（灵力/御程/总行迹/纳灵/灵息更新）；自定义背景图卡片不换底、只换文案。',
+    ]},
+    { v: '3.16.58', items: [
+      '【改版·御剑行全面「仙霞白」化】主题开启后整体换装：<b>宣纸白底、云白玉卡、鎏金细描边、青黛远山</b>；卡片 / 导航 / 按钮 / 示波器渲染色全部换仙霞白调色板（青玉 = 通、朱砂 = 断、鎏金 = 强调）。',
+      '【改版·图标与文字全仙侠化】12 个控车按钮换<b>仙侠线性图标</b>（剑穗 / 封印 / 宝匣 / 云风…），底部导航换御车 / 灵脉 / 行迹 / 洞府；全文标题、标签、说明、状态字按词表替换（电量→灵力、续航→御程、蓝牙→灵脉、解锁→破禁…），<b>数字 / 指令码 / 日志编号不动</b>。',
+      '【新增·水墨仙侠背景】首页车图卡背景换成<b>水墨仙侠画卷</b>（宣纸底 · 青黛远山 · 仙鹤），关闭主题即换回原车图。',
+      '【新增·桌面卡片仙侠化】桌面小组件跟随主题：<b>宣纸白卡底 + 鎏金描边</b>，文字换墨色（灵力 / 御程 / 总行迹 / 纳灵 / 灵息更新）；自定义背景图的卡片不换底、只换文案，避免墨字压深图看不清。',
+    ]},
+    { v: '3.16.57', items: [
+      '【新增·御剑行仙侠主题（设置页可开关，默认关）】独立外观主题：<b>玄墨为底、鎏金法阵</b> —— 控车按钮改玉璧样式与仙侠话术（破禁解锁 / 封印上锁 / 召风 / 开匣），车图卡外圈<b>法阵缓转</b>，页面底部水墨远山 + 星野；<b>判定逻辑 / 阈值数值 / 日志用词一字不动</b>，随时可切回。',
+      '【新增·仙侠控车音效】主题开启后控车提示音整体换为合成古风音：解锁 = <b>剑鸣 + 风铃</b>、锁车 = <b>钟磬</b>、空调 = <b>竹笛</b>、后备箱 = <b>古琴拨弦</b>、失败 = <b>铜锣闷响</b>（共 6 音、约 700KB；主题关闭即恢复比亚迪官方原声）。',
+      '【交互·出招反馈】主题开启时：点控车按钮有<b>鎏金脉冲</b>，解锁 / 锁车发起时页面中央放出<b>符光涟漪</b>（青玉 / 朱砂）。',
+    ]},
+    { v: '3.16.56', items: [
+      '【性能·车况静默轮询不再整页重绘】后台每 5 秒静默轮询原本对整份车况数据取指纹，而数据里夹着每次必变的取数时间戳，指纹永远不相等 —— 车况明明没变也会<b>每 5 秒全量重绘整页</b>（30+ 节点、多次 innerHTML），界面周期性卡顿。现改为只对<b>业务数据</b>取指纹（剔除取数时间等元字段），车况没变就不重绘、只更新顶部“刷新于”时间。',
+      '【性能·蓝牙 1 秒轮询加状态指纹】蓝牙兜底轮询原本每秒都无条件重绘蓝牙页（约 20 次 DOM 写入），蓝牙页没开也照跑。现增加关键状态指纹，状态没变就跳过重绘，后台空转明显减少。',
+      '【性能·移除吃 GPU 的毛玻璃】卡片、底部导航、蓝牙圆环、弹层遮罩等大面积元素的背景<b>本就不透明、毛玻璃透不出底层</b>，却在安卓 WebView 上最耗 GPU，是滚动掉帧的物理根因。改为纯阴影，视觉零差别、滚动更跟手；蓝牙页“液面”动画的逐帧模糊滤镜也一并去掉，只保留 GPU 友好的旋转。',
+      '【交互·下拉刷新有实时反馈】原来下拉 90px 是静默触发，拉到一半没有任何反馈。现顶部浮出指示器，随手势位移显示“下拉刷新 / 松开刷新”，松手触发后转圈，未达阈值则回弹。',
+      '【交互·云端指令等待显示转圈】锁车 / 解锁 / 空调等云端指令等待云端与车机回执（数秒到 30 秒）期间，按钮右上角显示转圈、图标稍淡化，明确“正在执行”，并防重复点击；指令完成后自动消失。',
+    ]},
     { v: '3.16.55', items: [
-      '【修复·走近被"归位"吞了解锁（趋势模式罚站）】测试车B 实锤：走近时信号 -80→-49 一路涨，但趋势形状被绕路比连拒 20 秒，期间「连续两帧 ≥ -70」触发<b>状态归位（仅归位、不动作）</b>—— 状态翻成"靠近"后，判定值已在解锁阈值上方，<b>"平滑上穿 -70"永远不会再发生</b> ⇒ 后面形状再合格也判不了解锁，罚站 25 秒掏手机手动解。现在：<b>归位即视为"上穿已发生"</b>，归位后 2 分钟内趋势形状合格的帧直接解锁（位置由归位判据背书，不盲信形状）。',
+      '【修复·走近被"归位"吞了解锁（趋势模式罚站）】PLATE_0001 实锤：走近时信号 -80→-49 一路涨，但趋势形状被绕路比连拒 20 秒，期间「连续两帧 ≥ -70」触发<b>状态归位（仅归位、不动作）</b>—— 状态翻成"靠近"后，判定值已在解锁阈值上方，<b>"平滑上穿 -70"永远不会再发生</b> ⇒ 后面形状再合格也判不了解锁，罚站 25 秒掏手机手动解。现在：<b>归位即视为"上穿已发生"</b>，归位后 2 分钟内趋势形状合格的帧直接解锁（位置由归位判据背书，不盲信形状）。',
       '【调整·大涨幅放宽绕路比】窗内净涨 ≥15dB 的真走近，绕路比门限放宽 ×2 —— 车边多径/遮挡带来的折返抖动不该一票否决 30dB 的大坡；小幅缓坡仍按原门限严判，单步/尖峰/空窗三道闸照旧，防误锁不放松。',
     ]},
     { v: '3.16.54', items: [
@@ -518,6 +551,389 @@
        这里原来同步 .active 的那行一并删除 —— 主题入口只剩顶栏 🌙（#btnTheme）。 */
     try { localStorage.setItem(THEME_KEY, id); } catch (e) {}
     call('setBars', t === 'dark' ? '1' : '0');
+    /* 同步深浅到原生（桌面小部件据此选仙/魔配色与文案） */
+    try { call('saveConfig', JSON.stringify({ theme: t })); } catch (e) {}
+    /* ★ 3.16.60 仙魔双修：切深/浅 = 切魔/仙，主题开着就把文案/图标/背景整套重跑一遍 */
+    try { if (typeof applyXianxia === 'function' && xxOn()) applyXianxia(true, false); } catch (e) {}
+  }
+
+  /* ═══════════ 御剑行 · 仙侠主题（3.16.57）═══════════
+     独立外观主题：玄墨底 / 鎏金法阵 / 青玉解锁 / 朱砂封印 + 仙侠音效。
+     开关存两处：localStorage（本会话即时回显）+ 原生加密存储 ui_xianxia
+     （saveConfig 桥写入；ActionFeedback 据此播 xx_*.wav 仙侠音）。
+     ⚠ 只换文案层与外观层：控车判定 / 阈值数值 / 日志用词 / 示波器 canvas 配色一律不动。 */
+  var XX_KEY = 'qinl_xianxia';
+  /* ★★★ 3.16.60 仙魔双修（用户：「黑色主题为魔，白色主题为仙」）———
+     外观（CSS/图标/背景图）与文案（标题/导航/按钮/词表）全部按当前 data-theme 分支：
+       dark（黑色）= 魔道：驭魔录 / 破封 / 镇魂 / 血月玄冥
+       light（白色）= 仙道：御剑行 / 破禁 / 封印 / 素云青黛 */
+  function xxMo() { return document.documentElement.getAttribute('data-theme') !== 'light'; }
+  /* 页面标题映射（改 TITLES 值，还原时写回） */
+  var XX_TITLES = {
+    mo:   { home: '驭魔录', ble: '魔印感应', trips: '幽程', account: '魔殿', settings: '魔殿 · 布置' },
+    xian: { home: '御剑行', ble: '灵脉感应', trips: '行迹', account: '洞府', settings: '洞府 · 设置' }
+  };
+  /* 底部导航映射（按 data-page） */
+  var XX_NAV = {
+    mo:   { home: '驭魔', ble: '魔印', trips: '幽程', account: '魔殿' },
+    xian: { home: '御车', ble: '灵脉', trips: '行迹', account: '洞府' }
+  };
+  /* 控车按钮文案映射（按 data-act；无匹配保持原文） */
+  var XX_ACT = {
+    mo: {
+      unlock: '破封', lock: '镇魂', windows: '合窗', air_vent: '留隙',
+      trunk_open: '启匣', trunk_close: '阖匣', flash: '血光', find: '摄魂', findcar: '摄魂',
+      start: '入煞', off: '封渊', ac_on: '召阴风', ac_off: '息阴风'
+    },
+    xian: {
+      unlock: '破禁', lock: '封印', windows: '收窗', air_vent: '留隙',
+      trunk_open: '开匣', trunk_close: '闭匣', flash: '电光', find: '唤车', findcar: '唤车',
+      start: '御行', off: '归鞘', ac_on: '召风', ac_off: '散风'
+    }
+  };
+  /* 动作中文名（toast / 执行提示）。
+     ★ 3.16.59：值里不得出现词表的**键**（旧版「破禁解锁」会被全文替换引擎二改成
+     「破禁破禁」）；★ 3.16.60：仙魔两套。 */
+  var XX_ACT_CN = {
+    mo: {
+      unlock: '封印已破', lock: '魂已镇', flash: '血光乍现', findcar: '魂魄已摄', find: '魂魄已摄',
+      windows: '血窗已合', trunk_open: '骨匣已启', trunk_close: '骨匣已阖',
+      start: '入煞启程', off: '封渊归位',
+      air_vent: '血窗留隙',
+      ac_off: '阴风止息', ac_on: '阴风阵阵'
+    },
+    xian: {
+      unlock: '法禁已破', lock: '封印已落', flash: '电光乍现', findcar: '灵唤已至', find: '灵唤已至',
+      windows: '窗牖已收', trunk_open: '宝匣已启', trunk_close: '宝匣已合',
+      start: '御行启程', off: '剑已归鞘',
+      air_vent: '窗牖留隙',
+      ac_off: '清风止息', ac_on: '召风唤凉'
+    }
+  };
+  function xxB() { return xxMo() ? 'mo' : 'xian'; }
+  var _xxOrigTitles = null;   // 首次开主题时快照原 TITLES / ACT_CN，供还原
+  var _xxOrigActCn = null;
+  var _xxRippleTimer = null;
+  var _xxSvgSnap = null;      // Map: svg元素 → 原innerHTML（ctl 按钮 + nav 图标共用）
+
+  function xxOn() {
+    try { return localStorage.getItem(XX_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  /* 主题色辅助：示波器 canvas 等硬编码色 → 仙霞白调色板（主题开时取后者） */
+  function xxc(a, b) { return xxOn() ? b : a; }
+
+  /* ── 仙侠器物图标（24x24 **实心剪影**，fill:currentColor，颜色走 CSS 的 --ico）──
+     ★ 3.16.60 重画：旧版细描边线条太素 → 全部改实心器物形；
+       仙 / 魔共用一套形制，靠 --ico 配色 + CSS 分支区分（暗=魔金、亮=仙金）。
+     替换范围：.ctl[data-act] 的 svg + 底部导航 svg 的 <g class="nav-ico"> + 顶栏三钮。 */
+  var XX_ICONS_CTL = {
+    unlock: '<path d="M12 2a5 5 0 0 0-3 9v2.4h2.2v-1.9h1.6v1.9H15v-1.9h1.6v-1.9A5 5 0 0 0 12 2zm0 2.3a2.7 2.7 0 1 1 0 5.4 2.7 2.7 0 0 1 0-5.4z"/><path d="M11 16h2v6h-2z"/>',
+    lock: '<path d="M7 9.6V8a5 5 0 0 1 10 0v1.6h-2.3V8a2.7 2.7 0 0 0-5.4 0v1.6z"/><path fill-rule="evenodd" d="M5.4 10.8h13.2A1.6 1.6 0 0 1 20.2 12.4V19a2.2 2.2 0 0 1-2.2 2.2H6A2.2 2.2 0 0 1 3.8 19v-6.6a1.6 1.6 0 0 1 1.6-1.6zm6.6 3.2a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2z"/>',
+    windows: '<path fill-rule="evenodd" d="M3.4 4.6h17.2a1 1 0 0 1 1 1v12.8a1 1 0 0 1-1 1H3.4a1 1 0 0 1-1-1V5.6a1 1 0 0 1 1-1zm.9 2.1v10.6h15.4V6.7z"/><path d="M11.1 6.7h1.8v10.6h-1.8zM4.3 11.1h15.4v1.8H4.3z"/>',
+    air_vent: '<path fill-rule="evenodd" d="M3.4 4.6h17.2a1 1 0 0 1 1 1v12.8a1 1 0 0 1-1 1H3.4a1 1 0 0 1-1-1V5.6a1 1 0 0 1 1-1zm.9 2.1v10.6h15.4V6.7z"/><path d="M11.1 6.7h1.8v10.6h-1.8zM4.3 11.1h8.6v1.8H4.3z"/><path d="m15.4 13.2 4.4 3.4-1.2 1.5-4.4-3.4z"/>',
+    trunk_open: '<path d="M4.2 13.4h15.6V20H4.2z"/><path d="M3 12.6 5.4 6.6h9.2L20.4 12.6l-1.7.9L17.7 8.5H6.9L4.7 13.5z"/><path d="M9.6 6.6V4.2h5.2v2.4z"/>',
+    trunk_close: '<path d="M3.4 12.2h17.2V20H3.4z"/><path d="M2.2 11.2 5 6.6h11.6l4.2 4.6-1.6 1-3.4-3.7H7.2l-3.6 3.7z"/>',
+    flash: '<path d="M13.9 1.8 4.8 13.4h5.5l-1 8.8 9.9-12.6h-5.8z"/>',
+    find: '<path d="M12 2.6a2.1 2.1 0 0 1 2.1 2.1v.7a5.2 5.2 0 0 1 3.7 5v4.5l1.7 2.7a1 1 0 0 1-.9 1.6H5.4a1 1 0 0 1-.9-1.6l1.7-2.7v-4.5a5.2 5.2 0 0 1 3.7-5v-.7A2.1 2.1 0 0 1 12 2.6zM9.9 17.9a2.1 2.1 0 0 0 4.2 0z"/>',
+    findcar: '<path d="M12 2.6a2.1 2.1 0 0 1 2.1 2.1v.7a5.2 5.2 0 0 1 3.7 5v4.5l1.7 2.7a1 1 0 0 1-.9 1.6H5.4a1 1 0 0 1-.9-1.6l1.7-2.7v-4.5a5.2 5.2 0 0 1 3.7-5v-.7A2.1 2.1 0 0 1 12 2.6zM9.9 17.9a2.1 2.1 0 0 0 4.2 0z"/>',
+    start: '<path d="m12 1.8 3 3.6-1 10.4h-4L9 5.4z"/><path d="M7.6 16.6h8.8l1.2 2H6.4z"/><path d="M11 19.2h2V22h-2z"/>',
+    off: '<path d="M5.6 17h12.8l1.2 2H4.4z"/><path d="M18.2 3.4 20.4 5.6l-6.8 6.8-2.2-2.2z"/><path d="M7.4 12.4 19.8 3.2l1.6 1.6L9 14z"/>',
+    ac_on: '<path d="M2.6 7.4h9.6a3.1 3.1 0 1 0-3.1-3.1h2.2a.9.9 0 1 1 .9.9H2.6z"/><path d="M2.6 11.6h13.4a3.1 3.1 0 1 1-3.1 3.1h2.2a.9.9 0 1 0 .9-.9H2.6z"/><path d="M2.6 15.8h7.4a2.6 2.6 0 1 1-2.6 2.6h2.2a.4.4 0 1 0 .4-.4H2.6z"/>',
+    ac_off: '<path d="M2.6 7.4h9.6a3.1 3.1 0 1 0-3.1-3.1h2.2a.9.9 0 1 1 .9.9H2.6z"/><path d="M2.6 11.6h13.4a3.1 3.1 0 1 1-3.1 3.1h2.2a.9.9 0 1 0 .9-.9H2.6z"/><path d="m17.4 14.2 4.2 4.2-1.7 1.7-4.2-4.2z"/>'
+  };
+  /* 底部导航：保留原 <g class="nav-ico"> 外壳（transform 依赖布局），只换内层 path */
+  var XX_ICONS_NAV = {
+    home: '<path d="M12 2.4 21.6 9v2h-1.8v10.2H4.2V11H2.4V9zm0 3.2L6.6 9.9V19h3.9v-4.8h3V19h3.9V9.9z"/>',
+    ble: '<path d="M11 2.8h2v18.4h-2z"/><path d="M7.7 6 9.3 7.6a5.2 5.2 0 0 0 0 8.8L7.7 18a7.3 7.3 0 0 1 0-12z"/><path d="M16.3 6a7.3 7.3 0 0 1 0 12l-1.6-1.6a5.2 5.2 0 0 0 0-8.8z"/>',
+    trips: '<path d="M3 4.4h3.2v15.2H3z"/><path d="M17.8 4.4H21v15.2h-3.2z"/><path d="M7.4 5.8h9.2v2.2H7.4zM7.4 10.9h9.2v2.2H7.4zM7.4 16h6.4v2.2H7.4z"/>',
+    account: '<path d="M12 2 20.2 7.6v2.2h-1.6V20.2H5.4V9.8H3.8V7.6zm0 3.1L7.8 7.9v10.4h8.4V7.9z"/><path d="M10.2 12.6h3.6v5.6h-3.6z"/>'
+  };
+  /* 顶栏三钮：音 = 编钟、主题 = 日月、设置 = 阴阳鱼 */
+  var XX_ICONS_TOP = {
+    btnSound: '<path d="M6.6 2.8h10.8l1.7 10.6a7.1 7.1 0 0 1-14.2 0z"/><path d="M11 19.6h2v2.6h-2z"/><path d="m3.2 8 2.9 1.3-.9 1.8-2.9-1.3zM20.8 8l-.9 1.8-2.9-1.3L18 7.2z"/>',
+    btnTheme: '<path d="M15.6 2.4a9.6 9.6 0 1 0 6.2 16.1A10.2 10.2 0 0 1 15.6 2.4z"/><circle cx="18.8" cy="5.2" r="1.7"/>',
+    btnSettings: '<path d="M12 1.8a10.2 10.2 0 1 0 0 20.4 10.2 10.2 0 0 1 0-20.4zm0 2.5c-2.2 0-4 1.8-4 3.9s1.8 3.9 4 3.9 4-1.8 4-3.9-1.8-3.9-4-3.9zm0 15.4a3.9 3.9 0 1 1 0-7.8 3.9 3.9 0 0 1 0 7.8z"/>'
+  };
+
+  /* ── 全文仙魔词表（长词在前；值不含任何键，可双向替换）──
+     只替换**可见文本节点**（跳过 input/textarea 内文字）。
+     ★ 3.16.60 拆两套：dark=魔道 / light=仙道；切主题时先逆替换旧分支再正向替换新分支。
+     ★ 值与值不得互相包含（否则逆替换会串），新增词前先查一遍。 */
+  var XX_WORDS_MO = [
+    ['自动解锁', '自破封'], ['自动锁车', '自镇魂'], ['自动控制', '驭煞阵'],
+    ['更新日志', '魔卷'], ['更新时间', '探煞时刻'], ['跟随系统', '随昼夜'],
+    ['一键熄火', '封渊'], ['无钥匙', '血咒'], ['操作日志', '见闻录'],
+    ['续航里程', '冥途'], ['退出登录', '离殿'], ['账号登录', '叩魔殿'],
+    ['行驶中', '入煞中'], ['启动中', '入煞中'], ['已熄火', '已封渊'],
+    ['已连接', '魔印相契'], ['未连接', '魔印未契'], ['连接中', '魔印在启'],
+    ['充电中', '纳煞中'], ['充电', '纳煞'], ['电池', '煞石'], ['电压', '血雷'],
+    ['续航', '冥途'], ['电量', '魂火'], ['里程', '幽程'], ['车速', '掠影'],
+    ['后备箱', '骨匣'], ['空调', '阴风'], ['车窗', '血窗'], ['车门', '血门'],
+    ['动力', '煞力'], ['定位', '摄踪'], ['位置', '方寸'], ['地图', '魔舆'],
+    ['阈值', '咒限'], ['信号', '煞气'], ['蓝牙', '魔印'], ['深色', '玄夜'], ['浅色', '素昼'],
+    ['解锁', '破封'], ['锁车', '镇魂'], ['寻车', '摄魂'], ['闪灯', '血光'],
+    ['启动', '入煞'], ['熄火', '封渊'], ['温度', '阴寒'], ['耗电', '耗煞'],
+    ['保活', '续魂'], ['刷新', '探煞'], ['保存', '封卷'],
+    ['成功', '咒成'], ['失败', '咒败'], ['执行', '施咒'], ['监控', '窥魂'],
+    ['检测', '探煞'], ['日志', '魔卷'], ['操作', '施咒'], ['状态', '魔况'],
+    ['提示', '魔谕'], ['确认', '允咒'], ['取消', '罢咒'],
+    ['登录', '叩殿'], ['账号', '魔帖'], ['设置', '魔殿'], ['账户', '魔殿'],
+    ['版本', '魔简'], ['主题', '皮相'], ['系统', '天时'], ['关于', '缘起'],
+    ['说明', '批注'], ['描述', '咒文'], ['更新', '重咒'], ['剩余', '尚余'],
+    ['车辆', '魔车'], ['靠近', '逼近'], ['远离', '遁走'], ['当前', '此刻']
+    ['车况', '煞况'], ['在线', '临世'], ['离线', '遁形'], ['开启', '启咒'], ['关闭', '止咒'],
+    ['灵敏度', '咒敏度'], ['速度', '掠速'], ['手机', '血引'], ['设备', '煞器'],
+    ['权限', '咒权'], ['通知', '魔音'], ['省电', '节煞'], ['模式', '法门'], ['唤醒', '唤魂'],
+    ['采样', '采煞'], ['详情', '血账'], ['勾选', '咒选'], ['候选', '备咒'], ['必选', '必咒'],
+    ['豁免', '豁咒'], ['检查', '魔验'], ['开关', '咒枢'], ['通道', '血路'],
+    ['玻璃', '骨窗'], ['门锁', '门禁'], ['名字', '道号'], ['测试', '血炼'], ['训练', '血修'],
+    ['命令', '咒令'], ['上传', '传煞'], ['下载', '取煞'], ['错误', '血警'], ['网络', '魔网'],
+    ['断开', '断契'], ['暂无', '空无'], ['取消勾选', '罢咒'], ['必选 · 其余可多选', '必咒 · 余咒可择'],
+  ];
+  var XX_WORDS_X = [
+    ['自动解锁', '自破禁'], ['自动锁车', '自封印'], ['自动控制', '御灵阵'],
+    ['更新日志', '道藏'], ['更新时间', '探得时刻'], ['跟随系统', '随昼夜'],
+    ['一键熄火', '归鞘'], ['无钥匙', '灵钥'], ['操作日志', '见闻录'],
+    ['续航里程', '御程'], ['退出登录', '离府'], ['账号登录', '叩门'],
+    ['行驶中', '御行中'], ['启动中', '御行中'], ['已熄火', '已归鞘'],
+    ['已连接', '灵脉相通'], ['未连接', '灵脉未通'], ['连接中', '灵脉叩门'],
+    ['充电中', '纳灵中'], ['充电', '纳灵'], ['电池', '灵石'], ['电压', '雷息'],
+    ['续航', '御程'], ['电量', '灵力'], ['里程', '行迹'], ['车速', '御速'],
+    ['后备箱', '宝匣'], ['空调', '召风'], ['车窗', '窗牖'], ['车门', '门户'],
+    ['动力', '御力'], ['定位', '寻踪'], ['位置', '方寸'], ['地图', '舆图'],
+    ['阈值', '禁制'], ['信号', '灵息'], ['蓝牙', '灵脉'], ['深色', '玄夜'], ['浅色', '素昼'],
+    ['解锁', '破禁'], ['锁车', '封印'], ['寻车', '唤车'], ['闪灯', '电光'],
+    ['启动', '御行'], ['熄火', '归鞘'], ['温度', '寒暑'], ['耗电', '耗灵'],
+    ['保活', '护持'], ['刷新', '重探'], ['保存', '封存'],
+    ['成功', '功成'], ['失败', '失手'], ['执行', '施为'], ['监控', '守望'],
+    ['检测', '探查'], ['日志', '见闻录'], ['操作', '施法'], ['状态', '态势'],
+    ['提示', '神谕'], ['确认', '允准'], ['取消', '罢手'],
+    ['登录', '叩门'], ['账号', '名帖'], ['设置', '洞府'], ['账户', '洞府'],
+    ['版本', '法卷'], ['主题', '皮相'], ['系统', '天时'], ['关于', '缘起'],
+    ['说明', '注解'], ['描述', '箴言'], ['更新', '焕新'], ['剩余', '尚余'],
+    ['车辆', '御车'], ['靠近', '趋近'], ['远离', '行远'], ['当前', '此刻']
+    ['车况', '道况'], ['在线', '在场'], ['离线', '隐匿'], ['开启', '启阵'], ['关闭', '收阵'],
+    ['灵敏度', '感应度'], ['速度', '疾速'], ['手机', '掌机'], ['设备', '法器'],
+    ['权限', '许可'], ['通知', '传音'], ['省电', '节灵'], ['模式', '路数'], ['唤醒', '唤灵'],
+    ['采样', '采气'], ['详情', '详录'], ['勾选', '勾印'], ['候选', '备选'], ['必选', '必修'],
+    ['豁免', '免劫'], ['检查', '查验'], ['开关', '阵枢'], ['通道', '灵路'],
+    ['玻璃', '晶窗'], ['门锁', '门禁'], ['名字', '道号'], ['测试', '试炼'], ['训练', '苦修'],
+    ['命令', '法旨'], ['上传', '传箓'], ['下载', '取箓'], ['错误', '示警'], ['网络', '灵网'],
+    ['断开', '断链'], ['暂无', '空无'], ['取消勾选', '罢印'], ['必选 · 其余可多选', '必修 · 余项可择'],
+  ];
+  function xxWords() { return xxMo() ? XX_WORDS_MO : XX_WORDS_X; }
+  var _xxTimer = null;
+  var _xxBranch = null;      // 当前已替换的分支（切主题时按它做逆替换）
+  var XX_SKIP = { INPUT: 1, TEXTAREA: 1, SELECT: 1, SCRIPT: 1, STYLE: 1 };
+  function xxWalk(root, forward, words) {
+    try {
+      var W = words || xxWords();
+      var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      var n, cnt = 0;
+      while ((n = w.nextNode())) {
+        var p = n.parentNode;
+        if (!p || XX_SKIP[p.nodeName]) continue;
+        /* ★ 3.16.60：data-xx="1" 的节点跳过（主题卡标题/说明由 JS 按分支整段写入，
+           不能再被词表二次改词，否则「开启魔道」会变成「启咒魔道」）。 */
+        if (p.closest && p.closest('[data-xx="1"]')) continue;
+        var v = n.nodeValue;
+        if (!v || v.length < 2) continue;
+        var out = v;
+        if (forward) {
+          for (var i = 0; i < W.length; i++) out = out.split(W[i][0]).join(W[i][1]);
+        } else {
+          for (var j = W.length - 1; j >= 0; j--) out = out.split(W[j][1]).join(W[j][0]);
+        }
+        if (out !== v) { n.nodeValue = out; if (++cnt > 400) break; }
+      }
+    } catch (e) {}
+  }
+  function xxStartWalker() {
+    _xxBranch = xxB();
+    if (_xxTimer) return;
+    xxWalk(document.body, true);
+    _xxTimer = setInterval(function () {
+      if (xxOn()) xxWalk(document.body, true);
+    }, 800);
+  }
+  function xxStopWalker() {
+    if (_xxTimer) { clearInterval(_xxTimer); _xxTimer = null; }
+    /* 逆替换：按**实际替换过的那套**词表还原（切过主题也能正确还原） */
+    xxWalk(document.body, false, _xxBranch === 'mo' ? XX_WORDS_MO : XX_WORDS_X);
+    _xxBranch = null;
+  }
+
+  function xxRipple(action) {
+    if (!xxOn()) return;
+    try {
+      document.body.classList.remove('xx-do-unlock', 'xx-do-lock');
+      if (action === 'unlock' || action === 'near') document.body.classList.add('xx-do-unlock');
+      else if (action === 'lock' || action === 'far') document.body.classList.add('xx-do-lock');
+      if (_xxRippleTimer) clearTimeout(_xxRippleTimer);
+      _xxRippleTimer = setTimeout(function () {
+        document.body.classList.remove('xx-do-unlock', 'xx-do-lock');
+      }, 1150);
+    } catch (e) {}
+  }
+
+  function applyXianxia(on, persist) {
+    try { localStorage.setItem(XX_KEY, on ? '1' : '0'); } catch (e) {}
+    document.documentElement.classList.toggle('xianxia', !!on);
+    /* 页面标题：改 TITLES 值并刷新当前页头（#tbTitle） */
+    try {
+      if (on && !_xxOrigTitles) _xxOrigTitles = JSON.parse(JSON.stringify(TITLES));
+      var XT = XX_TITLES[xxB()];
+      if (!on && _xxOrigTitles) {
+        for (var k in _xxOrigTitles) if (TITLES[k]) TITLES[k][0] = _xxOrigTitles[k][0];
+        _xxOrigTitles = null;
+      } else if (on) {
+        for (var k2 in XT) if (TITLES[k2]) TITLES[k2][0] = XT[k2];
+      }
+      var tt = $('tbTitle');
+      if (tt && TITLES[curPage] && on !== undefined) tt.textContent = TITLES[curPage][0];
+    } catch (e) {}
+    /* 底部导航文本 */
+    var XN = XX_NAV[xxB()];
+    try {
+      $$('.nav-item').forEach(function (n) {
+        var page = n.dataset.page;
+        if (!page || !XN[page]) return;
+        var sp = n.querySelector('span');
+        if (!sp) return;
+        if (on) {
+          if (!n.dataset.xxOrig) n.dataset.xxOrig = sp.textContent;
+          sp.textContent = XN[page];
+        } else if (n.dataset.xxOrig) {
+          sp.textContent = n.dataset.xxOrig;
+          delete n.dataset.xxOrig;
+        }
+      });
+    } catch (e) {}
+    /* 控车按钮文案（按 data-act） */
+    var XA = XX_ACT[xxB()];
+    try {
+      $$('.ctl[data-act]').forEach(function (b) {
+        var act = b.dataset.act, lbl = b.querySelector('.ctl-t');
+        if (!act || !lbl || !XA[act]) return;
+        if (on) {
+          if (!b.dataset.xxOrig) b.dataset.xxOrig = lbl.textContent;
+          lbl.textContent = XA[act];
+        } else if (b.dataset.xxOrig) {
+          lbl.textContent = b.dataset.xxOrig;
+          delete b.dataset.xxOrig;
+        }
+      });
+    } catch (e) {}
+    /* 动作中文名（toast / 执行提示） */
+    try {
+      if (on && !_xxOrigActCn) _xxOrigActCn = JSON.parse(JSON.stringify(ACT_CN));
+      if (!on && _xxOrigActCn) {
+        for (var a in _xxOrigActCn) ACT_CN[a] = _xxOrigActCn[a];
+        _xxOrigActCn = null;
+      } else if (on) {
+        var XC = XX_ACT_CN[xxB()];
+        for (var a2 in XC) ACT_CN[a2] = XC[a2];
+      }
+    } catch (e) {}
+    /* 控车按钮图标 + 底部导航图标：仙侠线性 SVG（快照还原） */
+    try {
+      if (on && !_xxSvgSnap) _xxSvgSnap = new Map();
+      if (!on && _xxSvgSnap) {
+        _xxSvgSnap.forEach(function (html, el) { try { el.innerHTML = html; } catch (e) {} });
+        _xxSvgSnap = null;
+      }
+      if (on && _xxSvgSnap) {
+        $$('.ctl[data-act]').forEach(function (b) {
+          var sv = b.querySelector('svg');
+          if (!sv || !XX_ICONS_CTL[b.dataset.act]) return;
+          if (!_xxSvgSnap.has(sv)) _xxSvgSnap.set(sv, sv.innerHTML);
+          sv.innerHTML = XX_ICONS_CTL[b.dataset.act];
+        });
+        $$('.nav-item').forEach(function (n) {
+          var g = n.querySelector('g.nav-ico');
+          if (!g || !XX_ICONS_NAV[n.dataset.page]) return;
+          if (!_xxSvgSnap.has(g)) _xxSvgSnap.set(g, g.innerHTML);
+          g.innerHTML = XX_ICONS_NAV[n.dataset.page];
+        });
+        /* 顶栏三钮（音/主题/设置）→ 编钟 / 日月 / 阴阳鱼 */
+        for (var tid in XX_ICONS_TOP) {
+          var tsv = $(tid) && $(tid).querySelector('svg');
+          if (!tsv) continue;
+          if (!_xxSvgSnap.has(tsv)) _xxSvgSnap.set(tsv, tsv.innerHTML);
+          tsv.innerHTML = XX_ICONS_TOP[tid];
+        }
+      }
+    } catch (e) {}
+    /* Hero 背景图：默认车图 → 水墨仙侠背景（只动内置默认图，用户上传图不动）
+       ★ 3.16.60：仙魔各一张 —— 暗色（魔）xianxia-bg-m.jpg / 浅色（仙）xianxia-bg.jpg */
+    try {
+      var wantBg = on ? (xxMo() ? 'xianxia-bg-m.jpg' : 'xianxia-bg.jpg') : null;
+      ['carImgDefault', 'carImgDefaultLight'].forEach(function (id) {
+        var im = $(id);
+        if (!im) return;
+        if (on) {
+          if (!im.dataset.xxSrc) im.dataset.xxSrc = im.getAttribute('src') || '';
+          if (im.getAttribute('src') !== wantBg) im.setAttribute('src', wantBg);
+          im.classList.add('hero-bg-xx');
+        } else if (im.dataset.xxSrc) {
+          im.setAttribute('src', im.dataset.xxSrc);
+          delete im.dataset.xxSrc;
+          im.classList.remove('hero-bg-xx');
+        }
+      });
+    } catch (e) {}
+    /* 设置页主题卡：标题/开关名/说明按仙魔分支整段重写（★ 3.16.60） */
+    try {
+      var tEl = $('xxTitle'), lEl = $('xxSwLabel'), hEl = $('xxHint');
+      if (tEl && lEl && hEl) {
+        if (on && xxMo()) {
+          tEl.textContent = '魔道 · 血月玄冥';
+          lEl.textContent = '开启魔道外观与咒音';
+          hEl.textContent = '黑底为魔：血月玄冥、枯山紫雾、万法化咒 —— 按钮作破封 / 镇魂 / 启匣 / 摄魂，控车提示音换为钟磬 / 铜锣 / 竹笛。判定逻辑与日志用词一字不动，随时可切回。';
+        } else if (on) {
+          tEl.textContent = '仙道 · 素云青黛';
+          lEl.textContent = '开启仙道外观与法音';
+          hEl.textContent = '白底为仙：素绢青黛、祥云霞光、仙鹤远山 —— 按钮作破禁 / 封印 / 开匣 / 唤车，控车提示音换为剑鸣 / 风铃 / 古琴。判定逻辑与日志用词一字不动，随时可切回。';
+        } else {
+          tEl.textContent = '仙魔双修 · 外观主题';
+          lEl.textContent = '开启仙魔外观与法音';
+          hEl.textContent = '黑底为魔、白底为仙：外观、图标、按钮文字、页面标题与整份文案随深浅主题切换；控车提示音一并改为古法音。判定逻辑与日志用词一字不动，随时可切回。';
+        }
+      }
+    } catch (e) {}
+    /* 全文词表替换：标题/标签/说明/状态字全仙侠化（800ms 轮询兜住动态渲染）
+       ★ 3.16.60 重跑（切深浅=切仙魔）时：先按**旧分支**逆替换，再正向套新分支。 */
+    try {
+      if (on) {
+        if (_xxBranch) {
+          xxWalk(document.body, false, _xxBranch === 'mo' ? XX_WORDS_MO : XX_WORDS_X);
+          _xxBranch = null;
+        }
+        xxStartWalker();
+      } else xxStopWalker();
+    } catch (e) {}
+    /* 原生侧同步：音效跟随（saveConfig 桥 → 加密存储 ui_xianxia）。
+       桥不可用（极早期/异常）时主题仍生效，音效下次保存配置时补同步。 */
+    if (persist) {
+      try { call('saveConfig', JSON.stringify({ xianxia: on ? '1' : '0' })); } catch (e) {}
+    }
+  }
+
+  function initXianxia() {
+    applyXianxia(xxOn(), false);
+    var sw = $('swXx');
+    if (!sw) return;
+    sw.classList.toggle('on', xxOn());
+    sw.addEventListener('click', function () {
+      var want = !this.classList.contains('on');
+      this.classList.toggle('on', want);
+      applyXianxia(want, true);
+      haptic('light');
+      toast(want
+        ? (xxMo() ? '魔道主题已开：血月玄冥外观与控车音效已切换' : '仙道主题已开：素云青黛外观与控车音效已切换')
+        : '仙魔主题已闭：恢复原版外观与官方原声', 'ok');
+    });
   }
 
   /* ─────────── 页面切换 ─────────── */
@@ -729,7 +1145,7 @@
 
   /* ★★★ 3.16.x 改（用户 2026-10-16：「去掉品牌，只留车型 + 年份后2位」）：
      顶栏标题 = **车型 24款**（空格分隔、无括号）—— 不再拼品牌。
-     ★ 2026-10-16 二次改口径（需求方）：「车型和年份中间加个空格就行，年份不要带括号，年份加款 比如24款」。
+     ★ 2026-10-16 二次改口径（用户）：「车型和年份中间加个空格就行，年份不要带括号，年份加款 比如24款」。
      · 年份一律 2 位：原生 year 给的是 4 位（车型名「XXXX款」提取 / VIN 第 10 位年款码），
        这里统一压成后 2 位；车型名里若自带「XXXX款」也一并压成「XX款」，两边口径不打架；
      · 车型名仍以车况 brief 的 model 为准（与旧口径同源，cleanModel 净化）；
@@ -1075,6 +1491,8 @@
     statusInflight = false;
     clearTimeout(refreshWatchdog);
     clearTimeout(statusWatchdog);
+    var _ptr = $('ptr');
+    if (_ptr) { _ptr.className = 'ptr'; _ptr.style.transform = ''; _ptr.style.opacity = ''; }
   }
 
   function refreshStatus(silent, fresh) {
@@ -1132,6 +1550,7 @@
 
   function sendCmd(action, args, btn) {
     busy(btn, true);
+    xxRipple(action);   // ★ 3.16.57 御剑行：解锁/锁车发起时放符光涟漪（主题关时无副作用）
     toast('正在执行：' + (ACT_CN[action] || action) + '…');
     call('cmd', action, JSON.stringify(args || {}));
   }
@@ -1251,6 +1670,9 @@
   $$('.ctl[data-act]').forEach(function (b) {
     b.addEventListener('click', function () {
       if (b.classList.contains('busy')) return;
+      /* ★ 3.16.57 御剑行：出招脉冲（主题关时 CSS 不生效，加了也无副作用） */
+      b.classList.remove('xx-pulse'); void b.offsetWidth; b.classList.add('xx-pulse');
+      setTimeout(function () { b.classList.remove('xx-pulse'); }, 600);
       haptic('medium');
       sendCmd(b.dataset.act, {}, b);
     });
@@ -1368,7 +1790,7 @@
            云端链路 = 「已受理但 remoteControlResult 没回终态」；
            蓝牙链路 = 「指令已发出、车机未回执」的幂等静默（如非锁车态点启动）。
          老记录没有这个键 ⇒ unc=false ⇒ 还是走原来的红/绿，不影响历史台账。 */
-      /* ★★★ 3.16.14（需求方 2026-10-16：「如果被挡了，为什么被挡的 控车日志里面应该有显示才对吧？」）：
+      /* ★★★ 3.16.14（用户 2026-10-16：「如果被挡了，为什么被挡的 控车日志里面应该有显示才对吧？」）：
          台账结果**四态** ——
            · ok=true            → 成功（绿）
            · skipped=true       → **未执行**（灰）＝ 本该动作、但被门槛挡下，压根没发起控车
@@ -1412,7 +1834,7 @@
     toast('控制日志已清空');
   });
 
-  /* ═══════════ ★★★ 3.16.42（需求方 2026-10-18）导出诊断包 ═══════════
+  /* ═══════════ ★★★ 3.16.42（用户 2026-10-18）导出诊断包 ═══════════
      一次导出 = ① 日志正文（含用户改过的设置 + 全部参数 + 每项说明）② 示波器**当前画面**。
      图直接取 canvas 的 toDataURL —— 所见即所得，不重画、不截屏 WebView，
      双指缩放后的视窗 / 阈值线 / 触发竖线一个不差。
@@ -1551,7 +1973,7 @@
   }
 
   /* ═══════════════════════════════════════════════════════════════════════════
-     ★★★ 3.16.12（需求方 2026-10-16「只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，
+     ★★★ 3.16.12（用户 2026-10-16「只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，
        就不执行自动解锁**，这样不就好了吗？」）
      设置页「控车设置」卡里那一行：开关 + 车机媒体蓝牙绑定区。
      · 开关默认关；开 → 判据 = 媒体蓝牙(A2DP/HFP)连接态（不再读任何信号、不再有阈值）；
@@ -1700,7 +2122,7 @@
 
     $('swNear').classList.toggle('on', !!st.autoNear);
     $('swFar').classList.toggle('on', !!st.autoFar);
-    /* ★★★ 3.16.22（需求方 2026-10-16）：**趋势解锁**开关（字段 nearTrend）+ 趋势跨度（nearTrendWinMs）。
+    /* ★★★ 3.16.22（用户 2026-10-16）：**趋势解锁**开关（字段 nearTrend）+ 趋势跨度（nearTrendWinMs）。
        开 = 解锁改用「趋势+曲率」，示波器绿线（进入阈值）隐藏、图例与提示同步隐藏；
        关 = 默认，回到纯阈值判定。跨度输入框只在开启时露出，值 = 毫秒 ÷ 1000 取整秒。
        ★ 3.16.33：趋势解锁改为 R=L/D 形状判据（绕路比上限 + 曲率尖峰门，高级设置可调），跨度 = 时间旋钮。 */
@@ -1891,7 +2313,7 @@
 
   var LOCK_STEP_CN = { off: '熄火', ac_off: '熄火候选', windows: '关车窗' };
 
-  /* ★★★ 3.16.15（需求方 2026-10-16）：「熄火」与「熄火候选」只能选一个 —— 互斥映射。
+  /* ★★★ 3.16.15（用户 2026-10-16）：「熄火」与「熄火候选」只能选一个 —— 互斥映射。
      勾了一项即自动取消对家；原生侧 setLockSteps / lockSteps 还有一道同源清洗兜底。 */
   var LOCK_STEP_EXCL = { off: 'ac_off', ac_off: 'off' };
 
@@ -1945,7 +2367,7 @@
     });
   });
 
-  /* ★★★ 3.16.28（需求方 2026-10-16）：「常连模式」开关 —— 两套 BLE 连接模型并存，用户自选。
+  /* ★★★ 3.16.28（用户 2026-10-16）：「常连模式」开关 —— 两套 BLE 连接模型并存，用户自选。
      · 关（默认）= 纯广播模式（3.16.x 现行，判定源 = 车机广播 RSSI）；
      · 开 = GATT 常连模式（3.15.83 那套，autoConnect 常驻连接 + readRemoteRssi）。
      受限机型（一加/ColorOS）应用层扫描被限流 ⇒ 广播模式连不上或 20 秒被踢，开这个能救。 */
@@ -1987,7 +2409,7 @@
     });
   })();
 
-  /* ★★★ 3.16.22（需求方 2026-10-16）：「趋势解锁」开关 + 「趋势跨度」输入框。
+  /* ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关 + 「趋势跨度」输入框。
      · 开关单独绑：切换后要**立刻**露出 / 收起跨度行与说明，并给出人话提示，
        不等原生 onBleState 回来（回显也会兜一遍，保证一致）。
      · 跨度输入框：失焦 / 回车提交，前端先夹到 5~300，原生再夹一次并回读真实值。 */
@@ -2014,7 +2436,7 @@
     var el = $('inNearTrendWin');
     if (!el) return;
     /* ★ 初值 = 页面里已有的值（回显前是 HTML 的 40）。用户什么都没改就点别处 ⇒ 不空发一次指令、
-       不刷一条「趋势跨度已更新」日志（否则需求方看日志会以为设置被改过）。 */
+       不刷一条「趋势跨度已更新」日志（否则用户看日志会以为设置被改过）。 */
     var lastSent = parseInt(el.value, 10);
     if (!isFinite(lastSent)) lastSent = null;
     function commit() {
@@ -2085,12 +2507,12 @@
     else el.textContent += '\n' + line;
     el.scrollTop = el.scrollHeight;
   }
-  /* ★★★ 3.16.3（需求方 2026-10-16「安卓11为什么弹不出扫码」）：
+  /* ★★★ 3.16.3（用户 2026-10-16「安卓11为什么弹不出扫码」）：
      出码看门狗。原先这几处是裸取元素 + 外层 try{}catch{} **静默吞异常** ——
      只要任一元素缺失/或原生那边卡住，用户看到的就是「点了没反应、弹不出扫码」，
      而日志里一个字都没有。现在：元素逐个判空并如实报错 + 4 秒没进度就写清卡在哪。 */
   var wqLastEventAt = 0;
-  /* ★★★ 3.16.13（需求方 2026-10-16）：看门狗**自愈**计数 —— 超时不再只写一行提示，
+  /* ★★★ 3.16.13（用户 2026-10-16）：看门狗**自愈**计数 —— 超时不再只写一行提示，
      而是**自动强制重启一趟出码**（原生 start() 已支持强制重启，见 WatchQrService.start）。
      最多自动重试 2 次，之后只提示，避免弱网下无脑循环打服务器。 */
   var wqWatchdogRetry = 0;
@@ -2132,7 +2554,7 @@
   }
 
   /* ★★★ 2026-10-11（用户要求「恢复扫码入口」）：扫码授权按钮绑定。
-     ★★★ 3.16.13 修（需求方 2026-10-16「扫码不弹出：点扫码授权按钮，按钮变灰了，
+     ★★★ 3.16.13 修（用户 2026-10-16「扫码不弹出：点扫码授权按钮，按钮变灰了，
         但是没有授权二维码出来」）—— **真因就在下面那条 if**：
        旧实现：本机已有授权会话（watchHasSession=1）→ 走 watchKeyRefresh **静默刷新**，
        **弹层根本不打开** —— 用户只看到按钮变灰（busy()），一张码都没出。
@@ -2697,7 +3119,7 @@
     CARDS.forEach(function (c) {
       var has = cloudCards !== null && cloudCards.indexOf(c.topic) >= 0;
       var st = cloudCards === null ? '—' : (has ? '已建立' : '未建立');
-      var col = has ? 'var(--ok)' : 'rgba(127,127,127,.85)';
+      var col = has ? 'var(--ok)' : xxC('rgba(127,127,127,.85)','rgba(159,172,164,.90)');
       html += '<label style="display:flex;align-items:center;gap:9px;padding:8px 2px;border-bottom:1px solid rgba(127,127,127,.16)">'
         + '<input type="checkbox" data-topic="' + c.topic + '"' + (c.sel ? ' checked' : '')
         + ' style="width:18px;height:18px;flex:none">'
@@ -2713,7 +3135,7 @@
     cardsTag();
   }
 
-  /* ★★★ 3.16.30（需求方 2026-10-17）：「开启巴法云自定义卡片。可以自定义名称和执行命令。」
+  /* ★★★ 3.16.30（用户 2026-10-17）：「开启巴法云自定义卡片。可以自定义名称和执行命令。」
      自定义卡列表：勾选 + 名称 / 执行命令 / topic + 改名 + 删除。
      ⚠ 改名 / 删除用 <span> 而不是 .btn —— .btn 带 width:100%，塞进 flex 行会把整行撑坏
        （车机名被挤成竖排那次事故就是这个原因）。 */
@@ -2730,7 +3152,7 @@
     CUSTOMS.forEach(function (c) {
       var has = cloudCards !== null && cloudCards.indexOf(c.topic) >= 0;
       var st = cloudCards === null ? '—' : (has ? '已建立' : '未建立');
-      var col = has ? 'var(--ok)' : 'rgba(127,127,127,.85)';
+      var col = has ? 'var(--ok)' : xxC('rgba(127,127,127,.85)','rgba(159,172,164,.90)');
       html += '<div style="display:flex;align-items:center;gap:9px;padding:8px 2px;border-bottom:1px solid rgba(127,127,127,.16)">'
         + '<input type="checkbox" data-topic="' + c.topic + '"' + (c.sel ? ' checked' : '')
         + ' style="width:18px;height:18px;flex:none">'
@@ -2829,7 +3251,7 @@
       .forEach(function (x) {
         if (!x.checked) return;
         var cs = x.parentNode ? x.parentNode.querySelector('.cs') : null;
-        if (cs) { cs.textContent = text; cs.style.color = 'rgba(127,127,127,.85)'; }
+        if (cs) { cs.textContent = text; cs.style.color = xxC('rgba(127,127,127,.85)','rgba(159,172,164,.90)'); }
       });
   }
 
@@ -3105,11 +3527,15 @@
      ★ 3.14.23：加了左右滑动切页之后，这里必须**排除横向手势**，
      否则一个斜着往下的横滑会被当成「下拉 90px」→ 误触发刷新。 */
   (function () {
-    var startY = 0, startX = 0, pulling = false, content = $('content');
+    // ★ 3.16.56 交互增强：下拉过程实时显示指示器（跟随位移+阻尼），
+    //   松手时若越过阈值才触发刷新并转圈；否则回弹。原实现 move 中过 90px 立即静默
+    //   触发，拉到一半没有任何反馈。改松手判定，手感与标准下拉刷新一致。
+    var startY = 0, startX = 0, pulling = false, curDy = 0, content = $('content');
+    var ptr = $('ptr'), ptrTxt = $('ptrTxt'), TH = 90;
     content.addEventListener('touchstart', function (e) {
       if (e.touches.length !== 1) { pulling = false; return; }
       startX = e.touches[0].clientX;
-      if (content.scrollTop <= 0) { startY = e.touches[0].clientY; pulling = true; }
+      if (content.scrollTop <= 0) { startY = e.touches[0].clientY; pulling = true; curDy = 0; }
       else pulling = false;
     }, { passive: true });
     content.addEventListener('touchmove', function (e) {
@@ -3117,9 +3543,31 @@
       var dx = Math.abs(e.touches[0].clientX - startX);
       var dy = e.touches[0].clientY - startY;
       if (dx > 12 && dx > Math.abs(dy)) { pulling = false; return; }   // 横向手势 → 交给滑页逻辑
-      if (dy > 90) { pulling = false; refreshStatus(false, true); toast('正在从比亚迪云取最新车况…'); }
+      if (dy <= 0) { if (ptr) ptr.className = 'ptr'; curDy = 0; return; }
+      curDy = dy;
+      if (!ptr) return;
+      var off = Math.min(dy * 0.5, 110);
+      ptr.style.transform = 'translateY(' + (off - 44) + 'px)';
+      ptr.style.opacity = Math.min(off / 40, 1);
+      ptr.className = 'ptr' + (dy >= TH ? ' ready' : '');
+      if (ptrTxt) ptrTxt.textContent = dy >= TH ? '松开刷新' : '下拉刷新';
     }, { passive: true });
-    content.addEventListener('touchend', function () { pulling = false; }, { passive: true });
+    content.addEventListener('touchend', function () {
+      if (!pulling) return;
+      pulling = false;
+      if (!ptr) return;
+      if (curDy >= TH) {
+        ptr.style.transform = 'translateY(0px)';
+        ptr.style.opacity = 1;
+        ptr.className = 'ptr spin';
+        if (ptrTxt) ptrTxt.textContent = '正在刷新…';
+        refreshStatus(false, true);
+      } else {
+        ptr.className = 'ptr';
+        ptr.style.transform = '';
+        ptr.style.opacity = '';
+      }
+    }, { passive: true });
   })();
 
   /* ★★★ 3.14.155：更新检查的界面状态
@@ -3136,9 +3584,30 @@
       if (r.ok && r.brief) {
         // ★ 3.14.63：静默轮询回推的是**同一份缓存**，指纹没变就不重绘 ——
         //   否则界面每隔几秒整页闪一次（用户：「界面刷新太频繁」）。
+        // ★★★ 3.16.56（性能修复）：原指纹对**整个 brief** 做 JSON.stringify，
+        //   但 brief 里夹着 fetch_ts（服务器本次取数完成时间，**每次刷新必变**）
+        //   和 stale/empty 等状态元字段 —— 指纹被它们拖着永远变化，
+        //   静默轮询每 5 秒回来都会全量重绘整页（30+ 个 DOM 节点、多次 innerHTML、
+        //   recordSample），"车况没变就不重绘"的意图实际失效，界面周期性卡顿。
+        //   改为只对**业务数据**取指纹（剔除 fetch_ts / ts / stale / empty 等元字段）：
+        //   车况真没变就不重绘；顶栏"刷新于"时间用 setPlateTexts 单独更新
+        //   （该函数本就为"不重跑 renderStatus 也能刷时间"而抽，见 3.14.158 注释）。
         var sig = '';
-        try { sig = JSON.stringify(r.brief); } catch (_e) { sig = ''; }
-        if (!sig || sig !== lastBriefSig) { lastBriefSig = sig; renderStatus(r.brief); }
+        try {
+          var _b = r.brief, _cp = {};
+          for (var _k in _b) {
+            if (_k === 'fetch_ts' || _k === 'ts' || _k === 'stale' || _k === 'empty') continue;
+            _cp[_k] = _b[_k];
+          }
+          sig = JSON.stringify(_cp);
+        } catch (_e) { sig = ''; }
+        if (!sig || sig !== lastBriefSig) {
+          lastBriefSig = sig;
+          renderStatus(r.brief);
+        } else {
+          // 车况业务数据没变 —— 只刷顶栏"刷新于"时间，不重绘整页
+          setPlateTexts(r.brief);
+        }
       }
       else {
         // ★ 3.14.11（用户报「没登录服务器蓝牙解锁却报错」）：
@@ -3347,7 +3816,7 @@
       if (r.ok) { toast(r.msg || '蓝牙指令已执行', 'ok'); }
       else {
         toast('蓝牙失败：' + (r.msg || '未知原因'), 'err');
-        /* ★ 3.16.13（需求方 2026-10-16）：车机**拒绝本机凭据**（uid/pwd 不被认可，典型是
+        /* ★ 3.16.13（用户 2026-10-16）：车机**拒绝本机凭据**（uid/pwd 不被认可，典型是
            授权账户用非车主账号）时，原生失败文案里带「重新扫码」——
            这里直接**自动弹出扫码窗**，用户不用自己跑到账户页翻入口。 */
         var _m = String(r.msg || '');
@@ -3477,7 +3946,7 @@
           if (cs) {
             var del = (r.msg || '').indexOf('已删除') >= 0;
             cs.textContent = r.ok ? (del ? '未建立' : '已建立') : '失败';
-            cs.style.color = r.ok ? (del ? 'rgba(127,127,127,.85)' : 'var(--ok)') : 'var(--danger)';
+            cs.style.color = r.ok ? (del ? xxC('rgba(127,127,127,.85)','rgba(159,172,164,.90)') : 'var(--ok)') : 'var(--danger)';
           }
         }
         return;
@@ -3749,6 +4218,7 @@
     var saved = null;
     try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
     applyTheme(saved || 'system');
+    initXianxia();   // ★ 3.16.57 御剑行主题：启动即恢复上次开关状态
     showPage('home');
     /* ★★★ 3.16.x：底部常驻版本行启动即填（renderAboutChangelog 平时只在切到
        账户/设置页时才跑，等切页就晚了）。 */
@@ -3806,25 +4276,50 @@
     // ★ 3.14.14（用户报「UI 刷新太缓慢」）：蓝牙信号/状态改为原生推送（onBleState），
     //   这里再加一道本机轮询兜底（bleState 只读本地静态变量，零开销、零网络）。
     // ★★★ 3.15.51（用户 2026-10-11「蓝牙前台扫描变成 1 秒一次」）：2 秒 → **1 秒**。
+    // ★★★ 3.16.56（性能修复）：轮询兜底 + 关键状态指纹去重。
+    //   原生 onBleState 在状态**真正变化**时才推送并已调 renderBle；这里的 1 秒轮询
+    //   只是双保险。原实现每秒都无条件全量 renderBle（约 20+ 次 DOM 写入），
+    //   哪怕蓝牙页没开也照跑 —— 白耗 CPU 是后台卡顿的一部分。
+    //   现加一层指纹：关键状态没变就跳过 renderBle（onBleState 推送已覆盖真变化）；
+    //   变了才全量重绘。skip 时仅保留 lastBleSt 更新（扫码按钮等仍读它）。
+    var _bleSigKey = '';
     setInterval(function () {
-      try { renderBle(json(call('bleState'), {}) || {}); } catch (e) {}
+      try {
+        var st = json(call('bleState'), {}) || {};
+        var k = String(st.connected === true) + '|' + (st.running ? 1 : 0) +
+          '|' + (st.channel || '') + '|' + (st.state || '') + '|' + (st.mac || '') +
+          '|' + (st.autoNear ? 1 : 0) + '|' + (st.autoFar ? 1 : 0) +
+          '|' + (st.keyReady ? 1 : 0) + '|' + (st.tempPark ? 1 : 0) +
+          '|' + (st.nearTrend ? 1 : 0) + '|' + (st.alwaysConn ? 1 : 0) +
+          '|' + (st.media_style === '1' ? 1 : 0) +
+          // ★ 审核补充：renderBle 还渲染 lockSteps/lockChain/sound/nearTrendWinMs/name/keySrc，
+          //   原指纹漏了这 6 个 ⇒ 控车步骤（lockSteps）等变化时兜底轮询不重绘
+          '|' + (st.lockSteps || '') + '|' + (st.lockChain || '') + '|' + (st.sound || '') +
+          '|' + (st.nearTrendWinMs || '') + '|' + (st.name || '') + '|' + (st.keySrc || '');
+        if (k !== _bleSigKey) {
+          _bleSigKey = k;
+          renderBle(st);
+        } else {
+          lastBleSt = st;   // 状态没变：只续心跳供「扫码按钮」等读最新引用，不重绘
+        }
+      } catch (e) {}
     }, 1000);
   })();
 
   /* ═══════════════════════════════════════════════════════════════════════════
-     ★★★ 3.15.94（需求方）：蓝牙示波器 —— 常驻蓝牙页首卡（只采集显示，不发任何控制指令）。
+     ★★★ 3.15.94（用户）：蓝牙示波器 —— 常驻蓝牙页首卡（只采集显示，不发任何控制指令）。
        · 进蓝牙页自动启动渲染循环，离开自动停；数据源 = 原生推送 + 200ms 自驱拉取（双保险）；
        · 波形：实时 RSSI 环形缓冲 + 进入/离开两条阈值虚线，一眼看清「信号 vs 设置」；
      ═══════════════════════════════════════════════════════════════════════════ */
   var scopeBuf = [];           // 环形：{t, raw, filt}；t=Date.now()，raw=瞬时采样，filt=滤波后
   var scopeTriggers = [];      // 触发标注：{t, action}；t=时间戳，action="unlock"/"lock"
   var SCOPE_MAX = 3600;        // 点数上限（10 分钟 @200ms = 3000 点，留余量）
-  /* ★ 3.16.12（需求方「删除关于媒体蓝牙在示波器的显示」）：
+  /* ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
      `scopeMediaBuf` / `SCOPE_MEDIA_MAX` / `SCOPE_MEDIA_STEP_MS` 三个媒体曲线变量
      随媒体曲线一并删除 —— 示波器只剩「原始采样 / 判定曲线 / 进入阈值 / 离开阈值」。 */
   var diagKeep = false;   // 「息屏取样本」独立开关（与「打开示波器」是或关系，任一为真都恒扫）
   var SCOPE_WINDOW_MS = 600000;  // ★ 3.15.104：数据保留上限 10 分钟（超出自动丢弃）
-  /* ★★★ 3.15.104（需求方）：数据留 10 分钟，但**平时只显示最近 2 分钟**。
+  /* ★★★ 3.15.104（用户）：数据留 10 分钟，但**平时只显示最近 2 分钟**。
      · 双指捏合 = 缩放（15 秒 ~ 10 分钟）；单指左右拖 = 平移看历史；双击 = 还原 2 分钟。
      · 放大/平移后视窗右边界不再跟随最新；拖回贴住右缘会自动恢复「跟随最新」。 */
   var SCOPE_VIEW_DEFAULT_MS = 120000;   // 平时显示 2 分钟
@@ -3868,7 +4363,7 @@
       return out.length ? out : null;
     } catch (e) { return null; }
   }
-  // ★★★ 3.15.91（需求方）：从原生拉波形历史 + 触发标注（划掉后台不丢）。
+  // ★★★ 3.15.91（用户）：从原生拉波形历史 + 触发标注（划掉后台不丢）。
   //   原生（前台服务保活）在采样循环里持续记录并落盘文件；localStorage 那套
   //   存不下划掉期间的波形（前端 WebView 进程死）。这里优先读原生，localStorage 兜底。
   function scopeLoadNative() {
@@ -3913,9 +4408,9 @@
     var raw = st.rssi, filt = st.rssiFilt;
     var rawOk = (typeof raw === 'number' && raw <= -1 && raw >= -120);
     var filtOk = (typeof filt === 'number' && filt <= -1 && filt >= -120);
-    /* ★★★ 3.15.113（需求方 2026-10-14：「蓝牙断开的时候，示波器还是有曲线，这个不对」）：
+    /* ★★★ 3.15.113（用户 2026-10-14：「蓝牙断开的时候，示波器还是有曲线，这个不对」）：
        断开 = 没有活样本 ⇒ 不再喂点，曲线在此断开。
-       ★★★ 3.16.44（需求方 2026-10-18：「示波器波形为什么会被刷新 不记忆呢」）：
+       ★★★ 3.16.44（用户 2026-10-18：「示波器波形为什么会被刷新 不记忆呢」）：
        **断开不再清历史缓冲**。3.15.113 的本意只是「断开后别再画 -100 平线」，
        实现却把整个 10 分钟缓冲清光（scopeBuf.length = 0）—— 而常连模式探针
        每 ~24s 被车机踢一次、每次自动控车也要停探针（connected 短暂变 false）
@@ -3936,7 +4431,7 @@
       scopePush({ t: Date.now(), raw: SCOPE_BOT, filt: SCOPE_BOT });
     }
 
-    /* ★ 3.16.12（需求方「删除关于媒体蓝牙在示波器的显示」）：
+    /* ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
        媒体曲线缓冲填充（scopeMediaBuf）与「媒体」状态格文本（scopeSetTxt('scopeMedia', …)）
        已整块删除 —— 示波器不再有任何媒体蓝牙相关显示。 */
 
@@ -3973,13 +4468,13 @@
 
     // ── 绘图区边框（★ 3.16.46 二次修正）：X/Y 轴明确限定范围 —— 左 SCOPE_PAD_L、
     //    底 plotH，网格/波形/阈值线全部只在这个矩形里面，不越过轴。 ──
-    ctx.strokeStyle = 'rgba(150,162,182,.40)';
+    ctx.strokeStyle = xxC('rgba(150,162,182,.40)','rgba(175,198,192,.50)');
     ctx.lineWidth = 1;
     ctx.strokeRect(SCOPE_PAD_L + 0.5, 0.5, plotW - 1, plotH - 1);
 
     // ── Y 轴：刻度数字（★ 3.16.44 二次修正）──
     //   · 档位随画布高度自适应：目标 5dB 一档，但相邻数字间距不足 14px 时自动放宽
-    //     （5→10→20dB）—— 矮画布上 19 个数字会叠成一团糊满左侧（测试车B 截图实锤）；
+    //     （5→10→20dB）—— 矮画布上 19 个数字会叠成一团糊满左侧（PLATE_0001 截图实锤）；
     //     高度够时就是用户要的 5dB 档。
     //   · 文字钳在绘图区内（y ∈ [7, plotH-7]）：顶部 -20 / 底部 -110 的数字不再被
     //     画布边缘裁掉一半。
@@ -3996,27 +4491,27 @@
       if (gy < 7 || gy > plotH - 7) continue;   // 贴边的整档直接不标（防裁剪/防叠 X 轴）
       var gyy = Math.round(gy) + 0.5;
       // ★ 分隔线（Y 轴档位）：横线严格限制在绘图区内（左轴 → 右边框），不越出
-      ctx.strokeStyle = 'rgba(150,162,182,.16)';
+      ctx.strokeStyle = xxC('rgba(150,162,182,.16)','rgba(175,198,192,.20)');
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(SCOPE_PAD_L, gyy);
       ctx.lineTo(SCOPE_PAD_L + plotW, gyy);
       ctx.stroke();
       // 轴缘短刻度线
-      ctx.strokeStyle = 'rgba(150,162,182,.55)';
+      ctx.strokeStyle = xxC('rgba(150,162,182,.55)','rgba(175,198,192,.60)');
       ctx.beginPath();
       ctx.moveTo(SCOPE_PAD_L, gyy);
       ctx.lineTo(SCOPE_PAD_L + 5, gyy);
       ctx.stroke();
       ctx.textAlign = 'right';
-      ctx.fillStyle = 'rgba(150,162,182,.9)';
+      ctx.fillStyle = xxC('rgba(150,162,182,.9)','rgba(233,225,205,.95)');
       ctx.fillText(String(g), SCOPE_PAD_L - 5, gyy);
     }
 
     // ── X 轴：时间刻度（★ 3.16.44：**真实时钟时间** HH:MM:SS + 档位随缩放自适应）──
     //   旧版是相对时间（「现在」「-30s」），用户看不出具体时刻；现在标签直接显示时分秒，
     //   刻度对齐真实时钟边界（Unix 毫秒 %step==0，跨缩放/平移稳定，不随拖动跳动）。
-    //   ★ 二次修正（需求方 18:50 截图：10 分钟视窗下 15s 固定档标签叠成一团）：
+    //   ★ 二次修正（用户 18:50 截图：10 分钟视窗下 15s 固定档标签叠成一团）：
     //     档位随视窗自适应 —— 从 15s 起翻倍选档，让标签落在 3~8 个；所有档位都是 15s
     //     的整数倍，边界永远落在真实时钟的整齐时刻上。网格竖线不画（只留刻度文字）。
     var n = scopeBuf.length;
@@ -4031,7 +4526,7 @@
     var follow = (scopeViewEnd <= 0);
     var X_STEPS = [15, 30, 60, 120, 300, 600];   // 秒；全部为 15 的倍数 ⇒ 对齐真实时钟
     // 档位选择：不只数标签个数 —— **标签宽度也要算进去**（HH:MM:SS ≈ 8 字符 ≈ 50px），
-    // 相邻标签间距必须 ≥ 54px，否则像 3:43 视窗选 30s 档那样叠成一团（测试车B 截图实锤）。
+    // 相邻标签间距必须 ≥ 54px，否则像 3:43 视窗选 30s 档那样叠成一团（PLATE_0001 截图实锤）。
     var stepMs = X_STEPS[X_STEPS.length - 1] * 1000;
     for (var xi = 0; xi < X_STEPS.length; xi++) {
       var cnt = spanMs / 1000 / X_STEPS[xi];
@@ -4046,20 +4541,20 @@
       var showLabel = (tx >= SCOPE_PAD_L + 28 && tx <= w - 30);
       // ★ 分隔线（X 轴档位）：竖线严格限制在绘图区内（顶 → 底轴），随拖动/缩放实时移动，
       //   一个时间档位对应一条，波形在哪个时刻对齐哪条线一眼可读
-      ctx.strokeStyle = 'rgba(150,162,182,.16)';
+      ctx.strokeStyle = xxC('rgba(150,162,182,.16)','rgba(175,198,192,.20)');
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(tx, 0);
       ctx.lineTo(tx, plotH);
       ctx.stroke();
       // 轴缘短刻度线
-      ctx.strokeStyle = 'rgba(150,162,182,.55)';
+      ctx.strokeStyle = xxC('rgba(150,162,182,.55)','rgba(175,198,192,.60)');
       ctx.beginPath();
       ctx.moveTo(tx, plotH - 5);
       ctx.lineTo(tx, plotH);
       ctx.stroke();
       if (!showLabel) continue;
-      ctx.fillStyle = 'rgba(150,162,182,.9)';
+      ctx.fillStyle = xxC('rgba(150,162,182,.9)','rgba(233,225,205,.95)');
       var d = new Date(tick);
       var hh = ('0' + d.getHours()).slice(-2), mm = ('0' + d.getMinutes()).slice(-2), ss = ('0' + d.getSeconds()).slice(-2);
       ctx.fillText(hh + ':' + mm + ':' + ss, tx, plotH + 3);
@@ -4068,14 +4563,14 @@
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.font = '10px system-ui, sans-serif';
-    ctx.fillStyle = 'rgba(150,162,182,.72)';
+    ctx.fillStyle = xxC('rgba(150,162,182,.72)','rgba(233,225,205,.85)');
     ctx.fillText('视图 ' + scopeFmtDur(spanMs) + ' · 数据 ' + scopeFmtDur(lastT - firstT),
                  SCOPE_PAD_L + 3, 2);
 
     // ── 阈值线：进入(绿实线) / 离开(橙虚线) ──
     var en = Number(st.rssiEnter != null ? st.rssiEnter : -70);
     var ex = Number(st.rssiExit != null ? st.rssiExit : -80);
-    /* ★ 3.16.12（需求方「删除关于媒体蓝牙在示波器的显示」）：
+    /* ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
        媒体抑制阈值 `md`（及示波器上那条紫线、拖动它的手势）已整块删除 ——
        示波器只剩「进入阈值(绿) / 离开阈值(橙)」两条线。 */
     /* ★ 3.15.94：长按拖动阈值时实时预览（拖动值临时盖掉原值，松手落盘）。 */
@@ -4091,11 +4586,11 @@
       ctx.beginPath(); ctx.moveTo(SCOPE_PAD_L, yy); ctx.lineTo(w, yy); ctx.stroke();
       ctx.setLineDash([]);
     }
-    /* ★★★ 3.16.44（需求方 18:53 截图）：绿线（解锁阈值）**恢复恒画** —— 3.16.22 曾在趋势解锁
+    /* ★★★ 3.16.44（用户 18:53 截图）：绿线（解锁阈值）**恢复恒画** —— 3.16.22 曾在趋势解锁
        开启时隐藏它，但趋势解锁现在也要过阈值判定（双条件），线藏了用户就没法设定/核对
        解锁阈值。锁车(橙虚线) + 解锁(绿实线) 两条阈值线永远都显示。 */
-    thresh(en, 'rgba(63,208,127,.9)', null);
-    thresh(ex, 'rgba(255,180,84,.9)', [6, 4]);
+    thresh(en, xxC('rgba(63,208,127,.9)','rgba(95,201,168,.92)'), null);
+    thresh(ex, xxC('rgba(255,180,84,.9)','rgba(224,138,118,.92)'), [6, 4]);
     /* ★ 3.16.12：媒体抑制阈值紫线（thresh(md, …)）已删除，这里只剩进入 / 离开两条线。 */
     /* ★ 3.15.104：拖动阈值时在线上方实时显示当前 dBm —— 拖动过程的即时反馈。 */
     if (dragOn) {
@@ -4104,14 +4599,14 @@
       ctx.font = 'bold 10px system-ui, sans-serif';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'bottom';
-      ctx.fillStyle = (dragWhich === 'enter') ? 'rgba(63,208,127,.95)' : 'rgba(255,180,84,.95)';
+      ctx.fillStyle = (dragWhich === 'enter') ? xxC('rgba(63,208,127,.95)','rgba(95,201,168,.95)') : xxC('rgba(255,180,84,.95)','rgba(224,138,118,.95)');
       ctx.fillText(dragVal + ' dBm', w - 6, tyy);
     }
 
     // ── 波形：原始采样（淡线，全量不过滤）+ 滤波曲线（亮线，App 实际判定用）──
     if (n >= 2) {
       var xOf = function (t) { return SCOPE_PAD_L + (1 - (t1 - t) / spanMs) * plotW; };
-      /* ★ 3.16（需求方「波形长出坐标系了」）：scopeBuf 存 10 分钟、默认只显示 2 分钟，
+      /* ★ 3.16（用户「波形长出坐标系了」）：scopeBuf 存 10 分钟、默认只显示 2 分钟，
          缩放/平移后视窗外（更早或更新）的点 xOf 会算到绘图区外，画到 Y 轴刻度字上、
          甚至出画布。这里把波形裁剪到绘图区（左 SCOPE_PAD_L → 右 w，上 0 → 下 plotH）。 */
       ctx.save();
@@ -4119,7 +4614,7 @@
       ctx.rect(SCOPE_PAD_L, 0, plotW, plotH);
       ctx.clip();
       // 原始采样点（全量，无滤波）
-      ctx.strokeStyle = 'rgba(120,170,255,.35)';
+      ctx.strokeStyle = xxC('rgba(120,170,255,.35)','rgba(95,201,168,.38)');
       ctx.lineWidth = 1;
       ctx.lineJoin = 'round';
       ctx.beginPath();
@@ -4133,7 +4628,7 @@
       }
       ctx.stroke();
       // 滤波曲线（App 拿去判定靠近/远离的那个值）
-      ctx.strokeStyle = 'rgba(59,158,255,.95)';
+      ctx.strokeStyle = xxC('rgba(59,158,255,.95)','rgba(95,201,168,.95)');
       ctx.lineWidth = 2;
       ctx.beginPath();
       started = false;
@@ -4145,12 +4640,12 @@
         else ctx.lineTo(fx, fy);
       }
       ctx.stroke();
-      // ★★★ 3.16.x（需求方「波形采样明显不对」）：原始采样**逐点标记**。
+      // ★★★ 3.16.x（用户「波形采样明显不对」）：原始采样**逐点标记**。
       //   根因：原始线是 1px + alpha0.35 的淡线，紧挨着画在它上层的判定曲线（2px + alpha0.95）
       //   在两者数值接近的稳定段会把淡线**整段盖住** ⇒ 看上去「原始采样稀疏/缺失」，
       //   实际每帧都有点（日志实测广播 ~4Hz，raw 与 judged 逐帧都有值）。
       //   补一层小圆点（画在最上层），每个采样点都可见，也便于直接核对真实采样密度。
-      ctx.fillStyle = 'rgba(255,205,120,.9)';
+      ctx.fillStyle = xxC('rgba(255,205,120,.9)','rgba(214,178,110,.95)');
       for (var ri = 0; ri < n; ri++) {
         var rp = scopeBuf[ri];
         if (rp.raw == null || rp.raw === 0) continue;
@@ -4159,7 +4654,7 @@
         ctx.fill();
       }
 
-      /* ★ 3.16.12（需求方「删除关于媒体蓝牙在示波器的显示」）：
+      /* ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
          媒体蓝牙曲线（紫线）绘制已整块删除。 */
       ctx.restore();
     }
@@ -4173,7 +4668,7 @@
         if (tg.t < t0 || tg.t > t1) continue;
         var txx = SCOPE_PAD_L + (1 - (t1 - tg.t) / spanMs) * plotW;
         var isUnlock = tg.action === 'unlock';
-        var col = isUnlock ? 'rgba(63,208,127,.95)' : 'rgba(255,148,77,.95)';
+        var col = isUnlock ? xxC('rgba(63,208,127,.95)','rgba(95,201,168,.95)') : xxC('rgba(255,148,77,.95)','rgba(224,138,118,.95)');
         ctx.strokeStyle = col; ctx.lineWidth = 1.4;
         ctx.setLineDash([3, 3]);
         ctx.beginPath(); ctx.moveTo(txx, 4); ctx.lineTo(txx, plotH); ctx.stroke();
@@ -4190,7 +4685,7 @@
 
   /* ★★★ 3.15.94：示波器采样调整 —— 全部采样参数（扫描 scan.* + 滤波 prox.*），
      标题 + 输入框：不限定值、不带说明。数据由原生 advParams 全量下发（onAdvParams 回推）。 */
-  /* ★★★ 3.15.98（需求方）：只留「调了真有区别」的参数，分两模块：
+  /* ★★★ 3.15.98（用户）：只留「调了真有区别」的参数，分两模块：
      · sig  信号 —— 波形好不好看、判定源断不断流；
      · sens 自动灵敏度 —— 解锁/锁车什么时候触发、会不会误触发。
      其余（扫描自愈、通知刷新、列表有效期、过滤方式、回归窗口等）只对调试有意义，不再显示。 */
@@ -4262,7 +4757,7 @@
     });
   })();
 
-  /* ★★★ 3.15.104（需求方「拖动连贯性很差 会断触」）：示波器手势重写。
+  /* ★★★ 3.15.104（用户「拖动连贯性很差 会断触」）：示波器手势重写。
      · 阈值拖动：长按 450ms 抓线 → 竖向实时预览 → 松手落盘。
        **断触根因**：旧代码在 450ms 后才 setPointerCapture —— 这段空窗里浏览器可能已经
        把手势判给页面滚动并发 pointercancel，此后 move 事件不再回来。现在改为
@@ -4455,7 +4950,7 @@
   if (window.Q) window.Q.onAdvParams = function (s) { scopeRenderParams(s); };
 
   (function initScope() {
-    // ★★★ 3.15.94（需求方）：示波器常驻蓝牙页首卡（原弹层 + 入口按钮已撤）。
+    // ★★★ 3.15.94（用户）：示波器常驻蓝牙页首卡（原弹层 + 入口按钮已撤）。
     //   进蓝牙页：拉原生历史波形 → 启动自驱渲染循环；离开蓝牙页：停循环、波形落盘。
     //   恒扫（WakeLock）只由「息屏取样本」开关决定 —— 看示波器时人在亮屏，不需要息屏采样。
     try { diagKeep = (localStorage.getItem('scope.diagKeep') === '1'); } catch (e) {}
@@ -4476,7 +4971,7 @@
     scopePageEnter = function () {
       var _st0 = lastBleSt || json(call('bleState'), {}) || {};
       /* ★ 3.15.113：蓝牙没连着 ⇒ 不读历史波形 —— 当时怕「旧点被 renderScope 清掉闪一下」。
-         ★★★ 3.16.44（需求方：「波形会被刷新 不记忆」）：**断开也读历史**。
+         ★★★ 3.16.44（用户：「波形会被刷新 不记忆」）：**断开也读历史**。
          波形是「过去 10 分钟发生了什么」，跟此刻连没连无关；而且断开已经不再清缓冲
          （renderScope 3.16.44 改为只补断点），旧点读进来不会被清，「闪一下」的前提消失。
          断开段由断点机制断线，历史完整可见 —— 排查「断档后误解锁」正需要看断开前后的波形。 */
@@ -4487,7 +4982,7 @@
       }
       scopeBuf = (_hist && _hist.buf && _hist.buf.length) ? _hist.buf : [];
       scopeTriggers = (_hist && _hist.triggers) || [];
-      // ★ 3.16.12（需求方「删除关于媒体蓝牙在示波器的显示」）：
+      // ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
       //   媒体曲线缓冲恢复（scopeMediaBuf = …）已删除 —— 不再有媒体那条线，历史里也没有 media 段。
       /* ★ 3.16.5：renderScope 单独兜一层 —— 它是页面钩子里最先跑的一步，
          它抛异常会把后面 advParams / startScopeLoop 一起带走（历史事故见上）。 */

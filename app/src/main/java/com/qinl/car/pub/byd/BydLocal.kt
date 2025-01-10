@@ -978,7 +978,7 @@ object BydLocal {
         val leftMin = if (h != null && m != null) h * 60 + m else null
 
         val out = LinkedHashMap<String, Any?>()
-        // ★★★ 3.16.31（2026-10-17，测试车F 02:00:00:00:00:07 实机日志铁证）：
+        // ★★★ 3.16.31（2026-10-17，PLATE_0007 02:00:00:00:00:07 实机日志铁证）：
         //   **空壳车况必须标记为 stale，绝不能拿去判「已达成」。**
         //   实证（同一次自动锁车，相隔 2 秒的两份报文）：
         //     · EP_REALTIME_REQUEST 的响应 → 114 字段、onlineStatus=-1、time=0、elecPercent=0、
@@ -1004,8 +1004,8 @@ object BydLocal {
         out["fuel"] = rawNum("oilPercent")
         out["fuel_range"] = rawNum("oilEndurance")
         out["mileage"] = rawNum("totalMileage")
-        // ★★★ 3.16.34（需求方 2026-10-18 报「里程问题依旧错误，改了好几次了」）：
-        //   实锤：测试车I 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
+        // ★★★ 3.16.34（用户 2026-10-18 报「里程问题依旧错误，改了好几次了」）：
+        //   实锤：PLATE_0025 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
         //   **比亚迪云端自己把混动里程发成脏数据**（比总里程还大，物理不可能）。
         //   前端「纯电 = 总 − 混动」如实计算 ⇒ 显示 −69508。App 不造数，但也不该把
         //   云端的脏数据原样摆到界面上。兜底：**混动 > 总里程 ⇒ 判为云端脏值，丢弃**：
@@ -1102,7 +1102,7 @@ object BydLocal {
         //   实测 chargeState 有 6 种取值（15/1/0/2/9/5），旧写法 ==1 把「枪已插但未充(15)」也显示成“未充电”。
         //   分档：1=CHARGING；15/枪已连=CONNECTED；0=NOT_CHARGING；其余=未知。
         //
-        // ★★★ 3.16.29（需求方 2026-10-17「桌面卡片充电状态不对，一直显示已插枪」）**修正 15 的语义**：
+        // ★★★ 3.16.29（用户 2026-10-17「桌面卡片充电状态不对，一直显示已插枪」）**修正 15 的语义**：
         //   多台公版车几十天真实分布：chargeState=15 出现 1629 次（95%+ 的时间），
         //   而真插枪信号 chargeGunConnectStatus=1 只有 219 次 —— 车不可能 95% 时间插着枪。
         //   ⇒ **15 是「充电系统空闲/未充电」的常态值，不是"已插枪"**（海外社区 byd_charge_logger

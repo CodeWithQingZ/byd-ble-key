@@ -30,12 +30,12 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * ★★★ 2026-10-16（需求方：「再搞一个安卓卡片，卡片背景要能自定义替换」）★★★
+ * ★★★ 2026-10-16（用户：「再搞一个安卓卡片，卡片背景要能自定义替换」）★★★
  *
  * 桌面小组件（4×2，小米 HyperOS / 原生启动器通用）。结构移植自 BYD云控 1.1.10 的
  * `byd.yunkong.pub.widget.CarWidgetProvider`，**按本工程（qinl-car 公版线）的接口重写**：
  *   · 剔除参考的 `CarCloudState` / `CarGpsState` / `GpsMapFetcher`（本工程无这三个类）；
- *   · 车名口径改成与 App 顶栏**完全一致**（需求方 2026-10-16 定：`车型 空格 年份款`，
+ *   · 车名口径改成与 App 顶栏**完全一致**（用户 2026-10-16 定：`车型 空格 年份款`，
  *     不带品牌、年份 2 位、车型里的「XXXX款」压成「XX款」）；
  *   · 第 4 格能耗改写本工程的 `brief.consumption`（参考的 `consumption_num` 本工程不存在）；
  *   · **新增**：卡片背景可自定义替换（相册选图 + 不透明度遮罩，见 [WidgetCfg]）。
@@ -47,14 +47,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  *         默认 = 智能车门锁（解锁⇄锁车）/ 开后备箱 / 智能空调（开⇄关）/ 一键熄火）。
  *   智能切换 = 图标 / 命令随 `brief.locked` / `brief.air_on` 翻转，见 [buildViews] ④ 段。
  *
- * ## 数据策略（需求方定稿：「只有点击控车按钮或刷新按钮时才从云端拉取，其余时间从 App 内读取」）
+ * ## 数据策略（用户定稿：「只有点击控车按钮或刷新按钮时才从云端拉取，其余时间从 App 内读取」）
  *   · 车况读 SharedPreferences `qinl_runtime/last_brief`（App 每次刷新车况都写同文件同键，
  *     见 `WebBridge.saveBrief`）；
  *   · 刷新钮 → [refreshBrief] 主动拉一次（回写缓存 + 重渲染；30 秒地板节流在 BydLocal 内部）；
  *   · 控车钮 → 命令完成后 delay 收尾时自动 [refreshBrief]（车端新状态要几秒才推上云）；
  *   · updatePeriodMillis=30 分钟 与 App 推送（[updateAll]）→ **仅重渲染，不碰网络**。
  *
- * ## 背景（需求方本条需求的核心）
+ * ## 背景（用户本条需求的核心）
  *   布局根是 FrameLayout：底层 [R.id.w_bg_img] 放用户选的相册图，上层 [R.id.w_card] 放内容。
  *   · 未选图 → `w_bg_img` 隐藏，`w_card` 用**纯色档** `widget_bg_a{档}`（与旧版观感完全一致）；
  *   · 已选图 → `w_bg_img` 显示（代码里已按卡片尺寸缩小 + 裁 20dp 圆角），`w_card` 改用
@@ -88,7 +88,7 @@ class CarWidgetProvider : AppWidgetProvider() {
         /** 云端路由的收尾等待（云端 2~3s 回执，留余量） */
         private const val CLOUD_SETTLE_MS = 4_000L
 
-        /** ★ 2026-10-17（需求方）：「每操作完一次卡片按钮，3 秒后自动刷新一次，一共刷新 2 次」 */
+        /** ★ 2026-10-17（用户）：「每操作完一次卡片按钮，3 秒后自动刷新一次，一共刷新 2 次」 */
         private const val REFRESH_AFTER_CMD_MS = 3_000L
         private const val REFRESH_AFTER_CMD_ROUNDS = 2
 
@@ -197,7 +197,7 @@ class CarWidgetProvider : AppWidgetProvider() {
         /**
          * 设置页预览 View —— **本地 inflate 真布局 + 填同一份数据快照**。
          *
-         * ★★★ 2026-10-17（需求方：「设置里面小组件预览没有用」）：
+         * ★★★ 2026-10-17（用户：「设置里面小组件预览没有用」）：
          *   原实现是 `buildViews(preview=true).apply(ctx, null)` —— 走的是 RemoteViews 那条
          *   **给跨进程 launcher 用**的通道，在本进程里对白名单 / layout 参数更挑剔，
          *   条件不满足就整块静默失败成空白。预览本来就是本进程的普通界面，没有跨进程语义需求，
@@ -229,8 +229,14 @@ class CarWidgetProvider : AppWidgetProvider() {
                 text = s.energy; setTextColor(s.valColor)
             }
             // 四格静态标签（电量 / 续航 / 总里程）—— 主题联动
-            for (id in intArrayOf(R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage)) {
-                root.findViewById<android.widget.TextView>(id)?.setTextColor(s.labColor)
+            for (pair in arrayOf(
+                R.id.w_lab_battery to s.labBat,
+                R.id.w_lab_range to s.labRange,
+                R.id.w_lab_mileage to s.labMile,
+            )) {
+                root.findViewById<android.widget.TextView>(pair.first)?.run {
+                    text = pair.second; setTextColor(s.labColor)
+                }
             }
             root.findViewById<android.widget.ImageView>(R.id.w_refresh)?.run {
                 setImageResource(R.drawable.ic_w_refresh)
@@ -265,6 +271,8 @@ class CarWidgetProvider : AppWidgetProvider() {
             val valColor: Int, val labColor: Int,
             val battery: String, val range: String, val mileage: String,
             val labEnergy: String, val energy: String,
+            /** ★ 3.16.58 静态三格标签文案（御剑行主题下换成灵力/御程/总行迹） */
+            val labBat: String, val labRange: String, val labMile: String,
             val bgRes: Int, val bgBmp: Bitmap?,
             val ico: IntArray, val cmd: Array<String>, val busy: BooleanArray,
             val refreshing: Boolean,
@@ -275,6 +283,8 @@ class CarWidgetProvider : AppWidgetProvider() {
         private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180): Snap {
             val json = try { prefs(ctx).getString("last_brief", "") ?: "" } catch (_: Throwable) { "" }
             val b = try { if (json.isBlank()) null else JSONObject(json) } catch (_: Throwable) { null }
+            // ★ 3.16.58 御剑行 · 仙侠主题开关（WebBridge saveConfig → CredentialManager.ui_xianxia）
+            val xxOn = try { CredentialManager.get(CredentialManager.UI_XIANXIA) == "1" } catch (_: Throwable) { false }
 
             // ① 车型 + 年份 + 车牌（口径见 [splitYear]：车型 空格 年份款，不带品牌、年份 2 位）
             val modelOverride = try {
@@ -284,14 +294,18 @@ class CarWidgetProvider : AppWidgetProvider() {
             val (modelName, yearFromName) = splitYear(rawModel)
             val year = yearFromName.ifEmpty { vinYearOf().takeLast(2) }
             val plate = b?.optString("plate", "").orEmpty().trim()
-            // ★ 2026-10-17（需求方）：点标题位置 → 切换成显示车牌号；再点切回
+            // ★ 2026-10-17（用户）：点标题位置 → 切换成显示车牌号；再点切回
             val titlePlateMode = try {
                 prefs(ctx).getBoolean("widget_title_plate", false)
             } catch (_: Throwable) { false }
             val title = if (titlePlateMode && plate.isNotEmpty()) {
                 plate
             } else buildString {
-                append(modelName.ifEmpty { "BYD 控车" })
+                append(modelName.ifEmpty {
+                    // ★ 3.16.60：xxLight（浅色=仙）在此处还没定义（见下方配色块），就地读一次
+                    val lightNow = try { CredentialManager.get(CredentialManager.UI_THEME) == "light" } catch (_: Throwable) { false }
+                    when { !xxOn -> "BYD 控车"; lightNow -> "御车"; else -> "魔车" }
+                })
                 if (year.isNotEmpty()) append(" ").append(year).append("款")
                 if (plate.isNotEmpty()) append(" · ").append(plate)
             }
@@ -307,18 +321,42 @@ class CarWidgetProvider : AppWidgetProvider() {
             val err = try { prefs(ctx).getString("widget_err", "").orEmpty() } catch (_: Throwable) { "" }
             val errAt = try { prefs(ctx).getLong("widget_err_at", 0L) } catch (_: Throwable) { 0L }
             val errColor = try { ctx.getColor(R.color.danger) } catch (_: Throwable) { 0xFFFF5252.toInt() }
-            // ★ 2026-10-17 主题联动配色（需求方「两套主题 白/黑」）—— 根因：文字色跟系统 night 走、
+            // ★ 2026-10-17 主题联动配色（用户「两套主题 白/黑」）—— 根因：文字色跟系统 night 走、
             //   背景却由滑条/遮罩独立控制，浅色系统 + 深底（如图片黑遮罩）⇒ 深字压黑底看不清。
             //   现在 val/lab 两色与背景**绑成一套**：黑底=白系字、白底=深蓝黑字（与 night/day 原值一致）。
             val dark = try { WidgetCfg.isDark(ctx) } catch (_: Throwable) { false }
-            val valColor = if (dark) 0xFFF2F6FB.toInt() else 0xFF1B2A41.toInt()
-            val labelColor = if (dark) 0xFF8DA0B8.toInt() else 0xFF55677E.toInt()
+            // ★ 3.16.58-60 御剑行 · 仙魔双修（CredentialManager.ui_xianxia + ui_theme，WebBridge 桥同步）：
+            //   用户定调「黑色主题为魔，白色主题为仙」——
+            //     魔（dark）：玄青玉底 + 鎏金描边 + 米绢字 / 淡青标签
+            //     仙（light）：素绢宣纸底 + 鎏金描边 + 墨字 / 淡墨标签
+            //   纯色底才换字色（图片模式底是用户自己的图，字色保持原逻辑不赌底色）。
+            val xx = xxOn
+            val xxLight = try { CredentialManager.get(CredentialManager.UI_THEME) == "light" } catch (_: Throwable) { false }
+            val imgMode = try { WidgetCfg.hasCustomBg(ctx) } catch (_: Throwable) { false }
+            val valColor = when {
+                xx && !imgMode && !xxLight -> 0xFFE9E1CD.toInt()
+                xx && !imgMode -> 0xFF3A3226.toInt()
+                dark -> 0xFFF2F6FB.toInt()
+                else -> 0xFF1B2A41.toInt()
+            }
+            val labelColor = when {
+                xx && !imgMode && !xxLight -> 0xFF9FACA4.toInt()
+                xx && !imgMode -> 0xFF776F5E.toInt()
+                dark -> 0xFF8DA0B8.toInt()
+                else -> 0xFF55677E.toInt()
+            }
             val timeTxt: String
             val timeColor: Int
             when {
                 err.isNotEmpty() && errAt >= at -> { timeTxt = "⚠ $err"; timeColor = errColor }
-                at <= 0L -> { timeTxt = "点 ⟳ 获取车况"; timeColor = labelColor }
-                else -> { timeTxt = "更新时间：$atTxt"; timeColor = labelColor }
+                at <= 0L -> {
+                    timeTxt = when { !xx -> "点 ⟳ 获取车况"; xxLight -> "点 ⟳ 探灵息"; else -> "点 ⟳ 探煞息" }
+                    timeColor = labelColor
+                }
+                else -> {
+                    timeTxt = when { !xx -> "更新时间：$atTxt"; xxLight -> "灵息更新：$atTxt"; else -> "煞息更新：$atTxt" }
+                    timeColor = labelColor
+                }
             }
 
             // ② 车况四格（第 4 格智能切换：充电中「充满」/ 已插枪「充电」/ 其余「能耗」）
@@ -338,6 +376,17 @@ class CarWidgetProvider : AppWidgetProvider() {
                 }
                 phase == "gun" -> { labEnergy = "充电"; energy = "已插枪" }
                 else -> { labEnergy = "能耗"; energy = fmtConsumption(consStr) }
+            }
+            // ★ 3.16.60 仙魔词表（与 app.js XX_WORDS_X / XX_WORDS_MO 同口径）
+            val labEnergyX = when {
+                !xxOn -> labEnergy
+                xxLight -> when (labEnergy) { "充满" -> "纳灵·盈"; "充电" -> "纳灵"; else -> "耗灵" }
+                else -> when (labEnergy) { "充满" -> "纳煞·盈"; "充电" -> "纳煞"; else -> "耗煞" }
+            }
+            val energyX = when {
+                !xxOn -> energy
+                xxLight -> energy.replace("充电中", "纳灵中").replace("已插枪", "灵脉已接")
+                else -> energy.replace("充电中", "纳煞中").replace("已插枪", "血引已接")
             }
 
             // ④ 四个键位（智能钮按车况切换；控车中的那枚淡态）
@@ -368,8 +417,11 @@ class CarWidgetProvider : AppWidgetProvider() {
 
             // ④.5 背景（有图 = 图片底，alpha 由滑条直给；无图 = 纯色档，与旧版一致）
             //      ★ 3.16.32：图片模式不再压"遮罩画布"，滑条 = 图片自身不透明度。
+            //      ★ 3.16.58：御剑行主题 + 纯色底 → 仙霞白宣纸卡（鎏金描边）。
             val bgBmp = try { if (WidgetCfg.hasCustomBg(ctx)) bgBitmap(ctx, wDip, hDip) else null } catch (_: Throwable) { null }
-            val bgRes = try { WidgetCfg.bgResOf(ctx) } catch (_: Throwable) { R.drawable.widget_bg }
+            val bgRes = if (xxOn && bgBmp == null) {
+                if (xxLight) R.drawable.widget_bg_xianxia else R.drawable.widget_bg_moxian
+            } else try { WidgetCfg.bgResOf(ctx) } catch (_: Throwable) { R.drawable.widget_bg }
             val imgA = try { WidgetCfg.imgAlpha(ctx) } catch (_: Throwable) { 255 }
 
             return Snap(
@@ -377,7 +429,11 @@ class CarWidgetProvider : AppWidgetProvider() {
                 if (bat > 0.0 && bat <= 100.0) "${bat.toInt()}%" else "--",
                 if (range > 0.0) "${range.toInt()}" else "--",
                 if (mi > 0.0) "${mi.toInt()}" else "--",
-                labEnergy, energy, bgRes, bgBmp,
+                labEnergyX, energyX,
+                if (!xxOn) "电量" else if (xxLight) "灵力" else "魂火",
+                if (!xxOn) "续航" else if (xxLight) "御程" else "冥途",
+                if (!xxOn) "总里程" else if (xxLight) "总行迹" else "总幽程",
+                bgRes, bgBmp,
                 ico, cmd, busyArr, refreshing.get(),
                 imgA,
             )
@@ -407,6 +463,10 @@ class CarWidgetProvider : AppWidgetProvider() {
             v.setTextViewText(R.id.w_mileage, s.mileage)
             v.setTextViewText(R.id.w_lab_energy, s.labEnergy)
             v.setTextViewText(R.id.w_energy, s.energy)
+            // ★ 3.16.58 静态三格标签文案（御剑行主题：灵力/御程/总行迹）
+            try { v.setTextViewText(R.id.w_lab_battery, s.labBat) } catch (_: Throwable) {}
+            try { v.setTextViewText(R.id.w_lab_range, s.labRange) } catch (_: Throwable) {}
+            try { v.setTextViewText(R.id.w_lab_mileage, s.labMile) } catch (_: Throwable) {}
             // ★ 主题联动文字色（数值=白/深一套，标签同套；静态标签三格也一并刷）
             for (id in intArrayOf(
                 R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,
@@ -443,7 +503,7 @@ class CarWidgetProvider : AppWidgetProvider() {
             // 点击：刷新钮（reqCode 2）= 主动从云端拉一次；设置钮（8）= 设置页；卡片空白 = 打开 App。
             if (!preview) {
                 v.setOnClickPendingIntent(R.id.w_refresh, selfPi(ctx, ACTION_REFRESH, null, 2))
-                // ★ 2026-10-17（需求方）：刷新钮太小 → 点「更新时间」也当刷新
+                // ★ 2026-10-17（用户）：刷新钮太小 → 点「更新时间」也当刷新
                 v.setOnClickPendingIntent(R.id.w_time, selfPi(ctx, ACTION_REFRESH, null, 3))
                 v.setOnClickPendingIntent(R.id.w_title, selfPi(ctx, ACTION_TOGGLE_TITLE, null, 9))
                 v.setOnClickPendingIntent(R.id.w_settings, settingsPi(ctx))
@@ -489,7 +549,7 @@ class CarWidgetProvider : AppWidgetProvider() {
 
         // ── 位图（自定义背景，带进程内缓存）───────────────────────────────
 
-        // ★★★ 2026-10-17（需求方：「取消小图片显示，设置里面也移除」）：车模小图的位图缓存 /
+        // ★★★ 2026-10-17（用户：「取消小图片显示，设置里面也移除」）：车模小图的位图缓存 /
         //   invalidateCarCache / carModelBitmap 整块删除（连带 ThemeManager 依赖也不再需要）。
 
         /** 自定义背景位图缓存：key = (图时间戳, 显示宽 dip, 显示高 dip) —— 尺寸变了要重裁角 */
@@ -697,11 +757,11 @@ class CarWidgetProvider : AppWidgetProvider() {
             startSpin(ctx)
             scope.launch {
                 try {
-                    // ★★★ 2026-10-17（需求方：「刷新车况为什么要登录账户？」）：
+                    // ★★★ 2026-10-17（用户：「刷新车况为什么要登录账户？」）：
                     //   账户密码与**扫码授权会话**是两条合法凭据，哪条有走哪条 ——
                     //   判定口径与 App 主界面（WebBridge.doStatus）**完全同款**。
                     //   以前这里只认账号密码（BydLocal.isConfigured），扫码用户点刷新就被
-                    //   「未配置账号」挡死，而 App 里车况明明是通的 —— 这就是需求方看到的矛盾。
+                    //   「未配置账号」挡死，而 App 里车况明明是通的 —— 这就是用户看到的矛盾。
                     val hasAccount = try { BydLocal.isConfigured() } catch (_: Throwable) { false }
                     val hasWatch = try { WatchCloud.hasSession() } catch (_: Throwable) { false }
                     if (!hasAccount && !hasWatch) {
@@ -827,7 +887,7 @@ class CarWidgetProvider : AppWidgetProvider() {
                 } finally {
                     if (busyCmd == action) busyCmd = null
                     updateAll(app)
-                    // ★★★ 2026-10-17（需求方）：「用户每操作完一次卡片上面的按钮，3 秒后自动刷新一次，
+                    // ★★★ 2026-10-17（用户）：「用户每操作完一次卡片上面的按钮，3 秒后自动刷新一次，
                     //   一共刷新 2 次。避免云端执行延迟」——
                     //   车端状态要几秒才推上云，只刷一次经常还是旧值；两轮之间再隔 3 秒兜第二次。
                     //   用 [refreshBriefAwait] 顺序等待（不是并发连发），确保真刷到 2 次。
