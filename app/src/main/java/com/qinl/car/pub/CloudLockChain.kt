@@ -129,7 +129,10 @@ object CloudLockChain {
         val notes = ArrayList<String>(steps.size)
 
         // ★★★ 3.14.179：把"提交 + 等结果"抽成局部函数 —— 撞 283 时要能原样再跑一次。
-        suspend fun runStep(step: Step): Pair<Boolean, String> {
+        // ★★★ 3.16.87（用户 2026-10-22「把这个防风控的代码 把自动操作的兜底拦截去掉」）：
+        //   `force = true` ⇒ **这一步不吃 `CloudCmdQueue.guard` 的 10 秒同动作频控**。
+        //   只给"兜底性质的补发"用，见下方 lock 步的幂等重发。
+        suspend fun runStep(step: Step, force: Boolean = false): Pair<Boolean, String> {
             // 用 CompletableDeferred 把 CloudCmdQueue 的异步回调变回"可 await 的一步"，
             // 这样才能保证「上一步真的跑完才发下一步」，且不用任何 sleep。
             val done = CompletableDeferred<Pair<Boolean, String>>()
@@ -150,7 +153,7 @@ object CloudLockChain {
                     }
                     done.complete(good to why)
                 }
-            }, guarded = step.guarded)
+            }, guarded = step.guarded && !force)
             return done.await()
         }
 
@@ -264,7 +267,14 @@ object CloudLockChain {
                         null -> onStep?.invoke("锁车：车况复查失败，结果未确认")
                         false -> {
                             onStep?.invoke("锁车：车况确认未锁上 → 幂等重发一次 lock")
-                            val again = runStep(step)
+                            // ★★★ 3.16.87（用户 2026-10-22「把自动操作的兜底拦截去掉」）：
+                            //   **必须 force**。上面 `awaitState("lock", 6s)` 已经花掉 6 秒，
+                            //   而 `CloudCmdQueue.GUARD_MS` 默认 10 秒 ⇒ 这条"补一把"以前 100% 被
+                            //   `guard()` 拦在入队之前（拦下来还不算 cancelled，直接判业务失败）⇒
+                            //   车没锁上、日志写「锁车：已下发但车辆未执行」。
+                            //   这是**同一次自动锁车意向内的幂等重发**，不是"用户连点两次"，
+                            //   本来就该免于频控 —— 风控要拦的是短时间内反复无脑重发。
+                            val again = runStep(step, force = true)
                             val recheck2 = try {
                                 BydLocal.awaitState("lock", 5_000L, 1_200L)
                             } catch (_: Throwable) { null }

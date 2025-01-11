@@ -1,14 +1,17 @@
 package com.qinl.car.pub
 
 import android.content.Context
+import com.qinl.car.pub.bluetooth.BleDirectSession
 import com.qinl.car.pub.bluetooth.BydBleKeyManager
 import com.qinl.car.pub.bluetooth.BydBleSignClient
+import com.qinl.car.pub.bluetooth.BydNativeBtBridge
 import com.qinl.car.pub.bluetooth.LegacyBleFrames
 import com.qinl.car.pub.wui.BleRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * ★★★ 3.15.86（用户 2026-10-12）：「锁屏控车卡片」的执行器。
@@ -40,10 +43,36 @@ object CarActionRunner {
     /** 卡片四个格子，顺序固定：解锁 / 上锁 / 开后备箱 / 自动化。 */
     val SLOTS = listOf(ACTION_UNLOCK, ACTION_LOCK, ACTION_TRUNK, ACTION_AUTO)
 
-    // 车控码（与 WebBridge 里那套标定值同源：0x05 解锁 / 0x07 上锁 / 0x1a 开尾箱）
+    // 车控码回落值（硬编码标定表；★ 3.16.74 起改为「官方 so 优先、取不到才用它」）
     private const val BLE_UNLOCK = 0x05
     private const val BLE_LOCK = 0x07
     private const val BLE_TRUNK = 0x1a
+
+    /**
+     * ★★★ 3.16.74（用户 2026-10-21：「解锁熄火上电都测试了啊，只有锁车不行」）：
+     *   实车已验证 **闪灯走官方 so 的码（0x16）能成功**，而本表里写的 0x0a 是错的推断值
+     *   ⇒ 同一张表的上锁 0x07 不可信。解锁/上锁优先取官方 so（`getCtrlCodeUnlockFourDoors` /
+     *   `getCtrlCodeLock`），取不到才回落标定值；尾箱沿用标定值（未报问题，不动）。
+     */
+    private fun soCode(action: String): Int = try {
+        val m = BydNativeBtBridge.getCommandCodes()
+        val k = when (action) {
+            ACTION_UNLOCK -> "UNLOCK_FOUR_DOORS"
+            ACTION_LOCK -> "LOCK"
+            else -> "OPEN_REAR_DOOR"
+        }
+        m[k]?.takeIf { it in 1..0xFF } ?: when (action) {
+            ACTION_UNLOCK -> BLE_UNLOCK
+            ACTION_LOCK -> BLE_LOCK
+            else -> BLE_TRUNK
+        }
+    } catch (_: Throwable) {
+        when (action) {
+            ACTION_UNLOCK -> BLE_UNLOCK
+            ACTION_LOCK -> BLE_LOCK
+            else -> BLE_TRUNK
+        }
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -99,13 +128,54 @@ object CarActionRunner {
         // ── 1) 车况门控（与手动 / 自动路径同源） ──
         when (val g = try { CarStateGate.gate(action) } catch (_: Throwable) { null }) {
             is CarStateGate.Decision.Block -> {
-                AppLog.add("$trigger$name → 已阻止：${g.why}")
-                CmdLogStore.add(app, CmdLogStore.Item(
-                    ts = System.currentTimeMillis(), action = action, cn = name,
-                    via = "已阻止·车况门控", ok = false, detail = g.why,
-                    costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
-                ActionFeedback.report(app, action, false, "车况门控", g.why)
-                return
+                // ★★★ 3.16.82（用户 2026-10-22「B」）：后备箱被拦时现拉一次车况 ——
+                //   记忆窗里那个「开」可能是旧的，刚关好箱就该立刻能锁。逻辑与 WebBridge 同口径。
+                if (action == "lock" && g.why.contains("后备箱")) {
+                    AppLog.add("$trigger$name → 门控说后备箱开着 → 现拉一次车况确认…")
+                    val fresh = try {
+                        withTimeoutOrNull(8_000L) { com.qinl.car.pub.cloud.WatchCloud.brief() }
+                    } catch (_: Throwable) { null }
+                    if (fresh != null && fresh.isNotEmpty() && fresh["stale"] != true) {
+                        val at = System.currentTimeMillis()
+                        try {
+                            val jo = org.json.JSONObject()
+                            for ((k, v) in fresh) runCatching { jo.put(k, v) }
+                            CarStateGate.record(jo.toString(), at)
+                        } catch (_: Throwable) {}
+                        val stillOpen = when {
+                            fresh["trunk_open"] != null -> fresh["trunk_open"] == true
+                            else -> try { CarStateGate.trunkOpenKnown() } catch (_: Throwable) { null } == true
+                        }
+                        if (!stillOpen) {
+                            AppLog.add("$trigger$name → 现拉车况显示后备箱**已关** → 解除拦截，继续控车")
+                        } else {
+                            val why = "后备箱开启中 → 不执行锁车（刚现拉车况确认仍开着，请先关好后备箱）"
+                            AppLog.add("$trigger$name → 已阻止：$why")
+                            CmdLogStore.add(app, CmdLogStore.Item(
+                                ts = System.currentTimeMillis(), action = action, cn = name,
+                                via = "已阻止·车况门控", ok = false, detail = why,
+                                costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
+                            ActionFeedback.report(app, action, false, "车况门控", why)
+                            return
+                        }
+                    } else {
+                        AppLog.add("$trigger$name → 已阻止：${g.why}（现拉车况失败，维持拦截）")
+                        CmdLogStore.add(app, CmdLogStore.Item(
+                            ts = System.currentTimeMillis(), action = action, cn = name,
+                            via = "已阻止·车况门控", ok = false, detail = g.why,
+                            costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
+                        ActionFeedback.report(app, action, false, "车况门控", g.why)
+                        return
+                    }
+                } else {
+                    AppLog.add("$trigger$name → 已阻止：${g.why}")
+                    CmdLogStore.add(app, CmdLogStore.Item(
+                        ts = System.currentTimeMillis(), action = action, cn = name,
+                        via = "已阻止·车况门控", ok = false, detail = g.why,
+                        costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
+                    ActionFeedback.report(app, action, false, "车况门控", g.why)
+                    return
+                }
             }
             is CarStateGate.Decision.Done -> {
                 AppLog.add("$trigger$name → 跳过：${g.why}")
@@ -127,38 +197,53 @@ object CarActionRunner {
         //   主界面手动路径早有同款门控（WebBridge bleLive，3.14.66 用户就提过），
         //   锁屏执行器漏了。判据与主界面同源：GATT 连接活着 + RSSI 有效（bleValid）。
         //   不满足 ⇒ 跳过蓝牙直接云端（云端 2~3s），锁屏场景一次就成。
-        val bleLive = BleScanService.isRunning &&
-            (BleScanService.lastFound || BleScanService.handshakeVerified)
+        // ★★★ 3.16.69（用户 2026-10-21「纯直连 + 蓝牙验证」）：
+        //   第一优先是**直连常连会话**（BleDirectSession）—— 已认证的活连接，直接写帧，
+        //   不用建连、不用重跑认证、不等云端确认。控车结果只看蓝牙回执（parseCtrlCmdResult==1）。
+        //   直连没就绪才回落到「一次性会话」老路径（BydBleSignClient，每次建连+认证+800ms 后断）。
+        val directLive = try { BleDirectSession.isLive() } catch (_: Throwable) { false }
+
+        val bleLive = directLive || (
+            BleScanService.isRunning &&
+                (BleScanService.lastFound || BleScanService.handshakeVerified)
+            )
 
         var bleWhy = ""
         if (mac.isNotEmpty() && keyOk && bleLive) {
-            val code = when (action) {
-                ACTION_UNLOCK -> BLE_UNLOCK
-                ACTION_LOCK -> BLE_LOCK
-                else -> BLE_TRUNK
-            }
+            val code = soCode(action)
+            BydNativeBtBridge.dumpCodesOnce("卡片控车 action=$action")
+            AppLog.add("$trigger$name → 蓝牙码 0x%02x".format(code))
             val r = try {
-                BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
+                // ★ 3.16.77：复用长连接失败 ⇒ 立刻改用「新建连接 + 认证」重发一次
+                //   （长连接可能已被车机回收，见 BleLinkage 同款说明）
+                if (directLive) {
+                    val first = BleDirectSession.sendCommand(code)
+                    if (first.isFailure) {
+                        AppLog.add("$trigger$name → 复用长连接失败（${first.exceptionOrNull()?.message ?: "未知"}）→ 改新建连接重发")
+                        BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
+                    } else first
+                } else BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
             } catch (t: Throwable) {
                 Result.failure(t)
             }
+            val via = if (directLive) "蓝牙直连" else "蓝牙直控"
             val ok = r.isSuccess && r.getOrNull()?.isNotBlank() == true
             val d = r.getOrNull() ?: FriendlyError.fromException(r.exceptionOrNull())
             if (ok) {
-                AppLog.add("$trigger$name → 蓝牙直控成功")
+                AppLog.add("$trigger$name → $via 成功")
                 CmdLogStore.add(app, CmdLogStore.Item(
                     ts = System.currentTimeMillis(), action = action, cn = name,
-                    via = "蓝牙直控", ok = true, detail = d,
+                    via = via, ok = true, detail = d,
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trigger, rssi = 0, phone = phoneSt))
-                ActionFeedback.report(app, action, true, "蓝牙直控", d)
+                ActionFeedback.report(app, action, true, via, d)
                 return
             }
             bleWhy = d
-            AppLog.add("$trigger$name → 蓝牙直控失败：$d，转云端兜底")
+            AppLog.add("$trigger$name → $via 失败：$d，转云端兜底")
             CmdLogStore.add(app, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = action, cn = name,
-                via = "蓝牙直控·失败", ok = false, detail = d,
+                via = "$via·失败", ok = false, detail = d,
                 costMs = System.currentTimeMillis() - t0,
                 trigger = trigger, rssi = 0, phone = phoneSt))
         } else {

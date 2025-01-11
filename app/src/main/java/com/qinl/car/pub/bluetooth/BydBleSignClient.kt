@@ -39,6 +39,13 @@ class BydBleSignClient private constructor(private val context: Context) {
     companion object {
         private const val TAG = "BydBleSignClient"
 
+        /**
+         * ★★★ 3.16.78：新建连接前「等长连接就绪」的上限。
+         *   长连接正在握手/认证时不要打断它（认证完直接复用是几十毫秒，重来一遍要 1.5~3s）。
+         *   等不到才走新建连接 —— 不设上限会在车机拒凭据时白卡住。
+         */
+        private const val DIRECT_READY_WAIT_MS = 4_000L
+
         // ═══════════════════════════════════════════════════════════════════
         // ★ 3.16.x：收帧判定 / 车况复核 / 失败分类 —— 全部交回官方 so，
         //   软件侧不再按字节偏移手写解析（此前手写偏移只对本车型凑巧成立）。
@@ -95,6 +102,57 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   其中 WakeUp 两遍都不应答、各要等满 3s，最坏 18s；
         //   之后还有 AppRnd(最多两遍) → AuthKa → authResult → 控制帧。
         private const val TIMEOUT_MS = 45000L
+
+        /**
+         * ★★★ 3.16.56（2026-10-19 实测根因）：**收到执行回显后保持连接 800ms 再断开。**
+         *
+         * 现场（PLATE_0010，22:33:49 自动解锁）：
+         *   GATT 连接 ✓ → MTU 247 ✓ → DK 认证 ✓ → 控制帧 0x05 发出 ✓
+         *   → 车机回 `0x24 回显=0x05 结果=1` ✓（1469ms）
+         *   → App 立即 finishOnce + 断开
+         *   → **5 秒后实时云端车况 locked 仍为 true，车根本没解锁**，被迫走云端兜底。
+         *
+         * 判读：`0x24 result=1` 只代表**车机受理了这条指令**，不代表车身控制器已执行。
+         *   受理后车机还要把它下发到 BCM/门锁模块，这段通常数百毫秒。
+         *   原实现在拿到回显的同一帧里就 disconnect，等于**在执行途中把链路抽掉** ——
+         *   车机执行快就成功、执行慢就被打断，表现正是「有时候蓝牙解锁失败」。
+         *
+         * ⇒ 拿到 result=1 后不再立即收尾：保活 [CTRL_HOLD_MS] 让车机把指令下发完再断开。
+         *   · 期间若车机主动断开，视为正常收尾（见 onConnectionStateChange 的 gotConfirm 分支）；
+         *   · 期间到达的 0x3d 车况帧照常解析记录，可看到锁位真实变化；
+         *   · 800ms 为用户 2026-10-19 指定值。
+         */
+        private const val CTRL_HOLD_MS = 800L
+
+        /**
+         * ★★★ 3.16.68（测试车 现场 2026-10-21 01:32:48）：**MTU 与 discoverServices 必须串行**。
+         *
+         * 现场（锁车联动 windows → lock，息屏）：
+         *   `01:32:42 >> 请求 MTU=247（结果 true）`
+         *   `01:32:42 gatt.discoverServices()`          ← 背靠背，没等 MTU 回调
+         *   `01:32:48 << MTU 协商结果: 23（status=133）` ← GATT_ERROR
+         *   `01:32:48 === 车机 GATT 服务/特征 ===` 后面**一条 SVC 都没列**（服务表空）
+         *   → `✗ 未找到任何可用车控服务` → 关车窗失败
+         *   → 联动链判链路级失败短路 ⇒ 锁车重试成功，**关车窗永久丢失**（10171ms，`关车窗✗ → 锁车✓`）
+         *
+         * 根因：Android 的 GATT **同一时刻只允许一个 pending 操作**。requestMtu() 是异步的，
+         *   它还没回调就调 discoverServices()，后者被丢弃 / 回到空表，MTU 也跟着 133。
+         *   同一份日志 1 秒后的第 2 次连接：MTU 247(status=0) → 服务命中 → 握手通过 ——
+         *   差别只是那次时序碰巧错开了。
+         *
+         * ⇒ 改串行：CONNECTED 时只 requestMtu，**服务发现挪到 onMtuChanged 里**；
+         *   MTU 回调不来（部分机型不回调）由 [DISC_TIMEOUT_MS] 兜底强拉。
+         *   **不新增任何连接**，只是把原来的并发改成串行。
+         */
+        private const val DISC_TIMEOUT_MS = 1200L
+
+        /**
+         * ★★★ 3.16.68：服务表为空时的**原地重拉**次数（不重连，只再 discoverServices 一次）。
+         *   串行化之后若仍拿到空表，说明车机 ATT 表还没编织好，隔 [DISC_RETRY_DELAY_MS]
+         *   再拉一次即可 —— 复用同一条 GATT 连接，**不产生新的连接会话、不碰扫描配额**。
+         */
+        private const val DISC_RETRY_MAX = 2
+        private const val DISC_RETRY_DELAY_MS = 350L
 
         /**
          * ★★★ 3.14.37：GATT 会话 WakeLock 持有时长。
@@ -659,8 +717,44 @@ class BydBleSignClient private constructor(private val context: Context) {
      *   绝不排队、绝不和这条抢连接 —— 这是「蓝牙控制慢」的根治点。
      */
     @SuppressLint("MissingPermission")
-    suspend fun executeSignedCommand(targetMac: String, cmdCode: Int): Result<String> =
-        gattMutex.withLock {
+    suspend fun executeSignedCommand(targetMac: String, cmdCode: Int): Result<String> {
+        // ★★★ 3.16.78（用户 2026-10-21）——**方向反转：能复用就绝不新建**。
+        //
+        // 用户原话：「不应该让控制指令走正在连接中的路吗？这条路是唯一认证的呀。为什么非要断掉重新连？」
+        //
+        // 3.16.77 曾在这里**无条件** `yieldToExternal()`（主动断长连接 + 暂停重连 12s），方向反了 ——
+        // 那是让「长连接给新建连接让路」。后果三条：
+        //   ① 已认证的快路径（复用，几十毫秒）被主动毁掉；
+        //   ② 让路期 12s 内 BleDirectSession 一律非 LIVE ⇒ WebBridge 的 bleLive 门控判"蓝牙没连"
+        //      ⇒ 之后所有手动控车直接跳云端（用户实测「第一次能锁、后面强制走云端」）；
+        //   ③ 新建连接要 MTU + 服务发现 + 认证 1.5~3s，还吃车机「未认证连接 24s 清理墙」配额。
+        //
+        // 现在三段式：
+        //   ① LIVE        → 直接复用 sendCommand（唯一认证过的快路径）；
+        //   ② 连接/认证中  → 等它就绪（≤ DIRECT_READY_WAIT_MS）再复用，**绝不打断**；
+        //   ③ 压根没在跑   → 才走下面的新建连接。
+        // 复用失败（回执超时 / 假 LIVE）仍落回新建连接重发 —— 兜底不丢，功能不焊死。
+        try {
+            val tag = "[签名] cmd=0x%02x".format(cmdCode and 0xFF)
+            if (!BleDirectSession.isLive() && BleDirectSession.isRunning()) {
+                // 正在连接 / 认证中：等它，不要 stop()、不要抢。认证中的连接是最贵的资产。
+                val until = System.currentTimeMillis() + DIRECT_READY_WAIT_MS
+                while (System.currentTimeMillis() < until && !BleDirectSession.isLive()) {
+                    delay(120L)
+                }
+                if (!BleDirectSession.isLive()) {
+                    com.qinl.car.pub.AppLog.add("$tag 等 ${DIRECT_READY_WAIT_MS}ms 长连接仍未就绪 → 改新建连接")
+                }
+            }
+            if (BleDirectSession.isLive()) {
+                com.qinl.car.pub.AppLog.add("$tag 长连接 LIVE → 复用直连发送（不新建连接）")
+                val r = BleDirectSession.sendCommand(cmdCode)
+                if (r.isSuccess) return r
+                com.qinl.car.pub.AppLog.add("$tag 复用失败（${r.exceptionOrNull()?.message ?: "?"}）→ 回落新建连接重发")
+            }
+        } catch (_: Throwable) {
+        }
+        return gattMutex.withLock {
             gattBusy = true
             try {
                 executeSignedCommandLocked(targetMac, cmdCode)
@@ -668,6 +762,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                 gattBusy = false
             }
         }
+    }
 
     @SuppressLint("MissingPermission")
     private suspend fun executeSignedCommandLocked(targetMac: String, cmdCode: Int): Result<String> = withContext(Dispatchers.IO) {
@@ -692,7 +787,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         // ★★★ 3.16.x（2026-10-15 定案）：走哪条握手由 explicitlyLegacy() 按**手表端三条件**决定
         //   （authBluetoothProtocol==1 && authBluetoothProtocolState==1 && dk非空 ⇒ 新钥匙；
         //     任一不中 ⇒ 老钥匙）。三个字段全部来自云端同一次扫码/登录下发，不猜、不降级。
-        //   实测定性：PLATE_0001 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0010 state 未下发 ⇒ 老钥匙。
+        //   实测定性：测试车 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0010 state 未下发 ⇒ 老钥匙。
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
         val carProtoState = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO_STATE).trim()
@@ -769,9 +864,38 @@ class BydBleSignClient private constructor(private val context: Context) {
             //   3.7.0 实测发现：VehicleRnd 解析失败时，同一帧又被当成 authResult 解析了一次
             //   （日志里同一条 hex 出现两遍），既误导判断也可能误触发流程，故显式分阶段。
 
+            // ★★★ 3.16.68（测试车 01:32:48 现场）：GATT 操作**串行化** —— MTU 与 discoverServices 不许并发。
+            //   Android 的 GATT 同一时刻只允许一个 pending 操作。requestMtu() 还没回调就调
+            //   discoverServices()，后者会被丢弃 / 回到空表，MTU 也跟着 status=133。
+            //   现象链：服务表 0 个服务 → 「未找到车控通道」→ 关车窗失败 → 联动链短路
+            //          → 锁车重试成功、**关车窗永久丢失**（10171ms，`关车窗✗ → 锁车✓`）。
+            //   改法：CONNECTED 只发 requestMtu；服务发现由 onMtuChanged 触发；
+            //        MTU 回调不来（部分机型不回调）由 DISC_TIMEOUT_MS 兜底强拉。
+            //   ★ **全程仍是同一条 GATT 会话 —— 不新增连接、不碰扫描配额。**
+            var discoveryKicked = false
+            var discRetry = 0
+            var discTimeout: Runnable? = null
+            fun kickDiscovery(g: BluetoothGatt, why: String) {
+                if (discoveryKicked) return
+                discoveryKicked = true
+                discTimeout?.let { handler.removeCallbacks(it) }
+                writeDiag(">> 拉服务表（$why）")
+                try {
+                    g.discoverServices()
+                } catch (t: Throwable) {
+                    writeDiag("⚠ discoverServices 异常：${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+            discTimeout = Runnable {
+                currentGatt?.let { kickDiscovery(it, "MTU 回调 ${DISC_TIMEOUT_MS}ms 未到 → 兜底强拉") }
+            }
+
             fun finishOnce(result: Result<String>) {
                 if (!isResumed) {
                     isResumed = true
+                    try {
+                        discTimeout?.let { handler.removeCallbacks(it) }
+                    } catch (_: Throwable) {}
                     try {
                         currentGatt?.disconnect()
                         currentGatt?.close()
@@ -825,7 +949,12 @@ class BydBleSignClient private constructor(private val context: Context) {
             }
 
             var gotConfirm = false
+            // ★ 3.16.56：收到 result=1 后延迟收尾（CTRL_HOLD_MS）的防重入标记。
+            //   车机可能连发两帧 0x24（重放/订阅重放），只允许调度一次延迟收尾。
+            var exitHoldScheduled = false
             var ctrlSent = false
+            // ★ 3.16.88：控制帧**实际写出**的时刻。只认这之后的 0x3D（见 ingestCarCondition 调用点）
+            var ctrlSentAt = 0L
             var ctrlCounter = 1                        // 车控帧计数器（DATA 里的 counter，BE16，从 1 起）
             var dkSess: BleAuthSession? = null         // DK 会话引用（认证后取会话随机数给控制帧）
 
@@ -836,7 +965,7 @@ class BydBleSignClient private constructor(private val context: Context) {
              */
             fun sendCtrlFrame(tag: String) {
                 if (ctrlSent) return
-                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：控制帧改回「软件手表算法优先」，
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：控制帧改回「软件手表算法优先」，
                 //   与认证帧同源 —— 整链照抄 3.15.103 那条唯一被实机验证成功过的链，不做混合链。
                 //   铁证：3.15.103 认证帧+控制帧都用软件手表算法 → 认证 2bd8=[1,255] 通过 +
                 //         控制帧回 24e5 执行结果=1 控车成功；3.16.1 两者都用原厂 so → 认证 2bd8=60 拒绝。
@@ -871,6 +1000,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                 writeDiag("   · 本次实发控制帧来源 = " + (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
                 ctrlCounter++
                 ctrlSent = true
+                ctrlSentAt = System.currentTimeMillis()
                 writeUp(fr, tag)
                     // ★★★ 3.14.97（用户：「蓝牙解锁到下发云端的中间停留时间太长了」）：
                     //   控制帧发出后**只等 3 秒**要执行结果帧；等不到就立刻收工回落云端。
@@ -963,16 +1093,31 @@ class BydBleSignClient private constructor(private val context: Context) {
                             //   → 也表现为 2bd8 60，建议显式 requestMtu(247)」。
                             val mtuReq = gatt.requestMtu(247)
                             writeDiag(">> 请求 MTU=247（结果 $mtuReq；默认 23 会截断长控制帧）")
-                            gatt.discoverServices()
+                            // ★★★ 3.16.68：**这里不再紧跟着 discoverServices()**。
+                            //   两个 GATT 操作背靠背并发 ⇒ 系统只受理一个，另一个被丢 / 回空表，
+                            //   现场就是 `MTU status=133 + 服务表 0 个服务`。
+                            //   正常路径：onMtuChanged 里再拉服务表；MTU 回调不来则 DISC_TIMEOUT_MS 兜底。
+                            discTimeout?.let { handler.postDelayed(it, DISC_TIMEOUT_MS) }
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             Log.i(TAG, "车机 GATT 连接断开")
-                            finishOnce(Result.failure(Exception("车机蓝牙连接已断开")))
+                            // ★★★ 3.16.56：保活窗口（CTRL_HOLD_MS）内车机执行完主动断开是**正常收尾**。
+                            //   原实现一律 finishOnce(failure) ⇒ 会把已经成功的结果改判成「连接已断开」，
+                            //   等于白改保活。只有还没拿到执行结果时才算真失败。
+                            if (gotConfirm) {
+                                writeDiag("   · 保活期间车机主动断开 → 按成功收尾（执行结果已拿到）")
+                                finishOnce(Result.success("车机执行成功（已收到执行回显，车机随后断开连接）"))
+                            } else {
+                                finishOnce(Result.failure(Exception("车机蓝牙连接已断开")))
+                            }
                         }
                     }
 
                     override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
                         writeDiag("<< MTU 协商结果: $mtu（status=$status）" +
                                 if (mtu >= 100) "  ✓ 够长帧" else "  ⚠ 偏小，长控制帧仍可能被截断")
+                        // ★★★ 3.16.68：MTU 谈完（无论成/败）才开始拉服务表 —— 串行，不并发。
+                        //   这正是治「服务表空 → 关车窗丢失」的那一刀。
+                        kickDiscovery(gatt, "MTU 已回调 status=$status")
                     }
 
                     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -984,6 +1129,29 @@ class BydBleSignClient private constructor(private val context: Context) {
 
                         val ch = pickChannels(gatt)
                         if (ch == null) {
+                            val svcN = try { gatt.services?.size ?: 0 } catch (_: Throwable) { 0 }
+                            // ★★★ 3.16.68（测试车 01:32:48）：服务表**为空** = 车机 ATT 表还没编织好
+                            //   （刚被闹钟/CDM 唤醒）。这时**不重连**，就在这条 GATT 上原地再拉一次 ——
+                            //   复用同一条会话 ⇒ 零新增连接、不碰扫描配额、不打断常连探针的让路时序。
+                            if (svcN == 0 && discRetry < DISC_RETRY_MAX) {
+                                discRetry++
+                                writeDiag("⚠ 服务表为空（0 个服务）→ ${DISC_RETRY_DELAY_MS}ms 后" +
+                                    "原地重拉第 $discRetry/$DISC_RETRY_MAX 次（同一条连接，不重连）")
+                                handler.postDelayed({
+                                    try {
+                                        gatt.discoverServices()
+                                    } catch (t: Throwable) {
+                                        writeDiag("⚠ 重拉 discoverServices 异常：${t.javaClass.simpleName}")
+                                    }
+                                }, DISC_RETRY_DELAY_MS)
+                                return
+                            }
+                            writeDiag(
+                                if (svcN == 0)
+                                    "✗ 服务表为空（0 个服务），原地重拉 $DISC_RETRY_MAX 次仍未拿到 → 本帧放弃"
+                                else
+                                    "✗ 服务表有 $svcN 个服务，但没有可用车控通道（UUID 不匹配，重连无用）"
+                            )
                             finishOnce(Result.failure(Exception("未找到匹配的比亚迪车控通道（已打印全部 UUID）")))
                             return
                         }
@@ -1061,7 +1229,20 @@ class BydBleSignClient private constructor(private val context: Context) {
                                     gotConfirm = true
                                     isHandshakeDone = true
                                     handler.removeCallbacks(timeoutRunnable)
-                                    finishOnce(Result.success(ctrlOkText(echo, doors)))
+                                    // ★★★ 3.16.56：**不再立即断开** —— result=1 只是「车机受理」，
+                                    //   车身控制器还没执行完。保活 CTRL_HOLD_MS 再 finishOnce，
+                                    //   否则执行途中抽掉链路 ⇒ 车机回执成功但车不动（见 CTRL_HOLD_MS 注释）。
+                                    if (!exitHoldScheduled) {
+                                        exitHoldScheduled = true
+                                        val okText = ctrlOkText(echo, doors)
+                                        writeDiag(
+                                            "   · 已拿到执行结果（回显=0x%02x 结果=1）→ 保持连接 %dms 再断开（让车机把指令下发完）"
+                                                .format(echo, CTRL_HOLD_MS)
+                                        )
+                                        handler.postDelayed({ finishOnce(Result.success(okText)) }, CTRL_HOLD_MS)
+                                    } else {
+                                        writeDiag("   · 重复的执行结果帧（回显=0x%02x）→ 已在等待收尾，忽略".format(echo))
+                                    }
                                     return
                                 } else {
                                     finishOnce(Result.failure(Exception(ctrlFailText(result, doors))))
@@ -1071,11 +1252,23 @@ class BydBleSignClient private constructor(private val context: Context) {
                             }
 
                             // 车况状态：解进 CarConditionStatus（供车况复核 / 日志）
+                            // ★★★ 3.16.88（A 方案）：**不再丢弃** —— 交回直连单例统一落库，
+                            //   界面/门控/自动复核对「手动操作后的车况」与长连接一视同仁。
+                            //   只认控制帧**写出之后**的帧：订阅使能瞬间车机常会先补推一帧旧状态，
+                            //   那帧若被当成"执行后的真值"，会让自动复核把成功判成失败再补发一次。
                             if (type == CODE_CAR_CONDITION) {
                                 val st = CarConditionStatus()
                                 val ok = try { BtJniUtils.parseCarConditionStatus(st, pl) } catch (_: Throwable) { false }
-                                if (ok) writeDiag("   · 车况状态：${st.toChineseSummary()}")
-                                else writeDiag("   · 车况状态帧解析失败（so 返回 false）")
+                                if (ok) {
+                                    writeDiag("   · 车况状态：${st.toChineseSummary()}")
+                                    val nowMs = System.currentTimeMillis()
+                                    if (ctrlSentAt > 0L && nowMs >= ctrlSentAt) {
+                                        BleDirectSession.ingestCarCondition(pl)
+                                        writeDiag("   · 车况帧已落库（控车后 +${nowMs - ctrlSentAt}ms）")
+                                    } else {
+                                        writeDiag("   · 车况帧早于本次控制帧 → 只记录不落库（防旧状态误判复核）")
+                                    }
+                                } else writeDiag("   · 车况状态帧解析失败（so 返回 false）")
                                 continue
                             }
 
@@ -1179,6 +1372,12 @@ class BydBleSignClient private constructor(private val context: Context) {
         var writeCh: BluetoothGattCharacteristic? = null
         var writing = false
         var ctrlSent = false
+        // ★ 3.16.88：控制帧写出时刻（只认这之后的 0x3D）
+        var ctrlSentAt = 0L
+        // ★ 3.16.56：与主通道同源 —— 拿到 result=1 后保活 CTRL_HOLD_MS 再收尾，
+        //   避免「车机受理了但还没下发到车身控制器」就被断链打断。
+        var gotConfirmL = false
+        var exitHoldScheduledL = false
         // ★ 3.16.20：老钥匙控制帧序号（照 3.14.163 `var ctrlSeq = 1`）——
         //   原厂库造不出帧时的纯软件降级分支要用它。
         var ctrlSeq = 1
@@ -1264,6 +1463,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             }
             ctrlSeq++
             ctrlSent = true
+            ctrlSentAt = System.currentTimeMillis()
             wr(use, "控制帧(0x%02x)".format(cmdCode))
             // 控制帧发出后 3s 未回执行结果 → 尽快收工回落云端
             // （措辞中性，保留「未回执行结果」关键字供 tolerantNoAck 判定）
@@ -1296,7 +1496,13 @@ class BydBleSignClient private constructor(private val context: Context) {
         }
 
         val timeoutRunnable = Runnable {
-            fin(Result.failure(Exception("蓝牙链路超时（${timeoutMs / 1000}s）")))
+            // ★ 3.16.56：已拿到执行结果、正在保活收尾时超时不算失败（结果已经拿到了）
+            if (gotConfirmL) {
+                writeDiag("   · 链路超时触发，但执行结果已拿到 → 按成功收尾")
+                fin(Result.success("车机执行成功（已收到执行回显，保活超时兜底收尾）"))
+            } else {
+                fin(Result.failure(Exception("蓝牙链路超时（${timeoutMs / 1000}s）")))
+            }
         }
         h.postDelayed(timeoutRunnable, timeoutMs)
 
@@ -1309,7 +1515,13 @@ class BydBleSignClient private constructor(private val context: Context) {
                         g.discoverServices()
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                         writeDiag("车机 GATT 断开 (status=$status)")
-                        fin(Result.failure(Exception("连接断开（蓝牙链路）")))
+                        // ★ 3.16.56：已拿到执行结果后再断开 = 正常收尾（同主通道）
+                        if (gotConfirmL) {
+                            writeDiag("   · 保活期间车机主动断开 → 按成功收尾（执行结果已拿到）")
+                            fin(Result.success("车机执行成功（已收到执行回显，车机随后断开连接）"))
+                        } else {
+                            fin(Result.failure(Exception("连接断开（蓝牙链路）")))
+                        }
                     }
                 }
 
@@ -1377,15 +1589,38 @@ class BydBleSignClient private constructor(private val context: Context) {
                                 writeDiag("   · 回显 0x%02x ≠ 本次动作 0x%02x → 忽略".format(echo, cmdCode and 0xFF))
                                 continue
                             }
-                            if (result == 1) fin(Result.success(ctrlOkText(echo, doors)))
-                            else fin(Result.failure(Exception(ctrlFailText(result, doors))))
+                            if (result == 1) {
+                                gotConfirmL = true
+                                // ★ 3.16.56：受理≠执行完成 —— 保活 CTRL_HOLD_MS 再断开
+                                if (!exitHoldScheduledL) {
+                                    exitHoldScheduledL = true
+                                    val okText = ctrlOkText(echo, doors)
+                                    writeDiag(
+                                        "   · 已拿到执行结果（回显=0x%02x 结果=1）→ 保持连接 %dms 再断开（让车机把指令下发完）"
+                                            .format(echo, CTRL_HOLD_MS)
+                                    )
+                                    h.postDelayed({ fin(Result.success(okText)) }, CTRL_HOLD_MS)
+                                } else {
+                                    writeDiag("   · 重复的执行结果帧（回显=0x%02x）→ 已在等待收尾，忽略".format(echo))
+                                }
+                            } else fin(Result.failure(Exception(ctrlFailText(result, doors))))
                             return
                         }
 
                         if (type == CODE_CAR_CONDITION) {
                             val st = CarConditionStatus()
                             val ok = try { BtJniUtils.parseCarConditionStatus(st, pl) } catch (_: Throwable) { false }
-                            if (ok) writeDiag("   · 车况状态：${st.toChineseSummary()}")
+                            if (ok) {
+                                writeDiag("   · 车况状态：${st.toChineseSummary()}")
+                                // ★ 3.16.88（A 方案）：同 DK 路径 —— 只落「控制帧之后」的帧
+                                val nowMs = System.currentTimeMillis()
+                                if (ctrlSentAt > 0L && nowMs >= ctrlSentAt) {
+                                    BleDirectSession.ingestCarCondition(pl)
+                                    writeDiag("   · 车况帧已落库（控车后 +${nowMs - ctrlSentAt}ms）")
+                                } else {
+                                    writeDiag("   · 车况帧早于本次控制帧 → 只记录不落库（防旧状态误判复核）")
+                                }
+                            }
                             continue
                         }
                     }

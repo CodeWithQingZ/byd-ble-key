@@ -2,9 +2,14 @@ package com.qinl.car.pub
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
@@ -32,15 +37,34 @@ import java.util.zip.ZipOutputStream
  *   [AdvancedConfig] 的 Param.desc 本来就是写给人看的（"它管什么、调大调小各有什么后果"），
  *   现成的直接带上 —— 不另写一份，避免两处文案打架（死命令六：先挖现成）。
  *
- * ── 落在哪 ────────────────────────────────────────────────────────────
- *   `getExternalFilesDir("diag")` = `/sdcard/Android/data/com.qinl.car.pub/files/diag/`
- *   免存储权限（App 自己的外部目录），文件管理器能直接看到、能拷到 U 盘。
- *   分享走 FileProvider（authority 见 AndroidManifest 的 `${applicationId}.diagfile`）。
+ * ── 落在哪（★ 3.16.65 用户改：要放到公共下载目录）──────────────────────
+ *   用户原话（2026-10-20）：「把导出日志的目录变一下，sdcard/download/ 下」
+ *
+ *   落两处：
+ *     ① `/sdcard/Download/`（= `DIRECTORY_DOWNLOADS`）—— **给用户看的**。
+ *        文件管理器、数据线 MTP 都能直接看到、能拷走。这是本次改动的重点。
+ *     ② `/sdcard/Android/data/<pkg>/files/diag/`（沙盒）—— **给分享用的**。
+ *        先在这里生成（File 操作最稳，zip 需要实体文件），再复制到 ①。
+ *        分享也优先用 ① 的 content:// Uri，沙盒只是兜底。
+ *
+ *   ⚠ 为什么不用 `new File("/sdcard/Download")` 直写：
+ *      targetSdk 34（车机 API 36）下作用域存储强制生效，无存储权限直写公共目录必失败。
+ *      API 29+ 走 **MediaStore.Downloads**（免权限、自动落进 /sdcard/Download/）；
+ *      API < 29 才退回 `getExternalStoragePublicDirectory` + File（老机器有 WRITE 权限即可）。
+ *      两条都失败 → 只留沙盒，并把真实路径如实回给前端，不谎报。
+ *   分享走 FileProvider（authority 见 AndroidManifest 的 `${applicationId}.diagfile`），
+ *   白名单见 res/xml/diag_paths.xml（已含 Download/ 一条）。
  */
 object DiagExport {
 
     private const val DIR = "diag"
     private const val AUTHORITY_SUFFIX = ".diagfile"
+
+    /** 公共下载目录的展示路径（实际落盘由 MediaStore 决定，这里是给人看/给前端显示的） */
+    private const val PUBLIC_DIR_TXT = "/sdcard/Download/"
+
+    /** 一项可分享产物：优先用公共目录的 content:// Uri，拿不到才退回 FileProvider */
+    private class ShareItem(val label: String, val file: File, val uri: Uri?)
 
     /**
      * 生成诊断包。
@@ -73,16 +97,28 @@ object DiagExport {
             val zipFile = File(dir, "diag-$stamp.zip")
             runCatching { buildZip(zipFile, txtFile, pngFile, stamp) }
 
-            // ④ 弹选择框让用户选发哪个（车机上文件管理器难用，直接分享最省事）
-            val shareable = ArrayList<Pair<String, File>>()
-            if (pngFile != null && pngFile.exists()) shareable.add("发送图片（示波器画面）" to pngFile)
-            shareable.add("发送日志文本（diag.txt）" to txtFile)
-            if (zipFile.exists()) shareable.add("发送打包（zip，含图+日志）" to zipFile)
-            askShare(ctx, shareable, dir)
+            // ④ 复制到公共下载目录 —— 3.16.65：用户要能在文件管理器里直接看到
+            val order = ArrayList<File>()
+            pngFile?.let { if (it.exists()) order.add(it) }
+            order.add(txtFile)
+            if (zipFile.exists()) order.add(zipFile)
+            val pubUris = publishToDownload(ctx, order)          // 文件名 → content:// Uri
+            val publicOk = pubUris.isNotEmpty()
+
+            // ⑤ 弹选择框让用户选发哪个（车机上文件管理器难用，直接分享最省事）
+            val shareable = ArrayList<ShareItem>()
+            pngFile?.let {
+                if (it.exists()) shareable.add(ShareItem("发送图片（示波器画面）", it, pubUris[it.name]))
+            }
+            shareable.add(ShareItem("发送日志文本（diag.txt）", txtFile, pubUris[txtFile.name]))
+            if (zipFile.exists()) shareable.add(ShareItem("发送打包（zip，含图+日志）", zipFile, pubUris[zipFile.name]))
+            askShare(ctx, shareable, if (publicOk) PUBLIC_DIR_TXT else dir.absolutePath)
 
             JSONObject().apply {
                 put("ok", 1)
-                put("dir", dir.absolutePath)
+                put("dir", if (publicOk) PUBLIC_DIR_TXT else dir.absolutePath)
+                put("sandbox", dir.absolutePath)
+                put("published", if (publicOk) pubUris.size else 0)
                 put("txt", txtFile.name)
                 put("png", pngFile?.name ?: "")
                 put("zip", if (zipFile.exists()) zipFile.name else "")
@@ -145,6 +181,9 @@ object DiagExport {
         sb.appendLine("车架号   ：${AppLog.maskId(runCatching { CredentialManager.get(CredentialManager.BYD_VIN) }.getOrDefault(""))}")
         sb.appendLine("车机 MAC ：${carMac()}")
         sb.appendLine()
+        sb.appendLine("── 蓝牙车控码（官方 so 运行时真值）────────────────────────")
+        sb.appendLine(bleCodeTableText())
+        sb.appendLine()
         sb.appendLine("── 这个包里有什么 ─────────────────────────────────────────")
         sb.appendLine(" 1) 本文件                 ：环境 + 你的设置（含每项说明）+ 运行日志")
         if (pngName.isNotEmpty()) {
@@ -194,13 +233,15 @@ object DiagExport {
         sb.appendLine("════════════════════════════════════════════════════════════")
         sb.appendLine(" 四、运行日志（按时间正序，越靠后越新）")
         sb.appendLine("════════════════════════════════════════════════════════════")
-        val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(500)
+        // ★ 3.16.83：默认值与 AdvancedConfig 的 log.maxLines 对齐（500 → 8000，约 20~40 分钟）。
+        //   这里若还写 500，参数读失败时会悄悄退回旧窗口 —— 正是用户抱怨"日志看不到东西"的成因之一。
+        val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(8000)
         val logText = try {
             LogUploader.flushAsync()
             Thread.sleep(180)   // 让 flush 落盘（flushAsync 是异步的，不等就可能读到旧文件）
             LogUploader.readRecent(maxLines.coerceIn(200, 20000))
         } catch (_: Throwable) {
-            runCatching { AppLog.recent(500) }.getOrDefault("")
+            runCatching { AppLog.recent(8000) }.getOrDefault("")
         }
         if (logText.isBlank()) {
             sb.appendLine("（没有日志 —— 可能刚清空过，或日志服务未启动）")
@@ -212,6 +253,38 @@ object DiagExport {
         sb.appendLine()
         sb.appendLine("════════ 诊断包结束 $stamp ════════")
         return sb.toString()
+    }
+
+    /**
+     * ★★★ 3.16.75（用户 2026-10-21 定案）：车控码表写进**环境段**，不进日志流。
+     *
+     * ── 为什么必须挪出来 ─────────────────────────────────────────────────
+     *   3.16.74 把码表打在 AppLog 里（`[码表] 官方 so：LOCK=0x.. …`），指望"导包就能看到"。
+     *   但诊断正文的日志段只取最近 `log.maxLines`（默认 500）行 —— 而直连每 10 秒一条
+     *   车况查询＋收发帧日志，**一两分钟就能把窗口刷掉**。用户点完锁车、过几分钟再导包，
+     *   就只剩"锁车失败"、看不到"该用几号" ⇒ 校验手段等于失效。
+     *   放这里 = 跟「App 版本 / 机型 / 车架号」同级，**任何时刻导包都在**，一次校验永久有效。
+     *
+     * ── 为什么要打这张表 ─────────────────────────────────────────────────
+     *   手工标定表已被证伪：闪灯写 0x0a（实际是"闪灯鸣笛"的推断值），so 真值 **0x16**；
+     *   同理上锁硬编码的 0x07 也不可信（实车唯一失败项）。so 是加密的（正文区熵 7.8、
+     *   节头被清零），静态取不到码 ⇒ **只能运行时取、再打进包里回头看**。
+     */
+    private fun bleCodeTableText(): String = try {
+        val m = com.qinl.car.pub.bluetooth.BydNativeBtBridge.getCommandCodes()
+        if (m.isEmpty()) {
+            " （官方 so 未加载或取不到码 —— 此时所有动作都会回落到硬编码值，可靠性未知）"
+        } else {
+            val body = m.entries.chunked(3).joinToString("\n") { row ->
+                " " + row.joinToString("   ") { (k, v) ->
+                    if (v in 1..0xFF) "%s=0x%02x".format(k, v) else "%s=--".format(k)
+                }
+            }
+            body + "\n ★ 取不到（--）或不在本表里的动作，才会用硬编码兜底；" +
+                "手工标定表已证伪（闪灯曾写 0x0a，so 真值 0x16），兜底值仅供参考。"
+        }
+    } catch (_: Throwable) {
+        " （码表读取失败）"
     }
 
     /** 示波器视窗元数据 → 中文说明行（前端传什么就写什么，缺项写"未知"） */
@@ -259,7 +332,6 @@ object DiagExport {
         val tempPark = runCatching { com.qinl.car.pub.wui.BleRuntime.tempPark(ctx) }.getOrDefault(false)
         val trend = runCatching { com.qinl.car.pub.wui.BleRuntime.nearTrend(ctx) }.getOrDefault(false)
         val trendWin = runCatching { com.qinl.car.pub.wui.BleRuntime.nearTrendWinMs(ctx) / 1000L }.getOrDefault(0L)
-        val alwaysConn = runCatching { com.qinl.car.pub.wui.BleRuntime.alwaysConnected(ctx) }.getOrDefault(false)
 
         row("靠近自动解锁", onOff(autoNear),
             "开 = 判定“人走近了”就自动发解锁。关掉后波形照画、只显示不控车（排查时建议关掉，避免它真的动车）。")
@@ -271,8 +343,11 @@ object DiagExport {
             "开 = 解锁改用“形状判定”（看信号是不是一路走近的坡，绕路比 R ≤ 上限），不要求涨够多少 dB，速度无关。关 = 回到固定阈值判定（曲线穿过靠近阈值线即解锁）。")
         row("趋势跨度", "$trendWin 秒",
             "趋势判定看多长的窗口。调长 = 更稳但更慢；调短 = 更快但更容易被抖动骗。")
-        row("常连模式", onOff(alwaysConn),
-            "开 = 不再靠广播扫，改成一直连着车机读连接态信号（每 500ms 一个值）。广播稀疏的车型更稳，但更费电、且控车时要先断开。")
+        // ★★★ 3.16.70：不再有「常连模式」开关（已固定纯直连），导出里如实写连接方式，
+        //   免得排查时看到"常连=开/关"还以为能切。
+        row("连接方式", "纯直连（固定）",
+            "App 直接连车机蓝牙并完成认证，用连接态信号强度判走近 / 离开；控车与车况都走这一条连接。" +
+                "广播扫描只在**未绑定车机地址**时用于认车，绑定后整条停掉。")
         row("媒体蓝牙抑制", onOff(runCatching { MediaBtProbe.enabled() }.getOrDefault(false)),
             "开 = 车机媒体蓝牙（音乐/电话）连着时不自动解锁（人在车里听歌、手机在兜里晃，别把车反复解锁）。★ 只抑制解锁，不抑制锁车。")
 
@@ -327,18 +402,106 @@ object DiagExport {
         例：『14:02 那段 1 分钟的下坡，人一直在车上，为什么锁了车？』
     """.trimIndent()
 
-    // ═══════════════════ ④ 分享 ═══════════════════
+    // ═══════════════════ ④ 复制到公共下载目录 ═══════════════════
 
-    private fun askShare(act: Activity, items: List<Pair<String, File>>, dir: File) {
+    /**
+     * 把沙盒里生成的文件复制一份到 `/sdcard/Download/`。
+     *
+     * - API 29+ ：MediaStore.Downloads（免存储权限；IS_PENDING 保证复制完才对外可见，
+     *              文件管理器不会看到半截文件）
+     * - API < 29：getExternalStoragePublicDirectory + File（老系统靠 WRITE_EXTERNAL_STORAGE）
+     * - 任一步失败：跳过该文件，**不中断其余文件**，最后整体返回空 Map（调用方回退显示沙盒路径）
+     *
+     * @return 文件名 → content:// Uri（只含复制成功的）
+     */
+    private fun publishToDownload(ctx: Context, files: List<File>): Map<String, Uri> {
+        if (files.isEmpty()) return emptyMap()
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) publishViaMediaStore(ctx, files)
+            else publishViaPublicFile(ctx, files)
+        } catch (t: Throwable) {
+            AppLog.add("诊断包复制到 Download 失败：${t.message}")
+            emptyMap()
+        }
+    }
+
+    @RequiresApi(29)
+    private fun publishViaMediaStore(ctx: Context, files: List<File>): Map<String, Uri> {
+        val res = ctx.contentResolver
+        val out = LinkedHashMap<String, Uri>()
+        for (f in files) {
+            if (!f.exists() || f.length() <= 0L) continue
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(f.name))
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = runCatching {
+                res.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull() ?: continue
+
+            val wrote = runCatching {
+                val os = res.openOutputStream(uri) ?: return@runCatching false
+                os.use { o -> f.inputStream().use { i -> i.copyTo(o, 64 * 1024) } }
+                true
+            }.getOrDefault(false)
+
+            if (!wrote) {
+                runCatching { res.delete(uri, null, null) }
+                continue
+            }
+            // 收尾：置 IS_PENDING=0，文件才真正出现在 /sdcard/Download/
+            runCatching {
+                res.update(uri, ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }, null, null)
+            }
+            out[f.name] = uri
+        }
+        return out
+    }
+
+    private fun publishViaPublicFile(ctx: Context, files: List<File>): Map<String, Uri> {
+        @Suppress("DEPRECATION")
+        val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            ?: return emptyMap()
+        if (!pub.exists() && !pub.mkdirs()) return emptyMap()
+        val out = LinkedHashMap<String, Uri>()
+        for (f in files) {
+            if (!f.exists()) continue
+            val dst = File(pub, f.name)
+            val ok = runCatching {
+                f.inputStream().use { i -> dst.outputStream().use { o -> i.copyTo(o, 64 * 1024) } }
+            }.isSuccess
+            if (!ok) continue
+            val uri = runCatching {
+                FileProvider.getUriForFile(ctx, ctx.packageName + AUTHORITY_SUFFIX, dst)
+            }.getOrNull() ?: continue
+            out[f.name] = uri
+        }
+        return out
+    }
+
+    private fun mimeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "zip" -> "application/zip"
+        else -> "text/plain"
+    }
+
+    // ═══════════════════ ⑤ 分享 ═══════════════════
+
+    private fun askShare(act: Activity, items: List<ShareItem>, dirHint: String) {
         if (items.isEmpty()) return
         act.runOnUiThread {
             try {
-                val labels = items.map { it.first }.toTypedArray() +
-                    arrayOf("只关闭（文件已存在 ${dir.name}/ 目录）")
+                val labels = items.map { it.label }.toTypedArray() +
+                    arrayOf("只关闭（文件已存在 $dirHint 目录）")
                 AlertDialog.Builder(act)
                     .setTitle("诊断包已生成")
                     .setItems(labels) { _, which ->
-                        if (which < items.size) shareOne(act, items[which].second)
+                        if (which < items.size) shareOne(act, items[which])
                     }
                     .setCancelable(true)
                     .show()
@@ -346,18 +509,15 @@ object DiagExport {
         }
     }
 
-    private fun shareOne(act: Activity, f: File) {
+    private fun shareOne(act: Activity, item: ShareItem) {
+        val f = item.file
         try {
-            val uri: Uri = FileProvider.getUriForFile(
+            // 优先公共目录的 content:// Uri（文件已经在 /sdcard/Download/ 里，谁都能读）
+            val uri: Uri = item.uri ?: FileProvider.getUriForFile(
                 act, act.packageName + AUTHORITY_SUFFIX, f
             )
             val send = Intent(Intent.ACTION_SEND).apply {
-                type = when (f.extension.lowercase(Locale.US)) {
-                    "png" -> "image/png"
-                    "jpg", "jpeg" -> "image/jpeg"
-                    "zip" -> "application/zip"
-                    else -> "text/plain"
-                }
+                type = mimeOf(f.name)
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, f.name)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

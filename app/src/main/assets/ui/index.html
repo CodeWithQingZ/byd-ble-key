@@ -347,21 +347,26 @@
         </div>
       </div>
 
-      <!-- ② 采样调整：只保留「调了真有区别」的参数，分「信号」「自动灵敏度」两模块，每项一句说明 -->
+      <!-- ② 采样调整：只保留「调了真有区别」的参数，每项一句说明。
+           ★ 3.16.66：曾按蓝牙模式分三块 —— 公用 / 广播专属 / 直连专属。
+           ★★★ 3.16.70（用户「改成纯直连模式，不给用户选择权利」）：连接方式固定纯直连。
+           ★★★ 3.16.72（用户「不用区分直连和公用了 / 直连专属里面那几个自定义设置好像也没用了吧」）：
+             三块合并成一块 —— 只剩「始终生效」。`tuneSecAdv` / `tuneSecGatt` 两个节点
+             与 app.js 里的 TUNE_ITEMS.adv / TUNE_ITEMS.gatt **一起删除**；
+             `gatt.*` 三项在原生侧改回硬编码（500ms 采样 / 300ms 重连、不再主动断开）。 -->
       <div class="card foldable folded">
         <div class="sec-inline fold-head">波形采样调整</div>
         <div class="fold-body">
           <div class="kv switch-row"><span class="kv-k">息屏取样本</span>
             <span class="switch" id="swDiagKeep"><i></i></span></div>
           <div id="scopeTuneBody">
-            <div class="tune-sec">
-              <div class="tune-sec-t">信号</div>
-              <div id="tuneSig"><div class="empty">读取中…</div></div>
-            </div>
-            <div class="tune-sec">
-              <div class="tune-sec-t">自动灵敏度</div>
+            <!-- ★★★ 3.16.72：全部参数都在这一块里，没有任何模式切换/显隐逻辑。 -->
+            <div class="tune-sec" id="tuneSecCommon">
+              <div class="tune-sec-t">信号与灵敏度</div>
+              <div id="tuneCommonSig"><div class="empty">读取中…</div></div>
+              <div class="tune-sec-t tune-sub">自动灵敏度</div>
               <div class="tune-tip sec-tip">进入 / 离开阈值：在上方波形上长按对应虚线上下拖动设定。<b>开启「趋势解锁」后进入阈值线会隐藏</b>，解锁不再看它（锁车仍看离开阈值）。</div>
-              <div id="tuneSens"><div class="empty">读取中…</div></div>
+              <div id="tuneCommonSens"><div class="empty">读取中…</div></div>
             </div>
           </div>
         </div>
@@ -387,15 +392,10 @@
                    同时**示波器上的绿色进入阈值线隐藏**（那条线对趋势判定已无意义）；
                    下方放出自定义的「趋势跨度」秒数输入框。
                  · **离开（锁车）方向完全不受影响** —— 仍走阈值 + 持续确认，防误锁一点没松。 -->
-          <div class="kv switch-row"><span class="kv-k">常连模式</span>
-            <span class="switch" id="swAlwaysConn"><i></i></span></div>
-          <div class="hint" id="alwaysConnHint">
-            <b>默认关（广播模式）</b>。若你的手机<b>连不上车机 / 连上约 20 秒就断 / 重连无效</b>
-            （多见于一加、ColorOS 等把后台蓝牙扫描限流的机型），把这个开关<b>打开</b>。<br>
-            开启后改成<b>常驻连接</b>：由系统底层直接连车机读信号，<b>不再依赖广播扫描</b>，
-            受限机型也能正常走近解锁。<br>
-            代价：常连比纯扫描略耗电（约每小时 1%~2%），<b>信号正常就不用开</b>。
-          </div>
+          <!-- ★★★ 3.16.72（用户「不用区分直连和公用了」）：原来这里有一行只读的
+               「连接方式：纯直连（固定）」+ 一段解释「为什么不再给开关」的 hint —— **删除**。
+               用户视角不需要知道曾经有过两种模式；连接方式固定就是固定，解释只会引出
+               「那我能不能换」的疑问。 -->
           <div class="kv switch-row"><span class="kv-k">趋势解锁</span>
             <span class="switch" id="swNearTrend"><i></i></span></div>
           <div class="hint" id="nearTrendHint">
@@ -707,14 +707,6 @@
 
     <!-- ═══════════════════ ⑤ 设置（顶栏 ⚙️ 进入）═══════════════════ -->
     <section class="page" id="page-settings">
-      <!-- ★ 3.16.57 御剑行（仙侠）主题开关 —— 独立外观主题：玄墨底 / 鎏金法阵 / 古风音效。
-           默认关；打开后 Web 皮肤与话术、控车音效（xx_*.wav）整体切换，判定逻辑零改动。 -->
-      <div class="card" id="xxCard">
-        <div class="sec-inline" id="xxTitle" data-xx="1">仙魔双修 · 外观主题</div>
-        <div class="kv switch-row"><span class="kv-k" id="xxSwLabel" data-xx="1">开启仙魔外观与法音</span>
-          <span class="switch" id="swXx"><i></i></span></div>
-        <div class="hint" id="xxHint" data-xx="1"></div>
-      </div>
       <!-- ══════════════════════════════════════════════════════════════════
            ★★★ 3.15.51（用户 2026-10-11「设置里面第一卡片做一个详细的耗电分析」）═══
            设置页**第一张卡** = 耗电分析。汇总"这个 App 到底在哪耗电"的可观测事实：
@@ -736,7 +728,7 @@
         <div class="kv" id="pwPowerSave"><span class="kv-k">系统省电模式</span><span class="kv-v">--</span></div>
         <div class="kv" id="pwSvcBoot"><span class="kv-k">蓝牙服务启动</span><span class="kv-v">--</span></div>
         <div class="kv" id="pwLastStart"><span class="kv-k">最近拉起</span><span class="kv-v">--</span></div>
-        <div class="hint" id="pwHint">耗电主要来自「后台蓝牙扫描」与「云端车况轮询」。取不到的项显示 --（不估算、不编造）。</div>
+        <div class="hint" id="pwHint">耗电主要来自「常驻蓝牙连接（每 0.5 秒读一次信号）」与「云端车况轮询」。取不到的项显示 --（不估算、不编造）。</div>
         </div><!-- /fold-body -->
       </div>
 
@@ -799,17 +791,19 @@
         <!-- ★★★ 3.14.174：**保活体检** —— 机型 / 服务启动次数 / 最近一次被拉起的时间与原因。
              它同时服务两个目的：用户自己能看出"后台是不是已经死了"，
              作者拿到日志也能一眼判断保活链有没有在工作。 -->
-        <!-- ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
-             ★ 3.15.79：从「自动控车」卡**移入「保活」卡** —— CDM 本就是保活手段之一，放这里更顺。 -->
-        <div class="kv switch-row"><span class="kv-k">系统级唤醒（CDM）<br>
-          <span style="font-size:12px;color:var(--muted)">App 被划掉也能靠车机靠近唤醒</span></span>
-          <button class="btn btn-ghost" id="btnCdmDiag" style="width:auto;padding:8px 14px;font-size:13px">检查 / 关联</button></div>
         <!-- ★★★ 3.15.88（用户 2026-10-12）：「部分用户后台保活不下来，让这些用户可以选择去测试」。
              通知改媒体形态：开启后常驻通知变成媒体控制卡片（锁屏直接露大按钮），MediaSession
              能多拿一层 Doze 豁免。默认关 —— 只有保活不住的机器才建议开。 -->
         <div class="kv switch-row"><span class="kv-k">通知改媒体形态<br>
           <span style="font-size:12px;color:var(--muted)">保活不住时开：锁屏变媒体卡片（多一层 Doze 豁免）</span></span>
           <span class="switch" id="swMediaStyle"><i></i></span></div>
+        <!-- ★★★ 3.16.86（用户 2026-10-22）：「低频扫描 做成保活设置里可选项」。
+             纯直连后（3.16.70 起）已绑定车机时广播扫描整条停掉 —— 省电，但进程在息屏期
+             没有任何硬件事件喂它，容易被系统判定为空闲并冻结（靠近解锁第一帧变慢）。
+             打开本项 = 保留一路 BALANCED 低频扫描当「喂活源」，**不改判定源**。默认关。 -->
+        <div class="kv switch-row"><span class="kv-k">低频扫描保活<br>
+          <span style="font-size:12px;color:var(--muted)">保活不住时开：已绑车仍留一路低频扫描喂活进程（略耗电）</span></span>
+          <span class="switch" id="swLowScan"><i></i></span></div>
         <div class="hint" id="keepReport"></div>
         </div><!-- /fold-body -->
       </div>
@@ -831,7 +825,7 @@
            导出内容 = ① 诊断正文（环境 + 你改过的设置 + 全部参数含说明 + 运行日志）
                      ② 示波器**当前画面**（canvas 直接 toDataURL，所见即所得）
                      ③ 一个 zip（一次发全）
-           落盘位置：/sdcard/Android/data/com.qinl.car.pub/files/diag/
+           落盘位置：/sdcard/Download/（3.16.66 起；沙盒留一份兜底）
            生成后原生会弹选择框：发图片 / 发日志 / 发 zip。 -->
       <div class="card">
         <div class="sec-inline">导出诊断包</div>
@@ -843,7 +837,7 @@
         <div class="ble-actions" style="margin-top:10px">
           <button class="btn btn-primary" id="btnExportDiag">📤 导出诊断包</button>
         </div>
-        <div class="hint" id="diagExportHint">还没导出过。文件会存在「Android/data/com.qinl.car.pub/files/diag/」里。</div>
+        <div class="hint" id="diagExportHint">还没导出过。文件会存到「/sdcard/Download/」（手机/车机文件管理器里的「下载」）。</div>
       </div>
 
       <div class="card">
@@ -856,7 +850,7 @@
         </div>
         <div class="hint" id="updateHint">启动时自动检查一次；有新版本会在这里和通知里提示（<b>不强制更新</b>）。</div>
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
-        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
+        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">用户</span></div>
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
         <!-- ★★★ 3.14.177（用户 2026-10-08：「关于作者这个标签页设置成一个按钮。
              点击关于作者之后再弹出下面整个一长串的这些文字」）：
@@ -884,14 +878,6 @@
     </section>
 
   </main>
-
-  <!-- 3.16.56 交互增强：下拉刷新指示器。原来下拉 90px 是静默触发，
-       拉到一半没有任何反馈。现在随手势位移显示"下拉刷新 / 松开刷新"，
-       过阈值变"松开刷新"，触发后转圈。pointer-events:none 不挡触控。 -->
-  <div class="ptr" id="ptr" aria-hidden="true">
-    <div class="ptr-ico" id="ptrIco">&#8595;</div>
-    <div class="ptr-txt" id="ptrTxt">下拉刷新</div>
-  </div>
 
   <!-- ═══════════ 底部导航 ═══════════ -->
   <nav class="navbar">
@@ -990,23 +976,6 @@
     <div class="sheet-actions">
       <button class="btn btn-ghost" id="btnCustomCancel">取消</button>
       <button class="btn btn-primary" id="btnCustomSave">建立卡片</button>
-    </div>
-  </div>
-</div>
-
-<!-- ★★★ 3.15.78（用户 2026-10-11）：「CDM 能不能检查，做个（状态）检查的按钮也可以。」
-     系统级唤醒（CDM）状态面板 —— 只读诊断 + 手动重新关联。
-     注意：重新关联会**先断开车机 55 秒让路**（车机被连着时不发广播，系统框里会空）。 -->
-<div class="sheet" id="sheetCdm" hidden>
-  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
-    <div class="sheet-title">📶 系统级唤醒（CDM）</div>
-    <div class="sheet-sub">App 被划掉 / 进程被杀时，靠系统盯车机进出把 App 唤醒 —— 让「走近自动解锁」在被清理后还能继续工作（不关联也能用，只是划掉后台后可能不再唤醒）。</div>
-    <div class="hint" style="margin:12px 0">点「重新关联」会弹出系统选择框，请在框里选中车机 —— <b>列表要等几秒才刷出来，别急着取消</b>。<br>车机一直在广播，<b>不需要等它断开或让路</b>。</div>
-    <pre class="log" id="cdmText">读取中…</pre>
-    <div class="sheet-actions" style="grid-template-columns:1fr 1fr 1fr">
-      <button class="btn btn-ghost" id="btnCdmClose">关闭</button>
-      <button class="btn btn-ghost" id="btnCdmRefresh">刷新</button>
-      <button class="btn btn-primary" id="btnCdmAssoc">重新关联</button>
     </div>
   </div>
 </div>

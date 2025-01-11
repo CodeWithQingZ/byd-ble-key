@@ -28,7 +28,7 @@ import android.util.Log
  * ── 3.14.149 实测证据（用户车机 02:00:00:00:00:20，3.14.148，划掉后台后）──
  *   · 20:11:04 → 20:11:56 静默 52 秒（连每秒一条的「靠近诊断」都停）；
  *   · 20:12:11 → 20:13:15 静默 64 秒（进程活着但服务没起）；
- *   · 全程 0 条 `[CDM探针]`、0 条「App 已从后台划掉」⇒ onTaskRemoved 与 CDM 都没被调用。
+ *   · 全程 0 条 `[CDM探针]`、0 条「App 已从后台划掉」⇒ onTaskRemoved 与 CDM（已于 3.16.71 移除）都没被调用。
  *   ⇒ 唯一可靠的复活通道就是这里排的「指向 Service 的 PendingIntent 闹钟」。
  */
 class ServiceWatchdogReceiver : BroadcastReceiver() {
@@ -37,6 +37,13 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
         const val TAG = "QinlWatchdog"
         const val ACTION_HEARTBEAT = "com.qinl.car.pub.HEARTBEAT"
         private const val REQUEST_CODE = 1001
+
+        /**
+         * ★★★ 3.16.79：远期兜底心跳的 requestCode。
+         *   必须与 [REQUEST_CODE] 不同 —— `PendingIntent` 的相等性包含 requestCode，
+         *   用同一个码会互相覆盖，兜底就变成"把主心跳往后推"，反而更糟。
+         */
+        private const val BACKUP_REQUEST_CODE = 1002
 
         /**
          * ★★★ 3.14.47：阶梯重试（15s / 60s / 180s）。
@@ -160,12 +167,43 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
             }
         }
 
+        /**
+         * ★★★ 3.16.79（用户 2026-10-21「后台保护不稳定，没有之前的稳定」）：
+         *   **远期兜底心跳** —— 与主心跳同一个 action，但**不同 requestCode（1002）**，
+         *   所以两者是两条独立的 PendingIntent，互不覆盖。
+         *
+         *   为什么需要：主心跳是一条"每次续排一次"的单链，任何一环丢了下一次就再也没有了 ——
+         *   · ROM 在后台清理时把已排的 AlarmManager 闹钟一起抹掉（国产 ROM 常见）；
+         *   · `setExact*` 抛 SecurityException 后回退失败被 catch 吞掉；
+         *   · 目标进程被杀时系统丢弃指向它的 FGS PendingIntent（偶发）。
+         *   多排一条 3 倍间隔的远期兜底，最坏情况下也能自己爬回来，而不是彻底静默到用户手动开 App。
+         *
+         *   到点后的处理路径与主心跳**完全一致**（onStartCommand 里按 ACTION_HEARTBEAT 分支），
+         *   服务若本来活着就只是多跑一次自检，无副作用。
+         */
+        fun scheduleBackup(ctx: Context, delayMs: Long) {
+            try {
+                val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val pi = pendingIntent(ctx, BACKUP_REQUEST_CODE, ACTION_HEARTBEAT) ?: return
+                val triggerAt = System.currentTimeMillis() + delayMs
+                try {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                } catch (_: SecurityException) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "scheduleBackup 失败", t)
+            }
+        }
+
         /** 取消已排的心跳（服务被用户主动关掉时调用，避免又被自动拉起） */
         fun cancel(ctx: Context) {
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                val pi = pendingIntent(ctx, REQUEST_CODE, ACTION_HEARTBEAT) ?: return
-                am.cancel(pi)
+                // ⚠ 两条都要撤，且**不能因为第一条为 null 就 return** ——
+                //   否则主心跳撤了、兜底没撤，用户点了"停止"几分钟后又被拉回来。
+                pendingIntent(ctx, REQUEST_CODE, ACTION_HEARTBEAT)?.let { am.cancel(it) }
+                pendingIntent(ctx, BACKUP_REQUEST_CODE, ACTION_HEARTBEAT)?.let { am.cancel(it) }
             } catch (t: Throwable) {
                 Log.w(TAG, "cancel 失败", t)
             }

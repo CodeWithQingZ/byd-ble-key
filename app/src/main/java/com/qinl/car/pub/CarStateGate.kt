@@ -1,5 +1,7 @@
 package com.qinl.car.pub
 
+import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
+import com.byd.ble.channel.CarConditionStatus
 import org.json.JSONObject
 
 /**
@@ -124,6 +126,76 @@ object CarStateGate {
         }
     }
 
+    /**
+     * ★★★ 3.16.69（2026-10-21，用户：「如果蓝牙在线的话，获取车况的话也采用蓝牙」）
+     * —— **蓝牙车况落库**。
+     *
+     * 为什么走这里而不是另起一套 store：门控 [gate] 只认 [briefJson]，
+     * 若蓝牙另存一份，两套状态会互相打脸（蓝牙说已锁、云端说没锁，谁说了算？）。
+     * 所以蓝牙只做「**补键**」：把它确实知道的键写进同一份 brief。
+     *
+     * 字段口径（与 `BydLocal.toAppBrief` 的云端 brief 同名同义）：
+     *   · `locked`     ← `isDoorLockLocked(s)`（官方 so 的语义判定，不猜字节位）
+     *   · `engine_on`  ← `!isCarStalled(s)`（同一套 so 语义）
+     *   · `power_gear` ← `s.powerGear`（3 = ON / 已上电）
+     *
+     * ⚠ **车速拿不到**：`CarConditionStatus` 的 24 个字段里**没有车速**，
+     *   而「运行中一律拒绝」的唯一判据是 `speed > 0`（3.15.42 定案）。
+     *   ⇒ 蓝牙车况**无法**独立承担「运行中拒绝」，那一关仍必须靠云端 time 同步下来的 speed。
+     *     这是原厂 so 的结构限制，不是实现偷懒 —— 所以这里绝不编一个 speed 出来。
+     *
+     * 新鲜度处理：云端 brief 若已过期（超 [FRESH_MS]），**不继承它的旧键**（尤其旧 `speed`），
+     *   直接只装蓝牙字段重建 —— 否则会把几分钟前的 speed 当"现在"用，误拒一切指令。
+     *
+     * @param s    官方 so 解出的车况
+     * @param atMs 收帧时刻
+     */
+    fun recordBle(s: CarConditionStatus, atMs: Long) {
+        try {
+            val locked = runCatching { BtJniUtils.isDoorLockLocked(s) }.getOrNull()
+            val stalled = runCatching { BtJniUtils.isCarStalled(s) }.getOrNull()
+            val gear = s.powerGear.toInt() and 0xFF
+
+            // 独立长记忆：熄火状态（与 record() 同口径，供「临时下车豁免」使用）
+            val engineOn = stalled?.let { !it }
+            if (engineOn != null) {
+                engineOff = !engineOn
+                engineOffAt = atMs
+            }
+
+            // ★★★ 3.16.82（用户 2026-10-22「A」）：**后备箱也能被蓝牙刷新**。
+            //
+            //   之前这里只写 locked/engine_on/power_gear，trunk 只有云端 brief 能更新
+            //   ⇒ 「开过后备箱→关好→锁车」要等云端某次刷新才解锁拦截，最长 15 分钟。
+            //   官方 so 的 24 字段里 `doorRearDoor` 就是尾门（`toChineseSummary` 打 `尾=`），
+            //   实测关门态为 1、编码与车窗同族（1=关 / 2=开）。
+            //   仍守「不猜」：只有 1/2 才写；其它值（未上报/车型差异）不动记忆。
+            val rearDoor = s.doorRearDoor.toInt() and 0xFF
+            if (rearDoor == 1 || rearDoor == 2) {
+                trunkOpen = rearDoor == 2
+                trunkAt = atMs
+            }
+
+            val cloudFresh = briefJson.isNotBlank() && briefAt > 0L && (atMs - briefAt) <= FRESH_MS
+            val out = if (cloudFresh) {
+                runCatching { JSONObject(briefJson) }.getOrNull() ?: JSONObject()
+            } else {
+                JSONObject()
+            }
+            if (locked != null) out.put("locked", locked)
+            if (engineOn != null) out.put("engine_on", engineOn)
+            if (gear in 1..9) out.put("power_gear", gear)
+            // ★ 3.16.82：蓝牙读数也进同一份 brief，界面/复核读到的 trunk 口径一致
+            if (rearDoor == 1 || rearDoor == 2) out.put("trunk_open", rearDoor == 2)
+            out.put("src", "ble")
+
+            briefJson = out.toString()
+            briefAt = atMs
+        } catch (t: Throwable) {
+            AppLog.add("[车况门控] ⚠ recordBle 失败：" + t.javaClass.simpleName + ": " + t.message)
+        }
+    }
+
     /** 换账号 / 换车时清空（与 WebBridge.resetVehicleCache 同寿）。 */
     fun clear() {
         briefJson = ""
@@ -140,6 +212,18 @@ object CarStateGate {
         if (System.currentTimeMillis() - trunkAt > TRUNK_MEMO_MS) return null
         return trunkOpen
     }
+
+    /**
+     * ★★★ 3.16.81（用户 2026-10-22）—— 给「5 秒复核」用的后备箱判据（长记忆窗口）。
+     *
+     * 为什么需要单独开一个口：复核改成「先蓝牙」之后，蓝牙 brief 里**没有** `trunk_open`
+     * （官方 24 字段里尾门语义未实证，不给就是不给），若只读 brief 就会把
+     * 「后备箱开着 → 不补发锁车」这条护栏整条绕过。这里复用 [trunkOpenFresh] 的 15 分钟记忆，
+     * 语义与门控完全同源，不另起一套判据。
+     *
+     * @return true = 已知开启；false = 已知关闭；null = 从没上报过 / 记忆过期
+     */
+    fun trunkOpenKnown(): Boolean? = trunkOpenFresh()
 
     /**
      * ★★★ 3.16.13（用户 2026-10-16）：车辆是否**已知处于熄火 / 下电状态**，**只要新鲜读数**。
@@ -196,9 +280,25 @@ object CarStateGate {
         if (action == "lock") {
             val trunk = trunkOpenFresh()
             if (trunk == true) {
-                val why = "后备箱开启中 → 不执行锁车（请先关好后备箱）"
-                AppLog.add("[车况门控] ✗ 拒绝 $action：$why")
-                return Decision.Block(why)
+                // ★★★ 3.16.82（用户 2026-10-22「B」）：**新鲜读数优先于长记忆**。
+                //
+                //   记忆窗是「人走远、车况早已停刷」时的兜底，代价是它是个**旧值**：
+                //   用户在箱边把后备箱关上、车况刚刷过一次（≤20 秒），记忆却还写着「开着」——
+                //   这一版之前就照旧拦，用户看到的就是"关好了还锁不上，过一会儿才行"。
+                //   现在只要**新鲜窗内**的车况明确说 `trunk_open == false`，就以它为准放行。
+                //   ⚠ 只有在「明确读到 false」时才放行；读不到 / 没有这个键 / 已过期 ⇒ 维持拦截。
+                val freshSaysClosed = try {
+                    if (briefJson.isNotBlank() && briefAt > 0L && now - briefAt <= FRESH_MS) {
+                        val o = JSONObject(briefJson)
+                        !o.isNull("trunk_open") && !o.optBoolean("trunk_open")
+                    } else false
+                } catch (_: Throwable) { false }
+                if (!freshSaysClosed) {
+                    val why = "后备箱开启中 → 不执行锁车（请先关好后备箱）"
+                    AppLog.add("[车况门控] ✗ 拒绝 $action：$why")
+                    return Decision.Block(why)
+                }
+                AppLog.add("[车况门控] ✓ 后备箱记忆=开，但 ${now - briefAt}ms 前的车况=**已关** → 以新鲜为准放行 $action")
             }
         }
 

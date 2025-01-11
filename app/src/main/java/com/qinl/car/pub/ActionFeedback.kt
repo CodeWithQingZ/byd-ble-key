@@ -125,10 +125,8 @@ object ActionFeedback {
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
         if (notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
-        // 音效：御剑行主题开 → 仙侠合成音优先；否则官方音频优先，失败回退合成音
-        if (soundEnabled(ctx)) {
-            if (xianxiaOn(ctx)) playXianxia(ctx, action, ok) else playOfficial(ctx, action, ok)
-        }
+        // 音效：官方音频优先，失败回退合成音
+        if (soundEnabled(ctx)) playOfficial(ctx, action, ok)
     }
 
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */
@@ -146,28 +144,6 @@ object ActionFeedback {
     }
 
     /**
-     * ★ 3.16.57：御剑行（仙侠）主题音效映射 —— 主题开关打开时**优先**于官方原声。
-     *   动作 → 合成古风音（res/raw/xx_*.wav，见 _gen_xianxia_sfx.py）：
-     *     unlock/near → 剑鸣+风铃；lock/far → 钟磬；ac_on/ac_off → 竹笛；
-     *     trunk 类 → 古琴拨弦；失败 → 铜锣闷响；其余 → 云磬。
-     *   返回 null = 该动作没有专属仙侠音，回落官方音。
-     */
-    private fun xianxiaRes(action: String, ok: Boolean): Int? {
-        if (!ok) return R.raw.xx_error
-        return when (action) {
-            "unlock", "near" -> R.raw.xx_unlock
-            "lock", "far" -> R.raw.xx_lock
-            "ac_on", "ac_off" -> R.raw.xx_air
-            "windows", "find", "findcar", "flash", "start", "off" -> R.raw.xx_succeed
-            else -> R.raw.xx_trunk                             // 后备箱等：古琴拨弦
-        }
-    }
-
-    private fun xianxiaOn(ctx: Context): Boolean =
-        CredentialManager.get(CredentialManager.UI_XIANXIA) == "1"
-
-
-    /**
      * 播比亚迪官方提示音。
      * ⚠ 必须主线程：MediaPlayer 的回调（onCompletion / onError）投到当前线程 Looper，
      *   BLE 回调线程没有 Looper → 回调永远不来 → 实例泄漏。这里统一 post。
@@ -175,46 +151,26 @@ object ActionFeedback {
     private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
         // ★★★ 3.15.94（用户）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
         val resId = officialRes(action, ok)
-        playRes(ctx, resId, fallbackTone = { playTone(ctx, action, ok) })
-    }
-
-    /**
-     * ★ 3.16.57：通用资源播放（官方音 / 御剑行仙侠音共用）。
-     *   播不出来时回落：仙侠音 → 官方音；官方音 → 合成音（与 3.15.94 语义一致）。
-     */
-    private fun playRes(ctx: Context, resId: Int, fallbackTone: (() -> Unit)? = null, fallbackOfficial: (() -> Unit)? = null) {
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null
             try {
                 mp = MediaPlayer.create(ctx.applicationContext, resId)
-                if (mp == null) {
-                    if (fallbackOfficial != null) fallbackOfficial()
-                    else fallbackTone?.invoke()
-                    return@post
-                }
+                if (mp == null) { playTone(ctx, action, ok); return@post }
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
                 mp.setOnCompletionListener { p ->
                     try { p.release() } catch (_: Throwable) {}
                 }
                 mp.setOnErrorListener { p, _, _ ->
                     try { p.release() } catch (_: Throwable) {}
-                    if (fallbackOfficial != null) fallbackOfficial()
-                    else fallbackTone?.invoke()
+                    playTone(ctx, action, ok)          // 官方音播不出来 → 合成音兜底
                     true
                 }
                 mp.start()
             } catch (_: Throwable) {
                 try { mp?.release() } catch (_: Throwable) {}
-                if (fallbackOfficial != null) fallbackOfficial()
-                else fallbackTone?.invoke()
+                playTone(ctx, action, ok)
             }
         }
-    }
-
-    /** 御剑行（仙侠）音播放：播不出来 → 回落官方原声 → 再回落合成音 */
-    private fun playXianxia(ctx: Context, action: String, ok: Boolean) {
-        val resId = xianxiaRes(action, ok) ?: return playOfficial(ctx, action, ok)
-        playRes(ctx, resId, fallbackTone = { playTone(ctx, action, ok) }, fallbackOfficial = { playOfficial(ctx, action, ok) })
     }
 
     private fun notify(ctx: Context, name: String, ok: Boolean, via: String, detail: String) {

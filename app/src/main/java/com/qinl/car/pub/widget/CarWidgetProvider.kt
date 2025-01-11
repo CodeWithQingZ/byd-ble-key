@@ -229,14 +229,8 @@ class CarWidgetProvider : AppWidgetProvider() {
                 text = s.energy; setTextColor(s.valColor)
             }
             // 四格静态标签（电量 / 续航 / 总里程）—— 主题联动
-            for (pair in arrayOf(
-                R.id.w_lab_battery to s.labBat,
-                R.id.w_lab_range to s.labRange,
-                R.id.w_lab_mileage to s.labMile,
-            )) {
-                root.findViewById<android.widget.TextView>(pair.first)?.run {
-                    text = pair.second; setTextColor(s.labColor)
-                }
+            for (id in intArrayOf(R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage)) {
+                root.findViewById<android.widget.TextView>(id)?.setTextColor(s.labColor)
             }
             root.findViewById<android.widget.ImageView>(R.id.w_refresh)?.run {
                 setImageResource(R.drawable.ic_w_refresh)
@@ -271,8 +265,6 @@ class CarWidgetProvider : AppWidgetProvider() {
             val valColor: Int, val labColor: Int,
             val battery: String, val range: String, val mileage: String,
             val labEnergy: String, val energy: String,
-            /** ★ 3.16.58 静态三格标签文案（御剑行主题下换成灵力/御程/总行迹） */
-            val labBat: String, val labRange: String, val labMile: String,
             val bgRes: Int, val bgBmp: Bitmap?,
             val ico: IntArray, val cmd: Array<String>, val busy: BooleanArray,
             val refreshing: Boolean,
@@ -283,8 +275,6 @@ class CarWidgetProvider : AppWidgetProvider() {
         private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180): Snap {
             val json = try { prefs(ctx).getString("last_brief", "") ?: "" } catch (_: Throwable) { "" }
             val b = try { if (json.isBlank()) null else JSONObject(json) } catch (_: Throwable) { null }
-            // ★ 3.16.58 御剑行 · 仙侠主题开关（WebBridge saveConfig → CredentialManager.ui_xianxia）
-            val xxOn = try { CredentialManager.get(CredentialManager.UI_XIANXIA) == "1" } catch (_: Throwable) { false }
 
             // ① 车型 + 年份 + 车牌（口径见 [splitYear]：车型 空格 年份款，不带品牌、年份 2 位）
             val modelOverride = try {
@@ -301,11 +291,7 @@ class CarWidgetProvider : AppWidgetProvider() {
             val title = if (titlePlateMode && plate.isNotEmpty()) {
                 plate
             } else buildString {
-                append(modelName.ifEmpty {
-                    // ★ 3.16.60：xxLight（浅色=仙）在此处还没定义（见下方配色块），就地读一次
-                    val lightNow = try { CredentialManager.get(CredentialManager.UI_THEME) == "light" } catch (_: Throwable) { false }
-                    when { !xxOn -> "BYD 控车"; lightNow -> "御车"; else -> "魔车" }
-                })
+                append(modelName.ifEmpty { "BYD 控车" })
                 if (year.isNotEmpty()) append(" ").append(year).append("款")
                 if (plate.isNotEmpty()) append(" · ").append(plate)
             }
@@ -325,38 +311,14 @@ class CarWidgetProvider : AppWidgetProvider() {
             //   背景却由滑条/遮罩独立控制，浅色系统 + 深底（如图片黑遮罩）⇒ 深字压黑底看不清。
             //   现在 val/lab 两色与背景**绑成一套**：黑底=白系字、白底=深蓝黑字（与 night/day 原值一致）。
             val dark = try { WidgetCfg.isDark(ctx) } catch (_: Throwable) { false }
-            // ★ 3.16.58-60 御剑行 · 仙魔双修（CredentialManager.ui_xianxia + ui_theme，WebBridge 桥同步）：
-            //   用户定调「黑色主题为魔，白色主题为仙」——
-            //     魔（dark）：玄青玉底 + 鎏金描边 + 米绢字 / 淡青标签
-            //     仙（light）：素绢宣纸底 + 鎏金描边 + 墨字 / 淡墨标签
-            //   纯色底才换字色（图片模式底是用户自己的图，字色保持原逻辑不赌底色）。
-            val xx = xxOn
-            val xxLight = try { CredentialManager.get(CredentialManager.UI_THEME) == "light" } catch (_: Throwable) { false }
-            val imgMode = try { WidgetCfg.hasCustomBg(ctx) } catch (_: Throwable) { false }
-            val valColor = when {
-                xx && !imgMode && !xxLight -> 0xFFE9E1CD.toInt()
-                xx && !imgMode -> 0xFF3A3226.toInt()
-                dark -> 0xFFF2F6FB.toInt()
-                else -> 0xFF1B2A41.toInt()
-            }
-            val labelColor = when {
-                xx && !imgMode && !xxLight -> 0xFF9FACA4.toInt()
-                xx && !imgMode -> 0xFF776F5E.toInt()
-                dark -> 0xFF8DA0B8.toInt()
-                else -> 0xFF55677E.toInt()
-            }
+            val valColor = if (dark) 0xFFF2F6FB.toInt() else 0xFF1B2A41.toInt()
+            val labelColor = if (dark) 0xFF8DA0B8.toInt() else 0xFF55677E.toInt()
             val timeTxt: String
             val timeColor: Int
             when {
                 err.isNotEmpty() && errAt >= at -> { timeTxt = "⚠ $err"; timeColor = errColor }
-                at <= 0L -> {
-                    timeTxt = when { !xx -> "点 ⟳ 获取车况"; xxLight -> "点 ⟳ 探灵息"; else -> "点 ⟳ 探煞息" }
-                    timeColor = labelColor
-                }
-                else -> {
-                    timeTxt = when { !xx -> "更新时间：$atTxt"; xxLight -> "灵息更新：$atTxt"; else -> "煞息更新：$atTxt" }
-                    timeColor = labelColor
-                }
+                at <= 0L -> { timeTxt = "点 ⟳ 获取车况"; timeColor = labelColor }
+                else -> { timeTxt = "更新时间：$atTxt"; timeColor = labelColor }
             }
 
             // ② 车况四格（第 4 格智能切换：充电中「充满」/ 已插枪「充电」/ 其余「能耗」）
@@ -376,17 +338,6 @@ class CarWidgetProvider : AppWidgetProvider() {
                 }
                 phase == "gun" -> { labEnergy = "充电"; energy = "已插枪" }
                 else -> { labEnergy = "能耗"; energy = fmtConsumption(consStr) }
-            }
-            // ★ 3.16.60 仙魔词表（与 app.js XX_WORDS_X / XX_WORDS_MO 同口径）
-            val labEnergyX = when {
-                !xxOn -> labEnergy
-                xxLight -> when (labEnergy) { "充满" -> "纳灵·盈"; "充电" -> "纳灵"; else -> "耗灵" }
-                else -> when (labEnergy) { "充满" -> "纳煞·盈"; "充电" -> "纳煞"; else -> "耗煞" }
-            }
-            val energyX = when {
-                !xxOn -> energy
-                xxLight -> energy.replace("充电中", "纳灵中").replace("已插枪", "灵脉已接")
-                else -> energy.replace("充电中", "纳煞中").replace("已插枪", "血引已接")
             }
 
             // ④ 四个键位（智能钮按车况切换；控车中的那枚淡态）
@@ -417,11 +368,8 @@ class CarWidgetProvider : AppWidgetProvider() {
 
             // ④.5 背景（有图 = 图片底，alpha 由滑条直给；无图 = 纯色档，与旧版一致）
             //      ★ 3.16.32：图片模式不再压"遮罩画布"，滑条 = 图片自身不透明度。
-            //      ★ 3.16.58：御剑行主题 + 纯色底 → 仙霞白宣纸卡（鎏金描边）。
             val bgBmp = try { if (WidgetCfg.hasCustomBg(ctx)) bgBitmap(ctx, wDip, hDip) else null } catch (_: Throwable) { null }
-            val bgRes = if (xxOn && bgBmp == null) {
-                if (xxLight) R.drawable.widget_bg_xianxia else R.drawable.widget_bg_moxian
-            } else try { WidgetCfg.bgResOf(ctx) } catch (_: Throwable) { R.drawable.widget_bg }
+            val bgRes = try { WidgetCfg.bgResOf(ctx) } catch (_: Throwable) { R.drawable.widget_bg }
             val imgA = try { WidgetCfg.imgAlpha(ctx) } catch (_: Throwable) { 255 }
 
             return Snap(
@@ -429,11 +377,7 @@ class CarWidgetProvider : AppWidgetProvider() {
                 if (bat > 0.0 && bat <= 100.0) "${bat.toInt()}%" else "--",
                 if (range > 0.0) "${range.toInt()}" else "--",
                 if (mi > 0.0) "${mi.toInt()}" else "--",
-                labEnergyX, energyX,
-                if (!xxOn) "电量" else if (xxLight) "灵力" else "魂火",
-                if (!xxOn) "续航" else if (xxLight) "御程" else "冥途",
-                if (!xxOn) "总里程" else if (xxLight) "总行迹" else "总幽程",
-                bgRes, bgBmp,
+                labEnergy, energy, bgRes, bgBmp,
                 ico, cmd, busyArr, refreshing.get(),
                 imgA,
             )
@@ -463,10 +407,6 @@ class CarWidgetProvider : AppWidgetProvider() {
             v.setTextViewText(R.id.w_mileage, s.mileage)
             v.setTextViewText(R.id.w_lab_energy, s.labEnergy)
             v.setTextViewText(R.id.w_energy, s.energy)
-            // ★ 3.16.58 静态三格标签文案（御剑行主题：灵力/御程/总行迹）
-            try { v.setTextViewText(R.id.w_lab_battery, s.labBat) } catch (_: Throwable) {}
-            try { v.setTextViewText(R.id.w_lab_range, s.labRange) } catch (_: Throwable) {}
-            try { v.setTextViewText(R.id.w_lab_mileage, s.labMile) } catch (_: Throwable) {}
             // ★ 主题联动文字色（数值=白/深一套，标签同套；静态标签三格也一并刷）
             for (id in intArrayOf(
                 R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,

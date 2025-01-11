@@ -51,7 +51,7 @@ body{
 svg{width:22px;height:22px;fill:currentColor}
 b{font-weight:600}
 
-.app{display:flex;flex-direction:column;height:100vh;height:100dvh;position:relative}
+.app{display:flex;flex-direction:column;height:100vh;height:100dvh}
 
 /* ═══════════════════ 顶栏（精简，不抢焦点）═══════════════════ */
 .topbar{
@@ -67,8 +67,7 @@ b{font-weight:600}
   width:40px;height:40px;border:1px solid var(--line);border-radius:12px;
   background:var(--card);color:var(--muted);
   display:flex;align-items:center;justify-content:center;padding:0;
-  /* 3.16.56: transition shouzhai wei juti shuxing, jianshao yangshi chong suan */
-  transition:transform .15s ease,background .15s ease;
+  transition:all .15s ease;
 }
 .icon-btn:active{transform:scale(.92);background:var(--card2);color:var(--accent)}
 .icon-btn.active{color:var(--accent);background:var(--card2)}   /* ★ 3.15.26：⚙️ 停在设置页时高亮 */
@@ -91,9 +90,7 @@ b{font-weight:600}
 .card{
   background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   padding:16px;margin-bottom:12px;
-  /* 3.16.56 liuchangdu: .card dishi 85% bu tou ming, maoboli toubuchu diceng --
-     backdrop-filter zai anZhuo WebView shang zui chi GPU, duo kapian gundong bi diaozhen.
-     gai chun box-shadow zhigan, shijue ling chabie. */
+  backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
   box-shadow:var(--shadow);
   transition:border-color .2s;
 }
@@ -736,7 +733,7 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
   position:relative;overflow:hidden;
   width:168px;height:168px;border-radius:50%;background:var(--card);
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;
-  /* 3.16.56: dicai bu tou ming, yichu wuxiao maoboli */
+  backdrop-filter:var(--glass);
 }
 /* ══════ 内圈液体（水位 = 信号强度，液面持续涌动）══════
    原理：两层**不是正圆**的巨形色块（336×336，border-radius 38% / 42%），
@@ -752,7 +749,7 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .ble-liquid i{
   position:absolute;left:-50%;width:200%;height:200%;
   top:calc(100% - var(--ble-lvl,0%));
-  background:var(--ble-c); /* 3.16.56 no blur: saves GPU on WebView */
+  background:var(--ble-c);filter:blur(.4px);
   transition:top .9s cubic-bezier(.4,0,.2,1);
   will-change:transform;
 }
@@ -970,7 +967,7 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   display:grid;grid-template-columns:repeat(4,1fr);flex:none;
   background:var(--bg2);border-top:1px solid var(--line);
   padding:8px 8px calc(env(safe-area-inset-bottom,0px) + 8px);
-  /* 3.16.56: --bg2 bu tou ming, maoboli wuxiao, yichu sheng GPU */
+  backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
   position:relative;z-index:10;
 }
 .nav-item{
@@ -993,7 +990,7 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .sheet{
   position:fixed;top:0;right:0;bottom:0;left:0;background:rgba(0,0,0,.72);z-index:90;
   display:flex;align-items:center;justify-content:center;padding:20px;
-  /* 3.16.56: quan ping blur zai diduan cheji daka shun ka, yizhi (zhezhao yi 72% hei) */
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
   animation:sheetIn .2s ease-out;
 }
 @keyframes sheetIn{from{opacity:0}to{opacity:1}}
@@ -1032,7 +1029,7 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   padding:14px 24px;border-radius:14px;font-size:14px;max-width:86vw;text-align:center;
   opacity:0;pointer-events:none;transition:all .25s cubic-bezier(.4,0,.2,1);
   z-index:99;box-shadow:var(--shadow);
-  /* 3.16.56: 96% bu tou ming, yichu wuxiao maoboli */
+  backdrop-filter:blur(8px);
 }
 html[data-theme="light"] .toast{background:rgba(255,255,255,.97)}
 .toast.show{opacity:1;transform:translate(-50%,0)}
@@ -1577,329 +1574,15 @@ html[data-theme="light"] .tune-input:focus{background:rgba(25,118,210,.07)}
   display:block;padding:11px 2px;border-bottom:1px solid var(--line);
 }
 .tune-sec .tune-row:last-child{border-bottom:0}
+/* ★ 3.16.66：模式分组 —— 子标题（公用区里的「自动灵敏度」）+ 可隐藏的整块 */
+.tune-sec-t.tune-sub{
+  font-size:11.5px;font-weight:600;letter-spacing:.5px;color:var(--sub);
+  margin-top:16px;
+}
+.tune-sec[hidden]{display:none}
 .tune-tip.sec-tip{
   margin:0 0 8px;padding:7px 10px;border-radius:9px;
   background:rgba(59,158,255,.08);border:1px solid rgba(59,158,255,.16);
   color:var(--muted);font-size:11.5px;
 }
 html[data-theme="light"] .tune-tip.sec-tip{background:rgba(25,118,210,.06)}
-
-/* ============================================================
-   3.16.56 交互增强：busy 指令加载转圈 + 下拉刷新指示器
-   ============================================================ */
-
-/* 云端指令（锁/解锁/空调等）等待 10~30 秒，按钮上加 .busy 显示转圈，
-   让用户明确知道"正在干活"，避免重复点。pointer-events:none 防连点。 */
-.ctl.busy, .btn.busy{ pointer-events:none; position:relative; }
-.ctl.busy::after, .btn.busy::after{
-  content:""; position:absolute; right:8px; top:8px;
-  width:12px; height:12px;
-  border:2px solid rgba(255,255,255,.45);
-  border-top-color:#fff; border-radius:50%;
-  animation:spin360 .7s linear infinite;
-}
-/* busy 时按钮内容稍淡化，突出右上角转圈，"正在执行"语义更明确 */
-.ctl.busy .ctl-svg, .ctl.busy .ctl-t{ opacity:.55; }
-@keyframes spin360{ to{ transform:rotate(360deg); } }
-
-/* 下拉刷新指示器：绝对定位于滚动容器 .content 上缘，
-   pointer-events:none 不挡触控；位移由 JS 控制。 */
-.ptr{
-  position:absolute; top:calc(env(safe-area-inset-top,0px) + 52px); left:0; right:0;
-  display:flex; flex-direction:column; align-items:center; gap:4px;
-  z-index:50; pointer-events:none;
-  transform:translateY(calc(-100% - 10px));
-  opacity:0;
-  transition:transform .22s cubic-bezier(.4,0,.2,1), opacity .22s;
-}
-.ptr.vis{ opacity:1; }
-.ptr-ico{
-  width:34px; height:34px; border-radius:50%;
-  background:var(--bg3); border:1px solid var(--line); color:var(--accent);
-  display:flex; align-items:center; justify-content:center;
-  font-size:15px; font-weight:700;
-  transition:transform .18s cubic-bezier(.34,1.56,.64,1);
-}
-.ptr.ready .ptr-ico{ transform:rotate(180deg); }
-.ptr.spin .ptr-ico{ animation:spin360 .7s linear infinite; }
-.ptr-txt{ font-size:11.5px; color:var(--muted); font-weight:600; letter-spacing:.3px; }
-
-/* ═══════════════════════════════════════════════════════════════
-   3.16.56 UI 视觉美化层（整体精修 · 含卡片 / 控制按钮 / 背景）
-   纯静态 CSS 视觉，无毛玻璃、无逐帧滤镜，保证安卓 WebView 流畅。
-   ═══════════════════════════════════════════════════════════════ */
-
-/* ── 1) 背景纵深：用静态径向光晕替代死板纯色（顶部冷蓝 + 右下角深蓝）── */
-body{
-  background:
-    radial-gradient(900px 480px at 50% -12%, rgba(59,158,255,.12), transparent 60%),
-    radial-gradient(720px 520px at 100% 112%, rgba(32,112,212,.12), transparent 62%),
-    var(--bg);
-  background-attachment:fixed;
-}
-html[data-theme="light"] body{
-  background:
-    radial-gradient(900px 460px at 50% -12%, rgba(25,118,210,.10), transparent 60%),
-    radial-gradient(700px 500px at 100% 112%, rgba(25,118,210,.07), transparent 60%),
-    var(--bg);
-}
-
-/* ── 2) 卡片：微渐变底色 + 顶部 1px 内高光 + 更柔和分层阴影 ── */
-.card{
-  background:linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,0) 42%), var(--card);
-  border:1px solid rgba(255,255,255,.085);
-  box-shadow:
-    0 1px 0 rgba(255,255,255,.06) inset,
-    0 12px 32px rgba(0,0,0,.42),
-    0 2px 6px rgba(0,0,0,.26);
-}
-html[data-theme="light"] .card{
-  background:linear-gradient(180deg, #ffffff, #f6f8fc);
-  border:1px solid rgba(20,40,70,.075);
-  box-shadow:
-    0 1px 0 rgba(255,255,255,.9) inset,
-    0 10px 26px rgba(26,45,76,.10),
-    0 1px 3px rgba(26,45,76,.05);
-}
-/* 卡片按压/进入更有呼吸感（轻量，仅 transform/opacity） */
-.card{ transition:border-color .2s ease, transform .18s ease; }
-.card:active{ transform:scale(.995); }
-
-/* ── 3) Hero 照片卡：加一圈冷蓝细光边 + 更聚焦的投影 ── */
-.hero{
-  border:1px solid rgba(255,255,255,.10);
-  box-shadow:
-    0 1px 0 rgba(255,255,255,.08) inset,
-    0 16px 40px rgba(0,0,0,.5),
-    0 0 0 1px rgba(59,158,255,.06);
-}
-html[data-theme="light"] .hero{
-  border:1px solid rgba(20,40,70,.1);
-  box-shadow:0 14px 34px rgba(26,45,76,.16);
-}
-
-/* ── 4) 控制按钮：更通透的渐变 + 顶部高光 + 按压回弹 ── */
-.ctl{
-  background:linear-gradient(172deg, rgba(255,255,255,.11), rgba(255,255,255,.025));
-  border:1px solid rgba(255,255,255,.12);
-  box-shadow:
-    0 1px 0 rgba(255,255,255,.10) inset,
-    0 3px 12px rgba(0,0,0,.24);
-}
-html[data-theme="light"] .ctl{
-  background:linear-gradient(172deg, #ffffff, #eef2f8);
-  border:1px solid rgba(20,40,70,.09);
-  box-shadow:0 1px 0 rgba(255,255,255,.9) inset, 0 3px 10px rgba(26,45,76,.08);
-}
-.ctl:active{ transform:scale(.95); }
-.ctl svg{ transition:transform .18s ease; }
-.ctl:active svg{ transform:scale(1.08); }
-
-/* ── 5) 状态胶囊：在照片上更清晰通透（保留小 blur，范围极小不耗性能）── */
-.pill{
-  background:rgba(20,28,44,.42);
-  border:1px solid rgba(255,255,255,.20);
-  box-shadow:0 1px 6px rgba(0,0,0,.3);
-}
-
-/* ── 6) 底部导航：顶部细高光，选中态更亮 ── */
-.navbar{
-  border-top:1px solid rgba(255,255,255,.07);
-  box-shadow:0 -6px 20px rgba(0,0,0,.25);
-}
-html[data-theme="light"] .navbar{
-  border-top:1px solid rgba(20,40,70,.07);
-  box-shadow:0 -6px 18px rgba(26,45,76,.06);
-}
-
-/* ── 7) 区块标题：字重与字距更精致，层次更清楚 ── */
-.sec-title{
-  font-weight:700; letter-spacing:.8px;
-}
-
-/* ═══════════════════════════════════════════════════════════════
-   3.16.56 控件精修：开关拨片质感 + transition 收窄
-   ═══════════════════════════════════════════════════════════════ */
-
-/* 开关：收窄 transition（原 all），只跟踪底色/描边 */
-.switch{
-  transition:background .25s cubic-bezier(.4,0,.2,1), border-color .25s;
-}
-/* 关闭态滑块：由暗灰 var(--sub) 提亮为实体拨片（白渐变 + 高光），更精致 */
-.switch i{
-  background:linear-gradient(145deg, #f5f7fb, #c8d0de);
-  transition:left .25s cubic-bezier(.4,0,.2,1), background .25s;
-  box-shadow:0 1px 3px rgba(0,0,0,.35), 0 1px 0 rgba(255,255,255,.7) inset;
-}
-/* 浅色主题关闭滑块用浅灰实体感 */
-html[data-theme="light"] .switch i{
-  background:linear-gradient(145deg, #ffffff, #d4dae4);
-}
-/* 滑块手柄 transition 收窄（原 all），只跟踪 transform/光晕 */
-.range::-webkit-slider-thumb{
-  transition:transform .15s cubic-bezier(.4,0,.2,1), box-shadow .15s;
-}
-.tl2-range::-webkit-slider-thumb{
-  transition:transform .15s cubic-bezier(.4,0,.2,1), box-shadow .15s;
-}
-
-/* ═══════════════════════════════════════════════════════════════
-   3.16.57-60 御剑行 · 仙魔双修主题（html.xianxia）
-   ★★ 3.16.60 定稿：黑色主题 = 魔（血月玄冥），白色主题 = 仙（素云青黛）★★
-   基础块 = 魔道；html.xianxia[data-theme="light"] 整段覆盖 = 仙道。
-   独立开关（设置页 #swXx），默认关；只覆盖外观变量与装饰，
-   判定逻辑 / 阈值数值 / 日志用词一律不动。
-   动画全部 transform/opacity 级（GPU 友好，不用 blur/逐帧滤镜）。
-   ═══════════════════════════════════════════════════════════════ */
-/* ── 魔道 · 血月玄冥（黑色主题 / 默认）── */
-html.xianxia{
-  --bg:#0A0910; --bg2:#121019; --bg3:#1A1724;
-  --card:rgba(22,18,32,.92); --card2:rgba(28,22,40,.72); --line:rgba(176,140,224,.24);
-  --txt:#E6DEEA; --muted:#A79BB4; --sub:#8A7F96;
-  --accent:#C9A24A; --accent-d:#A8843A;
-  --ok:#7BD389; --ok-bg:rgba(123,211,137,.12); --ok-line:rgba(123,211,137,.32);
-  --warn:#D9A854; --warn-bg:rgba(217,168,84,.12); --warn-line:rgba(217,168,84,.32);
-  --danger:#E05A5A; --danger-bg:rgba(224,90,90,.12);
-  --btn-unlock:#6D4AA8; --btn-unlock-dark:#57398A;
-  --btn-lock:#8A2A3A;  --btn-lock-dark:#6E2130;
-  --btn-power:#C9A24A; --btn-power-dark:#A8843A;
-  --btn-off:#4A4360;  --btn-off-dark:#3B3550;
-  --btn-trunk:#B08A3A;--btn-flash:#E0B24A;--btn-find:#7A4AA8;--btn-windows:#6A6478;
-  --shadow:0 12px 32px rgba(0,0,0,.55), 0 2px 6px rgba(0,0,0,.35);
-  --ico:#C9A24A;
-}
-/* 玄冥底：血月 + 枯山剪影 + 星屑；body::before 紫雾缓慢横移 */
-html.xianxia body{
-  background:
-    radial-gradient(900px 380px at 72% -10%, rgba(190,60,70,.16), transparent 62%),
-    radial-gradient(700px 320px at 18% 4%, rgba(120,70,180,.14), transparent 60%),
-    linear-gradient(180deg, #14101E 0%, #0A0910 100%),
-    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='420' height='150' preserveAspectRatio='none' viewBox='0 0 420 150'><circle cx='322' cy='42' r='20' fill='%23C0392B' opacity='.30'/><circle cx='322' cy='42' r='34' fill='%23C0392B' opacity='.12'/><path d='M0 100 L52 74 L96 96 L140 66 L188 98 L236 72 L286 100 L340 78 L420 104 L420 150 L0 150 Z' fill='%23181227'/><path d='M0 118 L64 100 L128 116 L196 98 L268 118 L340 102 L420 120 L420 150 L0 150 Z' fill='%2311101C'/><circle cx='60' cy='22' r='1.2' fill='%23C9A24A' opacity='.5'/><circle cx='168' cy='14' r='.9' fill='%23C6BEE0' opacity='.35'/><circle cx='248' cy='28' r='.8' fill='%23C9A24A' opacity='.4'/><circle cx='392' cy='16' r='1' fill='%23C6BEE0' opacity='.3'/></svg>")
-    bottom center / 100% auto no-repeat,
-    var(--bg);
-  background-attachment: fixed;
-  position:relative;
-}
-html.xianxia body::before{
-  content:""; position:fixed; left:-60%; top:0; width:220%; height:100%;
-  pointer-events:none; z-index:0;
-  background:
-    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='900' height='520' viewBox='0 0 900 520'><g fill='none' stroke='%23A87BE0' stroke-width='26' stroke-linecap='round' opacity='.06'><path d='M40 210 q120 -70 240 -10 t250 -20'/><path d='M420 330 q100 -55 210 -12'/><path d='M90 420 q90 -48 190 -8'/></g><g fill='none' stroke='%23C0392B' stroke-width='14' stroke-linecap='round' opacity='.05'><path d='M300 120 q110 -60 230 -14'/></g></svg>");
-  animation:xxCloud 190s linear infinite;
-}
-html.xianxia body > #app, html.xianxia body > *{ position:relative; z-index:1; }
-@keyframes xxCloud{ from{ transform:translateX(0); } to{ transform:translateX(50%); } }
-/* 卡片：深青玉面 + 鎏金细描边 + 顶缘月华高光 */
-html.xianxia .card{
-  border:1px solid var(--line);
-  box-shadow:0 1px 0 rgba(214,178,110,.10) inset, var(--shadow);
-  backdrop-filter:none;
-}
-html.xianxia .sec-inline, html.xianxia .sec-title{
-  font-family:var(--font-serif,serif); letter-spacing:2px; color:var(--txt);
-}
-/* 控车按钮：玄玉璧感（鎏金描边、按压微缩） */
-html.xianxia .ctl{
-  border:1px solid rgba(198,164,94,.36);
-  box-shadow:0 1px 0 rgba(214,178,110,.14) inset, 0 4px 14px rgba(0,0,0,.35);
-  position:relative; overflow:visible;
-}
-html.xianxia .ctl .ctl-t{ font-family:var(--font-serif,serif); letter-spacing:1px; }
-/* 控车按钮：出招脉冲（点击时 JS 加 .xx-pulse，动画完自动摘） */
-html.xianxia .ctl.xx-pulse::after{
-  content:""; position:absolute; inset:-3px; border-radius:inherit;
-  border:1.5px solid var(--accent); opacity:.9; pointer-events:none;
-  animation:xxPulse .55s ease-out forwards;
-}
-@keyframes xxPulse{ from{ transform:scale(1); opacity:.85; } to{ transform:scale(1.22); opacity:0; } }
-/* Hero 车图卡：外圈法阵（两道环，缓慢旋转；GPU transform） */
-html.xianxia #heroCard{ position:relative; }
-html.xianxia #heroCard::before{
-  content:""; position:absolute; left:50%; top:46%; width:230%; max-width:520px; aspect-ratio:1;
-  transform:translate(-50%,-50%);
-  border-radius:50%;
-  border:1px solid rgba(214,178,110,.30);
-  pointer-events:none; z-index:0;
-  animation:xxRotate 46s linear infinite;
-}
-html.xianxia #heroCard::after{
-  content:""; position:absolute; left:50%; top:46%; width:180%; max-width:400px; aspect-ratio:1;
-  transform:translate(-50%,-50%);
-  border-radius:50%;
-  border:1px dashed rgba(214,178,110,.36);
-  pointer-events:none; z-index:0;
-  animation:xxRotate 70s linear infinite reverse;
-}
-html.xianxia #heroCard .hero-body, html.xianxia #heroCard .hero-bg{ position:relative; z-index:1; }
-/* 玄青底：默认深色车图直接用（不再宣纸化）；水墨画卷按构图下移一点 */
-html.xianxia .hero-bg-img.hero-bg-xx{ filter:none; object-position:center 62%; }
-@keyframes xxRotate{ to{ transform:translate(-50%,-50%) rotate(360deg); } }
-/* 解锁 / 锁车成功的符光涟漪：JS 在 body 上加 .xx-do-unlock / .xx-do-lock，1.1s 后自动摘 */
-html.xianxia body.xx-do-unlock::after, html.xianxia body.xx-do-lock::after{
-  content:""; position:fixed; left:50%; top:38%; width:12px; height:12px;
-  border-radius:50%; pointer-events:none; z-index:99;
-  transform:translate(-50%,-50%);
-  animation:xxRipple 1.05s ease-out forwards;
-}
-html.xianxia body.xx-do-unlock::after{ border:2px solid var(--ok); }
-html.xianxia body.xx-do-lock::after{ border:2px solid var(--danger); }
-@keyframes xxRipple{
-  from{ width:12px; height:12px; opacity:.85; }
-  to{ width:150vmax; height:150vmax; opacity:0; }
-}
-/* 底部导航：选中鎏金；底色跟随分支 */
-html.xianxia .navbar{ border-top:1px solid var(--line); background:var(--bg2); }
-html.xianxia .nav-item.active span{ color:var(--accent); }
-html.xianxia #appVer{ background:var(--bg2); }
-/* 开关 / 滑轨 / chips */
-html.xianxia .switch{ border-color:var(--line); }
-html.xianxia .switch.on{ background:var(--ok); border-color:var(--ok); }
-/* 设置页开关卡说明文字 */
-html.xianxia #xxCard .hint{ color:var(--muted); }
-/* 图标：主题下统一实心剪影（fill=currentColor，去描边），颜色走 --ico */
-html.xianxia .ctl svg, html.xianxia .nav-item svg, html.xianxia .icon-btn svg{
-  fill:currentColor; stroke:none; fill-rule:evenodd;
-}
-html.xianxia .ctl .ctl-svg{ color:var(--ico); }
-html.xianxia .nav-item svg{ color:var(--ico); opacity:.9; }
-html.xianxia .nav-item.active svg{ color:var(--accent); opacity:1; }
-html.xianxia .icon-btn svg{ color:var(--ico); }
-
-/* ══════════ 仙道 · 素云青黛（白色主题 data-theme="light"）══════════ */
-html.xianxia[data-theme="light"]{
-  --bg:#E7E1D0; --bg2:#EFE9DA; --bg3:#E3DCC8;
-  --card:rgba(255,252,244,.94); --card2:rgba(250,246,236,.75); --line:rgba(120,100,60,.18);
-  --txt:#3A3226; --muted:#776F5E; --sub:#98907E;
-  --accent:#A8823C; --accent-d:#8A6A2E;
-  --ok:#3E8E76; --ok-bg:rgba(62,142,118,.10); --ok-line:rgba(62,142,118,.30);
-  --warn:#B07A2A; --warn-bg:rgba(176,122,42,.10); --warn-line:rgba(176,122,42,.28);
-  --danger:#B5483A; --danger-bg:rgba(181,72,58,.10);
-  --btn-unlock:#3E7A66; --btn-unlock-dark:#336554;
-  --btn-lock:#9A4A3E;  --btn-lock-dark:#7E3B31;
-  --btn-power:#A8823C; --btn-power-dark:#8A6A2E;
-  --btn-off:#6E6884;  --btn-off-dark:#5A5570;
-  --btn-trunk:#A8823C;--btn-flash:#B08A3A;--btn-find:#4E7A70;--btn-windows:#7A7568;
-  --shadow:0 10px 30px rgba(90,70,40,.16), 0 2px 6px rgba(90,70,40,.10);
-  --ico:#A8823C;
-}
-/* 素绢底：顶部霞光 + 底部青黛远山 + 祥云流带；::before 白云轻移 */
-html.xianxia[data-theme="light"] body{
-  background:
-    radial-gradient(900px 360px at 50% -10%, rgba(214,178,110,.20), transparent 62%),
-    radial-gradient(700px 300px at 86% 6%, rgba(150,190,190,.16), transparent 60%),
-    linear-gradient(180deg, #F1ECDE 0%, #E7E1D0 100%),
-    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='420' height='150' preserveAspectRatio='none' viewBox='0 0 420 150'><path d='M0 98 Q62 58 116 80 T220 74 Q276 52 330 76 T420 70 L420 150 L0 150 Z' fill='%23D3DACB'/><path d='M0 118 Q84 98 154 110 T296 104 Q356 94 420 108 L420 150 L0 150 Z' fill='%23C2CCBB'/><path d='M0 70 q40 -18 80 -4 t80 -6 q-20 14 -40 12 t-80 4 z' fill='%23FFFFFF' opacity='.55'/><path d='M300 26 q7 -8 14 0 q-7 5 -14 0' fill='%237A8B80' opacity='.6'/><path d='M338 42 q6 -7 12 0 q-6 4 -12 0' fill='%237A8B80' opacity='.45'/><circle cx='62' cy='20' r='1.2' fill='%23A8823C' opacity='.55'/><circle cx='186' cy='14' r='.9' fill='%237A7261' opacity='.4'/><circle cx='392' cy='18' r='1' fill='%23A8823C' opacity='.45'/></svg>")
-    bottom center / 100% auto no-repeat,
-    var(--bg);
-}
-html.xianxia[data-theme="light"] body::before{
-  background:
-    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='900' height='520' viewBox='0 0 900 520'><g fill='none' stroke='%23FFFFFF' stroke-width='30' stroke-linecap='round' opacity='.7'><path d='M40 200 q120 -66 240 -12 t250 -18'/><path d='M430 330 q100 -52 210 -10'/></g><g fill='none' stroke='%23A8823C' stroke-width='12' stroke-linecap='round' opacity='.14'><path d='M300 120 q110 -56 230 -12'/></g></svg>");
-}
-/* 法阵描边在仙道改为素金 */
-html.xianxia[data-theme="light"] #heroCard::before{ border-color:rgba(168,130,60,.34); }
-html.xianxia[data-theme="light"] #heroCard::after{ border-color:rgba(168,130,60,.40); }
-/* 降低动效偏好：法阵停转、涟漪改为瞬显 */
-@media (prefers-reduced-motion: reduce){
-  html.xianxia #heroCard::before, html.xianxia #heroCard::after{ animation:none; }
-}

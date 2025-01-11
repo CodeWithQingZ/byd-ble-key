@@ -1654,8 +1654,17 @@ android {
         //            b) 降级纯软件 `ctrlFrameCrc(cmd, ctrlSeq, uid11, pwd14)`（明文，车机不认，仅保底不发崩）；
         //            c) `legacyAttemptOnce` 签名加 `pwd14: ByteArray`；新增 `var ctrlSeq = 1`。
         //         ③ DK 路径（`executeSignedCommand → sendCtrlFrame`）**一个字不动**。
-        versionCode 481
-        versionName "3.16.60"
+        // ★★★ 3.16.70（用户 2026-10-21：「改成纯直连模式。不给用户选择权利。我都说过要蓝牙返回车况。
+        //   车况获取，如果蓝牙是连接的，优先蓝牙。」）：
+        //   ① BleRuntime.bleMode() **恒 1**、alwaysConnected() **恒 true** —— 删掉"广播/常连"二选一；
+        //   ② 前端删掉 `swAlwaysConn` 开关，改成只读文字「连接方式：纯直连（固定）」；
+        //   ③ 车况：doStatus 第一步先 pushBleStatus()（蓝牙已认证且读数 ≤30s 就推，带 src="ble"），
+        //      doStatus 里所有"拿不到云端"的出口（缓存窗/在飞/熔断/登录熔断/空壳/异常）
+        //      一律 `bleAlreadyServed()` 短路 —— **绝不拿旧云端缓存覆盖刚推的蓝牙车况**；
+        //   ④ 扫描器：MAC 已绑定时**整条停掉广播扫描**（判定/控车/车况全走直连），
+        //      未绑定仍需扫一次认车（autoLearn 依赖 ScanCallback）。
+        versionCode 508
+        versionName "3.16.88"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

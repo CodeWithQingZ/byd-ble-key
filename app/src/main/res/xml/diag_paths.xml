@@ -1,13 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   ★★★ 3.16.42：诊断包导出的 FileProvider 路径白名单。
+  ★★★ 3.16.65：加 Download/ —— 导出目标改为公共下载目录。
 
-  只开放诊断包所在的两个位置 —— 都通过 DiagExport 落盘，其他任何 App 私有文件都不暴露：
-    · external-files-path：`/sdcard/Android/data/<pkg>/files/diag/`（正常路径）
-    · files-path        ：`/data/data/<pkg>/files/diag/`（外部存储不可用时的兜底，见 DiagExport）
+  只开放诊断包落盘的三个位置 —— 全部由 DiagExport 写入，其他 App 私有文件都不暴露：
+    · external-path     ：`/sdcard/Download/`（3.16.65 新增，主交付位置）
+    · external-files-path：`/sdcard/Android/data/<pkg>/files/diag/`（生成用的沙盒，兜底）
+    · files-path        ：`/data/data/<pkg>/files/diag/`（外部存储不可用时的兜底）
   对应实现：com.qinl.car.pub.DiagExport。
+
+  说明：API 29+ 走 MediaStore 写 Download，拿到的是 media content:// Uri，不经过本白名单；
+  这里的 external-path 只给 API < 29 的老机器（File 直写后仍需 FileProvider 才能分享）用。
 -->
 <paths>
+    <external-path name="dl" path="Download/" />
     <external-files-path name="diag" path="diag/" />
     <files-path name="diag_internal" path="diag/" />
 </paths>

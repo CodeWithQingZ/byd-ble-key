@@ -53,7 +53,7 @@ object KeepAliveHelper {
      *
      * 现象：用户明明设了「无限制」，App 每次启动还是弹电池优化页 —— 就是本项造成的。
      *
-     * ⇒ 对策（与 CDM 的 everAsked 门控同构）：**引导过一次就落盘记下**，
+     * ⇒ 对策（引导过一次就落盘记下，别每次启动都骚扰）：**引导过一次就落盘记下**，
      *   之后不再自动弹，状态按「已处理」显示；设置页保留手动入口，随时可重开。
      */
     private const val PREFS = "qinl_keepalive"
@@ -271,7 +271,8 @@ object KeepAliveHelper {
     }
 
     // ★★★ 3.14.125（方案二瘦身）：删除无障碍保活段（isAccessibilityOn / openAccessibilitySettings）——
-    //   KeepAliveAccessibilityService 已整体移除，保活只保留 CDM + 托管扫描 + 开机自启。
+    //   KeepAliveAccessibilityService 已整体移除；CDM 也已在 3.16.71 移除 ——
+    //   保活只剩「托管扫描 + 开机自启 + 前台服务 + 自愈闹钟」。
 
 
     // ══════════════════════════════════════════════════════════════════════
@@ -335,14 +336,34 @@ object KeepAliveHelper {
     //     · 每次 `onCreate` 都必定落盘 —— 连被 kill -9（onDestroy 都不派）的也算得到。
     // ══════════════════════════════════════════════════════════════════════
 
-    private const val KEY_LAUNCH_LOG = "svc_launch_log"
+    private const val KEY_LAUNCH_LOG = "svc_launch_log_v2"
     private const val LAUNCH_WINDOW_MS = 24 * 3600_000L
 
-    /** 24 小时内服务被重建超过这个次数 ⇒ 判定「后台没保住」。 */
+    /**
+     * 24 小时内「**被系统清掉**」超过这个次数 ⇒ 判定「后台没保住」。
+     *
+     * ★★★ 3.16.71（用户 2026-10-21「通知栏有时候会显示后台没有保住，这种是怎么回事？」）：
+     *   **判据从「服务重建次数」改成「被系统清掉的次数」**。
+     *
+     *   旧口径把下面这些都算成"没保住"，于是正常使用的用户也会被报：
+     *     · 手机重启 / App 覆盖安装 —— 系统必然杀旧进程，服务重建一次；
+     *     · 用户自己从最近任务里划掉 App —— 服务被回收，再打开时重建一次；
+     *     · 一天点开几次 App（服务已被回收的前提下）—— 每次都算一次。
+     *   一天里凑够 4 次太容易了，这就是「有时候显示后台没保住」的真正来源 ——
+     *   **不是保活失败，是判据把正常操作当成了故障**。
+     *
+     *   现在只在「**我们被系统清掉、又靠自愈通道自己爬回来**」时计数：
+     *   心跳闹钟（[com.qinl.car.pub.ServiceWatchdogReceiver.ACTION_HEARTBEAT]）、
+     *   阶梯重试（ACTION_LADDER）、托管扫描唤醒（BleScanService.ACTION_OFFLOAD_SCAN）。
+     *   这三条 action 只可能由**系统在后台**发出 —— 走到了就说明进程确实被清过。
+     */
     private const val UNSTABLE_LAUNCHES = 4
 
     /** 装机 / 更新后的**免判期**（见 [runtime] 的误报护栏）。 */
     private const val FRESH_GRACE_MS = 24 * 3600_000L
+
+    /** 一条服务重建记录：`at` 时刻、`killed` = 是否「被系统清掉后自愈拉起」。 */
+    private data class LaunchRec(val at: Long, val killed: Boolean)
 
     /**
      * 服务每次启动都来记一笔（[com.qinl.car.pub.BleScanService.onCreate] 调用）。
@@ -350,30 +371,72 @@ object KeepAliveHelper {
      *
      * ⚠ 服务**已经在跑**时 `startForegroundService` 是幂等的、不会走 `onCreate`，
      *   所以这里记到的每一次都真的是"服务被重建"（不是心跳闹钟的噪音）。
+     *
+     * ★ 3.16.71：这里先记成「性质待定」（`-`），等 `onStartCommand` 拿到本次 action 后
+     *   由 [markLaunchKind] 回填 —— 因为 `onCreate` 早于 `onStartCommand`，此时还不知道
+     *   是自己人拉起的（用户点开 App / 开机 / 安装）还是自愈通道拉起的（被系统清过）。
      */
     fun noteServiceLaunch(ctx: Context) {
         try {
             val now = System.currentTimeMillis()
-            val kept = launchLog(ctx).filter { now - it < LAUNCH_WINDOW_MS } + now
+            val kept = launchLog(ctx).filter { now - it.at < LAUNCH_WINDOW_MS }
+            val txt = (kept.map { it.at.toString() + ":" + (if (it.killed) "k" else "n") } +
+                (now.toString() + ":-")).takeLast(30).joinToString(",")
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_LAUNCH_LOG, kept.takeLast(30).joinToString(","))
-                .apply()
+                .putString(KEY_LAUNCH_LOG, txt).apply()
         } catch (_: Throwable) {
         }
     }
 
-    private fun launchLog(ctx: Context): List<Long> = try {
+    /**
+     * ★ 3.16.71：回填「本次重建是被谁拉起来的」。
+     *   `killed = true` 只由三条自愈通道传入（心跳闹钟 / 阶梯重试 / 托管扫描唤醒）——
+     *   它们只可能由系统在后台发出，走到即证明进程被清过。
+     */
+    fun markLaunchKind(ctx: Context, killed: Boolean) {
+        try {
+            val now = System.currentTimeMillis()
+            val log = launchLog(ctx)
+            val i = log.indexOfLast { now - it.at < 30_000L && !it.killed }
+            if (i < 0) return
+            val fixed = log.toMutableList()
+            fixed[i] = fixed[i].copy(killed = killed)
+            val txt = fixed.takeLast(30).joinToString(",") { it.at.toString() + ":" + (if (it.killed) "k" else "n") }
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAUNCH_LOG, txt).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun launchLog(ctx: Context): List<LaunchRec> = try {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_LAUNCH_LOG, "")?.split(',')
-            ?.mapNotNull { it.trim().toLongOrNull() } ?: emptyList()
+            ?.mapNotNull { tok ->
+                val t = tok.trim()
+                if (t.isEmpty()) null else {
+                    val p = t.split(':')
+                    val ts = p[0].toLongOrNull()
+                    if (ts == null) null
+                    // 老格式（只有时间戳）= 性质未知 ⇒ 按「正常重建」算，不冤枉用户
+                    else LaunchRec(ts, (p.getOrNull(1) ?: "n") == "k")
+                }
+            } ?: emptyList()
     } catch (_: Throwable) {
         emptyList()
     }
 
-    /** 24 小时内服务被重建的次数 —— 「后台被打断了多少次」的直接读数。 */
+    /** 24 小时内服务被重建的次数（含正常重建）—— 只作读数，不再单独用于判定。 */
     fun launches24h(ctx: Context): Int = try {
         val now = System.currentTimeMillis()
-        launchLog(ctx).count { now - it < LAUNCH_WINDOW_MS }
+        launchLog(ctx).count { now - it.at < LAUNCH_WINDOW_MS }
+    } catch (_: Throwable) {
+        0
+    }
+
+    /** ★ 3.16.71：24 小时内「被系统清掉后靠自愈爬回来」的次数 —— **判定只看这个**。 */
+    fun kills24h(ctx: Context): Int = try {
+        val now = System.currentTimeMillis()
+        launchLog(ctx).count { it.killed && now - it.at < LAUNCH_WINDOW_MS }
     } catch (_: Throwable) {
         0
     }
@@ -389,6 +452,8 @@ object KeepAliveHelper {
     data class Runtime(
         val stable: Boolean,
         val launches: Int,
+        /** ★ 3.16.71：其中「被系统清掉后自愈爬回来」的次数 —— 判定与文案都用它。 */
+        val kills: Int,
         val uptimeMs: Long,
         val fixes: List<Issue>
     )
@@ -396,6 +461,9 @@ object KeepAliveHelper {
     /** @param uptimeMs 由调用方传服务的连续存活时长（[com.qinl.car.pub.BleScanService] 的 `serviceStartedAt`）。 */
     fun runtime(ctx: Context, uptimeMs: Long): Runtime {
         val n = launches24h(ctx)
+        // ★★★ 3.16.71：判定改用 kills（只数"被系统清掉后自愈"的次数）——
+        //   正常重建（开机 / 覆盖安装 / 用户自己划掉再打开）不再算故障。
+        val k = kills24h(ctx)
         // ★★★ 3.14.197 **误报护栏**：装机 / 最近一次**更新**后 24 小时内，一律判「保住了」。
         //
         //   为什么必须有这条 —— 那段时间里的"服务重建"多半是**我们自己造成的**：
@@ -408,8 +476,9 @@ object KeepAliveHelper {
         val since = maxOf(installedAt(ctx), updatedAt(ctx))
         val fresh = since > 0L && System.currentTimeMillis() - since < FRESH_GRACE_MS
         return Runtime(
-            stable = fresh || n < UNSTABLE_LAUNCHES,
+            stable = fresh || k < UNSTABLE_LAUNCHES,
             launches = n,
+            kills = k,
             uptimeMs = uptimeMs,
             fixes = try { issues(ctx) } catch (_: Throwable) { emptyList() }
         )

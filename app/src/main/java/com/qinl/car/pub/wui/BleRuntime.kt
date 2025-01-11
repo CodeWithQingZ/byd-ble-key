@@ -35,28 +35,12 @@ object BleRuntime {
     /** ★ 3.16.22：趋势跨度（回看多久算「提升量」）的自定义值，毫秒。 */
     const val NEAR_TREND_WIN = "ble_near_trend_win"
 
-    /**
-     * ★★★ 3.16.28（用户 2026-10-17）：「**蓝牙连接方式**」二选一 —— 用户自己选，不一刀切。
-     *
-     *  背景：3.15.92 起公版走「纯广播模式」（判定源 = 广播 RSSI，连接按需建）。
-     *  但一加/ColorOS 这类机型会把应用层 BLE 扫描整段限流：
-     *  日志实锤「开扫 16s 仍未收到任何蓝牙广播」⇒ 扫不到 → 连接起不来 / 20s 认证超时被踢。
-     *  3.15.83 用的是另一套「常连模式」（常驻 autoConnect GATT + 连接态 RSSI），那套在受限机型上照常工作。
-     *  ⇒ 两种并存，出按钮让用户切：
-     *    0 = 广播模式（默认，省电；绝大多数机型正常）
-     *    1 = 常连模式（兼容受限机型；略费电，但判定与连接都不依赖扫描）
-     */
-    const val BLE_MODE = "ble_conn_mode"
-
-    /** 0 = 广播模式，1 = 常连模式。 */
-    fun bleMode(ctx: Context): Int = prefs(ctx).getInt(BLE_MODE, 0).coerceIn(0, 1)
-
-    fun setBleMode(ctx: Context, mode: Int) {
-        prefs(ctx).edit().putInt(BLE_MODE, mode.coerceIn(0, 1)).apply()
-    }
-
-    /** 常连模式是否开启。 */
-    fun alwaysConnected(ctx: Context): Boolean = bleMode(ctx) == 1
+    // ★★★ 3.16.72（用户 2026-10-21「不用区分直连和公用了」）：
+    //   原 `BLE_MODE` 键 + `bleMode()` / `setBleMode()` / `alwaysConnected()` **全部删除**。
+    //   它们是 3.16.28「广播模式 / 常连模式」二选一的产物；3.16.70 起两函数就已恒返回
+    //   「纯直连」，3.16.72 起连调用点都清了（BleScanService 改成按"有没有绑定车机"判断），
+    //   再留一个恒 true 的函数只会让人误以为还有第二条路。
+    //   ⚠ 老用户 prefs 里残留的 `ble_conn_mode` 键不再被任何人读取（无害，也不清）。
 
     /** ★ 3.16.22：趋势跨度默认值（毫秒）。见 [nearTrendWinMs]。
      *  ⚠ 2026-10-16 用户定：**默认 10 秒**（3.16.22 初版曾为 40 秒）。

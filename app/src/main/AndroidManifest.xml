@@ -36,7 +36,9 @@
          它是「运动检测灵敏度」的关键：显著运动（TYPE_SIGNIFICANT_MOTION）要"走好几步 /
          明显位移"才触发，而计步器**每走一步**报一次 ⇒ 一动就能立刻把扫描拉起来。
          ⚠ 没给也不影响功能：自动退回显著运动兜底（见 MotionGate 的双源设计）。
-         授予入口：设置 → 保活 →「运动识别」。 -->
+         授予入口：★ 3.16.86 起由 MainActivity.autoGrantAutoUnlockPermissions() 在启动时
+         与蓝牙/定位权限**一起批量申请**（不再需要用户自己去设置页点）。
+         历史上写的「设置 → 保活 → 运动识别」入口在 3.16.x 的界面重构里已不存在。 -->
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- ★★★ 2026-10-01（F3 修复）：震动反馈权限。
          前端 app.js 从很早就调 call('haptic', ...)（切页/按下/解锁锁车），
@@ -55,27 +57,24 @@
          ★ 这是"息屏也能解锁上锁"的硬前提，缺它后面所有保活都白做。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- ★★★ 3.14.141（用户 2026-10-05：「做一版 CDM 和 GATT 的版本」）★★★
-         恢复 3.14.44 引入、3.14.132 瘦身时删掉的 CDM 三件套权限。
+    <!-- ★★★ 3.16.71（用户 2026-10-21「CDM 不需要就去掉」）★★★
+         **CDM（配套设备关联）整条链路已删除**。三件套权限本来是为了换
+         「Android 12+ 从后台启动前台服务的官方豁免」，但实测从头到尾没生效：
 
-         为什么必须有（官方《Restrictions on starting a foreground service from the background》
-         豁免清单原文）：
-           "Your app uses the Companion Device Manager and declares the
-            REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND permission or the
-            REQUEST_COMPANION_RUN_IN_BACKGROUND permission.
-            Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND."
-         ⇒ 这是 Android 12+ **唯一官方允许**的「从后台启动前台服务」通道；
-           缺了它，后台 startForegroundService 一律抛 ForegroundServiceStartNotAllowedException。
+           · `onDeviceAppeared`（车机进 BLE 范围）**一次都没触发过** —— 车机一直
+             在范围内，没有"出现"这个状态跳变（3.14.149 抓日志实证：划掉后台后
+             全程 0 条 CDM 回调）；
+           · 它唯一还成立的价值是「系统 bind 进程时把 oom_adj 抬一下」，但 bind 本身
+             就依赖"设备出现" ⇒ 触发不到 ⇒ 这条收益也是空的；
+           · 副作用却是实打实的：多一个设置面板、多一行通知、多 3 条敏感权限
+             （关联权限在部分 ROM 会额外弹隐私提示），还让人误以为后台多一层保障。
 
-         REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE：允许调 startObservingDevicePresence，
-           让**系统自己去盯**车机 MAC —— 车机一进范围就把 App 唤醒（我们进程死没死都不影响）。
-           这就是「CDM」和「自己扫广播」的本质区别：**干活的人从我们换成了系统**。
-
-         ⚠ 本版是纯探针：CDM 只用来观测 + 唤醒，不参与任何判定。
-         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。 -->
-    <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
-    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
-    <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+         ⇒ 现在保活只靠：前台服务 + START_STICKY + 心跳闹钟（60s~5min 自适应）
+           + 开机自启 + 电池优化白名单 + 可选的通知媒体形态。
+           不再声明 REQUEST_COMPANION_RUN_IN_BACKGROUND /
+           REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND /
+           REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE，也不再声明
+           android.software.companion_device_setup 这个 feature。 -->
 
 
     <!-- ★ 电池优化白名单（用户 2026-09-18：从最近任务划掉 App 后，靠近解锁不能失效）。
@@ -94,9 +93,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-    <!-- ★ 3.14.141：告诉系统「本应用要设置配套设备」—— 官方《配套设备配对》要求声明此 feature，
-         否则系统的「允许 BYD 控车访问 BYD BLE3 吗」关联对话框不会出现。 -->
-    <uses-feature android:name="android.software.companion_device_setup" />
+    <!-- ★ 3.16.71：`android.software.companion_device_setup` 已删（CDM 整条链路移除，见上方说明）。 -->
 
     <application
         android:name=".QinlApp"
@@ -169,26 +166,9 @@
              故原做法是放到 android:process=":probe" 里跑。
              完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。 -->
 
-        <!-- ★★★ 3.14.141：配套设备服务（CompanionDeviceService，Android 12+）。
-             声明这个 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求
-             （AOSP CompanionDeviceService 类注释指定，缺一 system_server 就不 bind）。
-
-             它换来的能力：
-               · 车机进入 BLE 范围时，**系统**直接 bind 本服务并把 App 唤醒
-                 （App 已被划掉、进程不在，照样被唤醒）；
-               · 被 bind 期间进程优先级提升，低内存杀手不优先杀；
-               · 凭 Manifest 里 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND
-                 的豁免，可以在后台合法启动 BleScanService 前台服务。
-
-             ⚠ exported 必须为 true —— 调用方是系统（system_server），不是本应用。 -->
-        <service
-            android:name=".CarCompanionService"
-            android:exported="true"
-            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
-            <intent-filter>
-                <action android:name="android.companion.CompanionDeviceService" />
-            </intent-filter>
-        </service>
+        <!-- ★★★ 3.16.71：`.CarCompanionService` 注册已删除（CDM 整条链路移除）。
+             原设计（留档）：配套设备服务，车机进 BLE 范围时由 system_server bind 并唤醒 App。
+             删除理由见上方 CDM 权限那段说明（onDeviceAppeared 实测一次都没触发 ⇒ 收益为空）。 -->
 
         <!-- ★★★ 3.14.149：心跳看门狗（从 git 历史恢复）。
              3.14.125「方案二瘦身」把它连同调用点一起删了，注释说改由「托管扫描」兜底，

@@ -219,7 +219,7 @@ class BleAuthSession(
             val goodAppRnd = curAppRnd
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
-                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
                 //   同一把 dk（指纹 E58434…），两版走出相反结果：
                 //     · 3.15.103 实发「软件手表算法」帧 → 车机 2bd8 payload=[1,255] 通过 → 控车成功；
                 //     · 3.16.1  实发「原厂 so」帧     → 车机 2bd8=60(96) 拒绝。

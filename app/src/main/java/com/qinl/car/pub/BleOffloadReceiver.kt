@@ -37,9 +37,32 @@ class BleOffloadReceiver : BroadcastReceiver() {
             )
             if (results != null && results.isNotEmpty()) {
                 BleScanService.onOffloadScanResults(context, ArrayList(results))
+            } else {
+                // ★★★ 3.16.58 新增：**收到广播但没结果** —— 这是 3.16.57「纯托管零信号」的形状。
+                //   根因 = 投递用的 PendingIntent 是 IMMUTABLE，系统 send() 时把结果 extras
+                //   整包丢掉（见 BleScanService.offloadScanIntent 注释）。以前这里静默 return，
+                //   日志上完全看不出「托管在投递空包」，只能靠零样本反推。
+                noteEmptyHit()
             }
         } catch (_: Throwable) {
             // 任何解析异常都吞掉 —— 托管扫描是兜底通道，绝不能让它的异常冒到系统。
+        }
+    }
+
+    companion object {
+        private var emptyHits = 0L
+        @Volatile private var emptyLastLogAt = 0L
+
+        /** 空包计数 + 限频日志（60s 一条，避免刷爆 500 行窗口）。 */
+        private fun noteEmptyHit() {
+            emptyHits++
+            val now = System.currentTimeMillis()
+            if (now - emptyLastLogAt < 60_000L) return
+            emptyLastLogAt = now
+            val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                .format(java.util.Date())
+            AppLog.add("[$ts] ⚠ 托管扫描收到广播但无结果（累计 ${emptyHits} 次）" +
+                " → 结果 extras 被剥离：PendingIntent 必须是 MUTABLE")
         }
     }
 }

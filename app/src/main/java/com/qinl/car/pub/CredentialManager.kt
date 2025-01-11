@@ -64,14 +64,6 @@ object CredentialManager {
     const val LOG_HOST = "log_host"
     const val LOG_PORT = "log_port"
 
-    // ★ 3.16.57：御剑行（仙侠）主题开关。'1' = 开 —— Web 前端切仙侠皮肤/话术，
-    //   ActionFeedback 音效随之换成仙侠合成音（xx_*.wav）。非 '1' = 原版外观与官方原声。
-    const val UI_XIANXIA = "ui_xianxia"
-
-    // ★ 3.16.60：当前深浅主题（'dark' | 'light'）—— Web 端 applyTheme 每次切换都同步过来。
-    //   桌面小组件据此选仙/魔配色与文案（黑底为魔、白底为仙）。
-    const val UI_THEME = "ui_theme"
-
     // ★ 2026-09-26：设备指纹（JSON 字符串，见 [DeviceFingerprint]）。
     //   比亚迪按「设备」识别账号，指纹必须跨重启稳定 —— 服务器 /dev/shm 一清空就丢，
     //   而 pybyd_china 会回退到 imei_md5 全 0 的假值，导致登录被拒（code=2）。
@@ -382,14 +374,14 @@ object CredentialManager {
      *   （WatchBlueToThKeyStatInfo 同源 22 字段），不猜、不降级。
      *
      * ── 2026-10-15 实机定性（用户亲口 + 日志铁证）──
-     *   PLATE_0001（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
+     *   测试车（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
      *     2bd8 payload=[1,255] 认证通过，实证）
      *   PLATE_0010（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
      *
      * ── 作废的中间方向（勿回退）──
      *   3.16.x 曾试过「按物料分流」（有蓝牙密码+手机号就走老钥匙，出自手机端参考实现
      *   BydBle.watchKeyMaterialReady）。该判据把手表端场景套到我们链路上，把 DK 车
-     *   （PLATE_0001 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
+     *   （测试车 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
      *   用户定性 + 两台日志反证：手表端三条件才是本链路的正确路由。
      */
     fun isNewBtKeyAuthMode(): Boolean {
