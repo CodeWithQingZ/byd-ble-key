@@ -142,7 +142,15 @@ class QinlApp : Application() {
         //   ⚠ Android 12+ 在后台调 startForegroundService 可能被拒；start() 已捕获并落日志，
         //     最坏情况退回现状，不会更糟。
         try {
-            BleScanService.start(this)
+            // ★★★ 3.14.153（152 的修正）：**有权限才拉**。
+            //   缺权限时 startForegroundService 必然失败 → 服务立刻 stopSelf，没有任何收益，
+            //   反而会被自愈闹钟反复叫起来（用户日志实证：48 秒里第 1~4 次连轴转）。
+            //   权限是"等人授权"的状态 ⇒ 这里不拉，等 MainActivity 的权限回调补拉一次。
+            if (BleScanService.hasPermissions(this)) {
+                BleScanService.start(this)
+            } else {
+                AppLog.add("QinlApp：缺少蓝牙权限 → 暂不拉起蓝牙守护服务（授权后由 MainActivity 权限回调补拉）")
+            }
         } catch (_: Throwable) {
         }
     }

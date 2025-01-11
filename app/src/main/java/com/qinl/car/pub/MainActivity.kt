@@ -59,7 +59,29 @@ class MainActivity : AppCompatActivity() {
         //   **单独**再发起 ACCESS_BACKGROUND_LOCATION（Android 10+ 规定它不能与其他权限同批，
         //   同批会被系统静默忽略 —— 见 maybeRequestBgLocation 注释）。
         launcher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            // ★★★ 3.14.153（152 的修正）：**权限结果回来后才拉蓝牙服务**。
+            //   152 写成"缺权限直接不拉"，而全新装第一次打开**必然**缺权限
+            //   ⇒ 服务一直起不来 ⇒ 用户看到的就是"打开什么都不能用 / 打不开"。
+            //   正确顺序：先申请 → 用户允许 → 再拉服务；这里就是那个"再拉"的落点。
             maybeRequestBgLocation()
+            try {
+                if (com.qinl.car.pub.BleScanService.hasPermissions(this)) {
+                    com.qinl.car.pub.BleScanService.start(this)
+                    AppLog.add("权限回调：蓝牙权限已齐 → 拉起蓝牙守护服务")
+                } else {
+                    AppLog.add(
+                        "权限回调：蓝牙权限仍未授齐 → 服务暂不启动" +
+                            "（请到 系统设置 → 应用 → BYD 控车 → 权限 允许「附近的设备」）"
+                    )
+                    android.widget.Toast.makeText(
+                        this,
+                        "还未允许「附近的设备」权限，蓝牙控车与自动解锁不可用；允许后重开 App 即可",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (t: Throwable) {
+                AppLog.add("权限回调：拉起蓝牙服务异常 " + (t.message ?: t.javaClass.simpleName))
+            }
         }
 
         // ★★★ 3.14.141：CDM 关联选择框的 launcher（见字段注释）。
@@ -149,14 +171,17 @@ class MainActivity : AppCompatActivity() {
             com.qinl.car.pub.BleScanService.start(this)
             AppLog.add("启动④：蓝牙守护服务已拉起 → onCreate 全部完成")
         } else {
+            // ★★★ 3.14.153（152 的修正）：缺权限时**不在这里拉**（拉了也必被 stopSelf），
+            //   改成等下面 700ms 的 autoGrantAutoUnlockPermissions() 弹系统权限框；
+            //   用户在框里点「允许」→ MainActivity.launcher 的权限回调里立刻把服务拉起来。
+            //   ⇒ "全新装第一次打开"这条正常路径就通了，不会再出现"服务永远起不来"。
             AppLog.add(
-                "启动④：缺少蓝牙权限 → **不拉起**蓝牙服务（避免 2 秒自杀循环）；" +
-                    "请在系统设置里允许「附近的设备」后重开 App"
+                "启动④：缺少蓝牙权限 → 先申请权限，用户允许后在权限回调里自动拉起服务（本次暂不拉，避免 2 秒自杀循环）"
             )
             try {
                 android.widget.Toast.makeText(
                     this,
-                    "缺少「附近的设备」权限，自动解锁不可用 —— 请到「系统设置 → 应用 → BYD 控车 → 权限」允许后重开 App",
+                    "请允许「附近的设备」权限 —— 允许后会自动启动蓝牙控车（否则蓝牙与自动解锁不可用）",
                     android.widget.Toast.LENGTH_LONG
                 ).show()
             } catch (_: Throwable) {}
