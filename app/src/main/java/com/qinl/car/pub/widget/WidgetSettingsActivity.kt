@@ -70,6 +70,9 @@ class WidgetSettingsActivity : AppCompatActivity() {
     /** 「车控功能N」行右侧的当前功能名（下标 = 键位号-1，供弹窗保存后即时回显） */
     private val slotVals = mutableListOf<TextView>()
 
+    /** 「车况数据N」行右侧的当前数据名（同上） */
+    private val dataVals = mutableListOf<TextView>()
+
     /** 滑条上次预览档位（拖动中档位变化才重渲染预览/落盘） */
     private var lastBucket = -1
 
@@ -99,6 +102,9 @@ class WidgetSettingsActivity : AppCompatActivity() {
 
         // ② 车控功能 1..4
         buildSlotRows()
+
+        // ③ 车况数据 1..4（★ 3.16.90：设置入口只在卡片自己的设置页）
+        buildDataRows()
     }
 
     // ── ① 卡片背景 ────────────────────────────────────────────────────
@@ -572,6 +578,133 @@ class WidgetSettingsActivity : AppCompatActivity() {
 
         dlg.show()
         // 贴底、全宽、约 72% 屏高（条目多时可滚动）
+        dlg.window?.apply {
+            setBackgroundDrawable(ColorDrawable(0x00000000))
+            setGravity(Gravity.BOTTOM)
+            setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.72f).toInt(),
+            )
+        }
+    }
+
+    // ── ③ 车况数据 1..4（★ 3.16.90）──────────────────────────────
+
+    /** 生成 4 行「车况数据N › 当前数据名」，样式与「车控功能N」完全同款 */
+    private fun buildDataRows() {
+        val box = try { findViewById<LinearLayout>(R.id.wsSlotBox) } catch (_: Throwable) { null } ?: return
+        // 分隔一下两个区块
+        box.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, dp(8)) })
+        box.addView(TextView(this).apply {
+            text = "车况数据（第 N 格显示什么）"
+            setTextColor(colorAttr(R.attr.q_text_sub))
+            textSize = 13f
+        })
+        dataVals.clear()
+        val ids = try { WidgetCfg.dataIds(this) } catch (_: Throwable) { WidgetCfg.DATAS_DEF }
+        for (i in 0 until WidgetCfg.DATA_N) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                selectableBackground()?.let { background = it }
+                setPadding(0, dp(15), 0, dp(15))
+            }
+            row.addView(TextView(this).apply {
+                text = "车况数据${i + 1}"
+                setTextColor(colorAttr(R.attr.q_text))
+                textSize = 15f
+            })
+            val valTv = TextView(this).apply {
+                text = WidgetCfg.labelOfData(ids.getOrElse(i) { "" })
+                setTextColor(colorAttr(R.attr.q_text_sub))
+                textSize = 14f
+                gravity = Gravity.END
+                maxLines = 1
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            dataVals += valTv
+            row.addView(valTv)
+            row.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_w_chevron)
+                setColorFilter(colorAttr(R.attr.q_text_muted))
+                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(6) }
+            })
+            row.setOnClickListener { openDataPicker(i) }
+            box.addView(row)
+            if (i < WidgetCfg.DATA_N - 1) box.addView(divider())
+        }
+    }
+
+    /** 「车况数据N」单选弹窗：条目 = WidgetCfg.DATA_CATALOG，交互与「车控功能N」一致 */
+    private fun openDataPicker(index: Int) {
+        val ids = try { WidgetCfg.dataIds(this) } catch (_: Throwable) { WidgetCfg.DATAS_DEF }
+        var sel = ids.getOrElse(index) { WidgetCfg.DATAS_DEF[index] }
+
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val view = layoutInflater.inflate(R.layout.dialog_widget_slot, null)
+        dlg.setContentView(view)
+
+        view.findViewById<LinearLayout>(R.id.pickCard).background = GradientDrawable().apply {
+            cornerRadii = floatArrayOf(dpF(22f), dpF(22f), dpF(22f), dpF(22f), 0f, 0f, 0f, 0f)
+            setColor(colorAttr(R.attr.q_surface))
+        }
+        view.findViewById<TextView>(R.id.pickTitle).text = "车况数据${index + 1}"
+
+        val listBox = view.findViewById<LinearLayout>(R.id.pickList)
+        val checks = mutableListOf<ImageView>()
+        val syncChecks: () -> Unit = {
+            WidgetCfg.DATA_CATALOG.forEachIndexed { k, d ->
+                checks[k].visibility = if (d.id == sel) View.VISIBLE else View.INVISIBLE
+            }
+        }
+        WidgetCfg.DATA_CATALOG.forEachIndexed { idx, def ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                setPadding(0, dp(15), 0, dp(15))
+            }
+            row.addView(TextView(this).apply {
+                text = def.label
+                setTextColor(colorAttr(R.attr.q_text))
+                textSize = 16f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            checks += ImageView(this).apply {
+                setImageResource(R.drawable.ic_w_check)
+                setColorFilter(colorAttr(R.attr.q_accent))
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+                visibility = View.INVISIBLE
+            }
+            row.addView(checks.last())
+            row.setOnClickListener { sel = def.id; syncChecks() }
+            listBox.addView(row)
+            if (idx < WidgetCfg.DATA_CATALOG.size - 1) listBox.addView(divider())
+        }
+        syncChecks()
+
+        view.findViewById<TextView>(R.id.pickSave).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(14f)
+                setColor(colorAttr(R.attr.q_accent))
+            }
+            setOnClickListener {
+                try {
+                    WidgetCfg.setData(this@WidgetSettingsActivity, index, sel)
+                    dataVals.getOrNull(index)?.text = WidgetCfg.labelOfData(sel)
+                    CarWidgetProvider.updateAll(this@WidgetSettingsActivity)
+                    refreshPreview()
+                } catch (_: Throwable) {}
+                dlg.dismiss()
+            }
+        }
+        view.findViewById<TextView>(R.id.pickCancel).setOnClickListener { dlg.dismiss() }
+
+        dlg.show()
         dlg.window?.apply {
             setBackgroundDrawable(ColorDrawable(0x00000000))
             setGravity(Gravity.BOTTOM)

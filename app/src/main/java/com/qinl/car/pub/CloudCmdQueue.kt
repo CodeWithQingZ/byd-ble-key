@@ -170,6 +170,11 @@ object CloudCmdQueue {
                     var detail = ""
                     // 原始异常留一份（Result 是 value class，不能在下面用 res.exceptionOrNull()）
                     var rawEx: Throwable? = null
+                    // ★★★ 3.20.11：云端受理但**没回执**时要后台跑「结果确认」的动作名
+                    //   （null = 这条不用确认：动作不可判 / 已经拿到车端确认了）。
+                    //   见 [CloudAckConfirm] 头注释：比亚迪的 remoteControlResult 不下发终态，
+                    //   所以回执这条路已经放弃，改成下发后看车况。
+                    var confirmAction: String? = null
                     // ★ 2026-09-29：直连比亚迪云（PIN 校验 → 唤醒 → 下发，全在本机完成）
                     //   ★ 3.15.111：账户登录态走 BydLocal；否则（扫码会话）走 watch 域云控。
                     val res: Result<Map<String, Any?>>? = try {
@@ -198,9 +203,17 @@ object CloudCmdQueue {
                         detail = ""
                         note = when (ack) {
                             "success" -> "已执行（车端已确认）"
-                            // ★ 3.15.26：文案中性化（远端不下发终态是常态，见 WebBridge 台账处注释）
-                            "unconfirmed" -> "已下发给云端（车端未回执，通常已执行）"
+                            // ★★★ 3.20.11（用户：「云端操作什么都是未回执」→「改」）：
+                            //   实测定案 —— 比亚迪 `/control/remoteControlResult` **不下发执行终态**
+                            //   （watch 域无 uuid、用 serial 查恒回 code=2；账户域 163 次全是
+                            //   `code=0` + 4 个字段、不含 controlState/res）。所以这里**不再提"未回执"**：
+                            //   那不是"出了问题"，是这条通道的固有行为。真正的确认交给
+                            //   [CloudAckConfirm] 在后台用车况反推，十来秒后会**原地改判**这一条。
+                            "unconfirmed" -> "已下发给云端（该通道不回执，正在用车况复核…）"
                             else -> "已下发云端"
+                        }
+                        if (ack == "unconfirmed" && CloudAckConfirm.supports(action)) {
+                            confirmAction = action
                         }
                         if (cost >= TIMEOUT_MS - 50) cancelled = true
                     } else {
@@ -255,6 +268,14 @@ object CloudCmdQueue {
                         } catch (_: Throwable) {}
                     }
                     cb.onDone(id, ok, note, detail, cancelled, cost)
+                    // ★★★ 3.20.11：台账已经在调用方的 onDone 里落盘了 → 立刻挂后台「结果确认」。
+                    //   `anchor` 取 onDone **之后**这一瞬：调用方写台账用的 ts 就在它前面几毫秒，
+                    //   [CmdLogStore.reviseRecent] 的 `[anchor-50, anchor+3000]` 窗口正好罩住。
+                    //   ⚠ 只对「云端受理了但没回执」的动作挂；拿不到车端确认又不挂的话，
+                    //     台账就永远停在"已下发"，用户看不出到底成没成。
+                    confirmAction?.let { a ->
+                        CloudAckConfirm.schedule(a, System.currentTimeMillis())
+                    }
                 }
             } catch (t: Throwable) {
                 // withLock 被取消/异常：无论如何都要给回调，否则 UI 永远转圈

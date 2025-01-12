@@ -60,6 +60,15 @@ object BleRuntime {
     fun autoNear(ctx: Context): Boolean = prefs(ctx).getBoolean(AUTO_NEAR, true)
     fun autoFar(ctx: Context): Boolean = prefs(ctx).getBoolean(AUTO_FAR, true)
 
+    /** ★ 3.16.90 二修：走近解锁 / 离开锁车**单独**开关（媒体卡下拉「走近解锁开关/离开锁车开关」用） */
+    fun setAutoNear(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(AUTO_NEAR, on).apply()
+    }
+
+    fun setAutoFar(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(AUTO_FAR, on).apply()
+    }
+
     /** 「临时下车」是否勾选（默认不勾 = 自动控制照常）。 */
     fun tempPark(ctx: Context): Boolean = prefs(ctx).getBoolean(TEMP_PARK, false)
 

@@ -66,7 +66,7 @@ object CmdLogStore {
          *   服务刚重建的静默期 / 媒体蓝牙抑制 / 锁车冷却 / 车况门控（运行中、已锁）/ 锁车信号回上 /
          *   临时下车豁免 / 走近·离开自动开关关闭 / 云端冷却 / 云端状态未变 …
          *
-         * 改之前：这些分支**只写运行日志（AppLog）、一行台账都不落**。而波形上的「上锁/解锁」
+         * 改之前：这些分支**只写运行日志（AppLog）、一行台账都不落**。而波形上的「锁车/解锁」
          *   竖线是「判定达成（本该发指令）」的标注、与是否真发起控车**完全解耦**（见
          *   BleScanService 3.15.91 注释）—— 于是用户看到「波形有条线、控制日志里啥都没有」，
          *   误以为 App 坏了。
@@ -216,6 +216,60 @@ object CmdLogStore {
                 AppLog.add("[控制·复核] ${old.cn}｜$via｜${if (ok) "成功" else "失败"}｜${detail.take(100)}")
             } catch (_: Throwable) {}
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.20.11（用户 2026-10-25：「云端操作什么都是未回执，改」）：
+     *   **按「动作 + 时间窗」改判**，不需要调用方预先知道那条记录的 `ts`。
+     *
+     * 为什么需要它（与 [revise] 的分工）：
+     *   · [revise] 要求传**精确的 ts** —— 调用方自己写台账时顺手把 ts 存下来（BleScanService
+     *     的自动复核就是这种：`logTs` 一直在手边）。
+     *   · 而云控的台账是**各调用方在 onDone 回调里各自写的**（CarActionRunner / WebBridge /
+     *     BleScanService 三条路，ts 是它们各自 `System.currentTimeMillis()`），
+     *     队列拿不到那个 ts ⇒ 只能按「动作 + 时间窗」反查。
+     *
+     * 时间窗取 `[onDone-50ms, onDone+3s]`：台账必然是 onDone **之后**几毫秒内写的；
+     * 3 秒的余量覆盖慢机器 / 主线程排队的极端情况。窗口内**取最新一条**（list 是倒序存的，
+     * 第一个命中的就是最新的），所以「1 秒内连点两次同动作」也不会改错到上一条。
+     *
+     * @return true = 真改到了一条；false = 窗口内没找到（调用方据此决定要不要再等一轮）
+     */
+    fun reviseRecent(
+        ctx: Context,
+        action: String,
+        fromTs: Long,
+        toTs: Long,
+        ok: Boolean,
+        via: String,
+        detail: String,
+        uncertain: Boolean = false,
+    ): Boolean {
+        return try {
+            val list = load(ctx).toMutableList()
+            val idx = list.indexOfFirst {
+                it.action == action && it.ts in fromTs..toTs
+            }
+            if (idx < 0) return false
+            val old = list[idx]
+            list[idx] = old.copy(
+                ok = ok, via = via, detail = detail,
+                uncertain = uncertain && !ok, skipped = false,
+            )
+            val arr = JSONArray()
+            for (i in list) arr.put(i.toJson())
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY, arr.toString()).apply()
+            try {
+                val resTxt = when {
+                    ok -> "成功"
+                    uncertain -> "未确认"
+                    else -> "失败"
+                }
+                AppLog.add("[控制·复核] ${old.cn}｜$via｜$resTxt｜${detail.take(100)}")
+            } catch (_: Throwable) {}
+            true
+        } catch (_: Throwable) { false }
     }
 
     fun clear(ctx: Context) {

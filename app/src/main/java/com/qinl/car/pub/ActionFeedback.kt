@@ -103,7 +103,7 @@ object ActionFeedback {
      *   蓝牙直控 / 云端 / 手动）。0 = 本进程内还没成功解锁过。
      *   用途：BleScanService 的锁车判据在解锁后 8 秒内不启动锁车计时（[BleScanService] 的
      *   `UNLOCK_LOCK_SUPPRESS_MS`）—— 解锁动作会打断判定链，judged 短暂沿用旧低值，
-     *   「≤离开阈值 持续 5s」会假成立，把刚解的车又锁上（现场：解锁后 6 秒即上锁，
+     *   「≤离开阈值 持续 5s」会假成立，把刚解的车又锁上（现场：解锁后 6 秒即锁车，
      *   而信号还在 -48 往上冲）。放在这里是因为**所有成功路径都经过 [report]**。
      */
     @Volatile
@@ -125,8 +125,13 @@ object ActionFeedback {
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
         if (notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
-        // 音效：官方音频优先，失败回退合成音
-        if (soundEnabled(ctx)) playOfficial(ctx, action, ok)
+        /* 音效：官方音频优先，失败回退合成音。
+           ★★★ 3.20.8（用户 2026-10-25「自定义后还是默认音效+自定义音效」）：
+             手动按键时前端已经用 MediaPlayer 播过**这个按钮的自定义音**了（WebBridge.playBtnSound），
+             这里再播一声比亚迪官方音，用户听到的就是两声叠在一起。
+             ⇒ 同一动作刚播过自定义音 ⇒ 这一声让给自定义音，官方音闭嘴。
+             自动控车 / 锁屏卡 / 通知栏没有自定义音在前面播 ⇒ 标记不存在 ⇒ 官方音照常（零变化）。 */
+        if (soundEnabled(ctx) && !BtnSoundMark.justPlayed(action)) playOfficial(ctx, action, ok)
     }
 
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */

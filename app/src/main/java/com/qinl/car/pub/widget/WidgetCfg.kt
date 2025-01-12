@@ -22,7 +22,7 @@ import java.io.File
  *
  * [CATALOG] 是**唯一**的功能目录（设置页选择列表 + Provider 渲染共用）：
  * 12 项 = 2 个智能钮（车门锁 / 空调，随车况自动切换图标与命令）+ 车辆页其余固定控车键
- * （解锁、上锁、开/关空调、闪灯鸣笛、闪灯、关车窗、开后备箱、远程启动、一键熄火）。
+ * （解锁、锁车、开/关空调、闪灯鸣笛、闪灯、关车窗、开后备箱、远程启动、一键熄火）。
  * 云端链路支持性已核对 `byd/BydCar.kt` 命令表（unlock/lock/windows/flash/find/start/off/
  * trunk_open/ac_on/ac_off 全在）；官方清单里的「关后备箱 / 遥控驾驶」本车云端不支持，不列。
  */
@@ -88,7 +88,7 @@ object WidgetCfg {
     val CATALOG: List<BtnDef> = listOf(
         BtnDef("smart_lock", "车门锁（智能）", R.drawable.ic_w_unlock, Kind.SMART_LOCK),
         BtnDef("unlock", "车门解锁", R.drawable.ic_w_unlock, Kind.FIXED, "unlock"),
-        BtnDef("lock", "车门上锁", R.drawable.ic_w_lock, Kind.FIXED, "lock"),
+        BtnDef("lock", "车门锁车", R.drawable.ic_w_lock, Kind.FIXED, "lock"),
         BtnDef("smart_ac", "空调（智能）", R.drawable.ic_w_ac, Kind.SMART_AC),
         BtnDef("ac_on", "开启空调", R.drawable.ic_w_ac, Kind.FIXED, "ac_on"),
         BtnDef("ac_off", "关闭空调", R.drawable.ic_w_ac, Kind.FIXED, "ac_off"),
@@ -102,8 +102,19 @@ object WidgetCfg {
 
     fun byId(id: String): BtnDef? = CATALOG.firstOrNull { it.id == id }
 
-    /** 功能的显示名（设置页行右侧 / 弹窗条目）；未知 id → 默认首项名 */
-    fun labelOf(id: String): String = byId(id)?.label ?: SLOTS_DEF.first()
+    /**
+     * ★ 3.20.1（用户：「媒体卡片的开后备箱是英文，把它修改一下」）：
+     *   媒体卡片存的是**可执行命令**（`trunk_open`），CATALOG 存的却是功能 id（`trunk`），
+     *   于是 `byId("trunk_open")` = null → [labelOf] 回落到 `SLOTS_DEF.first()`，
+     *   卡片上就打出 `smart_lock` 这串英文。这里补一条按 cmd 反查的通道。
+     */
+    fun byCmd(cmd: String): BtnDef? = CATALOG.firstOrNull { it.cmd == cmd }
+
+    /** 功能的显示名（设置页行右侧 / 弹窗条目）；未知 id → 原样回显，绝不冒出别的按钮的名字 */
+    fun labelOf(id: String): String = (byId(id) ?: byCmd(id))?.label ?: id
+
+    /** 图标（未知 → null，由调用方兜底） */
+    fun iconFor(id: String): Int? = (byId(id) ?: byCmd(id))?.icon
 
     // ── prefs 读写 ───────────────────────────────────────────────────────
 
@@ -134,6 +145,11 @@ object WidgetCfg {
         }
     }
 
+    /* ★ 3.16.90 修订（用户）：桌面卡片的「启用开关 + 显示项自定义」整体撤销 ——
+       「桌面卡片是用户自己添加的，选开启和不开启对用户来说没有意义」；
+       显示项布局也不允许自定义（固定三行布局）。卡片可自定义的只有：
+       4 个按钮功能（在卡片自己的设置页 [WidgetSettingsActivity]，不在 App 设置里）。 */
+
     fun setAlpha(ctx: Context, p: Int) {
         try { prefs(ctx).edit().putInt(KEY_ALPHA, p.coerceIn(0, 100)).apply() } catch (_: Throwable) {}
     }
@@ -158,6 +174,56 @@ object WidgetCfg {
         cur[index] = id
         try { prefs(ctx).edit().putString(KEY_SLOTS, cur.joinToString(",")).apply() } catch (_: Throwable) {}
     }
+
+    // ── ★ 3.16.90（用户）：车况数据 1..4 自定义（设置入口 = 卡片自己的设置页）──
+    //
+    // 卡片固定 4 个数据格（布局不变），每格显示什么**车况数据**由用户在这里选：
+    // 电量 / 纯电续航 / 燃油续航 / 总里程 / 能耗 / 车内温度 / 胎压 / 能耗（智能）。
+    // 存储走本文件同一份 prefs（qinl_widget_cfg 的 `datas` CSV）。
+
+    /** 数据格位数（布局 car_widget.xml 里 w_battery/w_range/w_mileage/w_energy 共 4 格） */
+    const val DATA_N = 4
+
+    /** 默认四格 = 电量 / 纯电续航 / 总里程 / 能耗（智能：充电态自动切换）—— 与旧版显示一致 */
+    val DATAS_DEF = listOf("battery", "ev_range", "mileage", "energy_smart")
+
+    data class DataDef(val id: String, val label: String)
+
+    /** 车况数据目录（设置页单选列表 + 渲染共用单一数据源；字段来自 last_brief） */
+    val DATA_CATALOG: List<DataDef> = listOf(
+        DataDef("battery", "电量"),
+        DataDef("ev_range", "纯电续航"),
+        DataDef("fuel_range", "燃油续航"),
+        DataDef("mileage", "总里程"),
+        DataDef("consumption", "能耗"),
+        DataDef("in_car_temp", "车内温度"),
+        DataDef("tires", "胎压"),
+        DataDef("energy_smart", "能耗（智能·充电态切换）"),
+    )
+
+    private const val KEY_DATAS = "datas"
+
+    /** 4 个数据格绑定（恒返回 [DATA_N] 个；缺失 / 非法项回填默认，下标即「车况数据N」） */
+    fun dataIds(ctx: Context): List<String> {
+        val raw = try { prefs(ctx).getString(KEY_DATAS, null) } catch (_: Throwable) { null }
+            ?: return DATAS_DEF
+        val parts = raw.split(",").map { it.trim() }
+        val valid = DATA_CATALOG.map { it.id }.toSet()
+        return (0 until DATA_N).map { i ->
+            parts.getOrNull(i)?.takeIf { it in valid } ?: DATAS_DEF[i]
+        }
+    }
+
+    /** 改单个数据格（越界 / 非法 id 忽略；其余格保持） */
+    fun setData(ctx: Context, index: Int, id: String) {
+        if (index !in 0 until DATA_N || DATA_CATALOG.none { it.id == id }) return
+        val cur = dataIds(ctx).toMutableList()
+        cur[index] = id
+        try { prefs(ctx).edit().putString(KEY_DATAS, cur.joinToString(",")).apply() } catch (_: Throwable) {}
+    }
+
+    /** 数据项显示名（设置页行右侧 / 弹窗条目） */
+    fun labelOfData(id: String): String = DATA_CATALOG.firstOrNull { it.id == id }?.label ?: id
 
     // ── 自定义背景图 ─────────────────────────────────────────────────────
 

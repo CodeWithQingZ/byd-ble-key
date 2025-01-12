@@ -7,14 +7,14 @@ import org.json.JSONObject
 /**
  * ★★★ 3.15.29（2026-10-10，用户指令）——**控车前·车况门控**。
  *
- * 用户原话：「解锁上锁前判定一下。车辆是不是已上锁已解锁？用 1 秒的时间来判定。
+ * 用户原话：「解锁锁车前判定一下。车辆是不是已锁车已解锁？用 1 秒的时间来判定。
  *          超时默认执行。车辆运行中一律不执行任何远程控制命令。」
  *
  * 落地成四条判据（按优先级，命中即返回）：
  *   ① **车辆运行中**（= 有时速，speed > 0）→ **一律拒绝**任何远程控制命令（`Block`）；
  *      ⚠ 上电（power_gear==3 / engine_on==true）**不算**运行中 —— 见下方字段口径与 3.15.42 说明。
  *   ② `unlock` 且已知「当前已解锁」→ 目标已达成，跳过（`Done`）；
- *   ③ `lock`   且已知「当前已上锁」→ 目标已达成，跳过（`Done`）；
+ *   ③ `lock`   且已知「当前已锁车」→ 目标已达成，跳过（`Done`）；
  *   ④ `lock`   且已知「**后备箱开启中**」→ **拒绝锁车**（`Block`，3.15.50）。
  *      后备箱开着时锁车可能夹人/夹物、也常锁不上 —— 用户 2026-10-11 指令「后备箱开启的状态不进
  *      行锁车指令」。后备箱状态**单独记忆**（见 [trunkOpenFresh]），不随 20 秒新鲜窗口一起过期，
@@ -40,7 +40,7 @@ import org.json.JSONObject
  *   · `speed`      > 0     ⇔ **正在行驶 —— 3.15.42 起这是"运行中"的唯一判据**
  *   · `engine_on`  = true  ⇔ powerGear == 3（PowerGear.ON，已上电）—— 仅用于日志诊断，不再参与判定
  *   · `power_gear` = 3     ⇔ 已上电（**不代表运行中**；停车通电/开空调时会 = 3）
- *   · `locked`     = true  ⇔ 四门门锁全部 == 2（已上锁）；false = 至少一门未锁（未锁/解锁中）
+ *   · `locked`     = true  ⇔ 四门门锁全部 == 2（已锁车）；false = 至少一门未锁（未锁/解锁中）
  */
 object CarStateGate {
 
@@ -52,7 +52,7 @@ object CarStateGate {
         /** 拒绝 —— 车辆运行中，任何远程控制都不执行。 */
         data class Block(val why: String) : Decision()
 
-        /** 跳过 —— 目标状态已达成（已解锁 / 已上锁），无需重复。 */
+        /** 跳过 —— 目标状态已达成（已解锁 / 已锁车），无需重复。 */
         data class Done(val why: String) : Decision()
     }
 
@@ -93,8 +93,8 @@ object CarStateGate {
     /**
      * ★★★ 3.16.8（用户 2026-10-16）：「车辆是否已熄火」的**独立记忆**。
      *
-     *   为什么需要它：原话「临时下车勾选后，必须是在**车辆没有熄火**的前提下，才不进行自动上锁；
-     *   如果车辆他自己已经熄火了，这个必须得上锁。」
+     *   为什么需要它：原话「临时下车勾选后，必须是在**车辆没有熄火**的前提下，才不进行自动锁车；
+     *   如果车辆他自己已经熄火了，这个必须得锁车。」
      *   ⇒ 锁车豁免要读熄火状态，而它必须在**人已经走远、车况早已停刷**时仍然有效 ——
      *     20 秒新鲜窗（[FRESH_MS]）根本兜不住，所以照 [trunkOpen] 的办法单独长时间记忆。
      *   null = 从未上报过；值由 [record] 在车况真带 `engine_on` 时更新。
@@ -226,6 +226,54 @@ object CarStateGate {
     fun trunkOpenKnown(): Boolean? = trunkOpenFresh()
 
     /**
+     * ★★★ 3.20.4（用户 2026-10-25）：「中间的播放和暂停按一次后要调用云端车况更新按钮状态，
+     *   不然会重复操作」——配套的两件事之一：**锁车状态（新鲜窗内）**。
+     *
+     * 用途：锁屏 / 媒体卡片没有界面，动作生效与否用户看不见；把 `locked` 直接印到媒体卡标题上
+     * （见 `BleScanService.buildMediaNotification`），按完一眼就知道生效没生效。
+     *
+     * @return true = 已锁车；false = 未锁车；null = 从没上报过 / 读数超出 [maxAgeMs]
+     *
+     * ⚠ [maxAgeMs] 默认仍是车况新鲜窗 [FRESH_MS]（20s），**门控类判定必须用默认值**；
+     *   显示类场景（锁屏卡片标题）可以放宽 —— 否则车况 20 秒没刷新，卡片标题就会在
+     *   「已锁车 · 靠近」与「靠近」之间来回跳，比不显示更难看。
+     */
+    fun lockedFresh(maxAgeMs: Long = FRESH_MS): Boolean? {
+        if (briefJson.isBlank() || briefAt <= 0L) return null
+        if (System.currentTimeMillis() - briefAt > maxAgeMs) return null
+        return try {
+            val o = JSONObject(briefJson)
+            if (o.isNull("locked")) null else o.optBoolean("locked")
+        } catch (_: Throwable) { null }
+    }
+
+    /**
+     * ★★★ 3.20.4（用户 2026-10-25）：动作**成功后**的**乐观更新** —— 只改这一个动作能确定的键。
+     *
+     *   为什么需要：锁屏/媒体卡片走 [CarActionRunner]，没有 WebView 界面；动作发出去了，
+     *   卡片上却什么变化都没有 ⇒ 用户以为没生效，再点一次（重复操作）。
+     *   云端车况要 2~3 秒才回来（拉失败可能更久），所以先本地把能确定的键改掉让状态立刻对上，
+     *   随后 [record] 会用云端真值覆盖；**拉不到云端就保留这份乐观值**（总比停在旧状态强）。
+     *
+     *   ⚠ 只改「这个动作必然导致」的键，绝不顺手改别的（不编 speed / engine_on 之类）。
+     *   ⚠ 只在动作**已判定成功**时调用，失败不调 —— 否则会把失败显示成成功。
+     */
+    fun markLocal(action: String) {
+        if (briefJson.isBlank()) return
+        try {
+            val o = JSONObject(briefJson)
+            when (action) {
+                "unlock" -> o.put("locked", false)
+                "lock" -> o.put("locked", true)
+                "trunk_open" -> o.put("trunk_open", true)
+                "trunk_close" -> o.put("trunk_open", false)
+                else -> return          // 其余动作（空调/闪灯/启动…）brief 里没有对应键，不动
+            }
+            record(o.toString(), System.currentTimeMillis())
+        } catch (_: Throwable) {}
+    }
+
+    /**
      * ★★★ 3.16.13（用户 2026-10-16）：车辆是否**已知处于熄火 / 下电状态**，**只要新鲜读数**。
      *
      *   与 [engineOffMemo] 的区别：这个走 [FRESH_MS]（20 秒）新鲜窗，**不**走 15 分钟长记忆。
@@ -247,10 +295,10 @@ object CarStateGate {
      *   判据：`engine_on == false`（等价 `power_gear != 3`）。
      *   ⚠ 与 [trunkOpenFresh] 同理，走**长记忆窗口**（[ENGINE_MEMO_MS]，默认 15 分钟），
      *     不用 20 秒的新鲜窗 —— 要判定的场景恰恰是「人已走远、车况早已停刷」，
-     *     20 秒窗必然判不出，「车熄火了就必须上锁」这条需求就落空了。
+     *     20 秒窗必然判不出，「车熄火了就必须锁车」这条需求就落空了。
      *
      *   用途：`BleScanService` 里「临时下车」的**不锁车豁免**必须先过这一关 ——
-     *   车已熄火 ⇒ 临时下车场景结束 ⇒ 豁免失效、照常上锁。
+     *   车已熄火 ⇒ 临时下车场景结束 ⇒ 豁免失效、照常锁车。
      *
      *   ★ 3.16.13：现在它是**兜底**（第三道），第一道是 [engineOffFresh]，第二道是现拉云端车况。
      *
@@ -338,7 +386,7 @@ object CarStateGate {
         //
         //   —— 原实现（3.15.29，已废弃，留档）：
         //     "unlock" 且 locked==false → Done(「车辆已是解锁状态，无需重复解锁」)；
-        //     "lock"   且 locked==true  → Done(「车辆已是上锁状态，无需重复上锁」)。
+        //     "lock"   且 locked==true  → Done(「车辆已是锁车状态，无需重复锁车」)。
         return Decision.Pass
     }
 }

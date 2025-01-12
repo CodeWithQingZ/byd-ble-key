@@ -384,7 +384,7 @@ object WatchQrService {
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
         // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是判新钥匙的关键第三条件
         //   （官方参考实现 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
-        //   此前从没挖过这个字段 ⇒ PLATE_0010 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
+        //   此前从没挖过这个字段 ⇒ PLATE_0007 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
         val STATE_KEYS = arrayOf("authBluetoothProtocolState", "bluetoothAuthProtocolState")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")

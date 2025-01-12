@@ -73,6 +73,17 @@ class WatchApiClient(
         fun s3AppVersion(v: Any?): String = if (v == null) "" else v.toString()
     }
 
+    /* ★★★ 3.20.10（用户 2026-10-25「云端操作什么都是未回执？」，附 diag-20261025-020447）：
+       **把 HTTP 原始响应接进诊断日志** —— 这是纯探针，不改任何行为。
+
+       为什么必须补：`verboseLog` 从 3.15.x 引入起**全仓没有一处赋值**（grep 只有定义 + 调用），
+       于是 `post()`（本文件 :152）那句 `[<- xxx] HTTP 200 {...}` 一条都没落到诊断包里。
+       诊断包里能看到的只有 `WatchCloud` 的归约结果 `{}`，而 `{}` 有两种成因分不开：
+         · 云端只回 `{code:0}`（受理语义，本来就没有执行状态）→ 那就只能改文案；
+         · 云端回了数据但字段名不是 `respondData`（例如 `data`）→ 那是我们的解析 bug，能修。
+       diag-20261025-020447 里 14 条云控全部是 `响应无流水号：{}`、0 次轮询、0 次车端确认，
+       **正是因为缺这一条 raw，才无法定性**。
+       ⚠ 单条已被 `post()` 截到 200 字符，车况 10s 一次 → 日志量可控（AppLog 有环形上限）。 */
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     private val http = OkHttpClient.Builder()
@@ -102,6 +113,23 @@ class WatchApiClient(
     var support: String? = null
 
     var verboseLog: ((String) -> Unit)? = null
+
+    /* ★★★ 3.20.10：把 HTTP 原始响应接进诊断日志（纯探针，不改行为）。
+       为什么必须补：`verboseLog` 从 3.15.x 引入起**全仓没有一处赋值**（grep 只有定义 + 调用），
+       于是 `post()` 那句 `[<- xxx] HTTP 200 {...}` 一条都没落到诊断包里 ——
+       诊断包里能看到的只有 `WatchCloud` 的归约结果 `{}`，而 `{}` 有两种成因分不开：
+         · 云端只回 `{code:0}`（受理语义，本来就没有执行状态）→ 只能改文案；
+         · 云端回了数据但字段名不是 `respondData`（例如 `data`）→ 那是解析 bug，能修。
+       diag-20261025-020447：14 条云控全是 `响应无流水号：{}`、0 次轮询、0 次车端确认，
+       正是缺这一条 raw 才无法定性。
+       ⚠ 必须在 `verboseLog` 声明之后（Kotlin 不允许 init 里给后面的属性赋值）。
+       ⚠ 单条已被 `post()` 截到 200 字符，日志量可控（AppLog 有环形上限）。 */
+    init {
+        verboseLog = { s ->
+            try { com.qinl.car.pub.AppLog.add("[WatchApi] $s") } catch (_: Throwable) {}
+        }
+    }
+
     private fun log(s: String) {
         Log.i(TAG, s)
         try { verboseLog?.invoke(s) } catch (_: Throwable) {}
@@ -185,7 +213,15 @@ class WatchApiClient(
             throw WatchApiError("code=${code} message=${res.optString("message")}")
         }
         val rd = firstStr(res, listOf("respondData"))
-        if (rd.isNullOrEmpty()) return JSONObject()
+        if (rd.isNullOrEmpty()) {
+            // ★★★ 3.20.10：**无 respondData 时把原始响应记下来** —— 否则上层只拿到一个 `{}`，
+            //   「云端只回 code=0（受理）」和「字段名不是 respondData」两种成因永远分不开。
+            //   顶层字段全在里面（code / message / data …），一眼能定性。
+            com.qinl.car.pub.AppLog.add(
+                "[WatchApi] ⚠ 响应无 respondData 字段 → 原始=" + res.toString().take(300)
+            )
+            return JSONObject()
+        }
         val plain = WatchCipher.aes256CbcDecryptBase64Key(rd, aesKey)
         return safeJson(plain) ?: JSONObject().put("_raw", plain)
     }

@@ -526,7 +526,19 @@ object WatchCloud {
                 // ★ 3.15.113（用户实测翻案）：云端 code=0 但响应无 uuid —— 车端照常执行
                 //   （FINDCAR/OPENTRUNK/CLOSETRUNK/RUNENGINENODRIVE/FLASHLIGHTNOWHISTLE 实测如此）。
                 //   没有流水号就无从轮询回执，直接按「已下发给云端」返回，不误报失败。
-                AppLog.add("[$TAG] 云控 $action → 云端已受理（响应无流水号）：" + resp.toString().take(200))
+                //   ★ 3.20.10（diag-20261025-020447）：实测**全指令集**都回空 `{}`
+                //   （lock/unlock/windows/air_vent/flash/start/off 共 14 条，0 次轮询、0 次车端确认）
+                //   ⇒ 不再是「个别指令如此」，而是 watch 域控制接口的普遍现象。
+                //   ★★★ 3.20.11（diag-20261025-021349 定案）：**回执这条路彻底放弃**。
+                //   3.20.10 试过用自己的 `requestSerial` 去 `remoteControlResult` 反查，
+                //   4/4 全回 `code=2 网络繁忙`；而账户域 `byd/BydCar.kt` 有 163 次核对，
+                //   那个端点永远只回 `code=0` + 4 个字段、**从不含 controlState/res**。
+                //   ⇒ 比亚迪这个 HTTP 接口本身不下发执行终态（官方 App 靠 MQTT 推送拿结果），
+                //     不是字段名错、不是 serial 传法错 —— 再试下去只是白烧请求。
+                //   ⇒ 那个探测请求已删除（每次白花 ~600ms 且必然 code=2）。
+                //   真正的「车已执行」确认改由 [com.qinl.car.pub.CloudAckConfirm] 在后台
+                //   用车况反推（下发后 ~6 秒拉一次车况比对，达成才改判成功）。
+                AppLog.add("[$TAG] 云控 $action → 云端已受理（该通道不回执，转车况复核）：" + resp.toString().take(200))
                 return@withContext mapOf("ack" to "unconfirmed")
             }
 
@@ -544,7 +556,7 @@ object WatchCloud {
                 }
                 if (i < CTRL_POLL - 1) delay(CTRL_GAP_MS)
             }
-            AppLog.add("[$TAG] 云控 $action → 云端已受理、车端未回执（${CTRL_POLL} 轮超时）")
+            AppLog.add("[$TAG] 云控 $action → 云端已受理、${CTRL_POLL} 轮轮询未出终态（转车况复核）")
             mapOf("ack" to "unconfirmed")
         }
 

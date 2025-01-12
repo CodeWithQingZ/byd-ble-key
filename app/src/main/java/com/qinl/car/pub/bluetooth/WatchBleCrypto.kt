@@ -30,7 +30,7 @@ import javax.crypto.spec.SecretKeySpec
  *       —— ⚠ 0x3d 只是车端主动推车况，**不是执行确认**；旧代码等 3d00 等到超时是判据错误。
  *
  * 车控指令码（watchkit §2.7，前两条真机标定 result=1）：
- *     0x05 车门解锁 / 0x07 车门上锁 / 0x1a 开后备箱 / 0x18 关后备箱
+ *     0x05 车门解锁 / 0x07 车门锁车 / 0x1a 开后备箱 / 0x18 关后备箱
  */
 object WatchBleCrypto {
 

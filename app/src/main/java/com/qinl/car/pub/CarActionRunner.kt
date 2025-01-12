@@ -40,37 +40,61 @@ object CarActionRunner {
     /** ★ 3.16：媒体卡「下一曲」键改成「临时下车」开关（暂停走近解锁/离开锁车），不是控车指令。 */
     const val ACTION_TEMP_PARK = "temp_park_toggle"
 
-    /** 卡片四个格子，顺序固定：解锁 / 上锁 / 开后备箱 / 自动化。 */
+    /** ★ 3.16.90 二修（用户「包括…靠近解锁是否生效的选项」）：走近解锁 / 离开锁车单独开关 */
+    const val ACTION_NEAR = "near_unlock_toggle"
+    const val ACTION_FAR = "far_lock_toggle"
+
+    /** 卡片四个格子，顺序固定：解锁 / 锁车 / 开后备箱 / 自动化。 */
     val SLOTS = listOf(ACTION_UNLOCK, ACTION_LOCK, ACTION_TRUNK, ACTION_AUTO)
 
     // 车控码回落值（硬编码标定表；★ 3.16.74 起改为「官方 so 优先、取不到才用它」）
     private const val BLE_UNLOCK = 0x05
     private const val BLE_LOCK = 0x07
     private const val BLE_TRUNK = 0x1a
+    private const val BLE_TRUNK_CLOSE = 0x18   // 已真机标定
+    private const val BLE_LOCATE = 0x0a        // 闪灯鸣笛 = 寻车
 
     /**
-     * ★★★ 3.16.74（用户 2026-10-21：「解锁熄火上电都测试了啊，只有锁车不行」）：
-     *   实车已验证 **闪灯走官方 so 的码（0x16）能成功**，而本表里写的 0x0a 是错的推断值
-     *   ⇒ 同一张表的上锁 0x07 不可信。解锁/上锁优先取官方 so（`getCtrlCodeUnlockFourDoors` /
-     *   `getCtrlCodeLock`），取不到才回落标定值；尾箱沿用标定值（未报问题，不动）。
+     * ★★★ 3.20.3（用户 2026-10-24：「主页上 8 个按钮，都有蓝牙和云端指令，不可能没有，这个是测试过的」）：
+     *   **不是协议不行，是这个执行器漏了 8 个动作的码。**
+     *
+     *   主界面 `WebBridge.cmd()` 一直对**全部**动作走蓝牙 —— 码来自官方 so
+     *   （`BydNativeBtBridge.getCommandCodes()` 的 11 个键：空调开/关、锁车、解锁、
+     *   尾箱开/关、升窗、闪灯、寻车、启动、熄火）。
+     *   而这里原来只放行「解锁 / 锁车 / 开后备箱」三码（见下方旧注释），其余 8 个
+     *   被判成「蓝牙无此指令码」强制走云端 ⇒ 锁屏卡片点开空调 / 关窗 / 闪灯
+     *   要白等云端 2~3 秒。
+     *
+     *   ⇒ 判定口径改成与主界面**逐条一致**：能取到码就走蓝牙，取不到（so 未加载
+     *     或返回 ≤0）才回落云端。
+     *   ⚠ 参数限制不变：蓝牙控制帧 DATA 只有一个指令字节，放不下 temp / min / wind
+     *     ⇒ 蓝牙开空调按车机上次设定开；精切温度 / 时长仍走云端（失败自动回落）。
+     *   ⚠ 尾箱开 / 寻车 沿用真机标定值（so 里没有对得上的导出，不动）。
      */
-    private fun soCode(action: String): Int = try {
+    private fun bleCodeOf(action: String): Int? = try {
         val m = BydNativeBtBridge.getCommandCodes()
-        val k = when (action) {
-            ACTION_UNLOCK -> "UNLOCK_FOUR_DOORS"
-            ACTION_LOCK -> "LOCK"
-            else -> "OPEN_REAR_DOOR"
-        }
-        m[k]?.takeIf { it in 1..0xFF } ?: when (action) {
-            ACTION_UNLOCK -> BLE_UNLOCK
-            ACTION_LOCK -> BLE_LOCK
-            else -> BLE_TRUNK
+        fun so(k: String): Int? = m[k]?.takeIf { it in 1..0xFF }
+        when (action) {
+            ACTION_UNLOCK -> so("UNLOCK_FOUR_DOORS") ?: BLE_UNLOCK
+            ACTION_LOCK -> so("LOCK") ?: BLE_LOCK
+            ACTION_TRUNK -> BLE_TRUNK                        // 0x1a 已真机标定
+            "trunk_close" -> BLE_TRUNK_CLOSE                 // 0x18 已真机标定
+            "find" -> BLE_LOCATE                             // 0x0a 闪灯鸣笛
+            "flash" -> so("FLASH_LIGHT")                     // 实测 0x16
+            "windows" -> so("RISE_AUTO_WINDOW")              // 关车窗
+            "start" -> so("START_ENGINE")                    // 远程启动
+            "off" -> so("STALL_VEHICLE")                     // 熄火
+            "ac_on" -> so("TURN_ON_AC")                      // 开空调
+            "ac_off" -> so("TURN_OFF_AC")                    // 关空调
+            else -> null
         }
     } catch (_: Throwable) {
+        // so 未加载 / JNI 异常：仍保底那三个已真机标定过的码
         when (action) {
             ACTION_UNLOCK -> BLE_UNLOCK
             ACTION_LOCK -> BLE_LOCK
-            else -> BLE_TRUNK
+            ACTION_TRUNK -> BLE_TRUNK
+            else -> null
         }
     }
 
@@ -78,10 +102,12 @@ object CarActionRunner {
 
     fun cn(action: String): String = when (action) {
         ACTION_UNLOCK -> "解锁"
-        ACTION_LOCK -> "上锁"
+        ACTION_LOCK -> "锁车"
         ACTION_TRUNK -> "开后备箱"
         ACTION_AUTO -> "自动化"
         ACTION_TEMP_PARK -> "临时下车"
+        ACTION_NEAR -> "走近解锁"
+        ACTION_FAR -> "离开锁车"
         else -> ActionFeedback.cn(action)
     }
 
@@ -112,6 +138,34 @@ object CarActionRunner {
                 phone = CmdLogStore.phoneState(app)))
             ActionFeedback.report(app, ACTION_TEMP_PARK, true, "开关",
                 if (on) "临时下车已开启（暂停走近解锁 / 离开锁车）" else "临时下车已关闭（恢复自动控制）")
+            return
+        }
+        if (action == ACTION_NEAR) {
+            val on = !BleRuntime.autoNear(app)
+            BleRuntime.setAutoNear(app, on)
+            AppLog.add("$trigger：走近解锁 → ${if (on) "开" else "关"}")
+            CmdLogStore.add(app, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = ACTION_NEAR, cn = "走近解锁",
+                via = "开关", ok = true,
+                detail = if (on) "走近解锁已开启" else "走近解锁已关闭（离开锁车不受影响）",
+                costMs = 0L, trigger = trigger, rssi = 0,
+                phone = CmdLogStore.phoneState(app)))
+            ActionFeedback.report(app, ACTION_NEAR, true, "开关",
+                if (on) "走近解锁已开启" else "走近解锁已关闭（离开锁车不受影响）")
+            return
+        }
+        if (action == ACTION_FAR) {
+            val on = !BleRuntime.autoFar(app)
+            BleRuntime.setAutoFar(app, on)
+            AppLog.add("$trigger：离开锁车 → ${if (on) "开" else "关"}")
+            CmdLogStore.add(app, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = ACTION_FAR, cn = "离开锁车",
+                via = "开关", ok = true,
+                detail = if (on) "离开锁车已开启" else "离开锁车已关闭（走近解锁不受影响）",
+                costMs = 0L, trigger = trigger, rssi = 0,
+                phone = CmdLogStore.phoneState(app)))
+            ActionFeedback.report(app, ACTION_FAR, true, "开关",
+                if (on) "离开锁车已开启" else "离开锁车已关闭（走近解锁不受影响）")
             return
         }
         scope.launch { execute(app, action, trigger) }
@@ -209,8 +263,14 @@ object CarActionRunner {
             )
 
         var bleWhy = ""
-        if (mac.isNotEmpty() && keyOk && bleLive) {
-            val code = soCode(action)
+        /* ★ 3.20.3：判定口径与主界面 `WebBridge.cmd()` 完全一致 —— 取得到蓝牙码就走蓝牙。
+           原来这里写死「只认解锁/锁车/开后备箱三码」，把空调/关窗/闪灯/寻车/启动/熄火/
+           关尾箱 8 个明明有码的动作全赶去云端（用户 2026-10-24 实测纠正）。 */
+        val bleCode = bleCodeOf(action)
+        if (bleCode == null) {
+            AppLog.add("$trigger$name → 无蓝牙指令码（so 未就绪）→ 直接走云端")
+        } else if (mac.isNotEmpty() && keyOk && bleLive) {
+            val code = bleCode
             BydNativeBtBridge.dumpCodesOnce("卡片控车 action=$action")
             AppLog.add("$trigger$name → 蓝牙码 0x%02x".format(code))
             val r = try {
@@ -237,6 +297,7 @@ object CarActionRunner {
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trigger, rssi = 0, phone = phoneSt))
                 ActionFeedback.report(app, action, true, via, d)
+                refreshStateAfterAction(action)
                 return
             }
             bleWhy = d
@@ -288,7 +349,44 @@ object CarActionRunner {
                     costMs = if (costMs > 0) costMs else System.currentTimeMillis() - t0,
                     trigger = trigger, rssi = 0, phone = phoneSt))
                 ActionFeedback.report(app, action, ok && !cancelled, "云端", d)
+                if (ok && !cancelled) refreshStateAfterAction(action)
             }
         }, guarded = false)   // 锁屏 = 用户主动点击 ⇒ 不受「靠近自动」那套风控保护
+    }
+
+    /**
+     * ★★★ 3.20.4（用户 2026-10-25）：「中间的播放和暂停按一次后要**调用云端车况、
+     *   ���新按钮状态**，不然会重复操作」。
+     *
+     * 事故形态：锁屏媒体卡片没有界面，按了解锁/锁车之后卡片上**一个字都不变** ——
+     *   用户看不出到底成没成，只能再点一次，于是同一动作发两遍（还可能把刚开的锁又锁上）。
+     *
+     * 修复分两步，先快后准：
+     *   ① **乐观更新**（毫秒级）：[CarStateGate.markLocal] 只改这个动作必然导致的那个键，
+     *      立刻刷新通知 ⇒ 媒体卡标题当场从「已锁车」变「未锁车」；
+     *   ② **云端真值校正**（2~3 秒）：拉一次 `WatchCloud.brief()`，成功就覆盖写入
+     *      [CarStateGate] 再刷一次；拉不到（未登录/网络差）就**保留 ① 的值**，
+     *      不清零、不回退 —— 停在旧状态才是用户重复操作的根源。
+     */
+    private fun refreshStateAfterAction(action: String) {
+        // ① 先本地改，让卡片立刻有反馈
+        try {
+            CarStateGate.markLocal(action)
+            BleScanService.requestNotifyRefresh()
+        } catch (_: Throwable) {}
+        // ② 再拉云端校正
+        scope.launch {
+            try {
+                val fresh = withTimeoutOrNull(8_000L) {
+                    com.qinl.car.pub.cloud.WatchCloud.brief()
+                } ?: return@launch
+                if (fresh.isEmpty() || fresh["stale"] == true) return@launch
+                val jo = org.json.JSONObject()
+                for ((k, v) in fresh) runCatching { jo.put(k, v) }
+                CarStateGate.record(jo.toString(), System.currentTimeMillis())
+                AppLog.add("卡片状态已刷新（$action）：锁车=${fresh["locked"]} 尾箱=${fresh["trunk_open"]}")
+                BleScanService.requestNotifyRefresh()
+            } catch (_: Throwable) {}
+        }
     }
 }

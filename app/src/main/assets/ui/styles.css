@@ -13,7 +13,7 @@
   --accent:#3B9EFF; --accent-d:#2070D4;
   --ok:#00E676; --ok-bg:rgba(0,230,118,.12); --ok-line:rgba(0,230,118,.28);
   --warn:#FFB74D; --warn-bg:rgba(255,183,77,.10); --warn-line:rgba(255,183,77,.25);
-  --danger:#FF6B6B; --danger-bg:rgba(255,107,107,.12);
+  --danger:#FF6B6B; --danger-bg:rgba(255,107,107,.12); --danger-line:rgba(255,107,107,.28);
   /* 操作按钮色板 */
   --btn-unlock:#00C853; --btn-unlock-dark:#009624;
   --btn-lock:#1565C0;  --btn-lock-dark:#0D47A1;
@@ -31,7 +31,7 @@ html[data-theme="light"]{
   --accent:#1976D2; --accent-d:#1560BD;
   --ok:#00A055; --ok-bg:rgba(0,160,85,.08); --ok-line:rgba(0,160,85,.25);
   --warn:#E65100; --warn-bg:rgba(230,81,0,.06); --warn-line:rgba(230,81,0,.2);
-  --danger:#D32F2F; --danger-bg:rgba(211,47,47,.08);
+  --danger:#D32F2F; --danger-bg:rgba(211,47,47,.08); --danger-line:rgba(211,47,47,.25);
   --btn-unlock:#2E7D32; --btn-unlock-dark:#1B5E20;
   --btn-lock:#1565C0;  --btn-lock-dark:#0D47A1;
   --btn-power:#EF6C00;--btn-power-dark:#E65100;
@@ -212,9 +212,14 @@ b{font-weight:600}
   white-space:nowrap;min-height:22px;
 }
 .pill i{width:6.4px;height:6.4px;border-radius:50%;background:var(--sub);display:block;transition:.2s}
+/* ★ 3.20.5：胶囊**整体**上色（不只是小圆点）—— 绿胶囊=正常/安全，红胶囊=需要注意。
+   只改圆点的话，3 米外看过去四个胶囊还是一模一样，驾驶员扫一眼分不出要不要管。 */
+.pill.on{background:var(--ok-bg);border-color:var(--ok-line)}
 .pill.on i{background:var(--ok);box-shadow:0 0 10px var(--ok)}
 .pill.warn i{background:var(--warn);box-shadow:0 0 10px var(--warn)}
 .pill.off i{background:var(--danger);box-shadow:0 0 10px var(--danger)}
+.pill.danger{background:var(--danger-bg);border-color:var(--danger-line)}
+.pill.danger i{background:var(--danger);box-shadow:0 0 10px var(--danger)}
 
 /* ═══════════ 浅色主题下的 Hero 背景（★ 3.14.22 用户要求）═══════════
    「暗色下这张背景图很好看，白底布局下就冲突了」——
@@ -589,6 +594,12 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 
 /* 时长芯片 */
 .chips{display:flex;gap:8px;flex-wrap:wrap}
+/* ★★★ 3.16.94（用户 2026-10-24）：「空调预约时间 10 20 30 60 做成一行」——
+   原来四个时长档跟着 .chips 的 flex-wrap:wrap 走，窄屏上会折成 2+2。
+   这组一共就四个短标签，改成永不换行 + 等分宽度：几档都排在同一行，
+   左右内边距从 16px 收到 6px（"10分"三个字本来就窄，不需要那么宽的胶囊）。 */
+#chipDur{flex-wrap:nowrap;gap:6px}
+#chipDur .chip{flex:1 1 0;min-width:0;padding-left:6px;padding-right:6px;white-space:nowrap}
 .chip{
   padding:9px 16px;border-radius:12px;border:1px solid var(--line);
   background:var(--card2);color:var(--muted);font-size:13px;
@@ -1195,7 +1206,7 @@ html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
    把"只是没回执"报成了"没解锁"，正是用户 2026-10-10 反馈的现象。 */
 .cmdlog-row.unc{border-left-color:var(--warn-line)}
 /* ★★★ 3.16.14（用户 2026-10-16「如果被挡了，为什么被挡的控车日志里面应该有显示才对吧？」）：
-   **未执行**档 —— 本该动作（波形上的上锁/解锁竖线就是"判定达成"标注，与是否发起控车解耦），
+   **未执行**档 —— 本该动作（波形上的锁车/解锁竖线就是"判定达成"标注，与是否发起控车解耦），
    但被一道门槛挡下（服务重建静默期 / 车况门控 / 锁车冷却 / 临时下车 / 开关关 / 云端冷却…），
    **压根没发起控车**。既非成功、也非失败 ⇒ 用**灰**，与红(失败)/黄(未确认)三者互不混淆。 */
 .cmdlog-row.skip{border-left-color:var(--muted)}
@@ -1450,20 +1461,25 @@ html[data-theme="light"] .scope-chart{
 /* ★ 3.16.4（用户「界面对齐 / 字体可以缩放一点」）：
    图例 6 项 + 状态 4 项在手机窄屏下自由折行 → 参差不齐。
    改为固定栅格：图例 3 列 × 2 行、状态 2 列 × 2 行，逐格等宽对齐。 */
+/* ★★★ 3.16.94（用户 2026-10-24）：「示波器界面原始采样这几个文字提示 分了两行 不合理，
+   做成一行」—— 3.16.4 的 repeat(3,1fr) 让 4 项排成 3+1（第二行孤零零一个），
+   而且窄屏上「原始采样」四个字自己还会在格子里折成两行。
+   现在改 flex 等分 + nowrap：几项就均分几格，永远一行；括号里的色线固定 12px，
+   内边距/字号各收一档，360px 宽的屏上四格合计也放得下。 */
 .scope-legend{
-  display:grid;
-  grid-template-columns:repeat(3,1fr);
-  gap:6px 8px;margin-top:10px;
-  font-size:12px;color:var(--sub);
+  display:flex;
+  gap:5px;margin-top:10px;
+  font-size:11px;color:var(--sub);
 }
 .scope-legend .lg{
-  padding:4px 10px;border-radius:999px;
+  flex:1 1 0;min-width:0;
+  padding:4px 5px;border-radius:999px;
   background:rgba(255,255,255,.05);
   border:1px solid var(--line);
-  font-size:12px;letter-spacing:.2px;color:var(--muted);
-  justify-content:center;min-width:0;
+  font-size:11px;letter-spacing:0;color:var(--muted);
+  justify-content:center;white-space:nowrap;
 }
-.scope-legend .lg i{flex:0 0 auto}
+.scope-legend .lg i{flex:0 0 auto;width:12px}
 html[data-theme="light"] .scope-legend .lg{background:rgba(25,118,210,.05)}
 
 /* 实时状态：三格等宽（连接 / 信号 / 判定）；★ 3.16.12 删除「媒体」格 */
@@ -1586,3 +1602,19 @@ html[data-theme="light"] .tune-input:focus{background:rgba(25,118,210,.07)}
   color:var(--muted);font-size:11.5px;
 }
 html[data-theme="light"] .tune-tip.sec-tip{background:rgba(25,118,210,.06)}
+
+/* ★ 3.16.90：控制日志筛选（蓝牙/云端分开看） */
+.seg-row { display: flex; gap: 6px; }
+.seg-btn {
+  flex: 1; padding: 7px 0; border-radius: 9px; border: 1px solid var(--line, #2a3245);
+  background: transparent; color: var(--muted, #8b95ad); font-size: 13px;
+}
+.seg-btn.on { background: var(--accent, #3b82f6); border-color: var(--accent, #3b82f6); color: #fff; }
+
+/* ★ 3.16.90：按钮音效选择面板 */
+.snd-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+.snd-item {
+  padding: 12px 4px; border-radius: 11px; border: 1px solid var(--line, #2a3245);
+  background: transparent; color: inherit; font-size: 14px;
+}
+.snd-item.on { border-color: var(--accent, #3b82f6); background: rgba(59,130,246,.15); }

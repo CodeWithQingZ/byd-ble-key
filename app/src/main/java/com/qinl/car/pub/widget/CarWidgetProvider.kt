@@ -82,7 +82,7 @@ class CarWidgetProvider : AppWidgetProvider() {
         /** 控车中标记超时兜底：超过它就当收尾丢了，按钮恢复可用 */
         private const val BUSY_STALE_MS = 35_000L
 
-        /** 蓝牙路由（解锁/上锁/开尾箱）的收尾等待：执行器内部串行跑完约 3~16s，取中值 */
+        /** 蓝牙路由（解锁/锁车/开尾箱）的收尾等待：执行器内部串行跑完约 3~16s，取中值 */
         private const val BLE_SETTLE_MS = 6_000L
 
         /** 云端路由的收尾等待（云端 2~3s 回执，留余量） */
@@ -213,24 +213,16 @@ class CarWidgetProvider : AppWidgetProvider() {
             root.findViewById<android.widget.TextView>(R.id.w_time)?.run {
                 text = s.timeTxt; setTextColor(s.timeColor)
             }
-            root.findViewById<android.widget.TextView>(R.id.w_battery)?.run {
-                text = s.battery; setTextColor(s.valColor)
-            }
-            root.findViewById<android.widget.TextView>(R.id.w_range)?.run {
-                text = s.range; setTextColor(s.valColor)
-            }
-            root.findViewById<android.widget.TextView>(R.id.w_mileage)?.run {
-                text = s.mileage; setTextColor(s.valColor)
-            }
-            root.findViewById<android.widget.TextView>(R.id.w_lab_energy)?.run {
-                text = s.labEnergy; setTextColor(s.labColor)
-            }
-            root.findViewById<android.widget.TextView>(R.id.w_energy)?.run {
-                text = s.energy; setTextColor(s.valColor)
-            }
-            // 四格静态标签（电量 / 续航 / 总里程）—— 主题联动
-            for (id in intArrayOf(R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage)) {
-                root.findViewById<android.widget.TextView>(id)?.setTextColor(s.labColor)
+            // 四格动态标签 + 数值（★ 3.16.90：数据格内容可在卡片设置里自定义）
+            val labIds = intArrayOf(R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage, R.id.w_lab_energy)
+            val valIds = intArrayOf(R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy)
+            for (i in 0 until WidgetCfg.DATA_N) {
+                root.findViewById<android.widget.TextView>(labIds[i])?.run {
+                    text = s.labs[i]; setTextColor(s.labColor)
+                }
+                root.findViewById<android.widget.TextView>(valIds[i])?.run {
+                    text = s.vals[i]; setTextColor(s.valColor)
+                }
             }
             root.findViewById<android.widget.ImageView>(R.id.w_refresh)?.run {
                 setImageResource(R.drawable.ic_w_refresh)
@@ -263,8 +255,8 @@ class CarWidgetProvider : AppWidgetProvider() {
         private class Snap(
             val title: String, val timeTxt: String, val timeColor: Int,
             val valColor: Int, val labColor: Int,
-            val battery: String, val range: String, val mileage: String,
-            val labEnergy: String, val energy: String,
+            /** ★ 3.16.90：四个数据格（内容可在卡片设置里自定义），vals=数值 labs=标签 */
+            val vals: Array<String>, val labs: Array<String>,
             val bgRes: Int, val bgBmp: Bitmap?,
             val ico: IntArray, val cmd: Array<String>, val busy: BooleanArray,
             val refreshing: Boolean,
@@ -321,23 +313,13 @@ class CarWidgetProvider : AppWidgetProvider() {
                 else -> { timeTxt = "更新时间：$atTxt"; timeColor = labelColor }
             }
 
-            // ② 车况四格（第 4 格智能切换：充电中「充满」/ 已插枪「充电」/ 其余「能耗」）
-            val bat = b?.optDouble("battery", -1.0) ?: -1.0
-            val range = b?.optDouble("ev_range", -1.0) ?: -1.0
-            val mi = b?.optDouble("mileage", -1.0) ?: -1.0
-            val phase = try { b?.optString("charge_phase", "").orEmpty() } catch (_: Throwable) { "" }
-            val leftMin = try {
-                if (b == null || b.isNull("charge_left_min")) 0 else b.optInt("charge_left_min", 0)
-            } catch (_: Throwable) { 0 }
-            val consStr = try { b?.optString("consumption", "").orEmpty() } catch (_: Throwable) { "" }
-            val labEnergy: String
-            val energy: String
-            when {
-                phase == "charging" -> {
-                    labEnergy = "充满"; energy = fmtDurShort(leftMin).ifEmpty { "充电中" }
-                }
-                phase == "gun" -> { labEnergy = "充电"; energy = "已插枪" }
-                else -> { labEnergy = "能耗"; energy = fmtConsumption(consStr) }
+            // ② 车况四格 —— ★ 3.16.90：每格显示什么由卡片设置「车况数据N」决定（WidgetCfg.dataIds）
+            val dataIds = try { WidgetCfg.dataIds(ctx) } catch (_: Throwable) { WidgetCfg.DATAS_DEF }
+            val vals = Array(WidgetCfg.DATA_N) { "--" }
+            val labs = Array(WidgetCfg.DATA_N) { "" }
+            for (i in 0 until WidgetCfg.DATA_N) {
+                val (lab, v) = dataCell(dataIds.getOrElse(i) { "" }, b)
+                labs[i] = lab; vals[i] = v
             }
 
             // ④ 四个键位（智能钮按车况切换；控车中的那枚淡态）
@@ -374,13 +356,58 @@ class CarWidgetProvider : AppWidgetProvider() {
 
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
-                if (bat > 0.0 && bat <= 100.0) "${bat.toInt()}%" else "--",
-                if (range > 0.0) "${range.toInt()}" else "--",
-                if (mi > 0.0) "${mi.toInt()}" else "--",
-                labEnergy, energy, bgRes, bgBmp,
+                vals, labs, bgRes, bgBmp,
                 ico, cmd, busyArr, refreshing.get(),
                 imgA,
             )
+        }
+
+        /**
+         * ★ 3.16.90：单个数据格取值（标签 to 数值字符串）。
+         * 字段口径与 App 车辆页一致（last_brief）；无数据一律 "--"，不编数。
+         */
+        private fun dataCell(id: String, b: JSONObject?): Pair<String, String> {
+            fun num(k: String): Double = try { b?.optDouble(k, -1.0) ?: -1.0 } catch (_: Throwable) { -1.0 }
+            return when (id) {
+                "battery" -> "电量" to
+                    (if (num("battery") > 0.0 && num("battery") <= 100.0) "${num("battery").toInt()}%" else "--")
+                "ev_range" -> "纯电续航" to (if (num("ev_range") > 0.0) "${num("ev_range").toInt()}" else "--")
+                "fuel_range" -> "燃油续航" to (if (num("fuel_range") > 0.0) "${num("fuel_range").toInt()}" else "--")
+                "mileage" -> "总里程" to (if (num("mileage") > 0.0) "${num("mileage").toInt()}" else "--")
+                "consumption" -> "能耗" to fmtConsumption(
+                    try { b?.optString("consumption", "").orEmpty() } catch (_: Throwable) { "" })
+                "in_car_temp" -> "车内温度" to
+                    (if (num("in_car_temp") > -50.0) "${num("in_car_temp").toInt()}°" else "--")
+                "tires" -> "胎压" to tireAvg(b)
+                "energy_smart" -> {
+                    // 智能格：充电中→「充满 X分」/ 已插枪→「充电」/ 其余→能耗（与旧版第 4 格同口径）
+                    val phase = try { b?.optString("charge_phase", "").orEmpty() } catch (_: Throwable) { "" }
+                    val leftMin = try {
+                        if (b == null || b.isNull("charge_left_min")) 0 else b.optInt("charge_left_min", 0)
+                    } catch (_: Throwable) { 0 }
+                    when (phase) {
+                        "charging" -> "充满" to fmtDurShort(leftMin).ifEmpty { "充电中" }
+                        "gun" -> "充电" to "已插枪"
+                        else -> "能耗" to fmtConsumption(
+                            try { b?.optString("consumption", "").orEmpty() } catch (_: Throwable) { "" })
+                    }
+                }
+                else -> "" to "--"
+            }
+        }
+
+        /** 四胎平均胎压（bar，一位小数）；无数据 → "--" */
+        private fun tireAvg(b: JSONObject?): String {
+            return try {
+                val arr = b?.optJSONArray("tires") ?: return "--"
+                if (arr.length() == 0) return "--"
+                var s = 0.0; var n = 0
+                for (i in 0 until arr.length()) {
+                    val v = arr.optDouble(i, Double.NaN)
+                    if (!v.isNaN()) { s += v; n++ }
+                }
+                if (n == 0) "--" else String.format(java.util.Locale.getDefault(), "%.1f", s / n)
+            } catch (_: Throwable) { "--" }
         }
 
         /** 构建一份完整的 RemoteViews（桌面 [render] 用；数据与设置页预览共用 [snap]） */
@@ -390,9 +417,8 @@ class CarWidgetProvider : AppWidgetProvider() {
         ): RemoteViews {
             val v = RemoteViews(ctx.packageName, R.layout.car_widget)
             val s = snap(ctx, size.first, size.second)
-
-            v.setTextViewText(R.id.w_title, s.title)
-            v.setTextViewText(R.id.w_time, s.timeTxt)
+            /* ★ 3.16.90 修订（用户）：「启用开关 + 显示项自定义」撤销 —— 卡片是用户自己添加的，
+               开关无意义；显示布局固定，不自定义。恒按完整布局渲染。 */
             try { v.setTextColor(R.id.w_time, s.timeColor) } catch (_: Throwable) {}
             try { v.setTextColor(R.id.w_title, s.valColor) } catch (_: Throwable) {}
             // 刷新钮：刷新中淡态；**常态显式重置静态图标** —— 动画帧是 partial update 打上去的，
@@ -402,11 +428,20 @@ class CarWidgetProvider : AppWidgetProvider() {
             }
             try { v.setInt(R.id.w_refresh, "setImageAlpha", if (s.refreshing) 90 else 255) } catch (_: Throwable) {}
 
-            v.setTextViewText(R.id.w_battery, s.battery)
-            v.setTextViewText(R.id.w_range, s.range)
-            v.setTextViewText(R.id.w_mileage, s.mileage)
-            v.setTextViewText(R.id.w_lab_energy, s.labEnergy)
-            v.setTextViewText(R.id.w_energy, s.energy)
+            v.setTextViewText(R.id.w_battery, s.vals[0])
+            v.setTextViewText(R.id.w_range, s.vals[1])
+            v.setTextViewText(R.id.w_mileage, s.vals[2])
+            v.setTextViewText(R.id.w_energy, s.vals[3])
+            // ★ 3.16.90：标签也动态（数据格内容可自定义）
+            v.setTextViewText(R.id.w_lab_battery, s.labs[0])
+            v.setTextViewText(R.id.w_lab_range, s.labs[1])
+            v.setTextViewText(R.id.w_lab_mileage, s.labs[2])
+            v.setTextViewText(R.id.w_lab_energy, s.labs[3])
+            // ★★★ 3.16.90 二修（用户「桌面卡片为啥不能更新？点刷新更新时间没有反应」）：
+            //   上一版删「停用态」时把这两行 setTextViewText 一起删了 —— 标题和更新时间
+            //   从此永远停在旧渲染上，刷新拉到新数据也不落文字。必须补回。
+            v.setTextViewText(R.id.w_title, s.title)
+            v.setTextViewText(R.id.w_time, s.timeTxt)
             // ★ 主题联动文字色（数值=白/深一套，标签同套；静态标签三格也一并刷）
             for (id in intArrayOf(
                 R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,
@@ -787,7 +822,7 @@ class CarWidgetProvider : AppWidgetProvider() {
             scope.launch {
                 try {
                     if (action in BLE_ROUTE) {
-                        // 解锁 / 上锁 / 开后备箱：交给与锁屏卡**完全同源**的执行器
+                        // 解锁 / 锁车 / 开后备箱：交给与锁屏卡**完全同源**的执行器
                         // （车况门控 → 蓝牙直控（带链路门控）→ 云端兜底，台账 + 通知/音效一并落地）。
                         try { CarActionRunner.run(app, action, TRIGGER) } catch (_: Throwable) {}
                         delay(BLE_SETTLE_MS)

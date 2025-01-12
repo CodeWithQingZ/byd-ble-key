@@ -106,7 +106,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         /**
          * ★★★ 3.16.56（2026-10-19 实测根因）：**收到执行回显后保持连接 800ms 再断开。**
          *
-         * 现场（PLATE_0010，22:33:49 自动解锁）：
+         * 现场（PLATE_0007，22:33:49 自动解锁）：
          *   GATT 连接 ✓ → MTU 247 ✓ → DK 认证 ✓ → 控制帧 0x05 发出 ✓
          *   → 车机回 `0x24 回显=0x05 结果=1` ✓（1469ms）
          *   → App 立即 finishOnce + 断开
@@ -125,7 +125,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         private const val CTRL_HOLD_MS = 800L
 
         /**
-         * ★★★ 3.16.68（测试车 现场 2026-10-21 01:32:48）：**MTU 与 discoverServices 必须串行**。
+         * ★★★ 3.16.68（PLATE_0001 现场 2026-10-21 01:32:48）：**MTU 与 discoverServices 必须串行**。
          *
          * 现场（锁车联动 windows → lock，息屏）：
          *   `01:32:42 >> 请求 MTU=247（结果 true）`
@@ -289,7 +289,7 @@ class BydBleSignClient private constructor(private val context: Context) {
          *   所以这里把 keyAt(i) 还原成前 2 字节、再拼上 4 字节 payload，合成 6 字节 MAC。
          *
          *   ⇒ 车机的**广播地址**是随机的、每次会变（实测同一真身出现过
-         *     `02:00:00:00:00:26` / `02:00:00:00:00:27` 两个地址），但这段「真身」不变；
+         *     `02:00:00:00:00:09` / `02:00:00:00:00:0A` 两个地址），但这段「真身」不变；
          *     云端下发的 `bluetoothMacAddress` 正是这个真身。
          *     **以前把它当「连接地址」用 ⇒ 永远找不到车**（用户原话：「压根就不存在」）。
          *
@@ -787,7 +787,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         // ★★★ 3.16.x（2026-10-15 定案）：走哪条握手由 explicitlyLegacy() 按**手表端三条件**决定
         //   （authBluetoothProtocol==1 && authBluetoothProtocolState==1 && dk非空 ⇒ 新钥匙；
         //     任一不中 ⇒ 老钥匙）。三个字段全部来自云端同一次扫码/登录下发，不猜、不降级。
-        //   实测定性：测试车 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0010 state 未下发 ⇒ 老钥匙。
+        //   实测定性：PLATE_0001 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0007 state 未下发 ⇒ 老钥匙。
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
         val carProtoState = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO_STATE).trim()
@@ -864,7 +864,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             //   3.7.0 实测发现：VehicleRnd 解析失败时，同一帧又被当成 authResult 解析了一次
             //   （日志里同一条 hex 出现两遍），既误导判断也可能误触发流程，故显式分阶段。
 
-            // ★★★ 3.16.68（测试车 01:32:48 现场）：GATT 操作**串行化** —— MTU 与 discoverServices 不许并发。
+            // ★★★ 3.16.68（PLATE_0001 01:32:48 现场）：GATT 操作**串行化** —— MTU 与 discoverServices 不许并发。
             //   Android 的 GATT 同一时刻只允许一个 pending 操作。requestMtu() 还没回调就调
             //   discoverServices()，后者会被丢弃 / 回到空表，MTU 也跟着 status=133。
             //   现象链：服务表 0 个服务 → 「未找到车控通道」→ 关车窗失败 → 联动链短路
@@ -965,12 +965,12 @@ class BydBleSignClient private constructor(private val context: Context) {
              */
             fun sendCtrlFrame(tag: String) {
                 if (ctrlSent) return
-                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：控制帧改回「软件手表算法优先」，
+                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：控制帧改回「软件手表算法优先」，
                 //   与认证帧同源 —— 整链照抄 3.15.103 那条唯一被实机验证成功过的链，不做混合链。
                 //   铁证：3.15.103 认证帧+控制帧都用软件手表算法 → 认证 2bd8=[1,255] 通过 +
                 //         控制帧回 24e5 执行结果=1 控车成功；3.16.1 两者都用原厂 so → 认证 2bd8=60 拒绝。
                 //   DATA = e5 ‖ cmd ‖ counter(BE16) ‖ ff×8；cmd 就是上层车控码本体
-                //   （0x05 解锁/0x07 上锁/0x1a 开尾箱/0x18 关尾箱/0x0a 闪灯，与 CALIBRATED_CODES 同域）。
+                //   （0x05 解锁/0x07 锁车/0x1a 开尾箱/0x18 关尾箱/0x0a 闪灯，与 CALIBRATED_CODES 同域）。
                 //   会话随机数取自本次 DK 会话（BleAuthSession.carRnd8/appRnd8）。
                 //   原厂 so 保留作对照 —— 仅当软件帧造不出来时才用它。
                 val car8 = dkSess?.carRnd8
@@ -1130,7 +1130,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                         val ch = pickChannels(gatt)
                         if (ch == null) {
                             val svcN = try { gatt.services?.size ?: 0 } catch (_: Throwable) { 0 }
-                            // ★★★ 3.16.68（测试车 01:32:48）：服务表**为空** = 车机 ATT 表还没编织好
+                            // ★★★ 3.16.68（PLATE_0001 01:32:48）：服务表**为空** = 车机 ATT 表还没编织好
                             //   （刚被闹钟/CDM 唤醒）。这时**不重连**，就在这条 GATT 上原地再拉一次 ——
                             //   复用同一条会话 ⇒ 零新增连接、不碰扫描配额、不打断常连探针的让路时序。
                             if (svcN == 0 && discRetry < DISC_RETRY_MAX) {
