@@ -1751,6 +1751,47 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
+     * ★★★ 3.14.155（用户 2026-10-07：「加入自动检测更新 每次版本更新需要我通过
+     * 你才能下发更新通知 并且要带更新内容 不强制」）。
+     *
+     * 四个入口，全部围绕 [com.qinl.car.pub.UpdateChecker]：
+     *   · [checkUpdateNow] —— 设置页「检查更新」按钮：**手动**，不受 24 小时节流、
+     *     也不因"已忽略"而隐瞒（用户主动问就必须给确定结果）；
+     *   · [autoCheckUpdate] —— 由 MainActivity 在启动后 / 回到前台调用：**自动**，24 小时节流；
+     *   · [openUpdateUrl]  ——「立即更新」：交给系统浏览器打开下载页（**不加任何新权限**）；
+     *   · [ignoreUpdate]   ——「稍后再说」：记下版本号，之后不再自动打扰（非强制）。
+     *
+     * ★ 发布闸门在**作者端**（有没有 update.json），App 侧只负责"查 + 提示"，见 UpdateChecker 注释。
+     */
+    @JavascriptInterface
+    fun checkUpdateNow() {
+        com.qinl.car.pub.UpdateChecker.check(act, true) { res -> push("onUpdate", res.toString()) }
+    }
+
+    /** 自动检查（启动后 / 回到前台）—— 内部 24 小时节流；不满足条件时**不会有任何回调** */
+    fun autoCheckUpdate() {
+        com.qinl.car.pub.UpdateChecker.check(act, false) { res -> push("onUpdate", res.toString()) }
+    }
+
+    @JavascriptInterface
+    fun openUpdateUrl(u: String) {
+        if (!com.qinl.car.pub.UpdateChecker.openDownload(act, u)) {
+            push(
+                "onUpdate",
+                JSONObject().put("has", true).put("cur", com.qinl.car.pub.UpdateChecker.currentVersionName(act))
+                    .put("err", "打开下载页失败 —— 请到群里找作者要安装包").toString()
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun ignoreUpdate(vc: String) {
+        val n = vc.trim().toIntOrNull() ?: 0
+        if (n > 0) com.qinl.car.pub.UpdateChecker.ignore(act, n)
+        nativeLog("更新提醒：已选「稍后再说」（v$n 之后不再自动提示，设置页仍可手动检查）")
+    }
+
+    /**
      * ★★★ 2026-10-01（F3 修复）：触觉反馈。
      *
      * 这个方法是**补上一个从来没有过的实现**：

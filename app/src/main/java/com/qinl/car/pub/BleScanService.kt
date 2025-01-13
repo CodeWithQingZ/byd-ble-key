@@ -621,22 +621,18 @@ class BleScanService : Service() {
             log("★[自愈] 看门狗闹钟拉起成功 → 服务已恢复（屏=${if (isScreenOn()) "亮" else "灭"}）")
             try { goForeground(notificationText()) } catch (_: Throwable) {}
         }
-        val ok = hasPermissions(this)
-        if (!ok) {
-            log("✗ 缺少蓝牙权限，服务无法启动 —— 请到「系统设置 → 应用 → BYD 控车 → 权限」里允许「附近的设备」")
-        }
-            try {
+        // ★★★ 3.14.155：这里原来还有一段「val ok = hasPermissions() → 缺权限就停」的**重复**判断
+        //   （151 的老写法），现已被开头的同款前置检查（3.14.152）完整覆盖，删掉 ——
+        //   同一件事只留一个出口，否则两份判断将来必然分叉。
+        //   走到这里 `hasPermissions` 必然为真（缺权限在上面就 return 了）。
+        try {
             // ★ 3.14.31：不再写死/不再取裸状态词 —— 统一走实时仪表盘文本。
             //   （这两个调用点就是「通知一直显示未知」被反复重置的地方：
             //    :guard 每分钟触发一次 onStartCommand，每次都会走到这里。）
             // ★ 3.14.44：改走 goForeground()，顺手把 foregroundServiceType 显式声明上。
-            goForeground(if (ok) notificationText() else "缺少蓝牙权限，已暂停")
+            goForeground(notificationText())
         } catch (e: Throwable) {
             log("后台蓝牙服务没能进前台：" + (e.message ?: e.javaClass.simpleName))
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (!ok) {
             stopSelf()
             return START_NOT_STICKY
         }

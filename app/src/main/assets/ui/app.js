@@ -1581,6 +1581,32 @@
   $('btnTutorial').addEventListener('click', function () { $('sheetTutorial').hidden = false; });
   $('tutClose').addEventListener('click', function () { $('sheetTutorial').hidden = true; });
 
+  /* ★★★ 3.14.155：检查更新 —— 手动入口（原生侧手动检查不节流，问了就给确定结果） */
+  $('btnCheckUpdate').addEventListener('click', function () {
+    haptic('light');
+    updManual = true;
+    toast('正在检查更新…');
+    call('checkUpdateNow');
+  });
+
+  /* 「稍后再说」—— 记下版本号，之后**不再自动弹**（非强制）；设置页随时能手动查 */
+  $('btnUpdLater').addEventListener('click', function () {
+    $('sheetUpdate').hidden = true;
+    if (updState && updState.versionCode) call('ignoreUpdate', String(updState.versionCode));
+    toast('好的，不再自动提醒这一版（设置页可随时手动检查）');
+  });
+
+  /* 「立即更新」—— 交给系统浏览器打开下载页：**不加任何权限、不做静默安装** */
+  $('btnUpdGo').addEventListener('click', function () {
+    if (!updState) return;
+    var u = (updState.apkUrl || '').trim();
+    if (!u) { toast('作者还没给下载地址，请到群里找作者要安装包', 'warn'); return; }
+    haptic('light');
+    call('openUpdateUrl', u);
+    $('sheetUpdate').hidden = true;
+    toast('已打开下载页；装完覆盖安装即可（同一签名，数据不会丢）');
+  });
+
   // ★ 3.14.6：导出日志按钮已随日志功能一并移除
 
   $('btnRefresh').addEventListener('click', function () { refreshStatus(false, true); });
@@ -1605,6 +1631,12 @@
     }, { passive: true });
     content.addEventListener('touchend', function () { pulling = false; }, { passive: true });
   })();
+
+  /* ★★★ 3.14.155：更新检查的界面状态
+     updState  = 最近一次检查结果（「稍后/立即更新」都要用它）
+     updManual = 这一次是不是用户手动点的「检查更新」——
+                 手动时无论结果如何都要回一句明确反馈，自动检查则**静默**。 */
+  var updState = null, updManual = false;
 
   /* ═══════════ 原生 → JS 回调 ═══════════ */
   window.Q = {
@@ -1643,6 +1675,29 @@
         if (lastManual) toast('车况刷新失败：' + msg, 'err');
       }
     },
+    /* ★★★ 3.14.155：更新检查结果（原生 UpdateChecker 回调）
+         r.has === true  → 有新版本：把弹层填好再弹出来
+         r.has === false → 没有更新；用户手动点时用 r.err 给一句明确答复，
+                            自动检查（updManual=false）**静默处理，不打扰**。 */
+    onUpdate: function (s) {
+      var r = json(s, {}) || {};
+      updState = r;
+      if (updManual) {
+        updManual = false;
+        if (!r.has) {
+          var e = r.err || '已是最新版本';
+          toast(e, e.indexOf('已是最新') >= 0 ? 'ok' : 'warn');
+        }
+      }
+      if (!r.has) return;
+      $('updSub').textContent = '新版本 ' + (r.versionName || '--') + '（当前 ' + (r.cur || '--') + '）';
+      $('updLog').textContent = (r.changelog || '').trim() || '（作者未填写更新说明）';
+      $('updHint').textContent = (r.apkUrl || '').trim()
+        ? '更新完全自愿：不更新也能照常用，功能不会因为版本旧被停用。'
+        : '作者还没给下载地址 —— 请到群里找作者要安装包。';
+      $('sheetUpdate').hidden = false;
+    },
+
     onCmd: function (s) {
       var r = json(s, {}) || {};
       $$('.ctl').forEach(function (b) { b.classList.remove('busy'); });

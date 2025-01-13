@@ -573,16 +573,28 @@
       <div class="card">
         <div class="sec-inline">关于</div>
         <div class="kv"><span class="kv-k">版本</span><span class="kv-v" id="abVersion">--</span></div>
+        <!-- ★★★ 3.14.155：手动「检查更新」入口（自动检查之外的第二条路）。
+             自动检查有没有新版本，由作者端放不放 update.json 决定；这里只是让用户想查就查。 -->
+        <div class="ble-actions">
+          <button class="btn btn-ghost" id="btnCheckUpdate">🔄 检查更新</button>
+        </div>
+        <div class="hint" id="updateHint">启动时自动检查一次；有新版本会在这里和通知里提示（<b>不强制更新</b>）。</div>
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
         <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">lele</span></div>
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
         <div class="about-author">
           <p><b>关于作者 · lele</b></p>
           <p>本项目<b>完全公益免费</b>，不收取任何费用，也没有任何隐藏收费项。</p>
-          <p>App <b>不含任何后门</b>：不偷偷收集、不上传你的任何数据。你的比亚迪账号、
-             蓝牙钥匙等敏感信息，全部只保存在<b>你自己的手机</b>上（加密存储），
-             <b>不经过任何服务器、任何第三方</b>：App 直接跟比亚迪官方云端通信。
-             代码干什么、数据去哪，全部清清楚楚。</p>
+          <p>App <b>不会偷偷收集任何东西</b>：不读通讯录、相册、短信，也不记录你的位置轨迹。
+             你的比亚迪账号、蓝牙钥匙等敏感信息，全部只保存在<b>你自己的手机</b>上（加密存储），
+             控车时是 App <b>直接跟比亚迪官方云端通信</b>，不经过作者。</p>
+          <!-- ★★★ 3.14.155：加了「自动检测更新」之后，旧口径（声称数据完全不落任何服务器）已不成立
+               —— 自动检查会主动连作者端。必须如实写清这仅有的两处联网，别糊弄用户。 -->
+          <p>只有两处会连到作者这边，而且<b>都跟你打过招呼</b>：<br>
+             ·「上传日志」——<b>只有你自己点</b>，才会把运行日志（含车机蓝牙标识）发出去，用来帮作者查问题；<br>
+             ·「检查更新」——启动时自动查一次有没有新版本（<b>只读取</b>版本号和更新说明，不上传任何东西），
+               有新版会提醒你，<b>更不更新完全随你</b>。</p>
+          <p>除此之外，没有任何后台上报。代码干什么、数据去哪，全部清清楚楚。</p>
           <p>如果它帮到了你，欢迎分享给身边的朋友。有问题或建议随时联系我：
              <b>your@email.com</b></p>
         </div>
@@ -720,6 +732,24 @@
     </div>
     <div class="sheet-actions">
       <button class="btn btn-primary" id="tutClose">我知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- ★★★ 3.14.155：更新弹层（作者端放行了 update.json 且版本比本机新时才弹）★★★
+     三条硬约束都体现在这里：
+       · 带更新内容 —— 正文就是 update.json 的 changelog（按行渲染）；
+       · 不强制     —— 只有「稍后再说 / 立即更新」两个按钮，点稍后即不再自动打扰；
+       · 作者可撤回 —— 作者把 update.json 删掉，这一层就再也不会出现。 -->
+<div class="sheet" id="sheetUpdate" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">🎉 有新版本可用</div>
+    <div class="sheet-sub" id="updSub">正在读取…</div>
+    <pre class="log" id="updLog" style="max-height:42vh;white-space:pre-wrap">—</pre>
+    <div class="hint" id="updHint">更新完全自愿：不更新也能照常用，功能不会因为版本旧被停用。</div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnUpdLater">稍后再说</button>
+      <button class="btn btn-primary" id="btnUpdGo">立即更新</button>
     </div>
   </div>
 </div>

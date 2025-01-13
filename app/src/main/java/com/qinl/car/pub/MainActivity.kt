@@ -392,6 +392,14 @@ class MainActivity : AppCompatActivity() {
     /** ★ 3.14.152：界面是否在前台 —— 电池授权页只在前台时才自动跳（避免在后台把设置页顶到用户脸上）。 */
     private var uiResumed = false
 
+    /**
+     * ★★★ 3.14.155：上一次「回到前台」时看到的**权限缺失清单**（用于日志节流）。
+     *
+     * 每次 onResume 都查一遍 `missingPermissions()`，缺的一样就不重复写日志 ——
+     * 否则用户来回切页会把「权限缺失」刷满整个运行日志。
+     */
+    private var lastMissingPermsKey = ""
+
     private fun ensureBatteryWhitelist() {
         if (batteryAsked) return
         try {
@@ -441,8 +449,61 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         uiResumed = true   // ★ 3.14.152：电池授权页的自动跳转只在前台时执行（见 ensureBatteryWhitelist）
+
+        // ★★★ 3.14.155（用户 2026-10-07：「改了之后现在 APP 为什么连接不到蓝牙呀」）：
+        //   **把「权限齐了就补拉蓝牙服务」补成每次回到前台都兜底一次**。
+        //
+        //   根因（这是 152 自己引入的回归，别怪权限）：
+        //     151 时代缺权限时靠 BleScanService.onDestroy 的「2 秒后复活」循环兜底 ——
+        //     用户在权限框里一点「允许」，**下一轮循环（≤2 秒）就把服务正常拉起来了**，
+        //     所以体感是「授权后马上就能连车」。
+        //     152 为修闪退把这个循环砍掉（缺权限不排自愈），**却没有补上等价的自愈路径**：
+        //     153 只在 launcher（系统权限框的回调）里补拉一次，覆盖不到这两条现实路径 ——
+        //       · 用户是去「系统设置 → 应用 → 权限」里手动开的权限（不走权限框回调）；
+        //       · 权限框被系统置为「不再询问」，或用户先拒绝、过后才去设置里改。
+        //     ⇒ 结果就是「权限明明给过了，蓝牙还是连不上」。
+        //
+        //   修法：改成**事件驱动**的兜底（不是定时循环，不耗电）——
+        //     权限齐 + 服务没在跑 → 拉一次；start() 本身幂等，重复调无害。
+        //     权限缺 → 只记一条（按缺失清单节流），方便用户上传日志后一眼定位。
+        try {
+            val missing = com.qinl.car.pub.BleScanService.missingPermissions(this)
+            if (missing.isEmpty()) {
+                lastMissingPermsKey = ""
+                if (!com.qinl.car.pub.BleScanService.isRunning) {
+                    com.qinl.car.pub.BleScanService.start(this)
+                    AppLog.add("回到前台：蓝牙权限已就绪、但服务没在跑 → 已补拉蓝牙守护服务")
+                }
+            } else {
+                val key = missing.joinToString(",") { it.substringAfterLast('.') }
+                if (key != lastMissingPermsKey) {
+                    lastMissingPermsKey = key
+                    AppLog.add(
+                        "回到前台：蓝牙仍缺权限 [$key] → 蓝牙与自动解锁不可用。" +
+                            "请到「系统设置 → 应用 → BYD 控车 → 权限」允许「附近的设备」与「位置」"
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            AppLog.add("回到前台补拉蓝牙服务异常 " + (t.message ?: t.javaClass.simpleName))
+        }
+
         bridge?.attachBleLog()
         web.postDelayed({
+            // ★★★ 3.14.155：回到前台顺手查一次更新（内部 24 小时节流 —— 开关 App 再勤也不会
+            //   反复去打作者服务器）。若这次是**点更新通知进来的**，改成强制检查（绕过节流），
+            //   保证用户点了通知就一定能看到更新弹层，而不是"点了没反应"。
+            try {
+                if (intent?.getBooleanExtra("openUpdate", false) == true) {
+                    intent.removeExtra("openUpdate")   // 只处理一次，别在后续 onResume 里重复弹
+                    AppLog.add("从更新通知进入 → 立即检查更新（绕过 24 小时节流）")
+                    bridge?.checkUpdateNow()
+                } else {
+                    bridge?.autoCheckUpdate()
+                }
+            } catch (t: Throwable) {
+                AppLog.add("检查更新异常 " + (t.message ?: t.javaClass.simpleName))
+            }
             bridge?.pushBleState()
             // ★★★ 3.14.71（用户 2026-10-01：「APP 后台待了一段时间，切回前台获取不到
             //   车况，一直停在 20 分钟前」）：
