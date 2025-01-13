@@ -118,6 +118,18 @@ object WatchCloud {
     private const val CTRL_POLL = 10
     private const val CTRL_GAP_MS = 1500L
 
+    /**
+     * ★★★ 3.20.38（用户 2026-10-27 三个诊断包定案）：**车况点多「多旧」就不算数**。
+     *
+     * `time == 0` 只代表「车机从来没把数推上云」，**拦不住陈旧快照**。
+     * 实证 diag-20261027-191114：19:10:18 拿到的 `time=1793098742` = **18:59:02**，滞后 11 分 16 秒，
+     * 里面 `leftFrontDoor=0` 是十几分钟前的门 —— 拿它判"门没开"纯属瞎判。
+     *
+     * 正常情况 `vehicleRealTimeRequest` 触发后 1~3 秒车机就推上来了（实测 time 与实际时间
+     * 相差 0~1 秒），30 秒足够宽松；超了就是云端把旧缓存当结果返回。
+     */
+    private const val DOOR_STALE_SEC = 30L
+
     /** 串号有效期（内存持有；过期后下次云控自动重新触发车况取新串号）。 */
     private const val SERIAL_TTL_MS = 10 * 60 * 1000L
 
@@ -282,6 +294,189 @@ object WatchCloud {
             m[k] = o.opt(k)
         }
         return m
+    }
+
+    /**
+     * ★★★ 用户 2026-10-26（诊断 `diag-20261026-235333` 定位）：**「拉门上电」的云端判据**。
+     *
+     * ## 为什么必须放在扫码线（这条注释是本功能唯一的成因记录，别再挪回账户线）
+     * 3.20.26 第一版把它写成了 `BydLocal.awaitDriverDoorOpen()`（账户域 `withSession`）。
+     * 而本 App 的产品前提就是**不要比亚迪账号密码**、只有扫码会话（3.16.32 定案）。
+     * 现场日志铁证（PLATE_0001 / 02:00:00:00:00:01）：
+     *   · `拉门上电：云端判据异常：还没填比亚迪账号 / 密码` × 6 次，每次都 `云端 0 次都没读到…`；
+     *   · 同一分钟里 `[WatchCloud] 车况 OK：106 字段` —— **扫码线本来就是通的**。
+     * ⇒ 不是轮询写错，是**通道选错**：一条永远走不通的路，功能等于不存在。
+     * 这与 3.16.32 给「临时下车判熄火」修的坑一字不差，结论照抄：只走扫码线。
+     *
+     * ## 它做什么
+     *   ① `vehicleRealTimeRequest` 触发、拿 requestSerial；**每采到一份有效快照就重新触发一次**；
+     *   ② 每 [intervalMs] 一次 `vehicleRealTimeResult`，最多 [maxPolls] 次；
+     *      ★ 3.20.31（用户 2026-10-27「窗口期 60 秒」）：调用方传的是
+     *      `BleRuntime.doorStartCloudMaxPolls()`（按 60s 窗算出来的 **60 次**），
+     *      不再是写死的 5 次 —— 5 次只覆盖 8 秒，人还没走到车门窗就关了。
+     *   ③ 读到 `leftFrontDoor == 1`（主驾驶门开）立即返回，
+     *      同一条报文的 `powerGear == 3` 一并带回 —— 调用方据此保住
+     *      「车已上电就不再补发 0x02」的安全闸，云端判据不能成为绕过它的后门。
+     *
+     * ## ★★★ 3.20.38（用户 2026-10-27，三个诊断包定案）：**60 次轮询其实只采样 1 次**
+     *
+     * 病灶（3.20.37 及以前）：只在上边触发**一次** request，拿到一个串号后，
+     * 后面 60 次 `vehicleRealTimeResult` **全查同一个串号**。
+     * 而 fact（diag-20261027-192238 量化）：19:20:05 布防 → 19:20:47 才出现下一个 request，
+     * **42 秒里 request 发了 0 次、result 打了 40 次**。
+     * 云端对同一个串号返回的是**那一次的快照**，不会因为多问几遍就变新 ⇒
+     * 采样点只有布防后那 1 秒（人还在 -60 没到车门，门当然关着），
+     * 之后人拉门 / 上车 / 上电的 44 秒**一次也没采到**。
+     *
+     * 对照（同一个包，同一小时）：`getStatusNow` 走同一条云端接口、但它**每次都重新 request** ——
+     * 19:19:08 `powerGear=3` → 19:19:13 `powerGear=1`，**5 秒就抓到**。
+     * ⇒ 不是云端抓不到瞬时事件，是我们自己没再去问。
+     *
+     * 修法：**每采到一份有效快照就把串号作废、下一轮重新触发**（`needNewSerial`）。
+     * 节奏变成「触发 → 查到值 → 触发 → 查到值」，60 次窗 ⇒ 约 30 次真采样（每 2 秒一次）。
+     * 顺带把 `time` 换算成**数据龄**打进日志，并加 [DOOR_STALE_SEC] 新鲜度闸。
+     *
+     * ## 字段口径（与账户线同源，权威 pybyd_china `models/realtime.py`）
+     *   · `leftFrontDoor`：0=关 / 1=开 / -1=未上报；
+     *   · `leftFrontDoorLock`：1=未锁 / 2=已锁（解锁后仍是 2 ⇒ 云端没刷新，door 值不可信）；
+     *   · `powerGear`：3 = ON（已上电）；
+     *   · `time`：车机把数推上云的时刻（秒级 epoch）。`0` = 还没推上来；
+     *     与当前时间差 = **数据龄**，超过 [DOOR_STALE_SEC] 一律不采信（陈旧快照）。
+     *
+     * ⚠ 读不到只如实返回 `open=false` + 实际读了几次，**不替调用方断言"没人拉门"**
+     *   （可能是没扫码会话 / 车机没上报 / 云端给旧缓存 / 真没拉）。整窗结束时另打一行
+     *   「采信 N 次 / 陈旧 M 次 / 触发 K 次串号」，让下一次排查一眼看出是哪一种。
+     */
+    suspend fun awaitDriverDoorOpen(
+        maxPolls: Int = 5,
+        intervalMs: Long = 1_000L
+    ): com.qinl.car.pub.byd.BydLocal.DoorProbeResult = withContext(Dispatchers.IO) {
+        val (c, vin, vb) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
+        val version = c.appVersion ?: WatchApiClient.WATCH_APP_VERSION
+
+        fun intOf(m: Map<String, Any?>, k: String): Int? {
+            val v = m[k] ?: return null
+            return (v as? Number)?.toInt() ?: v.toString().trim().toIntOrNull()
+        }
+
+        var serial = ""
+        var needNewSerial = true
+        var poll = 0
+        var reqOk = 0
+        var freshPolls = 0
+        var stalePolls = 0
+        var lastPowered: Boolean? = null
+        var lastDoor: Int? = null
+        var lastLock: Int? = null
+
+        fun msgOf(e: Throwable) = e.message?.take(70) ?: e.javaClass.simpleName
+
+        while (poll < maxPolls) {
+            if (poll > 0) delay(intervalMs)
+            poll++
+
+            /* ① 换串号（3.20.38 核心）：
+               `vehicleRealTimeResult` 返回的是**该 requestSerial 对应的那一份快照**，
+               不是「当前最新」。3.20.37 及以前只在开头 request 一次、后面 60 次全查同一个串号
+               ⇒ 60 次"轮询"实质只有 1 次采样（实测见下方 3.20.38 注释）。
+               现在：拿到一次有效值就立刻换新串号，每次采样都是新触发出来的。 */
+            if (needNewSerial) {
+                val got = try {
+                    netWrap("拉门判据·触发") {
+                        c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+                    }.optString("requestSerial", "")
+                } catch (e: Throwable) {
+                    AppLog.add("[$TAG] 拉门判据·第 $poll 次触发失败：${msgOf(e)}")
+                    ""
+                }
+                if (got.isNotEmpty()) {
+                    serial = got
+                    needNewSerial = false
+                    reqOk++
+                } else if (serial.isEmpty()) {
+                    continue   // 一个串号都没有，这一轮没法查
+                }
+            }
+
+            /* ② 读这份串号的结果。刚触发的那一次多半还是 time=0（车机还没推上来），
+               下一轮再查同一个串号即可 —— 不浪费轮次，也不重复触发。 */
+            val r = try {
+                netWrap("拉门判据·轮询") {
+                    c.vehicleRealTimeResult(
+                        vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
+                    )
+                }
+            } catch (e: Throwable) {
+                // 单次失败不打断整条判据：还有下一次机会（最常见是息屏瞬间的 DNS/超时）
+                AppLog.add("[$TAG] 拉门判据·第 $poll 次取车况失败：${msgOf(e)}")
+                continue
+            }
+            val m = jsonToMap(r)
+            val t = (m["time"] as? Number)?.toLong()
+                ?: m["time"]?.toString()?.trim()?.toLongOrNull() ?: 0L
+            if (t == 0L) {
+                // 不每轮打：一窗 60 次会刷满诊断包
+                if (poll <= 3 || poll % 10 == 0) {
+                    AppLog.add("[$TAG] 拉门判据·第 $poll 次：车机还没把数推上云（time=0）→ 不采信")
+                }
+                continue
+            }
+
+            val ageSec = System.currentTimeMillis() / 1000 - t
+            val d = intOf(m, "leftFrontDoor")
+            val lk = intOf(m, "leftFrontDoorLock")
+            val pg = intOf(m, "powerGear")
+            val pw = pg?.let { it == 3 }
+            if (pg != null) lastPowered = pw
+
+            /* ③ 新鲜度闸（3.20.38 新增）：`time != 0` 只能证明「车机曾把数推上云」，
+               **拦不住陈旧快照** —— diag-20261027-191114 实证 19:10:18 拿到的
+               `time=1793098742` 是 18:59:02 的数据，滞后 11 分 16 秒。
+               这种数据里的 door=0 毫无意义，必须丢掉并重新触发。 */
+            if (ageSec > DOOR_STALE_SEC) {
+                stalePolls++
+                if (stalePolls == 1 || poll == maxPolls || poll % 10 == 0) {
+                    AppLog.add(
+                        "[$TAG] 拉门判据·第 $poll/$maxPolls 次：读到 ${ageSec}s 前的陈旧快照" +
+                            "（门=$d 锁=$lk 上电=$pg）→ 不采信，重新触发"
+                    )
+                }
+                needNewSerial = true
+                continue
+            }
+            freshPolls++
+
+            if (d == 1) {
+                AppLog.add(
+                    "[$TAG] 拉门判据·第 $poll 次：leftFrontDoor=1（主驾驶门开）→ 命中" +
+                        "｜上电=$pg 锁=$lk 数据龄=${ageSec}s 串号=${serial.take(8)}…"
+                )
+                return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(true, pw, poll)
+            }
+
+            /* ★★★ 3.20.31（用户 2026-10-27 窗口 60 秒）：**不能每轮都打一行**
+               （一次解锁就刷 57 行日志，诊断包会被灌满）。
+               只在三种时机落笔：第 1 次 / 读到值变了 / 每 10 轮一条进度。
+               ★ 3.20.38：值变了要把锁位一起带上 —— 解锁后 `leftFrontDoorLock` 该从 2 变 1，
+                 不变说明云端压根没刷新（这是判断"真没开门"还是"数据没来"的唯一依据）。 */
+            val changed = lastDoor != d || lastLock != lk
+            if (poll == 1 || changed || poll % 10 == 0) {
+                AppLog.add(
+                    "[$TAG] 拉门判据·第 $poll/$maxPolls 次：" +
+                        (if (d == null) "leftFrontDoor 字段缺失" else "leftFrontDoor=$d（不是 1）") +
+                        " 锁=$lk 上电=$pg 数据龄=${ageSec}s" +
+                        (if (poll % 10 == 0 && !changed) "（窗内继续等）" else "")
+                )
+            }
+            lastDoor = d
+            lastLock = lk
+            needNewSerial = true   // 这份快照已经用过了，下一轮换新的
+        }
+        AppLog.add(
+            "[$TAG] 拉门判据·整窗结束：${poll} 次里采信 $freshPolls 次（陈旧 $stalePolls 次）" +
+                "，共触发 $reqOk 次串号"
+        )
+        com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, lastPowered, poll)
     }
 
     /** 把扫码会话里的车牌/车型写进 CredentialManager（账户线同键；为空才写，避免互踩）。

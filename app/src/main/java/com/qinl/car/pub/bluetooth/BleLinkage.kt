@@ -3,8 +3,10 @@ package com.qinl.car.pub.bluetooth
 import android.content.Context
 import android.util.Log
 
+import com.qinl.car.pub.AdvancedConfig
 import com.qinl.car.pub.CredentialManager
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -140,6 +142,28 @@ object BleLinkage {
         }
 
     /**
+     * ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，
+     *   让用户根据他自己的车辆去自定义。默认就是二五版本的」—— **步骤之间的间隔**（ms，0 = 不等）。
+     *
+     * 为什么需要它（2026-10-25 07:28 本车 pub-logs 硬证据，同一台车同样车况）：
+     *   · 0x07 锁车 result=1 → **40ms** 后发 0x09 熄火 → **结果=65（0x41「车端操作失败」）**
+     *   · 锁车后隔 **2 秒** 再发 0x09 → **结果=1**，随后 0x3D 车况 READY 1→0，**车真熄火**
+     * ⇒ 车机执行完一条指令有个处理窗口，紧跟的第二条会被直接拒，与“锁车后不许熄火”无关。
+     *   窗口长短逐车型不同（有的几百毫秒够，有的要 1.5~2 秒），所以不写死，交给用户按自己的车填。
+     *   ★ 3.20.33（用户 2026-10-27「把联动延时默认值改成 500ms」）：**默认改为 500**。
+     *   3.20.25~3.20.32 的默认 0（背靠背连写）在PLATE_0003 上让后面的步骤容易被车机丢掉；
+     *   500ms 给车机留出执行窗口，整链只多花 (步数-1)×500ms。
+     *
+     * 配置：`AdvancedConfig.linkage.stepGapMs`（0~3000，默认 500；界面在设置页「锁车动作」卡，
+     * 桥方法 setLockGap / st.lockGapMs）。**每轮现读** ⇒ 改完下一次锁车即生效，不用重启。
+     */
+    fun lockStepGapMs(): Long = try {
+        AdvancedConfig.long("linkage.stepGapMs").coerceIn(0L, 3_000L)
+    } catch (_: Throwable) {
+        500L
+    }
+
+    /**
      * ★★★ 3.16.35：**这条失败是不是「链路级」**（连不上 / 握手不过 / 服务发现失败 / 超时 / 断开）。
      *
      * 只有链路级失败才值得短路后续步骤 —— 链路都不通，后面每步都要重新建连握手，
@@ -251,6 +275,14 @@ object BleLinkage {
         //   ★ 3.16.74：码值改取官方 so（见 lockChain 里同款说明）。
         val lockCode = codeOf("LOCK") ?: 0x07
         val chain = if (manual) listOf(Step("lock", "锁车", lockCode)) else lockChain()
+        // ★★★ 3.20.26（用户 2026-10-26）：步骤间隔（用户可填 0~3000，见 [lockStepGapMs]）。
+        //   ★ 3.20.33（用户 2026-10-27）：默认从 0 改为 **500ms** —— 背靠背连写时后面的步骤
+        //     容易被车机丢掉（PLATE_0003 实测），留半秒执行窗口。
+        //   ⚠ 只有多步链才有意义；单条锁车（手动点锁车）不受影响。
+        val gapMs = lockStepGapMs()
+        if (chain.size > 1 && gapMs > 0L) {
+            onStep?.invoke("联动链：${chain.size} 步，步骤间隔 ${gapMs}ms（设置里可改，0 = 不等待）")
+        }
         val client = BydBleSignClient.getInstance(ctx)
         var okCount = 0
         var lockOk = false
@@ -304,7 +336,18 @@ object BleLinkage {
                 // 能走到这里 = aborted 且这一步是「锁车」：前面虽然放弃了，锁车单独再试一次。
                 onStep?.invoke("锁车：（前面步骤已放弃）锁车是必选步，仍单独再试一次")
             }
+            // ★★★ 3.20.26（用户 2026-10-26「联动 500 毫秒间隔」）：**步骤之间加回可配置的等待**。
+            //
+            //   3.14.104 当时去掉的是写死的 3 秒 —— 那会儿每步都要「新建连接 + 握手」，
+            //   本身就有天然间隔，再空等纯属白慢。
+            //   3.16.69 起整链复用同一条长连接、每步只写一帧 ⇒ 两步间隔变成**几十毫秒**，
+            //   车机来不及处理，紧跟的第二条被直接拒（0x41 车端操作失败）。
+            //   ⇒ 间隔从"写死 0"改成"用户可填"，**默认仍是 0**（= 3.20.25 行为，见 [lockStepGapMs]）；
+            //   谁的车会被拒，谁自己填 1000~2000。
+            //   ⚠ 只在**真正要发**的步骤前等：被 aborted 跳过的步骤不占时间。
+            if (i > 0 && gapMs > 0L) delay(gapMs)
             // ★ 3.14.104（用户：「联动指令中间不要加延时了」）：**步骤间不再等待**。
+            //   ⚠ 3.20.26 起有 [gapMs] 的可配置间隔（默认 0，即不等待），这句描述的就是它的默认值。
             //   顺序仍严格保证 —— 每步是独立 GATT 会话，且 executeSignedCommand 会等到
             //   车端回执行结果帧（最长 3 秒）才返回，所以下一步天然排在上一步之后，
             //   不会并发、不会乱序，只是不再额外空等。

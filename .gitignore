@@ -41,3 +41,6 @@ _*.log
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---- 现场诊断包（用户隐私，不入库）----
+_diag*/

@@ -106,7 +106,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         /**
          * ★★★ 3.16.56（2026-10-19 实测根因）：**收到执行回显后保持连接 800ms 再断开。**
          *
-         * 现场（PLATE_0007，22:33:49 自动解锁）：
+         * 现场（PLATE_0004，22:33:49 自动解锁）：
          *   GATT 连接 ✓ → MTU 247 ✓ → DK 认证 ✓ → 控制帧 0x05 发出 ✓
          *   → 车机回 `0x24 回显=0x05 结果=1` ✓（1469ms）
          *   → App 立即 finishOnce + 断开
@@ -289,7 +289,7 @@ class BydBleSignClient private constructor(private val context: Context) {
          *   所以这里把 keyAt(i) 还原成前 2 字节、再拼上 4 字节 payload，合成 6 字节 MAC。
          *
          *   ⇒ 车机的**广播地址**是随机的、每次会变（实测同一真身出现过
-         *     `02:00:00:00:00:09` / `02:00:00:00:00:0A` 两个地址），但这段「真身」不变；
+         *     `02:00:00:00:00:04` / `02:00:00:00:00:0E` 两个地址），但这段「真身」不变；
          *     云端下发的 `bluetoothMacAddress` 正是这个真身。
          *     **以前把它当「连接地址」用 ⇒ 永远找不到车**（用户原话：「压根就不存在」）。
          *
@@ -787,7 +787,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         // ★★★ 3.16.x（2026-10-15 定案）：走哪条握手由 explicitlyLegacy() 按**手表端三条件**决定
         //   （authBluetoothProtocol==1 && authBluetoothProtocolState==1 && dk非空 ⇒ 新钥匙；
         //     任一不中 ⇒ 老钥匙）。三个字段全部来自云端同一次扫码/登录下发，不猜、不降级。
-        //   实测定性：PLATE_0001 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0007 state 未下发 ⇒ 老钥匙。
+        //   实测定性：PLATE_0001 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0004 state 未下发 ⇒ 老钥匙。
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
         val carProtoState = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO_STATE).trim()

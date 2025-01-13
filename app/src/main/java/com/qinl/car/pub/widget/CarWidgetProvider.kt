@@ -20,6 +20,7 @@ import com.qinl.car.pub.R
 import com.qinl.car.pub.byd.BydException
 import com.qinl.car.pub.byd.BydLocal
 import com.qinl.car.pub.cloud.WatchCloud
+import com.qinl.car.pub.wui.BleRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -106,6 +107,22 @@ class CarWidgetProvider : AppWidgetProvider() {
          *   是实打实的误动作。所以其余动作在本类内直接走云端队列（见 [doCommand]）。
          */
         private val BLE_ROUTE = setOf("unlock", "lock", "trunk_open")
+
+        /**
+         * ★★★ 3.20.31（用户：「把靠近解锁开关 和 临时下车加入桌面卡片自定义功能选项里面」）：
+         * **本机开关**动作 —— 点击只翻转 BleRuntime 的一个开关（走近解锁 / 临时下车），
+         * **不发任何控车命令**。执行器 `CarActionRunner.run` 对这两条是同步翻状态 + 记台账 +
+         * 弹反馈后立刻 return（见 [CarActionRunner.run] 顶部三个 if），所以：
+         *   · 不设 busyCmd（瞬间完成，淡态一闪反而像没反应）；
+         *   · 不等云端、不刷车况（开关不改车况，刷了纯浪费一次云端请求）。
+         */
+        private val TOGGLE_ROUTE = setOf(
+            CarActionRunner.ACTION_NEAR,      // near_unlock_toggle
+            CarActionRunner.ACTION_TEMP_PARK, // temp_park_toggle
+        )
+
+        /** 开关处于「关」态时图标的不透明度（0-255）：与常态 255 / 控车中 90 区分开 */
+        private const val TOGGLE_OFF_ALPHA = 105
 
         /** 允许的动作白名单（与车辆页全集一致，云端支持性见 BydCar 命令表） */
         private val CMD_WHITELIST = setOf(
@@ -259,6 +276,12 @@ class CarWidgetProvider : AppWidgetProvider() {
             val vals: Array<String>, val labs: Array<String>,
             val bgRes: Int, val bgBmp: Bitmap?,
             val ico: IntArray, val cmd: Array<String>, val busy: BooleanArray,
+            /**
+             * ★ 3.20.31：本机开关（Kind.TOGGLE）当前为「关」的槽位 —— 渲染时图标降透明度，
+             * 让用户不用进 App 就能看出走近解锁 / 临时下车现在是不是开着。
+             * 其余槽位恒 false（长度恒为 [WidgetCfg.SLOT_N]）。
+             */
+            val off: BooleanArray,
             val refreshing: Boolean,
             /** 图片模式的不透明度 0-255（★3.16.32：直接打在 w_bg_img 上，不再用画布遮挡） */
             val imgAlpha: Int = 255,
@@ -330,6 +353,7 @@ class CarWidgetProvider : AppWidgetProvider() {
             val ico = IntArray(WidgetCfg.SLOT_N)
             val cmd = Array(WidgetCfg.SLOT_N) { "" }
             val busyArr = BooleanArray(WidgetCfg.SLOT_N)
+            val offArr = BooleanArray(WidgetCfg.SLOT_N)
             for (i in 0 until WidgetCfg.SLOT_N) {
                 val def = WidgetCfg.byId(slotIds.getOrElse(i) { "" }) ?: continue
                 val (ic, cm, bs) = when (def.kind) {
@@ -344,8 +368,12 @@ class CarWidgetProvider : AppWidgetProvider() {
                         busy == "ac_on" || busy == "ac_off",
                     )
                     WidgetCfg.Kind.FIXED -> Triple(def.icon, def.cmd ?: "off", busy == def.cmd)
+                    // ★ 3.20.31 本机开关：cmd 就是执行器动作名；「关」态由 offArr 让图标淡显。
+                    //   读的是 BleRuntime 同一份 prefs，与车辆页那两个开关**同源**，不会各说各话。
+                    WidgetCfg.Kind.TOGGLE -> Triple(def.icon, def.cmd ?: "", false)
                 }
                 ico[i] = ic; cmd[i] = cm; busyArr[i] = bs
+                offArr[i] = if (def.kind == WidgetCfg.Kind.TOGGLE) !toggleOn(ctx, def.cmd ?: "") else false
             }
 
             // ④.5 背景（有图 = 图片底，alpha 由滑条直给；无图 = 纯色档，与旧版一致）
@@ -357,10 +385,22 @@ class CarWidgetProvider : AppWidgetProvider() {
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
                 vals, labs, bgRes, bgBmp,
-                ico, cmd, busyArr, refreshing.get(),
+                ico, cmd, busyArr, offArr, refreshing.get(),
                 imgA,
             )
         }
+
+        /**
+         * ★ 3.20.31：本机开关当前是不是「开」—— 只读 BleRuntime（与车辆页同一份 prefs）。
+         * 动作名 → 开关一一对应；未认识的动作一律按「关」处理（图标淡显，至少不会误显示为开）。
+         */
+        private fun toggleOn(ctx: Context, action: String): Boolean = try {
+            when (action) {
+                CarActionRunner.ACTION_NEAR -> BleRuntime.autoNear(ctx)
+                CarActionRunner.ACTION_TEMP_PARK -> BleRuntime.tempPark(ctx)
+                else -> false
+            }
+        } catch (_: Throwable) { false }
 
         /**
          * ★ 3.16.90：单个数据格取值（标签 to 数值字符串）。
@@ -457,6 +497,11 @@ class CarWidgetProvider : AppWidgetProvider() {
             for (i in 0 until WidgetCfg.SLOT_N) {
                 if (s.ico[i] == 0) continue
                 renderBtnIco(v, slotViewIds[i], slotIcoIds[i], s.ico[i], s.busy[i])
+                // ★ 3.20.31：本机开关「关」态 → 图标淡显（覆盖 renderBtnIco 里的 255；
+                //   「开」态保持 255，用户一眼能分辨开关状态，不用进 App 查）。
+                if (s.off.getOrElse(i) { false }) {
+                    try { v.setInt(slotIcoIds[i], "setImageAlpha", TOGGLE_OFF_ALPHA) } catch (_: Throwable) {}
+                }
                 // reqCode = 100+i（槽 101..104，固定不随配置变 —— 同槽换功能靠 FLAG_UPDATE_CURRENT
                 // 刷新 extra 实现「显示什么发什么」）；预览模式不挂（设置页里点按钮不该真控车）。
                 if (!preview) v.setOnClickPendingIntent(slotViewIds[i], cmdPi(ctx, s.cmd[i], 100 + i))
@@ -814,6 +859,8 @@ class CarWidgetProvider : AppWidgetProvider() {
         // ── 控车（门控 → 蓝牙/云端 → 反馈 → 刷车况）──────────────────────
 
         private fun doCommand(ctx: Context, action: String) {
+            // ★ 3.20.31：本机开关（走近解锁 / 临时下车）—— 不是控车命令，单独一条路
+            if (action in TOGGLE_ROUTE) { doToggle(ctx, action); return }
             if (action !in CMD_WHITELIST) return
             val app = ctx.applicationContext
             busyCmd = action
@@ -872,6 +919,22 @@ class CarWidgetProvider : AppWidgetProvider() {
                     }
                 }
             }
+        }
+
+        /**
+         * ★ 3.20.31（用户：「把靠近解锁开关 和 临时下车加入桌面卡片自定义功能选项里面」）：
+         * 卡片上的**本机开关**点击。
+         *
+         * 为什么这么短：`CarActionRunner.run` 对 ACTION_NEAR / ACTION_TEMP_PARK 是**同步**处理的
+         * （翻 BleRuntime 开关 → 写 App 日志 → 记台账 → 弹反馈 → return，不进协程、不碰蓝牙/云端），
+         * 返回时状态已经落盘。所以这里只管调一次 + 立刻重渲染，图标淡/亮态当场就变。
+         *
+         * 不等 [BLE_SETTLE_MS] 也不刷车况：开关不改变车况，刷一次纯属白发一条云端请求。
+         */
+        private fun doToggle(ctx: Context, action: String) {
+            val app = ctx.applicationContext
+            try { CarActionRunner.run(app, action, TRIGGER) } catch (_: Throwable) {}
+            updateAll(app)
         }
 
         // ── 工具（与 WebBridge 同名同逻辑的副本，两处须同步改）───────────

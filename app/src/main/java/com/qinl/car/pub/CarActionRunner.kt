@@ -111,8 +111,31 @@ object CarActionRunner {
         else -> ActionFeedback.cn(action)
     }
 
-    /** 锁屏/通知卡片按钮点击的入口。非阻塞，执行结果走台账 + 通知。 */
-    fun run(ctx: Context, action: String, trigger: String = "锁屏卡") {
+    /** 锁屏/通知卡片按钮点击的入口。非阻塞，执行结果走台账 + 通知。
+     *
+     *  ★★★ 3.20.27（用户 2026-10-27）：新增 [bleOnly] —— 「拉门后发送」里的**上电**用它。
+     *   （3.20.29 起选项收回「上电 / 开空调」二选一，[bleOnly] 的用法不变：上电 = 只走蓝牙。）
+     *   理由：拉门的人一定在车边，蓝牙必然在范围内；云端那条要 2~3 秒、还要进风控队列，
+     *   对「拉门立刻上电」没有意义。`bleOnly=true` ⇒ 蓝牙不通就如实记失败，**不静默改走云端**。
+     *   ⚠ 默认 false ⇒ 其余所有调用点（首页按钮 / 锁屏卡 / 通知 / 自动化）行为一字不变。
+     *
+     *  ★★★ 3.20.35（用户 2026-10-27，第三次强调）：「**这个功能和主页按钮功能区分开。
+     *   这个里面他选蓝牙就只能走蓝牙，不允许转云端；选云端就只能走云端，不能走蓝牙**。」
+     *
+     *   ⇒ 新增 [noCloudFallback]：**把这个动作锁死在蓝牙通道上**，任何情况都不许转云端 ——
+     *     包括「本车已自学判定不支持蓝牙启动」（[pwrUnsup] 在这个模式下不生效）。
+     *   与 [bleOnly] 的区别（别再混用）：
+     *     · [bleOnly]        = 「优先蓝牙，蓝牙没成功就不发云端」，但 `pwrUnsup` 仍会放行云端；
+     *     · [noCloudFallback]= 「**只许**蓝牙」，`pwrUnsup` 也不放行 —— 拉门功能专用。
+     *   ⚠ 默认 false ⇒ 首页按钮 / 锁屏卡 / 通知 / 语音 的「蓝牙失败转云端」一字不变。 */
+    fun run(
+        ctx: Context,
+        action: String,
+        trigger: String = "锁屏卡",
+        bleOnly: Boolean = false,
+        forceCloud: Boolean = false,
+        noCloudFallback: Boolean = false
+    ) {
         val app = ctx.applicationContext
         if (action == ACTION_AUTO) {
             val on = BleRuntime.setAutoAll(app, !BleRuntime.autoAll(app))
@@ -168,10 +191,17 @@ object CarActionRunner {
                 if (on) "离开锁车已开启" else "离开锁车已关闭（走近解锁不受影响）")
             return
         }
-        scope.launch { execute(app, action, trigger) }
+        scope.launch { execute(app, action, trigger, bleOnly, forceCloud, noCloudFallback) }
     }
 
-    private suspend fun execute(app: Context, action: String, trigger: String) {
+    private suspend fun execute(
+        app: Context,
+        action: String,
+        trigger: String,
+        bleOnly: Boolean = false,
+        forceCloud: Boolean = false,
+        noCloudFallback: Boolean = false
+    ) {
         val t0 = System.currentTimeMillis()
         // ★ 3.16.39：本路径（锁屏卡 / 通知动作）不一定启动过主界面 ⇒ 云端通道的 ctx 得就地补上，
         //   否则 WatchCloud 会抛「App 上下文未就绪」。
@@ -267,8 +297,29 @@ object CarActionRunner {
            原来这里写死「只认解锁/锁车/开后备箱三码」，把空调/关窗/闪灯/寻车/启动/熄火/
            关尾箱 8 个明明有码的动作全赶去云端（用户 2026-10-24 实测纠正）。 */
         val bleCode = bleCodeOf(action)
-        if (bleCode == null) {
-            AppLog.add("$trigger$name → 无蓝牙指令码（so 未就绪）→ 直接走云端")
+
+        // ★★★ 3.20.32（用户 2026-10-27）：「自学习 首页启动获取到三次连续 0x02 失败后
+        //   以后强制走云端。熄火也一样」
+        //   学成后这里**一次蓝牙都不试** —— 老车型车机不认 0x02/0x09，试一次的代价不只是
+        //   白等 8 秒回执超时，还会触发「判定长连接被车机回收 → 主动断开重连」，把好好的
+        //   LIVE 链路掐掉重认证。判定与计数都在 [BleRuntime]（启动 0x02 / 熄火 0x09 各自独立学）。
+        // ★★★ 3.20.35：`noCloudFallback`（拉门功能）下自学结论**不生效** ——
+        //   用户选「蓝牙车况」就是只要蓝牙，本车不支持蓝牙启动也照发，失败了如实记账，
+        //   不许借"本车不支持"偷偷换成云端（那就违背了"选蓝牙只能走蓝牙"）。
+        val pwrUnsup = when {
+            noCloudFallback -> false
+            action == "start" -> BleRuntime.bleStartUnsupported(app)
+            action == "off" -> BleRuntime.bleOffUnsupported(app)
+            else -> false
+        }
+        if (forceCloud) {
+            // 3.20.32：door-start 选了「云端」⇒ 取车况、发指令都走云端，一个蓝牙帧都不试。
+            AppLog.add("$trigger$name → 云端判据（拉门设置选「云端」）→ 取车况/发指令都走云端，跳过蓝牙")
+        } else if (pwrUnsup) {
+            AppLog.add("$trigger$name → 本车已判定不支持蓝牙$name（连续 ${BleRuntime.BLE_POWER_FAIL_N} 次无应答）→ 强制走云端，不试蓝牙")
+        } else if (bleCode == null) {
+            AppLog.add("$trigger$name → 无蓝牙指令码（so 未就绪）→ " +
+                (if (noCloudFallback) "只走蓝牙模式下无法发送，如实记失败" else "直接走云端"))
         } else if (mac.isNotEmpty() && keyOk && bleLive) {
             val code = bleCode
             BydNativeBtBridge.dumpCodesOnce("卡片控车 action=$action")
@@ -291,6 +342,7 @@ object CarActionRunner {
             val d = r.getOrNull() ?: FriendlyError.fromException(r.exceptionOrNull())
             if (ok) {
                 AppLog.add("$trigger$name → $via 成功")
+                noteBlePower(app, action, true)   // 3.20.32：成功一次 ⇒ 清失败计数（并撤销不支持判定）
                 CmdLogStore.add(app, CmdLogStore.Item(
                     ts = System.currentTimeMillis(), action = action, cn = name,
                     via = via, ok = true, detail = d,
@@ -301,6 +353,8 @@ object CarActionRunner {
                 return
             }
             bleWhy = d
+            // 3.20.32：蓝牙**真的发了**但没回执 ⇒ 才算一次失败（跳过蓝牙不算，见下面 else 分支）
+            noteBlePower(app, action, false)
             AppLog.add("$trigger$name → $via 失败：$d，转云端兜底")
             CmdLogStore.add(app, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = action, cn = name,
@@ -316,6 +370,50 @@ object CarActionRunner {
                 }) + "）")
             // ⚠ 跳过蓝牙 ≠ 蓝牙失败：bleWhy 保持空，台账 via 仍显示「云端」，
             //   云端失败文案里也不混入蓝牙原因（蓝牙根本没试，谈不上失败）。
+        }
+
+        // ★★★ 3.20.35（用户 2026-10-27）：「拉门」这个功能**只走它自己选的那条通道**。
+        //   `noCloudFallback=true` ⇒ 走到这里（蓝牙没成功、或压根没有蓝牙通道）就到终点：
+        //   如实记失败，**一步云端都不发** —— 不看 `pwrUnsup`、不看云端凭据有没有。
+        //   ⚠ 只有 DoorStartWatcher 在「蓝牙车况」模式下传这个参数，首页按钮/锁屏卡/通知/语音
+        //     全都还在走 3.20.32 的「蓝牙 → 云端兜底」，两套逻辑互不影响。
+        if (noCloudFallback && !forceCloud) {
+            if (bleWhy.isBlank()) {
+                val why = if (bleCode == null) "无蓝牙指令码（so 未就绪），只走蓝牙模式下无法发送"
+                          else "蓝牙链路未就绪（人车不在范围内 / 钥匙未授权），只走蓝牙，未发云端"
+                AppLog.add("$trigger$name → $why")
+                CmdLogStore.add(app, CmdLogStore.Item(
+                    ts = System.currentTimeMillis(), action = action, cn = name,
+                    via = "蓝牙", ok = false, detail = why,
+                    costMs = System.currentTimeMillis() - t0,
+                    trigger = trigger, rssi = 0, phone = phoneSt))
+                ActionFeedback.report(app, action, false, "蓝牙", why)
+            } else {
+                AppLog.add("$trigger$name → 只走蓝牙（拉门设置选「蓝牙车况」，不允许转云端），蓝牙已失败：$bleWhy")
+            }
+            return
+        }
+
+        // ★★★ 3.20.27（用户 2026-10-27）：`bleOnly` = 「上电」这条路的终点。
+        //   走到这里说明蓝牙没成功（成功的话上面早就 return 了）。只在蓝牙**根本没发出去**
+        //   （未连接 / 钥匙未就绪）时补一条失败台账 —— 蓝牙发了但失败的情况上面已经记过了，
+        //   不重复记。云端一步都不走：拉门时人在车边，云端 2~3 秒且要过风控队列，没有意义。
+        // ★ 3.20.32：`pwrUnsup` ⇒ 即使调用方要求「只走蓝牙」也放行到云端 —— 自学习的结论就是
+        //   「本车压根不支持蓝牙启动」，再死守只走蓝牙只会必然失败。日志上面已写明原因。
+        if (bleOnly && !pwrUnsup && !forceCloud) {
+            if (bleWhy.isBlank()) {
+                val why = "蓝牙链路未就绪（人车不在范围内 / 钥匙未授权），上电只走蓝牙，未发云端"
+                AppLog.add("$trigger$name → $why")
+                CmdLogStore.add(app, CmdLogStore.Item(
+                    ts = System.currentTimeMillis(), action = action, cn = name,
+                    via = "蓝牙", ok = false, detail = why,
+                    costMs = System.currentTimeMillis() - t0,
+                    trigger = trigger, rssi = 0, phone = phoneSt))
+                ActionFeedback.report(app, action, false, "蓝牙", why)
+            } else {
+                AppLog.add("$trigger$name → 只走蓝牙（不做云端兜底），蓝牙已失败：$bleWhy")
+            }
+            return
         }
 
         // ── 3) 云端兜底（配了服务器 ⇒ 由服务器下发） ──
@@ -352,6 +450,23 @@ object CarActionRunner {
                 if (ok && !cancelled) refreshStateAfterAction(action)
             }
         }, guarded = false)   // 锁屏 = 用户主动点击 ⇒ 不受「靠近自动」那套风控保护
+    }
+
+    /**
+     * ★★★ 3.20.32（用户 2026-10-27）：「自学习 首页启动获取到三次连续 0x02 失败后以后强制走云端。
+     *   熄火也一样」。
+     *
+     * 只记**走蓝牙那条腿**的真实结果 —— 云端成败不参与学习（云端本来就会成功，学不到车机认不认 0x02）。
+     * 也只记「帧发出去了但没回执」，链路未就绪（人车不在范围 / 钥匙未授权）不算：
+     * 那是人不在车边，不是车机不认码。
+     */
+    private fun noteBlePower(app: Context, action: String, ok: Boolean) {
+        try {
+            when (action) {
+                "start" -> BleRuntime.noteBleStartResult(app, ok)
+                "off" -> BleRuntime.noteBleOffResult(app, ok)
+            }
+        } catch (_: Throwable) {}
     }
 
     /**

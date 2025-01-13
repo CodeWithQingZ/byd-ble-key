@@ -1,2 +1,5 @@
-# 复制为 local.properties，把路径改成你本机 Android SDK 位置
-sdk.dir=/path/to/Android/Sdk
+# 复制成 local.properties 并改成你自己机器上的 Android SDK 路径
+# Windows 写法（正斜杠或双反斜杠都行）：
+sdk.dir=C:/Android/Sdk
+# macOS/Linux 写法：
+# sdk.dir=/Users/you/Library/Android/sdk

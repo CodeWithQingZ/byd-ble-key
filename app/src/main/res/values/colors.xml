@@ -57,5 +57,7 @@
     <color name="w_ico_flash">#A87B00</color>
     <color name="w_ico_find">#0277BD</color>
     <color name="w_ico_start">#C25E00</color>
+    <color name="w_ico_near">#5B4BD6</color>        <!-- 走近解锁（3.20.31）：靛蓝紫 -->
+    <color name="w_ico_temp">#B4503C</color>        <!-- 临时下车（3.20.31）：暖赭红 -->
     <color name="w_ico_settings">#8A9AAE</color>
 </resources>

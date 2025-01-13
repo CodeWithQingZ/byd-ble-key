@@ -467,6 +467,24 @@ object BydLocal {
         }
     }
 
+    /**
+     * 云端「主驾驶门」探测结果。
+     *
+     * @param open     读到过 `leftFrontDoor == 1`（门开）
+     * @param powered   命中那一帧里的上电状态：true = 已上电（powerGear==3）/ false = 未上电 /
+     *                  null = 没上报 —— 用于保住 3.20.22 的「已上电不补发 0x02」安全闸。
+     * @param polls     实际读了几次报文（1..maxPolls），失败/未命中时也如实返回
+     */
+    data class DoorProbeResult(val open: Boolean, val powered: Boolean?, val polls: Int)
+
+    /* ★ 用户 2026-10-26（诊断 diag-20261026-235333）：**这里的 `awaitDriverDoorOpen` 已整条删除**。
+       原因：它走的是账户域 `withSession`（要求填比亚迪账号 / 密码），而本 App 的产品前提就是
+       **不要账号、只有扫码会话**（3.16.32 定案）。现场六次全是
+       `云端判据异常：还没填比亚迪账号 / 密码`，同一分钟 `[WatchCloud] 车况 OK：106 字段` 却是通的。
+       云端判据已改到 `com.qinl.car.pub.cloud.WatchCloud.awaitDriverDoorOpen()`（watch 域 / 扫码线）。
+       ⚠ 不许再在账户线上加一条「拉门判据」——那是给一条永远走不通的路留入口。
+       `DoorProbeResult` 保留（扫码线共用同一个返回类型）。 */
+
     /** 目标状态是否已达成（字段 null = 未上报，不算达成）。 */
     private fun stateReached(what: String, b: Map<String, Any?>): Boolean {
         // ★★★ 3.16.31：空壳车况（onlineStatus=-1 / 全零占位）一律不算达成 ——
@@ -1005,7 +1023,7 @@ object BydLocal {
         out["fuel_range"] = rawNum("oilEndurance")
         out["mileage"] = rawNum("totalMileage")
         // ★★★ 3.16.34（用户 2026-10-18 报「里程问题依旧错误，改了好几次了」）：
-        //   实锤：PLATE_0009 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
+        //   实锤：PLATE_0013 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
         //   **比亚迪云端自己把混动里程发成脏数据**（比总里程还大，物理不可能）。
         //   前端「纯电 = 总 − 混动」如实计算 ⇒ 显示 −69508。App 不造数，但也不该把
         //   云端的脏数据原样摆到界面上。兜底：**混动 > 总里程 ⇒ 判为云端脏值，丢弃**：

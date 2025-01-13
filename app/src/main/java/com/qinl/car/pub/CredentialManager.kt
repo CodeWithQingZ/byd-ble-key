@@ -96,7 +96,7 @@ object CredentialManager {
     const val BLE_KEY_NO = "ble_key_no"                 // empowerBluetoothKeyNo（进 appRnd 帧）
     // ★★★ 3.16.31：keyNo 的**归属指纹**（写入时那把 dk 的前 8 位）。
     //   keyNo 是「这台车上这把钥匙的槽位号」，换车/换钥匙后旧值必须作废 ——
-    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0006 实证）。
+    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0009 实证）。
     const val BLE_KEY_NO_FP = "ble_key_no_fp"
     const val BLE_WATCH_MAC = "ble_watch_mac"           // 服务器登记 MAC（伪地址，仅供参考）
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
@@ -272,7 +272,7 @@ object CredentialManager {
      * ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
      *   不让用户手动选择」）：**车机蓝牙 MAC 规范化 + 形态校验**。
      *
-     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:02`（12 位 hex + 冒号），
+     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:08`（12 位 hex + 冒号），
      *   但分隔符/大小写/格式可能因车型或接口版本而异。**脏值写进 [BLE_TARGET_MAC] 比不写还糟**
      *   —— 那样会直接连一台根本不存在的设备，用户看到的是"一直连不上"。
      *   ⇒ 统一成 `AA:BB:CC:DD:EE:FF`（大写、冒号）；**不合格返回空串**，调用方据此放弃绑定。
@@ -376,7 +376,7 @@ object CredentialManager {
      * ── 2026-10-15 实机定性（用户亲口 + 日志铁证）──
      *   PLATE_0001（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
      *     2bd8 payload=[1,255] 认证通过，实证）
-     *   PLATE_0007（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
+     *   PLATE_0004（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
      *
      * ── 作废的中间方向（勿回退）──
      *   3.16.x 曾试过「按物料分流」（有蓝牙密码+手机号就走老钥匙，出自手机端参考实现
@@ -433,7 +433,7 @@ object CredentialManager {
         }
         encryToken?.let { put(BLE_ENCRY_TOKEN, it.trim()) }
         signToken?.let { put(BLE_SIGN_TOKEN, it.trim()) }
-        // ★★★ 3.16.31（PLATE_0006 keyState=0x00 根因）：
+        // ★★★ 3.16.31（PLATE_0009 keyState=0x00 根因）：
         //   旧代码 `keyNo?.let { put(...) }` —— 云端**不给** keyNo 时不动旧值，
         //   历史残留（如登录直取写的 2）就永远压着，而重建 spVehiclieBtDKs 用的是
         //   `keyNo ?: 0` ⇒ AppRnd 发 2、spDks 记 0，两处打架，车机直接 keyState=0。

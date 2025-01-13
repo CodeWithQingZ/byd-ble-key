@@ -694,7 +694,6 @@ class BleScanService : Service() {
          * ★ 3.16.44：自动动作蓝牙重试的**总预算**（毫秒）。
          *  超过它立即放弃蓝牙转云端 —— 防止「重试」变成新的罚站（云端兜底也要时间）。
          */
-        private const val BLE_RETRY_BUDGET_MS = 12_000L
 
         /**
          * ★ 3.16.44：解锁成功后的**锁车抑制窗**（毫秒）。
@@ -1129,6 +1128,28 @@ class BleScanService : Service() {
                 .toString()
         } catch (_: Throwable) { "{\"buf\":[],\"triggers\":[]}" }
 
+        /**
+         * ★★★ 3.20.17（用户「为什么不能跟息屏情况一样直接读取历史记录？」）：
+         *   增量拉取：只返回 t > sinceMs 的点。前台实时段同源化用 —— 前端不再自己
+         *   从 bleState 补点（那里读失败会被写成 -100 哨兵），改成每 500ms 从这里
+         *   拉新点。scopeAddPoint 只在真收到新帧（读成功）时记点，-100 永远进不了
+         *   波形；断开段由采样循环 ≥5s 插的 (0,0) 断点哨兵表达，前端遇 0 自动断线。
+         *   triggers 数量少（有上限），直接全量返回。
+         */
+        fun scopeHistorySinceJson(sinceMs: Long): String = try {
+            val buf = JSONArray()
+            for (p in scopeBuf) {
+                if (p.t <= sinceMs) continue
+                buf.put(JSONObject().apply { put("t", p.t); put("raw", p.raw); put("filt", p.filt) })
+            }
+            val trig = JSONArray()
+            for (q in scopeTriggers) {
+                trig.put(JSONObject().apply { put("t", q.t); put("action", q.action) })
+            }
+            JSONObject().apply { put("buf", buf); put("triggers", trig) }
+                .toString()
+        } catch (_: Throwable) { "{\"buf\":[],\"triggers\":[]}" }
+
         /** WebBridge 拉取：触发标注（bleState 里带上，供前端实时画竖线）。 */
         fun scopeTriggersJson(): String = try {
             val trig = JSONArray()
@@ -1230,7 +1251,7 @@ class BleScanService : Service() {
             //   直控期间靠近判定已被 actionBusy 挂起、也不读探针 RSSI ⇒ 停它零副作用。
             // ★★★ 3.16.53（用户 2026-10-18 拍板）：**停 ≠ 断** —— 旧 stop() 只是本地销毁
             //   客户端，ACL 断链在蓝牙栈里异步进行 ⇒ 主控 connectGatt 撞上没释放干净的
-            //   旧连接，车机沉默、主控干等 45s「蓝牙通信超时」（PLATE_0003 实锤）。
+            //   旧连接，车机沉默、主控干等 45s「蓝牙通信超时」（PLATE_0006 实锤）。
             //   现在主动 disconnect 并**等到断开回调**（≤2s 兜底）才放行主控；
             //   探针未运行（广播模式）时立即返回，零开销。自动/手动路径同一入口，都受益。
             // ★★★ 3.16.78（用户 2026-10-21）：「**为什么要断掉重新连？**」—— 不断了。
@@ -1677,7 +1698,7 @@ class BleScanService : Service() {
         //     ① 托管通道（芯片侧执行，`ensureOffloadScan`）从服务启动一直挂到销毁，
         //        熄屏/Doze 全程投递 —— 熄屏的空窗已经被它填掉了；
         //     ② 进程内扫描的**注册并没有失效**，被掐的只是回调投递，亮屏后系统自己恢复。
-        //   而每次亮屏+熄屏各重建一次 = 每次 2 次 startScan 配额（实测PLATE_0003
+        //   而每次亮屏+熄屏各重建一次 = 每次 2 次 startScan 配额（实测PLATE_0006
         //   六分钟 3 次亮灭 = 6 次重建，正好打满 30s 窗口），换来的是零能力提升。
 
         // ★★★ 2026-09-29 本地化：**小爱语音的 MQTT 长连挂在这里**。
@@ -2140,7 +2161,7 @@ class BleScanService : Service() {
         // ★ 3.14.35：重建期间把「注册有效」标记清掉 —— 否则通知会拿旧的 true
         //   骗我们说是「附近没广播」，而其实是这次注册根本没成功。
         scanRegistered = false
-        // ★★★ 3.16.57（PLATE_0003 02:00:00:00:00:03 实锤）：**不再每次换新实例**。
+        // ★★★ 3.16.57（PLATE_0006 02:00:00:00:00:06 实锤）：**不再每次换新实例**。
         //   3.14.36 当年换新实例，是为了绕开「同一实例 stop/start 贴太近被栈吞」。
         //   代价现在暴露了：旧实例若 stopScan 没生效（异常被静默吞掉），会**永久占住**
         //   框架侧的扫描注册表（同应用上限约 5 个）；占满后 startScan 恒失败
@@ -2589,7 +2610,7 @@ class BleScanService : Service() {
      *   ⇒ 画像修正：**熄屏不是「一律不投递」，而是「会不定时断一段」**；
      *     UUID 过滤可能正是让重建后窗口从 17~44 秒延长到数分钟的原因（待干净实验验证）。
      *   · ⚠ **代价**：UUID 是比亚迪通用的 ⇒ 附近**别的比亚迪车**也会进来
-     *     （实测 `02:00:00:00:00:07`、`02:00:00:00:00:08`，RSSI -86~-93）
+     *     （实测 `02:00:00:00:00:0A`、`02:00:00:00:00:0C`，RSSI -86~-93）
      *     ⇒ 因此 [onScanResult] **已改为只认本车 MAC**（不再用名字兜底）。
      *   · ⚠ 3.14.43 那句「有过滤的扫描熄屏仍会正常回调」**已被实测推翻**（挂 MAC filter 也断过），勿再引用。
      */
@@ -3518,7 +3539,7 @@ class BleScanService : Service() {
         // ★★★ 3.16.28 常连模式：**失联基准**也要跟着换源 —— 探针读数不写 lastAdvHitAt，
         //   若仍只看它，常连模式下会恒为 0 ⇒「失联判锁」这条兜底永不触发 ⇒ 车开走都不锁。
         //   取两者最新值：哪条路活着就以哪条为准（定义提前，诊断行也读它）。
-        // ★★★ 3.16.53（PLATE_0003 diag-20261018-200333 实锤「广播已失联 143s → 蓝牙锁车」）：
+        // ★★★ 3.16.53（PLATE_0006 diag-20261018-200333 实锤「广播已失联 143s → 蓝牙锁车」）：
         //   **探针盲窗护栏**：常连模式下探针在运行、但**从未读到过有效读数**（lastAliveAt=0
         //   ⇒ 心跳/RSSI 全 0）⇒ hitAt 只能来自控车占用前的陈旧基准，"失联 143s"其实是
         //   "探针刚重启还没第一帧"，拿它判走远锁车 = 拿最脏的数据做最危险的决策。
@@ -4250,7 +4271,7 @@ class BleScanService : Service() {
      * ★★★ 3.16.32（用户 2026-10-17 21:25「我要的是纯扫码功能的。我这个 APP 就是为了去除账户登录的」）：
      *   **「临时下车」判熄火只走扫码线 —— 账户线彻底不参与，不再"账户优先 + 扫码兜底"。**
      *
-     *   实证（PLATE_0004 · 02:00:00:00:00:04）当初失败的原因：
+     *   实证（PLATE_0011 · 02:00:00:00:00:0B）当初失败的原因：
      *     `…拉车况异常：还没填比亚迪账号 / 密码` → `无车况不豁免，照常自动锁车`
      *   本 App 的产品前提就是**不要 BYD 账号密码**、只有扫码会话
      *   （signToken/encryToken）。留一条账户线 = 给一条永远走不通的路留入口，
@@ -4347,7 +4368,11 @@ class BleScanService : Service() {
         // ★★★ 3.16.32：锁车方向先记下「此刻的净化基线」—— 下次解锁用动态地板判，
         //   兜里 -94 锁车的，涨到 -86 就算脱离远侧，不用贴到 -70。
         //   放在静默期 return 之后：重建静默期里没真锁车，不该覆盖基线。
-        if (!isUnlock) rememberLockRssi()
+        if (!isUnlock) {
+            rememberLockRssi()
+            // ★ 3.20.22：锁车方向一律撤防「拉门上电」—— 车都锁了，再拉门不该点火
+            try { DoorStartWatcher.disarm("自动锁车") } catch (_: Throwable) {}
+        }
 
         // ★★★ 3.16.12（用户 2026-10-16 原话：「**只保留媒体蓝牙抑制开关**。
         //   **如果媒体蓝牙已连接，就不执行自动解锁**，这样不就好了吗？」）：**媒体蓝牙抑制**。
@@ -4362,6 +4387,14 @@ class BleScanService : Service() {
             // ★ 3.16.14：被挡也要进控车台账
             logAutoSkipped(action, "mediabt", "媒体蓝牙已连接（$why）—— 已开「媒体蓝牙抑制」，不自动解锁")
             return
+        }
+
+        // ★★★ 3.20.22（用户 2026-10-25 定案）：**解锁意向一确立就布防「拉门上电」。**
+        //   放在媒体蓝牙抑制之后 —— 被抑制说明手机正连着车机媒体蓝牙（人在车里），
+        //   本来就不需要「拉门」这个动作。布防本身不改任何控车行为，只是开一个监听窗，
+        //   窗内从 0x3D 帧里等「左前门 关→开」，命中才发用户选的那条指令。
+        if (isUnlock) {
+            try { DoorStartWatcher.arm(this, "自动解锁") } catch (_: Throwable) {}
         }
 
         // ★★★ 3.15.108（车内误锁实锤 09:32:45）：**自动锁车最小间隔**（prefs，跨重启/跨实例）。
@@ -4576,188 +4609,107 @@ class BleScanService : Service() {
             var bleFailWhy = ""
             // ★ 3.16.37：本次失败台账的时间戳（0 = 蓝牙那段没跑，没有台账可改判）
             var bleLogTs = 0L
+            // ── ★★★ 3.20.18（用户 2026-10-25 定案）自动控车链路重构：**蓝牙发出即成功** ──
+            //   规则（逐条照做）：
+            //     ① 蓝牙指令发送就算成功：不等执行回执、不重试、不因回执超时改判失败；
+            //     ② ★ 3.20.25：**解锁不做云端复核**（用户定案「取消解锁的云端复核，只保留上锁的」）；
+            //        锁车 → 用户设定时间（高级设置「锁车复核延时」）后复核；
+            //     ③ 复核 = 纯云端车况（★ 3.20.19：蓝牙 0x3D 复核整条删除 —— 蓝牙不参与判定）；
+            //        ★ 3.20.24：回执若**提前**回来且 result=1 → 立刻判达成，不等满时间、不打扰云端；
+            //        云端取不到 → 立即重取一次 → 还没有 → 打日志「云端联网失败 复核未成功」；
+            //     ④ 复核失败 → 云端发送**一次**指令（补发，见 scheduleLockRecheck）；
+            //     ⑤ 复核成功 → 改判成功收工，**不允许再次发送任何指令**。
+            //   蓝牙发送放独立协程 fire-and-forget：主链立即记账 + 定复核时刻，
+            //   不被「建连/认证/等回执」（最坏 12s+）拖住 —— 用户立刻听到成功反馈。
+            //   删除：解锁 3 次退避重试、锁车整链重试、isReplyTimeout 分支（3.20.18 全部退役）。
             if (mac.isNotEmpty() && keyOk && !skipBleFar) {
-                // 直控期间挂起靠近判定（actionBusy），避免 GATT 占用期被误判。
-                beginAction()
-                var bleOk = false
-                var bleDetail = ""
-                // ★ 3.14.150：锁车联动开关 —— 关掉时锁车只发单条 0x07，台账/通知标签也要跟着改
-                //   （再写"蓝牙联动"会让人以为空调 / 发动机 / 车窗都处理过了）。
-                var lockChainOn = true
-                try {
-                    if (isUnlock) {
-                        /* ★★★ 3.16.44（用户「按用户体验优先级修复」#6/#1 降级版）：
-                           自动解锁蓝牙失败 **退避重试**，不再一次就放弃。
-                           实锤（diag-20261018-164035 / PLATE_0002 16:32:26）：
-                             · 息屏自动解锁 0.4s 报「连接断开」→ 立即转云端 → 云端也没网 → 双灭；
-                             · 11 秒后用户手动点解锁（同一条链路）2.4s 成功。
-                           ⇒ 链路本身可用，缺的是「断开后立刻重连会撞车机旧连接未释放」的时序
-                             —— 隔 1~2 秒再连就通（16:39:15 秒败 → 16:39:22 隔 7s 就成功）。
-                           预算：最多 3 次尝试、退避 1s/2s、总预算 12s（[BLE_RETRY_BUDGET_MS]）
-                             —— 超预算立即转云端，不许把「转云端」拖成新的罚站。
-                           ⚠ 只有**链路级**失败才重试（[BleLinkage.isLinkLevelFail]）；
-                             业务级（车机拒绝码/零回执）重发一次还是被拒，直接转云端。 */
-                        var attempt = 0
-                        val tBle0 = System.currentTimeMillis()
-                        while (true) {
-                            attempt++
+                val chainOn = try { CredentialManager.lockChainEnabled() } catch (_: Throwable) { true }
+                val delayMs = lockRecheckDelayMs()
+                // ★★★ 3.20.36（用户 2026-10-27 14:34：「我之前是不是说过了 自动解锁不用复核
+                //   不用等车况。你为什么又给我改回去了？」）
+                //   ⇒ 3.20.33 让自动解锁「等 1.5 秒回执 + 被拒转云端补发」，**这就是改回去，已撤**。
+                //   自动解锁恢复 3.20.18/3.20.19 定案：**发出即成功** —— 不等回执、不等车况、
+                //   不因回执改判、不补发、不惊动云端。车机若明确拒绝，只在**后台日志**里如实记一行
+                //   （不阻塞主链、不改判：记录是为了能诊断，不是为了兜底）。
+                CoroutineScope(Dispatchers.IO).launch {
+                    // 直控期间挂起靠近判定（actionBusy），避免 GATT 占用期被误判。
+                    beginAction()
+                    try {
+                        if (isUnlock) {
                             val r = try {
-                                // ★★★ 3.16.69（用户「纯直连 + 蓝牙验证」）：已认证的活连接直接写帧，
-                                //   不建连、不重跑认证、不等云端确认 —— 这是自动解锁最快的路径。
-                                //   直连未就绪才回落到一次性会话（老路径）。
+                                // 已认证的活连接直接写帧，不建连、不重跑认证（3.16.69 路径不变）
                                 if (BleDirectSession.isLive()) {
-                                    BleDirectSession.sendCommand(0x05)
+                                    // ★ 3.20.36：这 1.5 秒**只服务于后台日志** —— 用来分辨
+                                    //   「车机明确拒绝」和「没回」，两者都按「发出即执行」处理，
+                                    //   都不改判、都不补发（用户：自动解锁不用复核、不用等车况）。
+                                    //   ⚠ 不要退回默认 8 秒：白占 actionBusy 8 秒、拖住靠近判定，
+                                    //     而且等到的结果我们本来也不看。
+                                    BleDirectSession.sendCommand(0x05, timeoutMs = 1_500L)
                                 } else {
                                     com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(this@BleScanService)
                                         .executeSignedCommand(mac, 0x05)
                                 }
-                            } catch (t: Throwable) {
-                                Result.failure(t)
+                            } catch (t: Throwable) { Result.failure(t) }
+                            val ex = r.exceptionOrNull()
+                            if (ex is BleDirectSession.SessionRevokedException) {
+                                // ★ 3.20.36：只记日志，不补发、不改判（用户：自动解锁不等车况/不复核）
+                                log("自动解锁：车机明确拒绝（${ex.message}）→ 按「发出即执行」口径" +
+                                    "不改判、不补发（这行只作诊断用）")
+                            } else if (r.isSuccess) {
+                                log("自动解锁：车机回执=成功（车已执行）")
+                            } else {
+                                // ★ 3.20.19 口径不变：没回执 ≠ 失败，车机对幂等动作沉默时多半已执行
+                                log("自动解锁：蓝牙指令已发出（未等到回执，按「发出即执行」口径）")
                             }
-                            bleOk = r.isSuccess && r.getOrNull()?.isNotBlank() == true
-                            bleDetail = r.getOrNull() ?: r.exceptionOrNull()?.message ?: "未知"
-                            if (bleOk) break
-                            val link = com.qinl.car.pub.bluetooth.BleLinkage.isLinkLevelFail(bleDetail)
-                            val elapsed = System.currentTimeMillis() - tBle0
-                            // ★★★ 3.16.81：**回执超时不重试** —— 车机大概率已经执行了，
-                            //   只是没回帧；再发一次 = 车再解一次（用户看到的"执行两次"）。
-                            if (!link || isReplyTimeout(bleDetail) || attempt >= 3 ||
-                                elapsed > BLE_RETRY_BUDGET_MS) break
-                            val wait = if (attempt == 1) 1000L else 2000L
-                            log("自动解锁：蓝牙第 $attempt 次失败（$bleDetail）→ ${wait / 1000}s 后重试" +
-                                "（第 ${attempt + 1}/3 次；仅链路级失败重试，总预算 12s）")
-                            delay(wait)
-                        }
-                    } else {
-                        /* ★★★ 3.16.44：自动锁车链 —— 链路级失败且**整链失败得快**（<15s）时
-                           整链重试一次。16:39 现场：熄火 1s 秒败（「连接已断开」没被旧关键词
-                           匹配上 ⇒ 没短路）→ 关车窗/锁车每步干等 23s，总 69.7s。
-                           链内短路靠 [BleLinkage.isLinkLevelFail]（3.16.44 修好漏匹配后真能触发，
-                           锁车是必选步仍会单独再试 —— 3.14.192 契约不变）。
-                           这里补的是另一种情况：整链很快全灭（连车机都没给机会），
-                           隔 2s 整链重来一次 —— 与解锁重试同一时序逻辑。
-                           ⚠ 业务级失败绝不重试；整链第一次就跑了 15s 以上的也不重试
-                            （那说明每步都在等超时，重来一次只会再罚一站，直接交云端）。 */
-                        var attempt = 0
-                        val tBle0 = System.currentTimeMillis()
-                        while (true) {
-                            attempt++
-                            lockChainOn = CredentialManager.lockChainEnabled()
+                        } else {
                             val oc = com.qinl.car.pub.bluetooth.BleLinkage
                                 .runLockChain(this@BleScanService, mac, onStep = { m -> log("自动锁车：" + m) })
-                            bleOk = oc.keyOk
-                            bleDetail = oc.detail
-                            if (bleOk) break
-                            val link = com.qinl.car.pub.bluetooth.BleLinkage.isLinkLevelFail(bleDetail)
-                            val elapsed = System.currentTimeMillis() - tBle0
-                            // ★★★ 3.16.81：回执超时**不整链重试** —— 熄火/关窗/锁车会全部再跑一遍，
-                            //   用户听到的是"咔哒"两轮。超时=结果未知，交给 5 秒复核用真车况判。
-                            if (!link || isReplyTimeout(bleDetail) || attempt >= 2 ||
-                                elapsed > BLE_RETRY_BUDGET_MS) break
-                            log("自动锁车：蓝牙整链第 $attempt 次失败（链路级，耗时 ${elapsed / 1000}s）" +
-                                "→ 2s 后整链重试一次（总预算 12s）")
-                            delay(2000)
+                            // ★ 3.20.19：链结果丢弃不判 —— 车有没有锁上由云端复核说了算
+                            log("自动锁车：蓝牙链已发出（只发送，不判结果）")
                         }
+                    } finally {
+                        endAction()
+                        // ★ 3.16.72：onGattSessionFinished 已删（3.20.16 基线，见历史注释）
                     }
-                } finally {
-                    endAction()
-                    // ★★★ 3.16.72（用户 2026-10-21「看一下还有什么功能是没有用的？也去掉」）：
-                    //   原 `onGattSessionFinished()`（标记「2s 后主动重挂扫描」）**删除** ——
-                    //   它是 3.15.108 为解决「GATT 直控结束后车机静默 25s、扫描要干等 50s 才重挂」
-                    //   而加的补丁。3.16.70 起纯直连**根本不停扫也不再重挂扫描**（已绑 MAC 直接
-                    //   stopContinuousScan），这条候选重挂永远没有消费者 ⇒ 与
-                    //   maybeRescanAfterGatt / gattRescanPendingAt 一整条链一起清掉。
                 }
-                if (bleOk) {
-                    log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙直控成功（不发云端，5 秒后云端复核一次）")
-                    // ★★★ 3.16.91（用户 2026-10-23「修」）：**锁车链里「熄火/关窗」失败不许被
-                    //   一句"锁车成功"盖掉。**
-                    //   现场（EF65A713C2D0 10-23 16:26）：链结果是 `熄火✗ → 关车窗✗ → 锁车✓`，
-                    //   `bleOk=true`（车确实锁上了），于是这里发的是成功音 + 通知正文只写
-                    //   「RSSI -80 dBm」—— 用户压根不知道**窗还开着**，第二天发现车里进灰/进雨。
-                    //   台账里那串 ✗ 只有翻日志才看得到，通知栏什么都看不到。
-                    //   ⇒ 锁车方向、且链里任何一步 ✗ 时，把链结果原样带进通知正文；
-                    //     `ok` 仍然是 true（锁车结论不被污染：车确实锁上了，不会触发云端补锁）。
-                    val chainMiss = !isUnlock && bleDetail.isNotBlank() &&
-                        (bleDetail.contains("熄火✗") || bleDetail.contains("熄火候选✗") ||
-                            bleDetail.contains("关车窗✗"))
-                    val fbDetail = if (chainMiss) {
-                        bleDetail + " ｜ 车已锁上，但车窗/熄火未完成（车内别放贵重物品）"
-                    } else {
-                        "RSSI $lastRssi dBm"
-                    }
-                    ActionFeedback.report(
-                        this@BleScanService, action, true, "蓝牙直控·自动",
-                        fbDetail
-                    )
-                    if (chainMiss) log("自动锁车：锁车成功，但链路有未完成步骤（$bleDetail）—— 已写进通知")
-                    // ★★★ 3.16.37（用户：「自动锁车后 5 秒后调用一次云端检查车辆状态，如果没有执行
-                    //   成功，云端兜底操作」）：**蓝牙自称成功也要复核** —— 蓝牙的"成功"只是拿到
-                    //   执行结果帧，不等于车真锁上了（关窗被跳过的现场就有）。复核拿云端真车况裁决，
-                    //   不达成则云端兜底，并把这条台账改判成最终结论。
-                    val logTs = System.currentTimeMillis()
-                    CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
-                        ts = logTs, action = action,
-                        cn = ActionFeedback.cn(action),
-                        via = if (isUnlock) "蓝牙直控"
-                        else if (lockChainOn) "蓝牙联动" else "蓝牙锁车",
-                        ok = true, detail = bleDetail,
-                        costMs = System.currentTimeMillis() - t0,
-                        trigger = trig, rssi = rssiForLog(), phone = phoneSt))
-                    setLastReportedState(if (isUnlock) "near" else "far")
-                    if (!isUnlock) markAutoLockAt()
-                    scheduleAutoRecheck(action, isUnlock, claimOk = true, logTs = logTs)
-                    return@launch
-                }
-                // ★★★ 3.16.81（用户 2026-10-22「自动解锁/锁车为什么有时候会执行两次」）：
-                //   **回执超时 ≠ 没做成。** 车机常常已经执行了、只是没回帧（3.16.77 / 10-21 21:17 实锤：
-                //   cmd=0x07 写出去后零下行帧）。而 [BleLinkage.isLinkLevelFail] 的关键词表含
-                //   「超时 / timeout」⇒ 这种超时被当成链路级失败 ⇒ 自动解锁最多重试 3 次、
-                //   自动锁车整链再跑一遍（熄火→关窗→锁车）⇒ 车真的动了好几次。
-                //   ⇒ 现在：超时**不重试、也不马上转云端兜底**（云端再发一次同样会重复），
-                //     记一条"待核实"，交给 5 秒复核用真车况裁决：
-                //       · 已达成（蓝牙新 0x3D / 云端确认）→ 改判成功，不发第二遍；
-                //       · 没达成 → 复核才补发一次（这时补发是对的）。
-                if (isReplyTimeout(bleDetail)) {
-                    log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙回执超时（车机可能已执行）→ " +
-                        "不重试、不重复下发，5 秒后按真车况核实")
-                    bleLogTs = System.currentTimeMillis()
-                    CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
-                        ts = bleLogTs, action = action,
-                        cn = ActionFeedback.cn(action),
-                        via = if (isUnlock) "蓝牙直控·待核实"
-                        else if (lockChainOn) "蓝牙联动·待核实" else "蓝牙锁车·待核实",
-                        ok = false, uncertain = true,
-                        detail = "蓝牙回执超时（车机未应答）：不重复下发，等 5 秒真车况核实",
-                        costMs = System.currentTimeMillis() - t0,
-                        trigger = trig, rssi = rssiForLog(), phone = phoneSt))
-                    scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
-                    return@launch
-                }
-                bleFailWhy = bleDetail
-                // ★★★ 3.16.85（用户 2026-10-22「Ac 做完后发布」·方案 C）：
-                //   **蓝牙链失败不再立刻整链再打一遍云端。**
-                //
-                //   84 版现场（用户截图 11:58）：蓝牙链失败 → `reportGate` 立刻推云端整链 →
-                //   同一分钟内 5 秒复核又来一次云端兜底 ⇒ 两轮请求撞在一起，
-                //   第一轮被并发/频率拒绝（`云端兜底：熄火✓ 关窗✓ 锁车✗`），第二轮才成功。
-                //   而"同一分钟打两轮"对车没有任何好处 —— 云端控车本身就不该被打成并发的。
-                //
-                //   ⇒ 现在：只留**一条**兜底路径 —— 5 秒后拿真车况裁决，不达成才由
-                //     `CloudLockChain.run` 补发**一次**。蓝牙失败 ≠ 车没锁（回执丢帧常见），
-                //     先核实再补发，比"立刻盲打第二遍"既快又稳。
-                log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙失败：" + bleDetail +
-                    "，不立即重复下发云端，5 秒后按真车况核实再兜底")
-                bleLogTs = System.currentTimeMillis()
+                // ★★★ 3.20.36：**解锁不再 join**（3.20.33 的「等 1.5 秒 + 被拒转云端补发」整段已删）。
+                //   主链立即记账 —— 用户定案：自动解锁发出即成功，不复核、不等车况。
+                val logTs = System.currentTimeMillis()
+                // ★ 3.20.25：复核时间用户可填（可能是 500ms 这种非整秒值），按实际单位说人话
+                val delayTxt = if (delayMs >= 1000L) "${(delayMs + 999) / 1000} 秒" else "$delayMs 毫秒"
+                log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙指令发出即视为执行（不等回执），" +
+                    (if (isUnlock) "解锁不复核、不补发"
+                     else "${delayTxt}后云端复核：达成 → 收工不再发；没达成 → 云端补发一次"))
+                // ★★★ 3.20.20（用户定案）：台账一条贯穿 —— 发出时只预写「复核中」+ 贯穿通道标签，
+                //   复核结果出来由 scheduleLockRecheck revise 成「自动锁车复核结果：…」结论句；
+                //   耗时 = 发出时刻 → 复核结果落笔（revise 带 costMs 改判）。
                 CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
-                    ts = bleLogTs, action = action,
+                    ts = logTs, action = action,
                     cn = ActionFeedback.cn(action),
-                    via = if (isUnlock) "蓝牙直控·失败"
-                    else if (lockChainOn) "蓝牙联动·失败" else "蓝牙锁车·失败",
-                    ok = false, detail = bleDetail + " ｜ 网络=" + netStateText(),
+                    via = if (isUnlock) "蓝牙直控"
+                    else if (chainOn) "蓝牙联动+云端复核" else "蓝牙+云端复核",
+                    ok = true,
+                    // ★ 3.20.25：解锁不复核 ⇒ 台账当场就是终态，不能再写「复核中」（否则永远停在复核中）
+                    detail = if (isUnlock) "蓝牙解锁指令已发出。" else "复核中",
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trig, rssi = rssiForLog(), phone = phoneSt))
-                scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
+                // 发出即成功 → 立刻播音效反馈（3.20.15 自定义音链路不变）；
+                // ★ 3.20.20：锁车通知不发过程文案 —— 等云端复核结果出来由 autoResult 发唯一一条，
+                //   与台账同一句话（「✓ 自动锁车 · 车辆蓝牙锁车成功」）。
+                ActionFeedback.report(this@BleScanService, action, true, "蓝牙直控·自动",
+                    if (isUnlock) "RSSI $lastRssi dBm ｜ 指令已发出"
+                    else "RSSI $lastRssi dBm ｜ 指令已发出，${delayTxt}后云端复核", notif = false)
+                setLastReportedState(if (isUnlock) "near" else "far")
+                if (!isUnlock) markAutoLockAt()
+                if (isUnlock) {
+                    // ★★★ 3.20.25（用户 2026-10-26「取消解锁的云端复核，只保留上锁的就行」）：
+                    //   解锁到此结束 —— 不拉云端车况、不判失败、不补发。
+                    //   理由：解锁失败没有安全后果（车没开，用户拉门/掏手机都能开），而复核
+                    //   只会因为「车云同步没跟上」把明明成功了的事报成失败，甚至白补发一次解锁。
+                    ActionFeedback.autoResult(this@BleScanService, action, true, "车辆蓝牙解锁成功")
+                    return@launch
+                }
+                scheduleLockRecheck(action, claimOk = true, logTs = logTs, delayMs = delayMs)
                 return@launch
             } else {
                 val whyBle = when {
@@ -4780,7 +4732,8 @@ class BleScanService : Service() {
                     "云端动作冷却中（${(nowMs - lastCloudActionAt) / 1000}s/${AUTO_ACTION_COOLDOWN_MS / 1000}s），本次不下发")
                 // ★ 3.16.37：被冷却挡下，但蓝牙那次是失败的 ⇒ 仍要 5 秒后拿真车况裁决，
                 //   否则"冷却是为了防止重复"，却变成"没人管车到底锁没锁"。
-                scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
+                // ★ 3.20.25：解锁不复核（只保留上锁的云端复核）
+                if (!isUnlock) scheduleLockRecheck(action, claimOk = false, logTs = bleLogTs)
                 return@launch
             }
             if (lastReportedState() == key) {
@@ -4788,7 +4741,8 @@ class BleScanService : Service() {
                 // ★ 3.16.14：被挡也要进控车台账
                 logAutoSkipped(action, "cloud_same",
                     "云端状态未变（${if (isUnlock) "已解锁" else "已锁车"}过），跳过以免重复控车")
-                scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
+                // ★ 3.20.25：解锁不复核（只保留上锁的云端复核）
+                if (!isUnlock) scheduleLockRecheck(action, claimOk = false, logTs = bleLogTs)
                 return@launch
             }
             lastCloudActionAt = nowMs
@@ -4797,7 +4751,8 @@ class BleScanService : Service() {
             // ★★★ 3.16.37（用户 2026-10-18「自动锁车后 5 秒调用一次云端检查车辆状态，没成功就云端
             //   兜底」）：**不管蓝牙/云端怎么报，5 秒后一律拿云端真车况裁决一次**。
             //   复核结果会**改判**上面那条台账（[CmdLogStore.revise]），最终只留一个明确结论。
-            scheduleAutoRecheck(action, isUnlock, claimOk = false, logTs = bleLogTs)
+            // ★ 3.20.25：解锁不复核（只保留上锁的云端复核）
+            if (!isUnlock) scheduleLockRecheck(action, claimOk = false, logTs = bleLogTs)
         }
         // 记录本链的 Job 并挂完成回调 —— 只有「自己仍是当前链」时才清方向标记。
         activeActionJob = job
@@ -4807,53 +4762,75 @@ class BleScanService : Service() {
     }
 
     /**
-     * ★★★ 3.16.37（用户 2026-10-18 明确要求，取代 3.15.48 的「只针对未成功的」）：
-     *   **自动锁车/解锁后 5 秒，一律调一次云端检查车辆真实状态；没达成就走云端兜底。**
+     * ★★★ 3.20.19（用户 2026-10-25 定案·复核全面简化）：**蓝牙只发送，一切判定交给云端。**
+     *   · 蓝牙不等回执、不判回执、也不用蓝牙 0x3D 判车况 —— 指令写出去，蓝牙的任务就完成了；
+     *     这样蓝牙侧永远不存在「失败→重试→整链再跑」，从根上杜绝蓝牙重复执行；
+     *   · 复核 = 云端车况：用户设定的时间后现拉（见 [lockRecheckDelayMs]）——
+     *     取不到 → **立即重取一次**；第二次还没有 → 日志打出「云端联网失败 复核未成功」，收工不补发；
+     *   · 复核未达成 → 云端补发**一次**；复核达成 → 改判成功，**绝不允许再次发送**；
+     *   · 台账**一条记录贯穿**：发出（add）→ 复核/补发（revise 改判）都在同一条里，不分开。
      *
-     *   为什么连"蓝牙自称成功"也要查：蓝牙的成功=拿到车端执行结果帧，不等于车真锁上了
-     *   （现场：`熄火候选✗ → 关车窗⊘跳过 → 锁车✓` 报"成功"，窗其实没关）。
-     *   而 3.15.48 只查失败路径 ⇒ 假成功永远查不出来。
+     * ★★★ 3.20.24（用户 2026-10-26「蓝牙不等待返回，但是如果返回值就停掉云端」）：
+     *   发送照旧不等回执，但回执异步回来时登记时间戳（`BleDirectSession.lastAckOkAt`）；
+     *   复核时若发现"本次动作之后、0x07 回过成功"就直接判达成、不补发、不拉车况。
      *
-     *   流程：延迟 [AUTO_RECHECK_DELAY_MS]（5 秒，用户指定）→ 现拉云端车况（force）→
-     *     · 已达成（解锁 → locked=false / 锁车 → locked=true）→ **改判成功**（不论前面怎么报）；
-     *     · 未达成 → **云端兜底发一次**（解锁单条 / 锁车走云端链）→ 按兜底结果**改判成功/失败**；
-     *     · 车况没取到 / 拿不到门锁字段 → 保留原结论，日志写明"复核未能取到车况"。
+     * ★★★ 3.20.25（用户 2026-10-26「取消云端复核的自动学习…取消解锁的云端复核，只保留上锁的」）：
+     *   · 本函数**只服务锁车**，解锁不再进入（autoAction 里 isUnlock 直接收工，不拉车况不补发）；
+     *   · 连带删除 3.20.21「复核延时自动学习」三件套（recheckRecord / recheckDir / recheckDelayMs）
+     *     —— 实测一次都没生效过（全日志 `复核延时自适应` 0 条），且样本要好几天才攒够；
+     *   · 复核延时改由用户在高级设置里自己填（[lockRecheckDelayMs]）；
+     *   · 等待方式从「死等满时间」改成「边等边瞄回执」（[awaitAckOrDelay]）——
+     *     回执一到立刻收工，所以用户把时间填到 3 秒也不会拖慢体感。
      *
-     *   ⚠ 5 秒是用户指定值；车把状态推上云要 3~6 秒，所以必须现拉、不能读缓存。
-     *   ⚠ 兜底只发幂等动作（锁/解锁），不碰后备箱/闪灯；后备箱开启中仍不补锁车。
-     *   ⚠ 改判走 [CmdLogStore.revise]：台账一条记录只留**最终**结论，不出现"先失败后成功"两条。
+     * ⚠ 兜底只发幂等动作，后备箱开启中仍不补锁车（3.15.50 规则不变）。
      */
-    private fun scheduleAutoRecheck(action: String, isUnlock: Boolean, claimOk: Boolean, logTs: Long) {
-        val word = if (isUnlock) "解锁" else "锁车"
-        // ★★★ 3.16.81（用户 2026-10-22 断网实测：蓝牙锁/解锁后主界面立刻刷新出真状态）：
-        //   复核的**参照时刻** = 本次控车发出的时刻。只有这一刻**之后**收到的车况才算"这次操作的结果"，
-        //   控车前那帧旧值正是"明明锁上了却判没锁上 → 再补发一次"（用户看到的"执行两次"）的元凶。
-        val cmdAt = if (logTs > 0L) logTs else System.currentTimeMillis()
+    private fun scheduleLockRecheck(action: String, claimOk: Boolean, logTs: Long,
+                                    delayMs: Long = lockRecheckDelayMs()) {
         CoroutineScope(Dispatchers.IO).launch {
-            delay(AUTO_RECHECK_DELAY_MS)
             try {
-                // ★★★ 3.16.81（用户：「蓝牙能返回车况，蓝牙没问题就别走云端」）：
-                //   **先蓝牙、后云端** —— 蓝牙在线且拿到的是「本次控车之后」的新读数，就直接用它裁决；
-                //   蓝牙没连 / 读数不新鲜 / 不是控车后的 → 才回落到扫码线云端车况。
-                //   收益：① 断网、地下车库也能复核（原来直接 return"没取到车况"）；
-                //        ② 不再等云端 3~6 秒同步，避免读旧值误判 → 避免重复补发。
-                val rb = recheckBrief(cmdAt)
-                val b = rb.first
-                val srcWord = if (rb.second == "ble") "蓝牙" else "云端"
+                // ★★★ 3.20.24：蓝牙链路照旧 fire-and-forget 不等回执（等回执会拖慢体感，3.20.18 定案）；
+                //   但回执是**异步自己回来的** —— 只要它在复核时刻之前回来了且 result=1，
+                //   就说明车机已明确回"执行成功"，这时**根本不用去打扰云端**：
+                //     · 不补发（车机都说成了，云端那句"没锁上"只是车云同步没跟上）；
+                //     · 连车况都不用拉（少一次网络请求，结论还更快）。
+                //   实证 13:27:12：0x07 回执同秒到、0x3D 同秒显示四门已锁，云端 3 秒后仍说没锁
+                //   ⇒ 旧逻辑白补发一次，还把台账从"成功"改成"补发"。
+                val ackAt = awaitAckOrDelay(0x07, logTs, delayMs)
+                if (ackAt > 0L) {
+                    val pickedAck = CredentialManager.lockSteps()
+                    val viaAck = if (pickedAck.isNotEmpty()) "蓝牙联动+云端复核" else "蓝牙+云端复核"
+                    log("自动复核（锁车）：蓝牙回执 0x07 已确认成功（+%dms）→ 云端无需补发，判定达成"
+                        .format(ackAt - logTs))
+                    CmdLogStore.revise(
+                        this@BleScanService, logTs, true, viaAck,
+                        "自动锁车复核结果：车辆蓝牙锁车成功。",
+                        System.currentTimeMillis() - logTs,
+                    )
+                    ActionFeedback.autoResult(this@BleScanService, action, true, "车辆蓝牙锁车成功")
+                    return@launch
+                }
+                // ★ 3.20.19：云端车况 —— 取不到立即重取一次；再取不到就打日志收工
+                var b: Map<String, Any?>? = null
+                try { b = fetchBriefScanOnly() } catch (_: Throwable) {}
                 if (b == null) {
-                    log("自动复核（$word）：没取到车况（蓝牙未连 / 读数不是本次控车后的 / 扫码线不可用）→ 保留原结论")
+                    log("自动复核（锁车）：云端车况第一次没取到 → 立即重取一次")
+                    try { b = fetchBriefScanOnly() } catch (_: Throwable) {}
+                }
+                if (b == null) {
+                    log("自动复核（锁车）：云端联网失败 复核未成功（两次均未取到车况）")
+                    // ★ 3.20.20 场景8：一句话结论（用户审核定案文案），耗时=发出→落笔
+                    if (logTs > 0) CmdLogStore.revise(
+                        this@BleScanService, logTs, claimOk,
+                        "蓝牙+云端复核",
+                        "自动锁车复核结果：云端联网失败，复核未成功。",
+                        System.currentTimeMillis() - logTs,
+                    )
+                    ActionFeedback.autoResult(this@BleScanService, action, claimOk, "云端联网失败，复核未成功")
                     return@launch
                 }
                 val locked = b["locked"] as? Boolean
-                val wantLocked = !isUnlock
-                // ★★★ 3.16.38（用户 2026-10-18：「比如说用户选了熄火和关车窗，云端复核会不会复查
-                //   出来没有熄火或者关车窗，然后复执行一次？」）：
-                //   **必须逐项复查，不能只看门锁。** 勾了哪几步就查哪几步：
-                //     · 熄火   → 云端 `engine_on`（powerGear 映射）必须为 false；为 true ⇒ 没熄火；
-                //     · 关车窗 → 云端 `windows_open_n` 必须为 0（且 `windows_known>0` 才算有数据）；>0 ⇒ 窗还开着；
-                //     · 锁车   → `locked` 必须为 true。
-                //   任何一项没达成就走**云端兜底整链再执行一次**（云端链本身按勾选跑 熄火→关窗→锁车）。
-                val picked = if (isUnlock) emptySet() else CredentialManager.lockSteps()
+                // ★ 3.16.38：勾了哪几步就逐项复查（熄火 engine_on / 车窗 windows_open_n / 门锁 locked）
+                val picked = CredentialManager.lockSteps()
                 val wantOff = picked.contains("off")
                 val wantWin = picked.contains("windows")
                 val engineOn = b["engine_on"] as? Boolean
@@ -4861,202 +4838,121 @@ class BleScanService : Service() {
                 val winKnown = (b["windows_known"] as? Number)?.toInt() ?: 0
 
                 val unmet = ArrayList<String>(3)
-                if (locked != null && locked != wantLocked) {
-                    unmet.add(if (isUnlock) "没解锁" else "没锁上")
-                }
-                // ★★★ 3.16.81：**蓝牙车况只有「门锁」这一项是实证过的**（用户断网实测：锁/解锁
-                //   主界面刷新正确，来源就是 0x3D）。而 `engine_on`（官方 isCarStalled）与四窗百分比
-                //   在秦L 上的口径**没有实证**，一旦拿它们判"没熄火 / 窗没关"就触发云端整链再跑一遍
-                //   ⇒ 正好制造出用户抱怨的"执行两次"。所以蓝牙裁决只碰门锁，熄火/关窗仍以云端为准。
-                val srcIsBle = rb.second == "ble"
-                if (!srcIsBle) {
-                    if (wantOff && engineOn == true) unmet.add("没熄火")
-                    if (wantWin && winKnown > 0 && (winOpen ?: 0) > 0) unmet.add("窗没关(${winOpen}扇)")
-                } else if (wantOff || wantWin) {
-                    log("自动复核：本次用蓝牙车况，熄火/关窗两项口径未实证 → 这次不据此补发" +
-                        "（locked=$locked 已够判锁车）")
-                }
+                if (locked != null && locked != true) unmet.add("没锁上")
+                if (wantOff && engineOn == true) unmet.add("没熄火")
+                if (wantWin && winKnown > 0 && (winOpen ?: 0) > 0) unmet.add("窗没关(${winOpen}扇)")
 
-                // 「有判据」= 拿到门锁态；云端那份还可能带熄火/窗，所以云端分支放宽
-                val judged = locked != null || (!srcIsBle && (wantOff || wantWin))
+                val judged = locked != null || wantOff || wantWin
                 if (unmet.isEmpty() && judged) {
-                    // 全部达成（或门锁未知但勾选项都达成）⇒ 以复核为准记成功
-                    log("自动复核（$word）：${srcWord}确认已达成（locked=$locked, engine_on=$engineOn, 窗开=${winOpen ?: "—"}/${winKnown}）→ 成功")
+                    log("自动复核（锁车）：云端确认已达成（locked=$locked, engine_on=$engineOn, 窗开=${winOpen ?: "—"}/${winKnown}）→ 成功，不再发送")
+                    // ★ 3.20.20 场景1/4/5：一句话结论。勾了联动步骤才带括号（已熄火、车窗已关），
+                    //   括号内容按勾选项动态拼 —— 没勾就一个光杆结论句。
+                    val okParts = ArrayList<String>(2)
+                    if (wantOff && engineOn == false) okParts.add("已熄火")
+                    if (wantWin && (winKnown <= 0 || (winOpen ?: 0) <= 0)) okParts.add("车窗已关")
+                    val extra = if (okParts.isEmpty()) "" else "（${okParts.joinToString("、")}）"
+                    val viaTag = if (wantOff || wantWin) "蓝牙联动+云端复核" else "蓝牙+云端复核"
                     if (logTs > 0) {
                         CmdLogStore.revise(
-                            this@BleScanService, logTs, true,
-                            if (isUnlock) "蓝牙直控·复核确认" else "蓝牙联动·复核确认",
-                            "5 秒${srcWord}复核：车辆已${word}" +
-                                (if (wantOff) "、已熄火" else "") +
-                                (if (wantWin) "、车窗已关" else "") +
-                                "（此前蓝牙报${if (claimOk) "成功" else "失败"}，以复核为准）",
+                            this@BleScanService, logTs, true, viaTag,
+                            "自动锁车复核结果：车辆蓝牙锁车成功$extra。",
+                            System.currentTimeMillis() - logTs,
                         )
                     }
+                    ActionFeedback.autoResult(this@BleScanService, action, true, "车辆蓝牙锁车成功$extra")
                     return@launch
                 }
                 if (unmet.isEmpty() && locked == null) {
-                    log("自动复核（$word）：车况没取到门锁态 → 保留原结论")
+                    log("自动复核（锁车）：云端车况没取到门锁态 → 保留原结论")
                     return@launch
                 }
                 val unmetTxt = unmet.joinToString("、")
-                // ★★★ 3.15.50（用户 2026-10-11「后备箱开启的状态。不进行锁车指令」）：
-                //   复核补发锁车**同样**守这条 —— 后备箱开启中就绝不补发（与 CarStateGate 同规则，
-                //   这里独立判是因为复核用自己的 force 车况、不经过 gate）。
-                // ★★★ 3.16.81：蓝牙 brief 里**没有** `trunk_open`（官方 24 字段里尾门语义未实证），
-                //   若这次裁决用的是蓝牙读数，就退回 CarStateGate 的**后备箱长记忆**（15 分钟窗口）来判 ——
-                //   否则"蓝牙复核"这条路会把「后备箱开着不补锁车」这条护栏整条绕过。
+                // ★ 3.15.50：后备箱开启中绝不补发锁车（复核独立判，不经过 gate）
                 val trunkOn = when {
                     b["trunk_open"] != null -> b["trunk_open"] == true
                     else -> try { CarStateGate.trunkOpenKnown() } catch (_: Throwable) { null } == true
                 }
-                if (!isUnlock && trunkOn) {
+                if (trunkOn) {
                     log("自动复核（锁车）：$unmetTxt，但后备箱开启中 → 不补发锁车")
+                    // ★ 3.20.20 场景9：一句话结论
                     if (logTs > 0) {
                         CmdLogStore.revise(
-                            this@BleScanService, logTs, false, "蓝牙联动·失败",
-                            "5 秒${srcWord}复核：$unmetTxt（后备箱开启中，按规则不补锁车）",
+                            this@BleScanService, logTs, false,
+                            "蓝牙+云端复核",
+                            "自动锁车复核结果：车辆未锁，后备箱开启不补发。",
+                            System.currentTimeMillis() - logTs,
                         )
                     }
+                    ActionFeedback.autoResult(this@BleScanService, action, false, "车辆未锁，后备箱开启不补发")
                     return@launch
                 }
-                log("自动复核（$word）：复核发现【$unmetTxt】→ **云端兜底再执行一次**")
-                if (isUnlock) {
-                    val d = CompletableDeferred<Pair<Boolean, String>>()
-                    CloudCmdQueue.submit("unlock", emptyMap(), object : CloudCmdQueue.Callback {
-                        override fun onQueued(id: Int, ahead: Int) {}
-                        override fun onRunning(id: Int) {}
-                        override fun onDone(
-                            id: Int, ok: Boolean, note: String, detail: String,
-                            cancelled: Boolean, costMs: Long
-                        ) {
-                            d.complete((ok && !cancelled) to detail.ifBlank { note })
-                        }
-                    })
-                    val (good, why) = d.await()
-                    log("自动复核兜底解锁 → ${if (good) "成功" else "失败"}：$why")
-                    if (logTs > 0) CmdLogStore.revise(
-                        this@BleScanService, logTs, good, "蓝牙失败→云端兜底", "云端兜底解锁：" + why,
-                    )
+                // ★ 3.20.24：把云端**实际返回的值**一起打出来。
+                //   以前只打「没锁上」三个字，事后根本分不清是云端明确回了 false、
+                //   还是字段缺失/解析不对 —— 13:27:12 那次只能靠 0x3D 帧反推才看明白。
+                log("自动复核（锁车）：复核发现【$unmetTxt】→ 云端补发一次" +
+                    "（云端实际：locked=$locked engine_on=$engineOn 窗开=${winOpen ?: "—"}/${winKnown}" +
+                    " 数据标记=${if (b["stale"] == true) "旧数据(stale)" else "新鲜"}）")
+                // ★ 3.16.87：兜底整链 guarded=false —— 复核已证实没锁上，防风控的 10 秒
+                //   重复门不许把这一刀拦死在入队之前（只放开自动兜底这一条）。
+                val oc = CloudLockChain.run(
+                    onStep = { m -> log("自动复核补发锁车：" + m) },
+                    guarded = false
+                )
+                log("自动复核补发锁车 → ${if (oc.keyOk) "成功" else "失败"}：${oc.detail}")
+                if (oc.keyOk) { setLastReportedState("far"); markAutoLockAt() }
+                // ★ 3.20.20 场景6/7：一句话结论，按「门锁本身成没成」分流 ——
+                //   车已锁只是窗/熄火没成 →「车辆已锁，车窗未关…」；门锁没成 →「蓝牙锁车失败…」。
+                val endTxt = if (oc.keyOk) "成功。" else "失败（${oc.detail}）。"
+                val detailTxt = if (locked == true) {
+                    val miss = ArrayList<String>(2)
+                    if (wantOff && engineOn == true) miss.add("未熄火")
+                    if (wantWin && winKnown > 0 && (winOpen ?: 0) > 0) miss.add("车窗未关")
+                    "自动锁车复核结果：车辆已锁，${miss.joinToString("、")}，云端补发$endTxt"
                 } else {
-                    // ★★★ 3.16.87（用户 2026-10-22「把这个防风控的代码 把自动操作的兜底拦截去掉」）：
-                    //   **兜底整链必须 `guarded = false`。**
-                    //
-                    //   现场根因（本次排查实锤）：5 秒复核判定「没锁上」→ 走到这里 → 兜底链的
-                    //   lock 步带着 `guarded = true` → `CloudCmdQueue.guard()` 发现 5~8 秒前
-                    //   刚发过一次 lock（主链那一轮）→ `10 秒内不重复发` → **拦在入队之前，
-                    //   云端连请求都没见到** → 回调 `ok=false / cancelled=false` →
-                    //   兜底链判 `锁车✗` → 台账写"失败"。
-                    //
-                    //   ⇒ 用户看到的「云兜底也没锁上」，真相是**兜底那一下根本没发出去**：
-                    //     防风控的代码把兜底给防死了。
-                    //
-                    //   为什么可以免控：能走到这里的前提是「真车况确认没锁上」，而且主链
-                    //   已经隔了 5 秒以上、兜底整链只跑**一次**。风控要拦的是"一秒发三遍"
-                    //   这种无脑重复，不是这种"查证后补一把"。撞 224 的 20 秒冷却同样跳过
-                    //   （guarded=false ⇒ [CloudCmdQueue.markRisk] 不记、[CloudCmdQueue.guard] 不调用）。
-                    //
-                    //   ⚠ 只放开**自动兜底**这一条：reportGate 主链、手动按钮、小爱语音
-                    //     全都照旧（主链仍带 true 用于防抖）。
-                    val oc = CloudLockChain.run(
-                        onStep = { m -> log("自动复核兜底锁车：" + m) },
-                        guarded = false
-                    )
-                    log("自动复核兜底锁车 → ${if (oc.keyOk) "成功" else "失败"}：${oc.detail}")
-                    if (oc.keyOk) { setLastReportedState("far"); markAutoLockAt() }
-                    if (logTs > 0) CmdLogStore.revise(
-                        this@BleScanService, logTs, oc.keyOk, "蓝牙失败→云端兜底",
-                        "5 秒${srcWord}复核发现【$unmetTxt】→ 云端兜底：" + oc.detail,
-                    )
+                    "自动锁车复核结果：车辆蓝牙锁车失败，云端补发锁车$endTxt"
                 }
+                if (logTs > 0) CmdLogStore.revise(
+                    this@BleScanService, logTs, oc.keyOk, "蓝牙+云端复核",
+                    detailTxt, System.currentTimeMillis() - logTs,
+                )
+                ActionFeedback.autoResult(this@BleScanService, action, oc.keyOk,
+                    detailTxt.removePrefix("自动锁车复核结果："))
             } catch (t: Throwable) {
-                log("自动复核异常（$word）：" + (t.message ?: t.javaClass.simpleName))
+                log("自动复核异常（锁车）：" + (t.message ?: t.javaClass.simpleName))
             }
         }
     }
 
     /**
-     * ★★★ 3.16.81（用户 2026-10-22「蓝牙能返回车况，为什么全走云端复核」）：
-     *   **复核取数：先蓝牙、后云端。**
-     *
-     *   依据（用户断网实测）：断网后蓝牙解锁/锁车，主界面照样刷新出对应状态 ⇒ 车机确实回了
-     *   0x3D 车况帧（`BleDirectSession.onCarCondition`），而且内容是真值（界面只认 `brief.locked`，
-     *   前端无任何本地乐观置位，已逐行核对）。
-     *
-     *   ⇒ 修正 3.16.75 的措辞：不是「车机不答 0x3D」，而是「车机**不答主动查询帧**（op=0x01 →
-     *     只回 0x2b），但**状态变化后会主动推 0x3D**」。所以 5 秒复核完全可以让蓝牙自己裁决。
-     *
-     *   为什么必须要求「读数时刻 > 控车时刻」（[cmdAt]）：
-     *     控车前收到的那帧 0x3D 是**旧状态**（比如还显示未锁）。拿它当复核依据，
-     *     就会把"已经锁上了"判成"没锁上" → 立刻补发一次云端锁车 ⇒ **用户看到执行两次**。
-     *     这也是 3.16.37 用云端复核时反复出现的误判来源（车推云本来就慢 3~6 秒）。
-     *
-     *   @return first = 车况（键名同云端 brief，直接喂后面的判定）；second = "ble" / "cloud"
+     * ★★★ 3.20.25（用户 2026-10-26「把车复合时间放出来，让用户自己填写」）：
+     * 锁车云端复核延时 = 高级设置里的用户值（[AdvancedConfig] `auto.recheckLockMs`，默认 3000ms）。
+     * 越界一律夹回 500~20000ms —— 防手写 prefs 塞进 0（等于不复核）或一小时（等于永远延迟）。
      */
-    private suspend fun recheckBrief(cmdAt: Long): Pair<Map<String, Any?>?, String> {
-        val ble = bleRecheckBrief(cmdAt)
-        if (ble != null) return ble to "ble"
-        val cloud = try { fetchBriefScanOnly() } catch (_: Throwable) { null }
-        return cloud to "cloud"
-    }
+    private fun lockRecheckDelayMs(): Long =
+        try { AdvancedConfig.long("auto.recheckLockMs").coerceIn(500L, 20_000L) }
+        catch (_: Throwable) { 3_000L }
 
     /**
-     * 从蓝牙直连的最近一帧车况（0x3D）取复核用 brief。
-     *
-     * @return null = 蓝牙不可用 / 没有读数 / 读数早于本次控车 / 读数已过期
+     * 等复核时刻，但**回执一到就走**（3.20.25）：每 100ms 瞄一眼 `lastAckOkAt(cmd)`，
+     * 命中（>= logTs）立刻返回回执时刻；等到点还没命中返回 0 → 交给云端复核。
+     * `logTs <= 0`（本次没有蓝牙台账，没有可比对的基准）时直接等满。
      */
-    private fun bleRecheckBrief(cmdAt: Long): Map<String, Any?>? {
+    private suspend fun awaitAckOrDelay(cmd: Int, logTs: Long, maxMs: Long): Long {
+        if (logTs <= 0L) { delay(maxMs); return 0L }
+        val step = 100L
+        var waited = 0L
+        while (waited < maxMs) {
+            val at = try { BleDirectSession.lastAckOkAt(cmd) } catch (_: Throwable) { 0L }
+            if (at >= logTs) return at
+            delay(step)
+            waited += step
+        }
         return try {
-            if (!com.qinl.car.pub.bluetooth.BleDirectSession.isLive()) return null
-            val at = com.qinl.car.pub.bluetooth.BleDirectSession.lastCarConditionAt
-            if (at <= 0L) return null
-            // ★ 关键：必须是**本次控车之后**收到的读数；否则是旧值，会把成功误判成失败并补发
-            if (at <= cmdAt) {
-                log("自动复核：蓝牙最新车况早于本次控车（${cmdAt - at}ms 前）→ 不用它裁决，转云端")
-                return null
-            }
-            val age = System.currentTimeMillis() - at
-            if (age > BLE_RECHECK_FRESH_MS) {
-                log("自动复核：蓝牙车况已 ${age / 1000}s 未更新（>${BLE_RECHECK_FRESH_MS / 1000}s）→ 转云端")
-                return null
-            }
-            val j = com.qinl.car.pub.bluetooth.BleDirectSession.latestBriefJson ?: return null
-            val o = org.json.JSONObject(j)
-            val m = HashMap<String, Any?>()
-            val it = o.keys()
-            while (it.hasNext()) {
-                val k = it.next()
-                m[k] = if (o.isNull(k)) null else o.get(k)
-            }
-            log("自动复核：采用蓝牙车况（${age}ms 前，locked=${m["locked"]} engine_on=${m["engine_on"]}）")
-            m
-        } catch (t: Throwable) {
-            log("自动复核：蓝牙车况不可用（" + (t.message ?: t.javaClass.simpleName) + "）→ 转云端")
-            null
-        }
+            val at = BleDirectSession.lastAckOkAt(cmd)
+            if (at >= logTs) at else 0L
+        } catch (_: Throwable) { 0L }
     }
 
-    /** 复核用蓝牙读数的最大可接受年龄（超过就回云端，绝不拿旧值下结论）。 */
-    private val BLE_RECHECK_FRESH_MS = 20_000L
-
-    /**
-     * ★★★ 3.16.81 —— 这条失败是不是「控车帧已经发出去、只是没等到回执」。
-     *
-     * 为什么要单独判：这种超时**结果未知**（车机很可能已经执行）。若按链路级失败处理，
-     * 上层会重试 / 转云端兜底，等于让车再执行一遍 —— 用户看到的就是「自动锁车执行了两次」。
-     *
-     * 只认明确表示"帧已发、等回执超时"的措辞：
-     *   · 直连路径：`控车回执超时 8000ms（车机未应答）`（BleDirectSession 实现）；
-     *   · 其它等价写法：`应答超时`。
-     * ⚠ 连接超时 / 握手无应答**不算** —— 那种帧其实没发出去，重试是对的。
-     */
-    private fun isReplyTimeout(why: String): Boolean {
-        val s = why.lowercase()
-        if (s.contains("握手") || s.contains("连接")) return false
-        return s.contains("回执超时") || s.contains("应答超时")
-    }
-
-    /** ★ 3.15.48：自动控车"未成功"后的云端复核延时（用户指定 5 秒）。 */
-    private val AUTO_RECHECK_DELAY_MS = 5_000L
 
     /* ★ 3.15.17（#228，用户 2026-10-10「删除锁车失败警告」）：
        原 3.14.130 的「锁车后 60 秒云端复核 + 没锁上就循环响铃 + 通知栏告警」整条链路已删除
@@ -5154,34 +5050,30 @@ class BleScanService : Service() {
         if (state == "far") {
             val phoneSt = CmdLogStore.phoneState(this@BleScanService)
             val t0 = System.currentTimeMillis()
-            // ★ 3.14.150：受「锁车联动」开关控制 —— 关掉时 CloudLockChain 只发一条 lock，
-            //   台账 / 通知标签随之改成"云端锁车"，不再谎称"联动"。
-            val lockChainOn = CredentialManager.lockChainEnabled()
-            val viaTag = if (lockChainOn) "云端联动" else "云端锁车"
             val oc = com.qinl.car.pub.CloudLockChain.run(onStep = { m -> log("自动锁车：" + m) })
             val good = oc.keyOk
             val d = oc.detail
             log("自动锁车 → ${if (good) "成功" else "失败"}：$d")
-            // ★ 3.15.17（#228）：原「无论成败都安排锁后云端校验（没锁上就告警）」已删除。
             // ★ 锁车**确认成功**才记「已锁」—— 免得没锁上却把状态记成 far，下次走远被静默跳过。
             if (good) {
                 setLastReportedState("far")
                 markAutoLockAt()
             }
+            // ★★★ 3.20.20 场景10/11（用户审核定案）：云端直发也是一句话结论，
+            //   通道标签统一「云端直发」，通知与台账同一句。
+            val resultTxt = if (good) "云端锁车成功（蓝牙未连接）" else "云端锁车失败（$d）"
             CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = "lock",
-                cn = ActionFeedback.cn("lock"), via = viaTag, ok = good,
-                detail = d, costMs = System.currentTimeMillis() - t0,
+                cn = ActionFeedback.cn("lock"), via = "云端直发", ok = good,
+                detail = "自动锁车复核结果：$resultTxt。", costMs = System.currentTimeMillis() - t0,
                 trigger = "自动·离开", rssi = rssiForLog(), phone = phoneSt))
-            ActionFeedback.report(this@BleScanService, "lock", good, "$viaTag·自动", d)
+            ActionFeedback.autoResult(this@BleScanService, "lock", good, resultTxt)
             return
         }
         val action = if (state == "near") "unlock" else "lock"
-        val label = if (bleFailed) "蓝牙失败→云端·自动" else "云端·自动"
         val word = if (state == "near") "解锁" else "锁车"
         // ★ 3.14.113：控制台账要的现场 —— 触发类型 / 通道 / 手机状态 / 起始时刻
         val trig = if (state == "near") "自动·走近" else "自动·离开"
-        val viaTag = if (bleFailed) "蓝牙失败→云端" else "云端"
         val phoneSt = CmdLogStore.phoneState(this@BleScanService)
         val t0 = System.currentTimeMillis()
         CloudCmdQueue.submit(action, emptyMap(), object : CloudCmdQueue.Callback {
@@ -5221,18 +5113,19 @@ class BleScanService : Service() {
                 //   被风控保护拦下（ok=false 且非 cancelled）**不记** —— 风控是暂时的、
                 //   状态记忆是永久的；记错了，下次真需要解锁时会被这条闸门静默跳过（门打不开）。
                 if (ok || cancelled) setLastReportedState(state)
-                // ★ 3.14.113：云端兜底（含「蓝牙失败→云端」）同样进控制台账。
+                // ★★★ 3.20.20 场景10/11（用户审核定案）：云端直发一句话结论（蓝牙未连接），
+                //   通知同文；这一路没有「发出」阶段，音效在结果出来时才播（sound=true）。
+                val good = ok && !cancelled
+                val resultTxt = if (good) "云端${word}成功（蓝牙未连接）" else "云端${word}失败（$d）"
                 CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
                     ts = System.currentTimeMillis(), action = action,
-                    cn = ActionFeedback.cn(action), via = viaTag,
-                    // ★★★ 3.15.26：云端受理成功即记成功（见上）。uncertain 恒 false ⇒ 不再有"未确认"档。
-                    ok = ok && !cancelled,
+                    cn = ActionFeedback.cn(action), via = "云端直发",
+                    ok = good,
                     uncertain = false,
-                    detail = d,
+                    detail = "自动${word}复核结果：$resultTxt。",
                     costMs = if (costMs > 0) costMs else System.currentTimeMillis() - t0,
                     trigger = trig, rssi = rssiForLog(), phone = phoneSt))
-                // ★ 3.14.14：云端兜底同样要「让用户知道它干了什么」
-                ActionFeedback.report(this@BleScanService, action, ok && !cancelled, label, d)
+                ActionFeedback.autoResult(this@BleScanService, action, good, resultTxt, sound = true)
             }
         }, guarded = true)   // ★ 3.14.104：**只有这条自动路径**受风控保护（手动 / 小爱不受）
     }

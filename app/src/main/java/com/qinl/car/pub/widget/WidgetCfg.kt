@@ -21,8 +21,9 @@ import java.io.File
  *   落文件 + 进程内缓存（按文件 lastModified 失效）既省内存，也避免 prefs 膨胀拖慢整个 App。
  *
  * [CATALOG] 是**唯一**的功能目录（设置页选择列表 + Provider 渲染共用）：
- * 12 项 = 2 个智能钮（车门锁 / 空调，随车况自动切换图标与命令）+ 车辆页其余固定控车键
- * （解锁、锁车、开/关空调、闪灯鸣笛、闪灯、关车窗、开后备箱、远程启动、一键熄火）。
+ * 14 项 = 2 个智能钮（车门锁 / 空调，随车况自动切换图标与命令）+ 车辆页其余固定控车键
+ * （解锁、锁车、开/关空调、闪灯鸣笛、闪灯、关车窗、开后备箱、远程启动、一键熄火）
+ * + 2 个本机开关（走近解锁 / 临时下车，Kind.TOGGLE，3.20.31 加）。
  * 云端链路支持性已核对 `byd/BydCar.kt` 命令表（unlock/lock/windows/flash/find/start/off/
  * trunk_open/ac_on/ac_off 全在）；官方清单里的「关后备箱 / 遥控驾驶」本车云端不支持，不列。
  */
@@ -74,8 +75,15 @@ object WidgetCfg {
 
     // ── 功能目录 ─────────────────────────────────────────────────────────
 
-    /** FIXED = 固定命令；SMART_LOCK 按车况 locked 切 unlock⇄lock；SMART_AC 按 air_on 切 ac_on⇄ac_off */
-    enum class Kind { FIXED, SMART_LOCK, SMART_AC }
+    /**
+     * FIXED = 固定命令；SMART_LOCK 按车况 locked 切 unlock⇄lock；SMART_AC 按 air_on 切 ac_on⇄ac_off；
+     *
+     * ★★★ 3.20.31（用户 2026-10-26「把靠近解锁开关和临时下车加入桌面卡片自定义功能选项里面」）：
+     * [TOGGLE] = **本机开关**类 —— 不发任何控车命令，点一下只翻转 BleRuntime 里的一个开关
+     * （走近解锁 / 临时下车）。`cmd` 存的是 [com.qinl.car.pub.CarActionRunner] 的动作名，
+     * 点击走 `CarActionRunner.run`（它内部对这几个动作是同步翻状态 + 记台账 + 弹反馈，不进云队列）。
+     */
+    enum class Kind { FIXED, SMART_LOCK, SMART_AC, TOGGLE }
 
     /**
      * [icon] 为渲染默认图标：FIXED 直接用它；SMART_LOCK / SMART_AC 渲染时按车况切换
@@ -98,6 +106,10 @@ object WidgetCfg {
         BtnDef("trunk", "开后备箱", R.drawable.ic_w_trunk, Kind.FIXED, "trunk_open"),
         BtnDef("start", "远程启动", R.drawable.ic_w_start, Kind.FIXED, "start"),
         BtnDef("off", "一键熄火", R.drawable.ic_w_off, Kind.FIXED, "off"),
+        // ★ 3.20.31：两项**本机开关**（不是控车命令）—— 与车辆页「走近解锁」「临时下车」两个开关同源
+        //   （同一份 BleRuntime prefs），在卡片上也能直接翻，不用进 App。
+        BtnDef("near_unlock_toggle", "走近解锁（开关）", R.drawable.ic_w_near, Kind.TOGGLE, "near_unlock_toggle"),
+        BtnDef("temp_park_toggle", "临时下车（开关）", R.drawable.ic_w_temp, Kind.TOGGLE, "temp_park_toggle"),
     )
 
     fun byId(id: String): BtnDef? = CATALOG.firstOrNull { it.id == id }

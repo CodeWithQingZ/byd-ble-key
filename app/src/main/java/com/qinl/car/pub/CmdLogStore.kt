@@ -197,8 +197,10 @@ object CmdLogStore {
      * @param ok     最终结论
      * @param via    最终通道（如「蓝牙联动→云端兜底」）
      * @param detail 最终说明
+     * @param costMs ★ 3.20.20（用户 2026-10-25 定案）：耗时改判 —— 自动复核链路的耗时
+     *   是「蓝牙指令发出 → 云端复核结果落笔」全程；传 -1 = 不更新（旧调用方行为不变）。
      */
-    fun revise(ctx: Context, ts: Long, ok: Boolean, via: String, detail: String) {
+    fun revise(ctx: Context, ts: Long, ok: Boolean, via: String, detail: String, costMs: Long = -1L) {
         try {
             val list = load(ctx).toMutableList()
             val idx = list.indexOfFirst { it.ts == ts }
@@ -206,6 +208,7 @@ object CmdLogStore {
             val old = list[idx]
             list[idx] = old.copy(
                 ok = ok, via = via, detail = detail,
+                costMs = if (costMs >= 0) costMs else old.costMs,
                 uncertain = false, skipped = false,
             )
             val arr = JSONArray()

@@ -128,6 +128,30 @@ object CloudLockChain {
         var lastCancelled = false
         val notes = ArrayList<String>(steps.size)
 
+        // ★★★ 3.20.27（用户 2026-10-27 原话：「锁车联动自定义延时云端发送和蓝牙发送都要生效云端，
+        //   把这个也改一下」）：**步骤间隔在云端腿也要生效**。
+        //
+        //   以前只有蓝牙腿读它（[com.qinl.car.pub.bluetooth.BleLinkage.runLockChain] 的
+        //   `if (i > 0 && gapMs > 0L) delay(gapMs)`），云端腿完全忽略 ⇒ 用户把「步骤间隔」
+        //   填了 1500，蓝牙锁车按 1.5s 走、云端兜底锁车还是背靠背连发 —— 同一台车、同一个
+        //   配置，两个通道两种行为，兜底那条反而是最容易失败的那条。
+        //
+        //   口径**直接复用** [com.qinl.car.pub.bluetooth.BleLinkage.lockStepGapMs]（0~3000 夹取），
+        //   不在这里另写一套读法 —— 否则两处上限/默认值迟早漂。
+        //
+        //   ⚠ 语义与蓝牙腿对齐：**第 2 步起**，每步真正下发前等 gapMs；默认 0 = 不等待
+        //     （= 3.20.26 的行为，没填的人体感不变）。
+        //   ⚠ 只在"真要发这一步"时等 —— `⊘跳过` 的步骤不等，否则白等 N 个间隔。
+        //   ⚠ 云端本来就 `await` 车端终态（CloudCmdQueue 轮询到结果 / 30s 超时），
+        //     这里的间隔是**再加一段**给车机留处理窗口：云端的失败症状与蓝牙同源
+        //     （车机执行完一条有处理窗口，紧跟的第二条容易被拒 / 关窗撞 283）。
+        val gapMs = com.qinl.car.pub.bluetooth.BleLinkage.lockStepGapMs()
+        if (!manual && steps.size > 1 && gapMs > 0L) {
+            onStep?.invoke("联动链：${steps.size} 步，步骤间隔 ${gapMs}ms（蓝牙/云端同一份配置）")
+        }
+        /** 已经真正下发过几步 —— 间隔从第 2 步开始算。 */
+        var sentSteps = 0
+
         // ★★★ 3.14.179：把"提交 + 等结果"抽成局部函数 —— 撞 283 时要能原样再跑一次。
         // ★★★ 3.16.87（用户 2026-10-22「把这个防风控的代码 把自动操作的兜底拦截去掉」）：
         //   `force = true` ⇒ **这一步不吃 `CloudCmdQueue.guard` 的 10 秒同动作频控**。
@@ -186,6 +210,13 @@ object CloudLockChain {
                 // 能走到这里 = aborted 且这一步是「锁车」：前面虽已放弃，锁车单独再发一次。
                 onStep?.invoke("锁车：（前面步骤已放弃）锁车是必选步，仍单独再发一次")
             }
+            // ★★★ 3.20.27：步骤间隔（见 gapMs 处注释）。放在这里 = 只对**真要下发**的步生效，
+            //   已被 `⊘跳过` 的步骤不会白等；重试（283 / 幂等重发）属于同一步的补发，不再等。
+            if (sentSteps > 0 && gapMs > 0L) {
+                onStep?.invoke("等 ${gapMs}ms 再发「${step.label}」（给车机留处理窗口）")
+                delay(gapMs)
+            }
+            sentSteps++
             // ★★★ 3.16.31（用户 2026-10-17：「我不是让你把蓝牙控制的、云端获取的这个验证取消了吗」）：
             //   **删掉「下发前先拉车况、已达标就跳过」的预检。**
             //
@@ -245,9 +276,9 @@ object CloudLockChain {
                 notes.add(step.label + "✓")
                 onStep?.invoke("${step.label} 完成")
 
-                // ★★★ 3.16.44（PLATE_0007 实锤的「云端锁车假成功」）：
+                // ★★★ 3.16.44（PLATE_0004 实锤的「云端锁车假成功」）：
                 //   watch 通道 remoteControl 对 lock 的响应是无 uuid 空载荷（3.15.113 实测常态），
-                //   「云端已受理」≠「车端执行」—— PLATE_0007 17:16 三条全✓、车况 DoorLock 始终=1（未锁），
+                //   「云端已受理」≠「车端执行」—— PLATE_0004 17:16 三条全✓、车况 DoorLock 始终=1（未锁），
                 //   官方 APP 同样锁不上（TBOX 链路问题）。3.15.26 的「受理即成功」在这里就变成谎报。
                 //   ⇒ lock 步「下发成功」后**用真实车况验收**：触发车况 + 每秒轮询，最多 6s。
                 //     · 车况确认 locked → 维持成功（多一层实证，不亏）；

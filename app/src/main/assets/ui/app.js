@@ -71,7 +71,7 @@
      日志条下面自动露出「⬇ 下载」按钮（当前正在用的版本不显示，没包的版本也不显示）。
      APK_VERS = 服务器 /home/ubuntu/qinl-relay/apk/ 下真实存在的 qinl-car 安装包版本。
      新增历史安装包时：上传到服务器 + 在这里加一行即可，无需改渲染逻辑。 */
-  var APK_BASE = 'http://YOUR_SERVER_IP/YOUR_UPLOAD_TOKEN/apk/qinl-car-pub-VER-release.apk';
+  var APK_BASE = 'http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN/apk/qinl-car-pub-VER-release.apk';
   var APK_VERS = {
     '3.14.184': 1,
     '3.15.63': 1, '3.15.64': 1, '3.15.65': 1, '3.15.66': 1, '3.15.67': 1,
@@ -79,9 +79,73 @@
     '3.15.83': 1, '3.15.88': 1, '3.15.89': 1, '3.15.90': 1,
     '3.16.14': 1, '3.16.15': 1,
     '3.16.27': 1, '3.16.31': 1, '3.16.42': 1, '3.16.43': 1, '3.16.50': 1, '3.16.51': 1, '3.16.52': 1, '3.16.53': 1, '3.16.54': 1, '3.16.55': 1,
-    '3.16.88': 1, '3.16.89': 1, '3.16.90': 1, '3.16.91': 1, '3.16.92': 1
+    '3.16.88': 1, '3.16.89': 1, '3.16.90': 1, '3.16.91': 1, '3.16.92': 1,
+    '3.20.12': 1, '3.20.25': 1, '3.20.30': 1, '3.20.36': 1, '3.20.37': 1, '3.20.38': 1
   };
   var APP_CHANGELOG = [
+    { v: '3.20.38', items: [
+      '【修复·<b>「云端车况」判据 60 秒其实只看了一眼</b>】三个诊断包查出同一个病：以前是向车机要一次数据、拿到一个编号，<b>后面 60 次查询全在查同一个编号</b> —— 而云端对同一编号返回的是<b>那一份固定快照</b>，不会因为多问几遍就变新。结果解锁那一刻人还在几米外、门是关的，之后人拉门、上车、上电的几十秒，<b>一次都没采到</b>。<br>现在改成：<b>每读到一份数据就重新向车机要一次新的</b>，60 秒窗内约 30 次真实采样。',
+      '【修复·<b>把「十几分钟前的旧数据」当现在的数据用</b>】以前只判「车机给过数据没有」，不判「这数据多旧」。实测抓到过一条 <b>滞后 11 分 16 秒</b>的快照，里面的门状态是十几分钟前的。现在超过 30 秒的一律不采信、直接重新要。',
+      '【可选·<b>日志能看清是哪种失败</b>】拉门判据的日志现在会写：门值、<b>锁值</b>、是否已上电、<b>数据是几秒前的</b>；整窗结束再打一行「采信 N 次 / 陈旧 M 次 / 触发 K 次」。以后再出问题，一眼能分出是「真没拉门」「云端给旧数据」还是「字段没上报」。',
+      '【修复·<b>日志里那句「取不到车况 → StandaloneCoroutine was cancelled」是假的</b>】那是切换判据 / 自动锁车把任务正常撤销时留下的，跟取不到车况没关系，容易把人带偏，已去掉。',
+    ]},
+    { v: '3.20.37', items: [
+      '【修复·<b>设置页「更新日志」一直停在 3.20.12</b>】这张卡的内容是 App 内置的累计记录，而之前每次发版我只改了服务器上的更新弹窗文案，<b>忘了同步这张卡</b> —— 于是 3.20.13 之后十几个版本的记录全都没进来。现在把 3.20.15 ~ 3.20.36 的改动全部补齐（下面按版本倒序都能看到），以后发版会同步写进这里。<br>另外：服务器上留着安装包的老版本，日志下面会带「⬇ 下载」，想回退直接点。',
+    ]},
+    { v: '3.20.36', items: [
+      '【优化·<b>「云端车况」不再干等 3 秒</b>】选云端判据时，以前解锁后要等 3 秒才开始查车况，现在<b>解锁那一刻就开始查</b>，60 秒窗口一秒不浪费（查询次数 57 → 60）。',
+    ]},
+    { v: '3.20.35', items: [
+      '【修复·<b>拉门自动上电：选哪条就只走哪条</b>】选「蓝牙车况」→ 上电、开空调<b>只走蓝牙</b>，发不出去就如实记失败、<b>不偷偷转云端</b>；选「云端车况」→ <b>只走云端</b>，一个蓝牙帧都不试。跟首页按钮彻底分开，改这里不影响首页。',
+    ]},
+    { v: '3.20.33', items: [
+      '【修复·<b>解锁发出去了、车却没开</b>】三个病根一起修：① 控车成功后我多发了一次「查车况」，那条帧的密钥跟当前会话不匹配，车机当成异常<b>直接把会话作废</b> —— 这条已删；② 车机作废会话时会重发随机数挑战（0x2a），以前被当垃圾帧扔掉，现在认出来、<b>当场在原连接上重新认证</b>，不用断开重连；③ 车机回「拒绝」现在也认得出，日志里能看清是车机拒绝的。<br>另外联动「步骤间隔」默认改成 <b>500 毫秒</b>，云端锁车不会再因为两步贴太近而回「车端操作失败」。',
+    ]},
+    { v: '3.20.32', items: [
+      '【优化·<b>首页「启动 / 熄火」三次没反应就永久走云端</b>】有些车型蓝牙根本不认启动码、熄火码，以前每次都要先试一遍蓝牙、白等几秒。现在连试三次不行就记住，以后直接走云端（启动和熄火各记各的）。只在「帧发出去、车机没应答」才算失败，人不在车边不算；换账号或换车会自动重新学。',
+    ]},
+    { v: '3.20.31', items: [
+      '【修复·<b>「云端车况」判据以前 9 秒就放弃了</b>】以前解锁后只查 5 次（约 9 秒）就彻底放手，人还没走到车边窗就关了，上电一次没触发。现在<b>整 60 秒都在查</b>、每秒一次；那个「延迟秒数」输入框也删掉了 —— 固定最稳，留着只会让人纠结。',
+      '【新增·<b>桌面卡片能放「走近解锁」「临时下车」两个开关</b>】卡片上直接开关，不用进 App；关掉时图标淡显，一眼看出开没开。在 App 里改，卡片当场同步。',
+    ]},
+    { v: '3.20.30', items: [
+      '【新增·<b>关于作者填了抖音号</b>】设置页「关于」多了一行 <b>抖音 YOUR_DOUYIN</b>，点「关于作者」里也有 —— 更新、使用问题也会发在抖音上。',
+    ]},
+    { v: '3.20.29', items: [
+      '【简化·<b>拉门后发送只剩「上电 / 开空调」</b>】「启动」这个选项去掉了：官方底层电源只有一个码（0x02），启动和上电发出去是<b>同一个东西、车上效果一样</b>。之前选过「启动」的，升级后自动按「上电」显示和执行。',
+    ]},
+    { v: '3.20.28', items: [
+      '【修复·<b>联动「步骤间隔」填了会被清回 0</b>】输入框被每秒一次的状态回显冲掉了：正在敲的值撑不过一秒，刚提交的值也会被旧快照盖回去。现在两边都挡住了，填多少就是多少。',
+      '【优化·<b>拉门后发送改成按钮</b>】下拉框换成单选按钮，点一下就生效，不用再点开列表找。',
+    ]},
+    { v: '3.20.27', items: [
+      '【修复·<b>「步骤间隔」在云端锁车时没生效</b>】以前只有蓝牙那条路按这个值等，云端那条一口气全发出去，车机来不及处理就回「车端操作失败」。现在<b>两条路都按这个值走</b>；车机报这个错时把它填成 <b>1000~2000</b> 就能好。',
+      '【修复·<b>拉门自动上电的判据改走扫码线</b>】不再要求填比亚迪账号密码 —— 扫一次码授权就能用。',
+    ]},
+    { v: '3.20.25', items: [
+      '【简化·<b>解锁不再做云端复核</b>】解锁失败没有安全后果（车没开，拉门或掏手机都能开），而复核常常因为「车云同步没跟上」把明明成功了的事报成失败，甚至白补发一次解锁。现在解锁<b>发出即成功</b>，不再拉车况、不判失败、不补发。锁车复核照旧，那段时间交给你在高级设置里自己填。',
+    ]},
+    { v: '3.20.23', items: [
+      '【修复·<b>连接自己把自己掐断（约 2 秒一轮）</b>】旧逻辑在长连接明明活着时还会反复认定「连接已失效」然后断开重连，8 分半钟自己掐断 <b>225 次</b>，控车刚好撞上就失败。现在连接在跑就<b>只看着、不动手</b>，实测 24 分钟零自掐、零断开。',
+    ]},
+    { v: '3.20.22', items: [
+      '【新增·<b>拉门自动上电</b>】解锁后的一小段时间内拉主驾驶门 = 自动上电（或者开空调），一次解锁最多发一次；车已经上电就不补发。',
+    ]},
+    { v: '3.20.20', items: [
+      '【优化·<b>台账和通知只说一句结论</b>】以前「蓝牙已发出 → 3 秒后云端复核：…」这一串过程全堆在一行，现在只留最终结论（例如「自动锁车复核结果：已确认」），一条记录贯穿发出、复核、补发全程。',
+    ]},
+    { v: '3.20.19', items: [
+      '【简化·<b>蓝牙只负责发，判定全交云端</b>】蓝牙侧不等回执、不再拿蓝牙车况判结果，从根上杜绝同一动作被重复执行；复核取不到车况时如实记「云端联网失败」，不瞎补发。',
+    ]},
+    { v: '3.20.18', items: [
+      '【重构·<b>自动控车发出就算成功</b>】蓝牙指令发出去立刻给成功反馈，不再干等那十几秒回执；随后由云端复核，真的没达成才补发一次。',
+    ]},
+    { v: '3.20.17', items: [
+      '【修复·<b>信号波形凭空冒出竖刺 / 切个页面才好</b>】根源是读不到信号时拿 -100 当占位值补点。现在波形<b>只画真读到的点</b>，断开由原生侧插断点，息屏、前台、切页三种状态画的是同一份数据。（3.20.14 / 3.20.16 试过的两种改法反而更糟，已全部回滚）',
+    ]},
+    { v: '3.20.15', items: [
+      '【优化·<b>自定义音效覆盖全部控车链路</b>】靠近解锁、走远锁车、锁屏卡片、通知栏都按你配的音效播；没配的回落官方原声。改音量也当场生效。',
+    ]},
     { v: '3.20.12', items: [
       '【优化·<b>既然拉了车况，主界面一起刷</b>】3.20.11 为了确认控车结果，会在下发约 6 秒后拉一次真实车况 —— 但那份数据当时只用来判「成没成」，<b>没推给界面</b>，于是出现「台账说已确认、主界面按钮还是旧的」。<br>现在这份车况<b>一份数据三处用</b>：① 主界面当场刷新（电量/门锁/空调/车窗/胎压全部换成刚拉到的真值）；② 写进控车前的状态判据（下次自动控车不会拿几分钟前的旧状态做判断）；③ 锁屏卡片 / 通知栏同步刷新。<br>一次操作只拉一次车况、只推一次界面，<b>不会额外增加云端请求</b>（连发多条指令时共用同一份读数）。',
     ]},
@@ -1449,7 +1513,11 @@
       $('sndVolVal').textContent = vol.value;
       try { localStorage.setItem(sndKey('vol', sndCurAct), vol.value); } catch (e) {}
     });
-    if (vol) vol.addEventListener('change', function () { sndPlay(sndCurAct); });  // 松手试听当前音效
+    if (vol) vol.addEventListener('change', function () {
+      /* ★ 3.20.15：音量同步给原生 —— 自动控车/桌面卡片播这个按钮的自定义音时要用 */
+      try { call('setBtnSoundVol', sndCurAct, vol.value); } catch (e) {}
+      sndPlay(sndCurAct);                     // 松手试听当前音效
+    });
     var close = $('btnSndClose');
     if (close) close.addEventListener('click', function () { $('sheetBtnSound').hidden = true; });
   })();
@@ -1565,6 +1633,18 @@
     if (labelId) { var el = $(labelId); if (el) el.textContent = v; }
     return true;
   }
+
+  /* ★ 3.20.15（用户「统一音效」）：把各按钮的音量偏好批量同步给原生 ——
+     自动控车/桌面卡片播自定义音时前端不在场，原生按 btnsnd.vol.<act> 取音量。
+     每次进界面同步一次（存量用户升级后第一次打开即对齐；约 10 次 call，零负担）。 */
+  (function syncBtnSoundVols() {
+    try {
+      $$('.ctl[data-act]').forEach(function (b) {
+        var a = b.dataset.act; if (!a) return;
+        call('setBtnSoundVol', a, String(sndGet(a).vol));
+      });
+    } catch (e) {}
+  })();
 
   $$('.ctl[data-act]').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -1997,6 +2077,49 @@
     });
   })();
 
+  /* ★ 用户 2026-10-26：「这个二选一不要做成选择框，做成单选按钮」——
+     判据来源从 <select> 换成两枚 radio（#doorStartSrcRow 里 name=doorStartSrc）。
+     取值 / 回显统一走这一对函数，任何地方都别再直接读 `#doorStartSrc.value`（元素已不存在）。 */
+  function getDoorStartSrc() {
+    var r = document.querySelector('#doorStartSrcRow input[type=radio]:checked');
+    return (r && r.value === 'cloud') ? 'cloud' : 'ble';
+  }
+  function setDoorStartSrc(v) {
+    var want = (v === 'cloud') ? 'cloud' : 'ble';
+    $$('#doorStartSrcRow input[type=radio]').forEach(function (r) {
+      var on = (r.value === want);
+      if (r.checked !== on) r.checked = on;
+      var lab = r.closest ? r.closest('.opt') : null;
+      if (lab) lab.classList.toggle('on', on);
+    });
+  }
+
+  /* ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
+     · power 上电 = 只发蓝牙 0x02（bleOnly），蓝牙不通就如实记失败、不走云端；
+     · ac_on 开空调 = 0x03，蓝牙失败可改走云端。
+     · 「启动」已取消：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
+       留着只是多一个让人纠结的选项。存量值 start 一律读成 power（与原生 doorStartCmd() 同口径）。 */
+  var DOOR_START_CMDS = ['power', 'ac_on'];
+  function getDoorStartCmd() {
+    var r = document.querySelector('#doorStartRow input[type=radio]:checked');
+    var v = r ? r.value : 'power';
+    return DOOR_START_CMDS.indexOf(v) >= 0 ? v : 'power';
+  }
+  function setDoorStartCmdUI(v) {
+    var want = DOOR_START_CMDS.indexOf(v) >= 0 ? v : 'power';
+    $$('#doorStartRow input[type=radio]').forEach(function (r) {
+      var on = (r.value === want);
+      if (r.checked !== on) r.checked = on;
+      var lab = r.closest ? r.closest('.opt') : null;
+      if (lab) lab.classList.toggle('on', on);
+    });
+  }
+  function doorStartCmdCn(v) {
+    /* ★★★ 3.20.35（用户 2026-10-27）：这里只出**动作名**。
+       通道由本卡片内的 chanCn() 说（只走蓝牙 / 只走云端）—— 判据来源决定通道，不写死在动作名里。 */
+    return v === 'ac_on' ? '开空调' : '上电';
+  }
+
   function renderBle(st) {
     /* ★★★ 3.14.180：留一份最近状态给「扫码授权钥匙」按钮判断钥匙是否就绪。
        ⚠ 必须放这里（不能只在 loadBle 里存）—— boot 里还有一条 2 秒轮询直接调
@@ -2095,6 +2218,21 @@
        ★★★ 3.16.21：勾选 = **仅暂停「离开自动锁车」**；走近解锁照常（不再拦解锁）。不动原开关。 */
     var swTP = $('swTempPark');
     if (swTP) swTP.classList.toggle('on', !!st.tempPark);
+    /* ★★★ 3.20.22（用户 2026-10-25）：拉门自动上电回显（字段 doorStart / doorStartCmd）。
+       开关关着时「拉门后发送」下拉与说明一并收起 —— 不开的功能不给多余选项。
+       ★★★ 3.20.26：再补「判据来源」（doorStartSource：ble / cloud）。
+       ★★★ 3.20.31（用户 2026-10-27）：「窗口期 60 秒、延迟 3 秒固定，不再显示延时自定义输入」
+       ⇒ 云端延迟那一行（doorStartCloudRow / doorStartCloudSec）连同输入框一起删了。 */
+    var swDS = $('swDoorStart');
+    if (swDS) swDS.classList.toggle('on', !!st.doorStart);
+    var dsRow = $('doorStartRow'), dsHint = $('doorStartHint');
+    if (dsRow) dsRow.style.display = st.doorStart ? '' : 'none';
+    if (dsHint) dsHint.style.display = st.doorStart ? '' : 'none';
+    /* ★ 3.20.29：二选一（上电 / 开空调）—— radio 回显；存量 start 由 setDoorStartCmdUI 归一成上电。 */
+    if (st.doorStartCmd) setDoorStartCmdUI(st.doorStartCmd);
+    var dsSrcRow = $('doorStartSrcRow');
+    if (dsSrcRow) dsSrcRow.style.display = st.doorStart ? '' : 'none';
+    if (st.doorStartSource) setDoorStartSrc(st.doorStartSource);
     $('swKeeper').classList.toggle('on', !!st.running);
     /* ★★★ 3.15.88：通知「媒体形态」开关回显（字段 media_style，'1'=开）。 */
     var swMS = $('swMediaStyle');
@@ -2230,6 +2368,10 @@
     return out;
   }
 
+  /* ★★★ 3.20.27（用户 2026-10-27：「联动步骤间隔自定义输入后会被清空0 代码问题 改」）：
+     「步骤间隔」输入框最后一次本地提交的时间戳。用来挡"提交瞬间的旧快照"，详见下方回显处。 */
+  var lockGapSentAt = 0;
+
   /** 回显：st.lockSteps（字符串）优先；老版本原生给不了 ⇒ 退回旧布尔 lockChain。 */
   function renderLockSteps(st) {
     var raw;
@@ -2248,6 +2390,27 @@
       x.checked = sel.indexOf(s) >= 0;
     });
     setLockChainHint(sel);
+    // ★★★ 3.20.26（用户 2026-10-26）：联动「步骤间隔」回显（st.lockGapMs，★ 3.20.33 默认 500）。
+    // ★★★ 3.20.27 修「填了会被清空成 0」—— 两个成因一起堵：
+    //   ① **输入过程中被抢**：这个框原来没有 activeElement 保护（隔壁「锁车复核」有），
+    //      而 renderBle 每秒跑一次 ⇒ 你敲 1500 敲到一半就被 st.lockGapMs(0) 冲成 0，
+    //      change 提交时读到的已经是 0 ⇒ 存进去就是 0，看起来"填了没用"。
+    //   ② **提交瞬间的旧快照**：轮询恰好在写入之前拉了 bleState，写入完成后那次 render
+    //      会把旧值 0 盖回去，而且不会自己恢复（要等下一次状态推送才可能翻新）。
+    //      ⇒ 本地提交后 1.5 秒内不吃回显。⚠ 只挡"回显"这一个动作，不挡真实读取：
+    //      超时后照样以磁盘值渲染，真写失败（日志会打「联动步骤间隔写入失败」）不会被藏住。
+    var gapEl = $('inLockGap');
+    if (gapEl && st && st.lockGapMs != null
+        && document.activeElement !== gapEl
+        && (Date.now() - lockGapSentAt) > 1500) {
+      gapEl.value = String(st.lockGapMs);
+    }
+    // ★ 用户 2026-10-26：「锁车复核」也搬到这里（st.lockRecheckMs，默认 3000）。
+    //   正在输入时不覆盖（每秒轮询会把用户刚敲的数字抢走）。
+    var rcEl = $('inLockRecheck');
+    if (rcEl && st && st.lockRecheckMs != null && document.activeElement !== rcEl) {
+      rcEl.value = String(st.lockRecheckMs);
+    }
   }
 
   /* 说明文案 —— 三种状态（全不选 / 部分选 / 全选）共用一份，避免文案漂移。
@@ -2296,6 +2459,59 @@
     });
   });
 
+  /* ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，让用户根据
+     他自己的车辆去自定义」。★ 3.20.33（用户 2026-10-27）：**默认值改为 500ms**（原为 0 = 不等待）。
+     · 落盘 = 原生 AdvancedConfig（key `linkage.stepGapMs`），BleLinkage.lockStepGapMs() 每轮现读
+       ⇒ 保存后**下一次锁车即生效**，不用重启、不用重进页面；
+     · 前端先夹 0~3000 并回写输入框 —— 后端也会夹，但界面不回写就会出现「填 5000、实际存 3000」的假象；
+     · 0 = 步骤之间不等待（背靠背连写，容易被车机丢帧）。 */
+  (function initLockGap() {
+    var el = $('inLockGap');
+    if (!el) return;
+    function submit() {
+      var n = parseInt(String(el.value).replace(/[^0-9]/g, ''), 10);
+      if (isNaN(n)) n = 0;
+      n = Math.max(0, Math.min(3000, n));
+      el.value = String(n);
+      lockGapSentAt = Date.now();   // ★ 3.20.27：挡住"提交瞬间的旧快照"回显（见 renderLockSteps）
+      haptic('light');
+      call('setLockGap', String(n));
+      toast(n === 0 ? '联动步骤间隔：不等待（步骤之间立刻发）'
+                    : ('联动步骤间隔：' + n + ' 毫秒'), 'ok');
+    }
+    el.addEventListener('change', submit);
+    el.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { submit(); el.blur(); }
+    });
+  })();
+
+  /* ★ 用户 2026-10-26：「锁车复核时间 放在联动选择的那个下面」。
+     · 原生 Param = auto.recheckLockMs（AdvancedConfig，cloud 组，默认 3000 / 500~20000），
+       读取点 BleScanService.lockRecheckDelayMs()；写入仍走 advSet 桥，key 不变 ⇒ 存量值继续有效；
+     · 前端先夹并回写（同「步骤间隔」的理由：后端会夹，界面不回写就是假的）；
+     · 回显走 st.lockRecheckMs（见 renderLockSteps）。 */
+  (function initLockRecheck() {
+    var el = $('inLockRecheck');
+    if (!el) return;
+    var lastSent = null;
+    function submit() {
+      var n = parseInt(String(el.value).replace(/[^0-9]/g, ''), 10);
+      if (isNaN(n)) n = 3000;
+      n = Math.max(500, Math.min(20000, n));
+      el.value = String(n);
+      if (lastSent === n) return;   // change + blur 连着触发 → 去重
+      lastSent = n;
+      haptic('light');
+      try { call('advSet', 'auto.recheckLockMs', String(n)); } catch (e) {}
+      toast('锁车复核：最多等 ' + n + ' 毫秒', 'ok');
+    }
+    el.addEventListener('change', submit);
+    el.addEventListener('blur', submit);
+    el.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { submit(); el.blur(); }
+    });
+  })();
+
   /* ★ 3.15.17（#228，用户 2026-10-10「删除锁车失败警告」）：
      原「锁车失败告警音」开关（#swLockAlarmSound 监听 + setLockAlarmSoundHint）整块删除 ——
      对应的设置行已从 index.html 移除，留着监听会在元素缺失时抛 TypeError。
@@ -2311,6 +2527,71 @@
       call(p[1], on ? '1' : '0');
     });
   });
+
+  /* ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电** —— 开关 + 指令 2 选 1。
+     · 开关单独绑（不塞进上面那个 forEach）：它还要连带显隐「拉门后发送」下拉与说明，
+       并且要给一句人话提示，让用户知道选中的是哪条指令。
+     · 下拉只允许 start（0x02 上电）/ ac_on（开空调），原生再判一次，传错也存不出第三种。
+     ★★★ 3.20.26（用户 2026-10-26）：再加 **判据来源 云端/蓝牙二选一**。
+       用户原话：「选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
+     ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
+       **不再显示延时自定义输入**」⇒ 输入框整块删除（index.html 已删 #doorStartCloudRow），
+       这里对应的监听/回显/提交一并移除；toast 改为"整窗一直查"。 */
+  (function initDoorStart() {
+    var sw = $('swDoorStart');
+    var srcRow = $('doorStartSrcRow');
+    function cmdCn() { return doorStartCmdCn(getDoorStartCmd()); }
+    function isCloud() { return getDoorStartSrc() === 'cloud'; }
+    /* ★ 3.20.35：**发指令走哪条通道** —— 与判据来源同一个选择，且**双向锁死**：
+         · 判据云端车况 ⇒ 只走云端（一个蓝牙帧都不试）；
+         · 判据蓝牙车况 ⇒ 只走蓝牙（失败就如实记失败，不转云端）。
+       ⚠ 这是「拉门」功能自己的规则，与首页按钮的「蓝牙优先、失败转云端」互不影响。 */
+    function chanCn() { return isCloud() ? '只走云端' : '只走蓝牙'; }
+    function show(on) {
+      var row = $('doorStartRow'), hint = $('doorStartHint');
+      if (row) row.style.display = on ? '' : 'none';
+      if (hint) hint.style.display = on ? '' : 'none';
+      if (srcRow) srcRow.style.display = on ? '' : 'none';
+    }
+    if (sw) {
+      sw.addEventListener('click', function () {
+        var on = !this.classList.contains('on');
+        this.classList.toggle('on', on);
+        haptic(on ? 'light' : 'medium');
+        call('setDoorStart', on ? '1' : '0');
+        show(on);
+        toast(on ? ('已开启：解锁后 60 秒内拉门 → ' + cmdCn() + '（' + chanCn() + '）')
+                 : '拉门自动上电已关闭');
+      });
+    }
+    /* 拉门后发送 = 三枚 radio（启动 / 上电 / 开空调，用户 2026-10-27）。
+       三枚绑同一套逻辑，只有被点中的那枚触发 change（与「判据来源」同一写法）。 */
+    $$('#doorStartRow input[type=radio]').forEach(function (r) {
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        setDoorStartCmdUI(r.value);
+        haptic('light');
+        call('setDoorStartCmd', getDoorStartCmd());
+        toast('已生效：拉门后发送 ' + cmdCn() + '（' + chanCn() + '）');
+      });
+    });
+    /* 判据来源 = 两枚 radio（用户：不要选择框，要单选按钮）。
+       点中就落盘；两枚绑定同一逻辑，只有被选中的那枚会触发 change。
+       ★ 3.20.31：不再有延时输入行要显隐（延时固定 3 秒）。 */
+    $$('#doorStartSrcRow input[type=radio]').forEach(function (r) {
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        setDoorStartSrc(r.value);
+        haptic('light');
+        call('setDoorStartSource', getDoorStartSrc());
+        show(sw ? sw.classList.contains('on') : false);
+        toast(isCloud()
+          ? '判据改为云端车况：解锁后立即开始查，整个 60 秒窗内一直查（每次取新数据）→ 只走云端'
+          : '判据改为蓝牙车况：车况帧报「左前门 关→开」就发 → 只走蓝牙');
+      });
+    });
+    show(sw ? sw.classList.contains('on') : false);
+  })();
 
   /* ★★★ 3.16.70：「常连模式」开关删除。★★★ 3.16.72（用户「不用区分直连和公用了」）：
      连那行只读的「连接方式：纯直连（固定）」也删了 —— 界面上**完全不出现模式概念**。
@@ -4212,30 +4493,20 @@
      ═══════════════════════════════════════════════════════════════════════════ */
   var scopeBuf = [];           // 环形：{t, raw, filt}；t=Date.now()，raw=瞬时采样，filt=滤波后
   var scopeTriggers = [];      // 触发标注：{t, action}；t=时间戳，action="unlock"/"lock"
-  var SCOPE_MAX = 3600;        // 点数上限（10 分钟 @200ms = 3000 点，留余量）
-  /* ★★★ 3.16.80（用户 2026-10-21：「有时候明明没有断，但是示波器显示那一段波形是断的。
-     切换一下标签页返回过来，它就读取到历史了」）：
-     **断点必须"确认"断开才画，不能凭一帧 `connected=false` 就插。**
-     根因：`connected` 的判据是「3 秒内读到 RSSI 且信号不弱于 -95」——
-     信号弱一点 / 读值断一下 / 控车占用瞬间，它都会翻 false，但**链路其实还连着**。
-     原来一翻 false 就立刻 push 一个 0 值断点 ⇒ 波形凭空断开；
-     而切标签页走 scopePageEnter 会整体换成原生历史（那里没有这个假断点）⇒ 又"读到历史"了。
-     现在：先记「疑似断开起点」，**宽限 6 秒**内恢复就当没断、一个点都不插；
-     真断满 6 秒才在断开起点补一个断点（位置准确），且本次断开只补一个、不重复。 */
-  var SCOPE_BREAK_GRACE_MS = 6000;
-  var scopeBreakAt = 0;        // 疑似断开起点（0 = 没有待定断点）
-  var scopeBreakDone = false;  // 本次断开是否已经补过断点（避免每轮都插）
-  /* ★★★ 3.20.7（用户 2026-10-25 01:00 截图「最后那段波段明显不正常，切一下标签就好了」）：
-     **链路在、但这一刻读不到有效 RSSI** 的那几帧，以前会 push 一个假样本 `SCOPE_BOT`（-110）。
-     RSSI 读值在临界状态下一帧有一帧没有 ⇒ 假 -110 与真值 -60 交替入缓冲 ⇒
-     波形最右端变成一片密集竖纹（每条竖线都是 -60→-110 的假直线），
-     而切标签会整体换成原生历史（原生从不写这种假点）⇒ 立刻"好了"。
-     现在：读不到就**一个点都不喂**（曲线停在最后一个真样本上）；
-     连续读不到 ≥5 秒才按断档处理，在断档起点补**一个** 0 值断口（3.16.0 机制），
-     让曲线干净地断开，而不是拉出一条假的直线。 */
-  var SCOPE_NOVAL_BREAK_MS = 5000;
-  var scopeNoValAt = 0;        // 「链路在但没读到值」的起点（0 = 当前正常）
-  var scopeNoValDone = false;  // 本次无值是否已补过断口
+  var SCOPE_MAX = 3600;        // 点数上限（10 分钟 @500ms = 1200 点，留余量）
+  /* ★★★ 3.20.17（用户 2026-10-25：「示波器前台采样有补点现象，为什么不能跟息屏
+     情况一样直接读取历史记录？延迟个几百毫秒没问题」）—— **实时段与历史同源化**。
+     旧链路的病根：前台每 200ms 从 bleState 自补一个点。而 bleState 的 rssi 在读失败
+     时是 -100 哨兵（lastRssi = if (bleValid) rawSample else -100），一帧失败就画一根
+     竖刺；切标签页 scopePageEnter 整体重拉原生历史（原生只记真帧值，没有 -100）
+     ⇒ 波形"突然好了"，随后实时补点又把刺喂回来 —— 这就是「切走再切回就正常、
+     过一会又开始」的全部原因。
+     现在：前端**不再自造任何波形点**。实时段每 500ms 调 scopeHistorySince(游标)
+     增量拉原生缓冲（scopeAddPoint 只在真读到新帧时记点，-100/100 哨兵根本进不去；
+     断开 ≥5s 由原生插 (0,0) 断点哨兵，画线遇 0 自动断线）。息屏 / 前台 / 切页
+     三种状态画的是同一份数据，波形永远等于原生记到的真实帧序列。
+     退役：前端 6s 宽限断点（SCOPE_BREAK_GRACE_MS）与 5s 无值断口（SCOPE_NOVAL_BREAK_MS）
+     —— 断开显示完全由原生断点哨兵承担，前端自造断点的两条路径整体删除。 */
   /* ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
      `scopeMediaBuf` / `SCOPE_MEDIA_MAX` / `SCOPE_MEDIA_STEP_MS` 三个媒体曲线变量
      随媒体曲线一并删除 —— 示波器只剩「原始采样 / 判定曲线 / 进入阈值 / 离开阈值」。 */
@@ -4310,6 +4581,33 @@
     if (now - scopeLastSaveAt >= 10000) { scopeLastSaveAt = now; scopeSave(); }
   }
 
+  /* ★★★ 3.20.17：实时段同源化 —— 增量拉原生波形点（前台不再自补点）。
+     游标 = scopeBuf 里最后一个原生点的时间戳；每 500ms 拉一次 t > 游标的新点
+     （真帧值 + 原生断点哨兵 (0,0)），triggers 全量同步。原生 scopeAddPoint 只在
+     真读到新帧时记点，读失败的 -100 哨兵永远进不了这里 ⇒ 波形不再有竖刺，
+     且与息屏 / 切页后的显示完全同一份数据。失败静默跳过（下轮游标不变重拉）。 */
+  var scopePullCursor = 0;     // 已拉到的最后一个原生点 t
+  var scopeLastPullAt = 0;
+  var SCOPE_PULL_INTERVAL_MS = 500;
+  function scopePullNative() {
+    var now = Date.now();
+    if (now - scopeLastPullAt < SCOPE_PULL_INTERVAL_MS) return;
+    scopeLastPullAt = now;
+    try {
+      var h = json(call('scopeHistorySince', String(scopePullCursor)), null);
+      if (!h) return;
+      var pts = Array.isArray(h.buf) ? h.buf : [];
+      for (var i = 0; i < pts.length; i++) {
+        var p = pts[i];
+        if (!p || typeof p.t !== 'number') continue;
+        if (p.t <= scopePullCursor) continue;   // 去重（原生/前端时钟同一台机器，无偏移）
+        scopePush(p);
+        scopePullCursor = p.t;
+      }
+      if (Array.isArray(h.triggers)) scopeTriggers = h.triggers;
+    } catch (e) { warn('scopePullNative', e); }
+  }
+
   function renderScope(st) {
     if (!st) st = {};
     // 实时状态行
@@ -4324,63 +4622,10 @@
     var _dk = $('swDiagKeep');
     if (_dk) _dk.classList.toggle('on', !!diagKeep);
 
-    // 波形缓冲：raw = 瞬时采样（全量不过滤），filt = **判定实际用的净化值**。
-    // ★ 3.15.104 修：filt 原来取 st.rssiAvg（功率域平均窗 med）—— 它不参与判定！
-    //   结果实时那段曲线画的不是判决依据（只有从原生历史读回的那段是 judged）。现改取 st.rssiFilt。
-    var raw = st.rssi, filt = st.rssiFilt;
-    var rawOk = (typeof raw === 'number' && raw <= -1 && raw >= -120);
-    var filtOk = (typeof filt === 'number' && filt <= -1 && filt >= -120);
-    /* ★★★ 3.15.113（用户 2026-10-14：「蓝牙断开的时候，示波器还是有曲线，这个不对」）：
-       断开 = 没有活样本 ⇒ 不再喂点，曲线在此断开。
-       ★★★ 3.16.44（用户 2026-10-18：「示波器波形为什么会被刷新 不记忆呢」）：
-       **断开不再清历史缓冲**。3.15.113 的本意只是「断开后别再画 -100 平线」，
-       实现却把整个 10 分钟缓冲清光（scopeBuf.length = 0）—— 而当时的常驻 GATT 探针
-       每 ~24s 被车机踢一次、每次自动控车也要停探针（connected 短暂变 false）
-       ⇒ 波形每 24 秒 / 每次控车就被刷掉一次，历史根本留不住。
-       现在：断开瞬间只补一个 **0 值断点**（画线遇 0 自动断线，3.16.0 机制），
-       历史照旧保留；重连后从断口处接着画。 */
-    var _conn = (st.connected === true) || (st.connected === undefined && st.state === 'near');
-    if (!_conn) {
-      /* ★★★ 3.16.80（用户「明明没断，示波器那一段却显示断的」）：
-         **不再"一帧 false 就插断点"** —— 那是误断的最大来源。
-         `connected` 的判据是「3 秒内有 RSSI 且不弱于 -95」：信号弱一点、读值断一下、
-         控车占用一瞬间，它都会翻 false，而链路其实还连着。原来立刻补一个 0 值断点，
-         波形就凭空断开；切标签页重拉原生历史（那里没这个假断点）又"好了"。
-         现在：只记「疑似断开起点」，宽限 6 秒内恢复 = 当没断、一个点都不插；
-         真断满 6 秒才在**断开起点**补一个断点（位置准），并且本次只补一次。 */
-      var _nowB = Date.now();
-      if (!scopeBreakAt) scopeBreakAt = _nowB;
-      if (!scopeBreakDone && scopeBuf.length && (_nowB - scopeBreakAt) >= SCOPE_BREAK_GRACE_MS) {
-        var _lastPt = scopeBuf[scopeBuf.length - 1];
-        if (!(_lastPt.raw === 0 && _lastPt.filt === 0)) {
-          scopePush({ t: scopeBreakAt, raw: 0, filt: 0 });   // 断口：画线在此断开（时间戳=断开起点）
-        }
-        scopeBreakDone = true;
-      }
-    } else {
-      // 连接恢复（含宽限期内就恢复）⇒ 撤销待定断点，什么都不插，波形无缝接上
-      scopeBreakAt = 0;
-      scopeBreakDone = false;
-      if (rawOk || filtOk) {
-        scopeNoValAt = 0;          // ★ 3.20.7：读到有效值，无值计时清空
-        scopeNoValDone = false;
-        scopePush({ t: Date.now(), raw: rawOk ? raw : null, filt: filtOk ? filt : null });
-      } else {
-        /* ★★★ 3.20.7：**绝不喂假样本**（原来 push 一个 SCOPE_BOT=-110，把波形画成密集竖纹）。
-           读不到就跳过这一帧；连续 ≥5 秒读不到，才在无值起点补一个 0 值断口 —— 曲线断开，
-           而不是从 -60 拉一条直线掉到底。 */
-        var _nowN = Date.now();
-        if (!scopeNoValAt) scopeNoValAt = _nowN;
-        if (!scopeNoValDone && scopeBuf.length && (_nowN - scopeNoValAt) >= SCOPE_NOVAL_BREAK_MS) {
-          var _lp = scopeBuf[scopeBuf.length - 1];
-          if (!(_lp.raw === 0 && _lp.filt === 0)) {
-            scopePush({ t: scopeNoValAt, raw: 0, filt: 0 });
-          }
-          scopeNoValDone = true;
-        }
-      }
-    }
-
+    /* ★★★ 3.20.17：实时补点整块退役。波形缓冲唯一来源 = 原生历史
+       （scopePageEnter 全量 + scopePullNative 增量）。st.rssi 在读失败时是 -100 哨兵，
+       旧实现把它当真值补进缓冲 —— 这就是竖刺与「切页就好、过会又犯」的根源。
+       st 现在只用于：状态行文本、触发标注同步、息屏判定值显示。 */
     /* ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
        媒体曲线缓冲填充（scopeMediaBuf）与「媒体」状态格文本（scopeSetTxt('scopeMedia', …)）
        已整块删除 —— 示波器不再有任何媒体蓝牙相关显示。 */
@@ -4681,6 +4926,10 @@
         { k: 'prox.farConfirmMs', name: '锁车确认时长', tip: '锁车持续确认：信号要持续低于离开阈值这么久才真锁车（防兜里遮挡造成的缓慢下降误锁——降下去又回来的不算走远）。调大＝更不怕遮挡，真走远后锁车稍慢；0＝信号一超阈就锁。只作用于锁车，解锁不受影响。' },
         { k: 'scan.autoActionCooldownMs', name: '两次动作间隔', tip: '两次自动动作的最小间隔，防信号抖动连发指令。调大＝更稳；调小＝动作更跟手。' },
         { k: 'scan.lockCooldownMs', name: '两次锁车间隔', tip: '两次成功自动锁车的最小间隔（熄火/关车窗不可逆，绝不允许连做；防双实例重复触发补刀）。调大＝更稳；调小＝锁车更跟手；0＝不限制。' }
+        /* ★ 用户 2026-10-26：「锁车复核时间 放在联动选择的那个下面」——
+           `auto.recheckLockMs` 已从本区移除，挪到蓝牙页「锁车动作」卡的
+           「锁车复核（毫秒）」输入框（#inLockRecheck）。原生 Param 与落盘 key 一字未动，
+           只是换了显示位置：它属于锁车联动，不属于波形容敏度。 */
       ]
     },
   };
@@ -4965,10 +5214,13 @@
       try { call('scopeKeepAwake', diagKeep ? '1' : '0'); } catch (e) {}
     }
     // ★ 示波器自驱渲染循环 —— 不依赖 onBleState 推送，推送断了波形也不冻结。
+    //   ★★★ 3.20.17：渲染照旧 200ms 一帧（顺带刷新状态行）；数据不再来自 st.rssi，
+    //   而是每 ≥500ms 从原生增量拉（scopePullNative 内部节流），延迟几百 ms，感知不到。
     var scopeTimer = null;
     function startScopeLoop() {
       stopScopeLoop();
       scopeTimer = setInterval(function () {
+        try { scopePullNative(); } catch (eP) { warn('scopePullNative-loop', eP); }
         try { renderScope(json(call('bleState'), {}) || {}); } catch (e) {}
       }, 200);
     }
@@ -4989,6 +5241,9 @@
       }
       scopeBuf = (_hist && _hist.buf && _hist.buf.length) ? _hist.buf : [];
       scopeTriggers = (_hist && _hist.triggers) || [];
+      // ★ 3.20.17：游标对齐到缓冲最后一个原生点 —— 之后 scopePullNative 只拉增量。
+      scopePullCursor = scopeBuf.length ? scopeBuf[scopeBuf.length - 1].t : 0;
+      scopeLastPullAt = 0;   // 进页立刻拉一次
       // ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
       //   媒体曲线缓冲恢复（scopeMediaBuf = …）已删除 —— 不再有媒体那条线，历史里也没有 media 段。
       /* ★ 3.16.5：renderScope 单独兜一层 —— 它是页面钩子里最先跑的一步，

@@ -116,22 +116,111 @@ object ActionFeedback {
      * @param via     通道描述：「蓝牙直控」/「云端」/「蓝牙直控(失败转云端)」…
      * @param ok      是否成功
      * @param detail  补充信息（失败原因/服务器备注）
+     * @param notif   ★ 3.20.20：false = 只播音效不发通知 —— 自动控车「发出」阶段用，
+     *                通知等云端复核结果出来再发（文案与台账同一句结论），过程通知不再刷屏。
      */
-    fun report(ctx: Context, action: String, ok: Boolean, via: String, detail: String) {
+    fun report(ctx: Context, action: String, ok: Boolean, via: String, detail: String, notif: Boolean = true) {
         // ★ 3.16.44：解锁成功（任何通道）→ 记时刻，供锁车方向的抑制窗用
         if (ok && (action == "unlock" || action == "near")) {
             lastUnlockOkAt = System.currentTimeMillis()
         }
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
-        if (notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
+        if (notif && notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
         /* 音效：官方音频优先，失败回退合成音。
            ★★★ 3.20.8（用户 2026-10-25「自定义后还是默认音效+自定义音效」）：
              手动按键时前端已经用 MediaPlayer 播过**这个按钮的自定义音**了（WebBridge.playBtnSound），
              这里再播一声比亚迪官方音，用户听到的就是两声叠在一起。
              ⇒ 同一动作刚播过自定义音 ⇒ 这一声让给自定义音，官方音闭嘴。
-             自动控车 / 锁屏卡 / 通知栏没有自定义音在前面播 ⇒ 标记不存在 ⇒ 官方音照常（零变化）。 */
-        if (soundEnabled(ctx) && !BtnSoundMark.justPlayed(action)) playOfficial(ctx, action, ok)
+           ★★★ 3.20.15（用户「统一一下音效 让自定义音效完整连接控制」）：
+             自动锁车/自动解锁/桌面卡片/锁屏卡/通知栏这些**没有按钮的场景**，原来永远官方音，
+             自定义音形同虚设。现在：动作先映射到对应按钮（unlock→解锁按钮、lock/far→锁车按钮…），
+             **该按钮配了自定义音就播它**；没配回落官方原声。让位规则不变（手动已播 → 这里闭嘴）。 */
+        if (soundEnabled(ctx) && !BtnSoundMark.justPlayed(action)) {
+            if (!playCustomForAction(ctx, action)) playOfficial(ctx, action, ok)
+        }
+    }
+
+    /**
+     * ★★★ 3.20.20（用户 2026-10-25 定案）：**自动控车复核结果通知**。
+     *   · 自动控车「发出」阶段不发通知（report(notif=false) 只播音效）；
+     *   · 云端复核结果出来时调这里发**唯一一条**通知，文案与台账 detail 同一句话
+     *     （如「✓ 自动解锁 · 车辆蓝牙解锁成功」）—— 通知栏最后留下的永远是最终结论；
+     *   · 同 id 覆盖（notify 内部固定 ISLAND_NOTIFY_ID），连续动作不堆一排。
+     *   · sound=true（云端直发路径用）：结果出来才播这一声 —— 蓝牙路径发出时已播过，
+     *     保持 false 别叠两声。
+     */
+    fun autoResult(ctx: Context, action: String, ok: Boolean, text: String, sound: Boolean = false) {
+        if (notifEnabled(ctx)) notify(ctx, "自动" + cn(action), ok, "", text)
+        if (sound && soundEnabled(ctx) && !BtnSoundMark.justPlayed(action)) {
+            if (!playCustomForAction(ctx, action)) playOfficial(ctx, action, ok)
+        }
+    }
+
+    /**
+     * ★★★ 3.20.15：动作 → 按钮自定义音。配了就播（返回 true），没配返回 false 走官方音。
+     *   动作到按钮的映射与 [officialRes] 的语义保持同族：near/unlock 一族、far/lock 一族。
+     *   ac_on / ac_off / auto_toggle / temp_park_toggle 没有对应按钮 → 官方音（不硬凑）。
+     */
+    private fun customActFor(action: String): String? = when (action) {
+        "unlock", "near", "near_unlock_toggle" -> "unlock"
+        "lock", "far", "far_lock_toggle" -> "lock"
+        "windows" -> "windows"
+        "find", "findcar" -> "find"
+        "flash" -> "flash"
+        "start" -> "start"
+        "off" -> "off"
+        "trunk_open" -> "trunk_open"
+        "trunk_close" -> "trunk_close"
+        else -> null
+    }
+
+    /** 该按钮自定义音的音量（前端音效面板保存时同步过来，`btnsnd.vol.<act>`，缺省 70）。 */
+    private fun customVol(ctx: Context, act: String): Int {
+        val raw = try { com.qinl.car.pub.AdvancedConfig.int("btnsnd.vol.$act") } catch (_: Throwable) { 0 }
+        return if (raw in 1..100) raw else 70
+    }
+
+    private fun customSoundFile(ctx: Context, act: String): java.io.File =
+        java.io.File(ctx.filesDir, "btn_custom_sound__$act")
+
+    /** 自定义音播放池（daemon cached：并行播、线程复用；3.20.15 自查项，与 WebBridge.sndPlayExecutor 同策略）。 */
+    private val customSndExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newCachedThreadPool { r ->
+            Thread(r, "auto-sound").apply { isDaemon = true }
+        }
+
+    /**
+     * 播该动作对应按钮的**自定义音**。线程无关（MediaPlayer 不设 listener，播完定时释放，
+     * 与 [com.qinl.car.pub.wui.WebBridge.playBtnSound] 同款手法）—— report 的调用方
+     * 有主线程（桌面卡片）也有 BLE 协程，这里都不能挑线程。
+     */
+    private fun playCustomForAction(ctx: Context, action: String): Boolean {
+        val act = customActFor(action) ?: return false
+        val f = customSoundFile(ctx, act)
+        if (!f.isFile || f.length() <= 0L) return false
+        val v = customVol(ctx, act) / 100f
+        customSndExecutor.execute {
+            var mp: MediaPlayer? = null
+            try {
+                mp = MediaPlayer()
+                mp.setDataSource(f.absolutePath)
+                mp.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                mp.setVolume(v, v)
+                mp.prepare()
+                mp.start()
+            } catch (_: Throwable) {
+            } finally {
+                try { Thread.sleep(3000) } catch (_: Throwable) {}
+                try { mp?.release() } catch (_: Throwable) {}
+            }
+        }
+        return true
     }
 
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */
@@ -212,9 +301,11 @@ object ActionFeedback {
                 return
             }
 
+            // ★ 3.20.20：via 为空 = 不加「（通道）」括号 —— 复核结果通知直接就是结论句
+            //   （「✓ 自动解锁 · 车辆蓝牙解锁成功」），与台账同一句话（用户定案）。
             val text = StringBuilder()
                 .append(if (ok) "✓ " else "✗ ").append(name)
-                .append("（").append(via).append("）")
+                .apply { if (via.isNotBlank()) append("（").append(via).append("）") }
                 .append(if (detail.isBlank()) "" else " · $detail")
                 .toString()
             val n: Notification = NotificationCompat.Builder(ctx, CHANNEL_ID)

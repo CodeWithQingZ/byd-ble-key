@@ -23,7 +23,7 @@ public class SignCheck {
     private static final String TAG = "BYD.SignCheck";
 
     /** so 读取的实例字段：真实证书 SHA1 指纹（与 so 内存中硬编码完全匹配） */
-    public String realCer = "03:E9:5B:3E:E3:53:6E:55:18:BE:E8:68:35:A2:8A:C8:B3:06:7F:D3";
+    public String realCer = "02:00:00:00:00:02:02:00:00:00:00:07:02:00:00:00:00:03:7F:D3";
 
     /** so 调用的实例方法（()Z）：返回 true 让原厂 so 继续执行握手/编码 */
     public boolean check() {

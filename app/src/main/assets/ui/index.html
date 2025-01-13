@@ -766,6 +766,74 @@
 
             <span class="switch" id="swFar"><i></i></span></div>
 
+          <!-- ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电**（2 选 1 指令）。
+
+               用户原话：「自动上电 指令0x02 或者 开空调指令 做成2选1。只要确保蓝牙连接状态，
+               用户拉车门，获取到这个拉车门这个状态就可以。然后用户选择指令 0x02，
+               或者开空调，这里去发送启动。」
+
+               · 开关默认关（不碰存量用户）；
+               · 开 ⇒ 解锁后 60 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
+               · 指令由用户在这里 2 选 1：上电(0x02) / 开空调(0x03)。
+
+               ★★★ 3.20.27（用户 2026-10-27）：「做成选项按钮 启动 上电 开空调 三选一」，
+                 并明确「（启动 = ）APP 首页的启动控制」⇒ 下拉框换成三枚 radio。
+               ★★★ 3.20.29（用户 2026-10-27）：「取消启动 保留上电 开空调」⇒ 收回两枚 radio。
+                 · 上电（默认）= 只发蓝牙 0x02（不进云端，拉门的人就在车边）；
+                 · 开空调 = 0x03（蓝牙失败可回落云端）。
+                 ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
+                   所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
+
+            <span class="switch" id="swDoorStart"><i></i></span></div>
+
+          <!-- ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
+               去掉 start（启动）：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
+               留着只是多一个让人纠结的选项。默认 = 上电。存量选过「启动」的，原生归一成上电。 -->
+          <div class="fld" id="doorStartRow" style="display:none"><span>拉门后发送</span>
+            <div class="opt-row">
+              <label class="opt on"><input type="radio" name="doorStartCmd" value="power">上电</label>
+              <label class="opt"><input type="radio" name="doorStartCmd" value="ac_on">开空调</label>
+            </div>
+          </div>
+
+          <!-- ★★★ 3.20.26（用户 2026-10-26）：**判据来源 云端 / 蓝牙 二选一**。
+
+               用户原话：「那就出个选项 云端蓝牙二选一。如果选云端，就让用户自定义解锁后
+               延迟多少秒开始调取云端车况，默认3秒，之后间隔一秒一次，直到车辆开主驾驶门，
+               最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
+
+               ★ 用户当日修订：「这个二选一不要做成选择框，做成单选按钮」
+                 ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
+
+               为什么要这个选项：0x3D 车况帧**不是每台车机都推**
+               （2026-10-26 三台车实测：PLATE_0011 推；PLATE_0007 / PLATE_0010 一帧都没有，
+                op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
+               云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
+          <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
+            <div class="opt-row">
+              <label class="opt on"><input type="radio" name="doorStartSrc" value="ble">蓝牙车况</label>
+              <label class="opt"><input type="radio" name="doorStartSrc" value="cloud">云端车况</label>
+            </div>
+          </div>
+
+          <!-- ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
+               不再显示延时自定义输入」⇒ 原来的「解锁后延迟（秒）」输入框整块删除。
+               ⚠ 不是"藏起来"，是删掉：延迟已是原生常量（BleRuntime.DOOR_START_CLOUD_DELAY_MS），
+               留着输入框只会让用户以为还能改。
+               ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消」⇒ 该常量已改 0，
+               解锁即开始查，文案同步成「解锁后立即每秒查一次」（不再写 3 秒）。
+               ★ 3.20.38（用户 2026-10-27，三个诊断包定案）：以前「一直查」其实是在查同一份数据
+               （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
+
+          <div class="hint" id="doorStartHint" style="display:none">
+            解锁（自动 / 手动）后 <b>60 秒</b>内有效，一次解锁最多发一次。<br>
+            · <b>蓝牙车况</b>：车况帧报「左前门 关→开」就发。<br>
+            · <b>云端车况</b>：解锁后立即开始查，<b>整个 60 秒窗内一直查</b>（每次都重新向车机取新数据），读到主驾驶门开就发。<br>
+            · <b>发哪条</b>：<b>判据蓝牙车况 → 只走蓝牙</b>；<b>判据云端车况 → 只走云端</b>。<br>
+            车已上电则不补发。
+          </div>
+
           <!-- ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关（**默认关**）+「趋势跨度」输入框。
 
                起因：手机**揣兜 / 被身体遮挡**会让同一物理位置的蓝牙信号整体弱 10~15dB，
@@ -872,6 +940,57 @@
           </div>
 
           <div class="hint" id="lockChainHint"></div>
+
+          <!-- ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，让用户
+
+               根据他自己的车辆去自定义。默认就是二五版本的」。
+
+               · 车机执行完一条指令有个处理窗口，紧跟的第二条可能会被直接拒（实测本车：锁车后
+
+                 40ms 发熄火 → 回「车端操作失败」；隔 2 秒再发 → 成功且真熄火）。
+
+               · 窗口长短逐车型不同 ⇒ 放开给用户填。★ 3.20.33（用户 2026-10-27）：默认改为 **500ms**。
+
+               ⚠ 它不在「高级设置」里出现（那个页面只列 GROUPS 内的参数），唯一入口就是这里。 -->
+
+          <div class="kv">
+
+            <span class="kv-k">步骤间隔（毫秒）</span>
+
+            <input class="tune-input" id="inLockGap" type="number" inputmode="numeric"
+
+                   min="0" max="3000" step="100" value="500">
+
+          </div>
+
+          <div class="hint" id="lockGapHint">
+
+            每一步之间等多久再发下一条，<b>默认 500 毫秒</b>，范围 0~3000（填 0 = 立刻发下一条）。<br>
+            <b>蓝牙锁车、云端锁车都按这个值</b>；车机回「车端操作失败」时，填 <b>1000~2000</b>。
+
+          </div>
+
+          <!-- ★ 用户 2026-10-26：「锁车复核时间 放在联动选择的那个下面」。
+               原生 Param = auto.recheckLockMs（AdvancedConfig，cloud 组，默认 3000 / 500~20000），
+               读取点 BleScanService.lockRecheckDelayMs()。以前藏在「波形采样调整 → 自动灵敏度」里，
+               跟锁车联动不在一处，现在挪到锁车动作卡，紧接多选与步骤间隔。
+               写入复用 advSet 桥（key 不变，落盘口径与之前完全一致）。 -->
+          <div class="kv">
+
+            <span class="kv-k">锁车复核（毫秒）</span>
+
+            <input class="tune-input" id="inLockRecheck" type="number" inputmode="numeric"
+
+                   min="500" max="20000" step="500" value="3000">
+
+          </div>
+
+          <div class="hint" id="lockRecheckHint">
+
+            蓝牙锁车后最多等这么久，去云端核实到底锁上没有；<b>车机回执一到就判</b>，不等满。<br>
+            读得慢就调大（4000~8000），默认 3000。只在锁车生效。
+
+          </div>
 
           <!-- ★ 3.15.114 新增「临时下车」（用户：「如果用户勾选了，临时下车选项 车辆在不熄火的
 
@@ -1736,7 +1855,10 @@
 
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
 
-        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">用户</span></div>
+        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
+
+        <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
+        <div class="kv"><span class="kv-k">抖音</span><span class="kv-v" id="abDouyin">YOUR_DOUYIN</span></div>
 
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
 
@@ -2082,7 +2204,11 @@
 
       <p>如果它帮到了你，欢迎分享给身边的朋友。有问题或建议随时联系我：
 
-         <b>your@email.com</b></p>
+         <b>your@email.com</b><br>
+
+         <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
+
+         抖音：<b>YOUR_DOUYIN</b>（抖音搜这个号就能找到我，更新和使用问题也会发在上面）</p>
 
     </div>
 
