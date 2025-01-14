@@ -23,25 +23,20 @@ class QinlApp : Application() {
             AppLog.appVersion = packageManager.getPackageInfo(packageName, 0).versionName ?: "未知"
         } catch (_: Throwable) {
         }
-        // ★ 2026-09-26：把上次崩溃栈读回来注入日志（导出日志里必带），并提示用户去哪取文件。
-        //   以前 crash.log 只写不读，导致「闪退」只能靠猜 —— 这是本次加的核对通道。
+        // ★★★ 3.14.156（用户 2026-10-07：「他自动拉起 会判定为APP闪退。然后一直弹窗
+        //   去掉闪退检测。去掉闪退弹窗。」）：**删掉所有面向用户的"上次崩溃过"提示**
+        //   —— 原先这里有一条 `AppLog.add("⚠ 上次运行崩溃过…")` + 一个 Toast。
+        //
+        //   ★ 为什么之前会"一直弹"：`crash.log` 是**累积写、从不清**的（只要历史上崩过一次就永远非空），
+        //     而每次**冷启动**都会走到这里；服务被看门狗闹钟 / CDM 自动拉起时进程会重建，
+        //     `QinlApp.onCreate` 于是又跑一遍 ⇒ 观感就是"自动拉起一次、弹一次窗"，
+        //     并且被误读成"App 又闪退了"。
+        //
+        //   现在的做法：**读还是读**（把栈注入 `AppLog.lastCrash`，让「导出日志」与「上传日志」
+        //   仍然带得上崩溃栈 —— 那是真出问题时唯一查得动的东西），但**一个字都不提示**。
         try {
             val c = CrashHandler.lastCrash(this)
-            if (c.isNotBlank()) {
-                AppLog.lastCrash = c
-                AppLog.add("⚠ 上次运行崩溃过，完整堆栈已附在「导出日志」顶部")
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    try {
-                        android.widget.Toast.makeText(
-                            this@QinlApp,
-                            "上次运行崩溃过。崩溃日志：设置 → 导出日志，或文件管理里找「"
-                                + CrashHandler.publicHint() + "」",
-                            android.widget.Toast.LENGTH_LONG
-                        ).show()
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
+            if (c.isNotBlank()) AppLog.lastCrash = c
         } catch (_: Throwable) {
         }
         try {

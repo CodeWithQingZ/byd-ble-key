@@ -1,9 +1,7 @@
 package com.qinl.car.pub
 
-import android.content.ContentValues
 import android.content.Context
 import android.os.Build
-import android.provider.MediaStore
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -11,24 +9,30 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 /**
- * 全局崩溃捕获 —— 任何未捕获异常都落盘，**两条路同时写**：
+ * 全局崩溃捕获 —— 任何未捕获异常都**静默**落盘到 `filesDir/crash.log`（App 私有）。
  *
- *   ① `filesDir/crash.log`（App 私有）—— 「设置 → 导出日志」会带上它。
- *   ② **公共「下载」目录 `qinl_crash.txt`**（API 29+，MediaStore，免权限）
- *      —— 这条是关键：**如果 App 一打开就闪退、界面根本进不去**，
- *      用户仍能用系统「文件管理 → 下载」把这个文件取出来发给开发者。
+ * ★★★ 3.14.156（用户 2026-10-07：「他自动拉起 会判定为APP闪退。然后一直弹窗
+ *   去掉闪退检测。去掉闪退弹窗。」）：**去掉两条"面向用户"的通道** ——
+ *     · 原②：往公共「下载」目录写 `qinl_crash.txt`。用户会在文件管理器的"下载"里
+ *       看到这个文件，很容易理解成"App 闪退留了证据"（正是"判定为闪退"的观感来源之一）；
+ *     · 以及 `QinlApp` 启动时那句「上次运行崩溃过」的 Toast + 日志。
  *
- * ★ 2026-09-26 为什么加②：用户反馈「闪退」，但之前 crash.log 只写私有目录 +
- *   **全工程没有任何地方读它** —— 于是崩溃栈永远到不了人手里，只能靠猜。
- *   现在由 QinlApp 在下次启动时读回来注入 AppLog（导出日志必带）。
+ * ★ 保留的是**完全静默**的私有落盘 + 上传核对：
+ *     · `LogUploader.uploadPending()` 会把 crash.log 前置进上传内容
+ *       （而且**只有用户自己点「上传日志」时才发**）；
+ *     · 「导出日志」也会带上它（`AppLog.lastCrash` → `reportBody()`）。
+ *   真出问题时仍有得查，但**平时一个字都不提示**。
  *
- * 存在的理由：用户反馈"点设置闪退"，但手机不在电脑边、拿不到 logcat，
- * 光靠读代码猜不出真凶。有了它，闪退后重开 App 就能在导出日志里看到完整堆栈。
+ * ⚠ 它**不会**把"服务被自动拉起"判成崩溃 —— 只有**真正未捕获的异常**才会写进来。
+ *   用户看到的"自动拉起 → 判定闪退"其实是另一半原因：crash.log **累积写、从不清**，
+ *   只要历史上崩过一次就永远非空，而 QinlApp **每次冷启动都读到历史记录并提示**。
+ *   那条提示已随 3.14.156 去掉。
+ *
+ * 存在的理由：用户反馈"点设置闪退"时手机不在电脑边、拿不到 logcat，光读代码猜不出真凶。
  */
 object CrashHandler {
 
     private const val FILE = "crash.log"
-    private const val PUB_NAME = "qinl_crash.txt"
     private const val MAX_KEEP = 12000   // 只留最后 12000 字符，够看栈顶
 
     fun install(ctx: Context) {
@@ -68,30 +72,10 @@ object CrashHandler {
             } catch (_: Throwable) {
                 // 崩溃处理本身绝不能再抛，否则会把原始异常吞掉
             }
-            // ② 公共下载目录（覆盖写，只留最近一次；免权限，界面进不去也能取）
-            try {
-                writePublic(appCtx, record)
-            } catch (_: Throwable) {
-            }
+            // ★ 3.14.156：不再往公共「下载」目录写 qinl_crash.txt（见类注释）——
+            //   只留私有 crash.log：静默、无任何用户可见痕迹。
             old?.uncaughtException(thread, ex)
         }
-    }
-
-    /**
-     * 写公共「下载」目录 —— API 29+ 用自己的 MediaStore 条目，**无需任何权限**。
-     * API 28 及以下需要 WRITE_EXTERNAL_STORAGE，本 App 没申请，直接跳过（那些机器用私有目录）。
-     */
-    private fun writePublic(appCtx: Context, record: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        val cr = appCtx.contentResolver
-        val col = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        // 先删同名旧文件，避免下载目录里堆一串
-        try { cr.delete(col, MediaStore.Downloads.DISPLAY_NAME + "=?", arrayOf(PUB_NAME)) } catch (_: Throwable) {}
-        val uri = cr.insert(col, ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, PUB_NAME)
-            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
-        }) ?: return
-        cr.openOutputStream(uri)?.use { it.write(record.toByteArray(Charsets.UTF_8)) }
     }
 
     /** 最近一次崩溃栈（累积）；没有崩溃则返回空串。 */
@@ -102,9 +86,7 @@ object CrashHandler {
         ""
     }
 
-    /** 公共副本的路径提示，用于界面/Toast 告诉用户去哪拿 */
-    fun publicHint(): String =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "下载/qinl_crash.txt" else "App 私有目录 crash.log"
+    /** ★ 3.14.156：publicHint() 已删除（不再向用户提示"去哪找崩溃文件"）。 */
 
     fun clear(ctx: Context) {
         try {
