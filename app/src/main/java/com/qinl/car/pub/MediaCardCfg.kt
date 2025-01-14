@@ -32,6 +32,22 @@ object MediaCardCfg {
     const val FAR_TOGGLE = "far_lock_toggle"
 
     /**
+     * ★ 客户需求（2026-10-29）：「智能上电加卡片里」—— 拉门自动上电开关。
+     *   只翻开关，不发 0x02（真正的上电由布防窗内「左前门 关→开」触发）。 */
+    const val DOOR_START_TOGGLE = "door_start_toggle"
+
+    /** ★ 客户需求（2026-10-29）：后台采集开关（关 = 停后台全部动作，开 = 重新拉起）。 */
+    const val BG_TOGGLE = "bg_toggle"
+
+    /**
+     * ★ 3.20.78（用户）：媒体卡片按钮「空值 / 不执行」选项。
+     *   用户把某颗键选成这个后，按下去**不发任何指令**——不走蓝牙、不走云端、
+     *   不翻开关、不出反馈。用于「这个位置不想绑任何动作」的场景。
+     *   落到字符串 "none"，action() 读取时合法、labelOf/iconOf 有独立文案，
+     *   但所有派发入口在拿到 NONE 后立即 return，因此绝不会进入 CarActionRunner 的执行体。 */
+    const val NONE = "none"
+
+    /**
      * 媒体卡片下拉目录（★ 3.16.90 二修：用户「手动控制所有选项」）。
      * 不含 smart_lock / smart_ac —— 那两个是桌面卡片的「随车况切换命令」概念，
      * 媒体卡走 CarActionRunner 没有智能态，送进去会被当未知动作。
@@ -40,7 +56,8 @@ object MediaCardCfg {
     val MEDIA_CATALOG: List<String> = listOf(
         "unlock", "lock", "trunk_open",
         "ac_on", "ac_off", "find", "flash", "windows", "start", "off",
-        TEMP_PARK, AUTO_TOGGLE, NEAR_TOGGLE, FAR_TOGGLE,
+        TEMP_PARK, AUTO_TOGGLE, NEAR_TOGGLE, FAR_TOGGLE, DOOR_START_TOGGLE, BG_TOGGLE,
+        NONE,
     )
 
     private val DEFAULTS = mapOf(
@@ -79,6 +96,9 @@ object MediaCardCfg {
         AUTO_TOGGLE -> "自动化开关"
         NEAR_TOGGLE -> "走近解锁开关"
         FAR_TOGGLE -> "离开锁车开关"
+        DOOR_START_TOGGLE -> "拉门自动上电开关"
+        BG_TOGGLE -> "后台采集开关"
+        NONE -> "不执行（空值）"
         else -> try {
             com.qinl.car.pub.widget.WidgetCfg.labelOf(id)
         } catch (_: Throwable) { id }
@@ -90,6 +110,9 @@ object MediaCardCfg {
         AUTO_TOGGLE -> android.R.drawable.ic_menu_manage
         NEAR_TOGGLE -> android.R.drawable.ic_menu_mylocation
         FAR_TOGGLE -> android.R.drawable.ic_lock_idle_lock
+        DOOR_START_TOGGLE -> android.R.drawable.ic_lock_idle_charging
+        BG_TOGGLE -> android.R.drawable.ic_menu_recent_history
+        NONE -> android.R.drawable.ic_menu_close_clear_cancel
         else -> try {
             com.qinl.car.pub.widget.WidgetCfg.iconFor(id) ?: android.R.drawable.ic_menu_compass
         } catch (_: Throwable) { android.R.drawable.ic_menu_compass }

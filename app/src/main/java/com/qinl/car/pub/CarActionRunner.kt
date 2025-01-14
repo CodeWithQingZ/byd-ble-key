@@ -44,6 +44,26 @@ object CarActionRunner {
     const val ACTION_NEAR = "near_unlock_toggle"
     const val ACTION_FAR = "far_lock_toggle"
 
+    /**
+     * ★★★ 客户需求（2026-10-29）：「智能上电加卡片里」= 把**拉门自动上电**这个功能的开关放上卡片。
+     *
+     *   ⚠ 这里只是**翻转开关**，不是发控车命令。真正的 0x02 由 `DoorStartWatcher` /
+     *     `BleScanService` 在布防窗内读到「左前门 关→开」时发出（见 [com.qinl.car.pub.wui.BleRuntime.DOOR_START]）。
+     *     所以它归 TOGGLE 类，和 [ACTION_NEAR] / [ACTION_TEMP_PARK] 同一套处理。
+     */
+    const val ACTION_DOOR_START = "door_start_toggle"
+
+    /**
+     * ★★★ 客户需求（2026-10-29）：「桌面卡片和媒体卡片的走近开关，做成**开采集 / 关采集**更省电」。
+     *
+     *   用户定案（问他"关到什么程度"时的原话）：「**关直接停后台所有动作，开重新拉起**。」
+     *   ⇒ 这不是降频，是硬停：
+     *     · 关 → 断长连接 + 停 [BleScanService]（服务里进门就 stopSelf，看门狗拉起来也立刻停）；
+     *     · 开 → 重新拉起服务，服务自己把长连接接回来。
+     *   ⚠ 关掉后走近解锁 / 离开锁车全部失效（没有 RSSI 就判不出远近），手动控车改走云端。
+     */
+    const val ACTION_BG_TOGGLE = "bg_toggle"
+
     /** 卡片四个格子，顺序固定：解锁 / 锁车 / 开后备箱 / 自动化。 */
     val SLOTS = listOf(ACTION_UNLOCK, ACTION_LOCK, ACTION_TRUNK, ACTION_AUTO)
 
@@ -53,6 +73,17 @@ object CarActionRunner {
     private const val BLE_TRUNK = 0x1a
     private const val BLE_TRUNK_CLOSE = 0x18   // 已真机标定
     private const val BLE_LOCATE = 0x0a        // 闪灯鸣笛 = 寻车
+
+    /** ★ 3.20.58：蓝牙可用性的时间窗，与主界面 `WebBridge.cmd()` 的 `gateFreshMs` 保持同一个数。
+     *  两边必须是同一个常量值 —— 口径一旦分叉，同一个"车在不在旁边"会给出两个答案。 */
+    private const val BLE_GATE_FRESH_MS = 90_000L
+
+    /** ★ 3.20.58：蓝牙适配器是否开着（取不到就当开着，与 WebBridge 同款 fail-open）。 */
+    private fun btAdapterOn(ctx: Context): Boolean = try {
+        val am = ctx.getSystemService(Context.BLUETOOTH_SERVICE)
+            as? android.bluetooth.BluetoothManager
+        am?.adapter?.isEnabled == true
+    } catch (_: Throwable) { true }
 
     /**
      * ★★★ 3.20.3（用户 2026-10-24：「主页上 8 个按钮，都有蓝牙和云端指令，不可能没有，这个是测试过的」）：
@@ -108,6 +139,8 @@ object CarActionRunner {
         ACTION_TEMP_PARK -> "临时下车"
         ACTION_NEAR -> "走近解锁"
         ACTION_FAR -> "离开锁车"
+        ACTION_DOOR_START -> "拉门自动上电"
+        ACTION_BG_TOGGLE -> "后台采集"
         else -> ActionFeedback.cn(action)
     }
 
@@ -137,6 +170,13 @@ object CarActionRunner {
         noCloudFallback: Boolean = false
     ) {
         val app = ctx.applicationContext
+        // ★★★ 3.20.78（用户）：媒体卡片按钮选「不执行（空值）」= 不发出任何指令。
+        //   通知栏四钮的 PendingIntent 直接走到这里，必须在这里兜底拦一道，
+        //   否则即使 carMediaAct 已拦过一次，通知按钮路径仍会漏过去。
+        if (action == MediaCardCfg.NONE) {
+            AppLog.add("$trigger：该键已配置为「不执行（空值）」，已忽略，不发任何指令")
+            return
+        }
         if (action == ACTION_AUTO) {
             val on = BleRuntime.setAutoAll(app, !BleRuntime.autoAll(app))
             AppLog.add("$trigger：自动化 → ${if (on) "开" else "关"}（走近解锁 + 离开锁车）")
@@ -191,6 +231,61 @@ object CarActionRunner {
                 if (on) "离开锁车已开启" else "离开锁车已关闭（走近解锁不受影响）")
             return
         }
+        if (action == ACTION_DOOR_START) {
+            /* ★★★ 客户需求（2026-10-29）：「智能上电加卡片里」。
+             *
+             * 卡片上这一格只翻**开关**（[BleRuntime.DOOR_START]，与设置页同一份 prefs），
+             * 不发 0x02 —— 真正上电要等解锁后布防窗内读到「左前门 关→开」，
+             * 由 DoorStartWatcher / BleScanService 按用户选的指令（上电 / 开空调）发一次。
+             * 文案把这条说清楚，否则用户点了会以为"刚才已经上电了"。
+             */
+            val on = !BleRuntime.doorStart(app)
+            BleRuntime.setDoorStart(app, on)
+            val cmdCn = BleRuntime.doorStartCmdCn(BleRuntime.doorStartCmd(app))
+            val detail = if (on)
+                "已开启（解锁后 60 秒内拉主驾门 → 自动$cmdCn）" else "已关闭（拉门不再自动$cmdCn）"
+            AppLog.add("$trigger：拉门自动上电 → ${if (on) "开" else "关"}（指令=$cmdCn）")
+            CmdLogStore.add(app, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = ACTION_DOOR_START, cn = "拉门自动上电",
+                via = "开关", ok = true, detail = detail,
+                costMs = 0L, trigger = trigger, rssi = 0,
+                phone = CmdLogStore.phoneState(app)))
+            ActionFeedback.report(app, ACTION_DOOR_START, true, "开关", detail)
+            return
+        }
+        if (action == ACTION_BG_TOGGLE) {
+            /* ★★★ 客户需求（2026-10-29）：「开采集 / 关采集」，关 = 停后台全部动作，开 = 重新拉起。
+             *
+             * 顺序很重要：**先断长连接再停服务** —— 反过来的话服务 onDestroy 里还会去碰 GATT，
+             * 而车机只有一条 BLE 连接（用户定案），残留的连接会让后面重新拉起时连不上。
+             *
+             * ⚠ 不清凭据（BLE_TARGET_MAC / 钥匙），重新打开要能立刻恢复，不用重新认车。 */
+            val pause = !BleRuntime.bgPaused(app)
+            BleRuntime.setBgPaused(app, pause)
+            if (pause) {
+                try { BleDirectSession.stop() } catch (_: Throwable) {}
+                // 走 BleScanService.stop() 而不是裸 stopService：它顺手把自愈闹钟 / 阶梯闹钟
+                // 一起撤掉，避免关了之后还有闹钟到点来敲门（虽然 start() 里也拦，但少一次
+                // 无谓的进程唤醒 = 少耗一次电）。
+                try { BleScanService.stop(app) } catch (_: Throwable) {}
+            } else {
+                // 走 start()：它会复位 userStopped（否则下面 onDestroy 会认为"用户要求关"，
+                // 之后系统杀进程就不再自动复活）。此刻 bgPaused 已置 false，不会被自己的拦截挡住。
+                try { BleScanService.start(app) } catch (_: Throwable) {}
+            }
+            val detail = if (pause)
+                "已关闭（后台全部停止：长连接已断、不再轮询、看门狗拉起也会立刻退出）"
+            else
+                "已开启（服务已重新拉起，正在连接车机）"
+            AppLog.add("$trigger：后台采集 → ${if (pause) "关" else "开"}（${if (pause) "停服务+断连" else "拉起服务"}）")
+            CmdLogStore.add(app, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = ACTION_BG_TOGGLE, cn = "后台采集",
+                via = "开关", ok = true, detail = detail,
+                costMs = 0L, trigger = trigger, rssi = 0,
+                phone = CmdLogStore.phoneState(app)))
+            ActionFeedback.report(app, ACTION_BG_TOGGLE, true, "开关", detail)
+            return
+        }
         scope.launch { execute(app, action, trigger, bleOnly, forceCloud, noCloudFallback) }
     }
 
@@ -214,8 +309,8 @@ object CarActionRunner {
             is CarStateGate.Decision.Block -> {
                 // ★★★ 3.16.82（用户 2026-10-22「B」）：后备箱被拦时现拉一次车况 ——
                 //   记忆窗里那个「开」可能是旧的，刚关好箱就该立刻能锁。逻辑与 WebBridge 同口径。
-                if (action == "lock" && g.why.contains("后备箱")) {
-                    AppLog.add("$trigger$name → 门控说后备箱开着 → 现拉一次车况确认…")
+                if (action == "lock" && (g.why.contains("后备箱") || g.why.contains("车门未关好"))) {
+                    AppLog.add("$trigger$name → 门控说${if (g.why.contains("后备箱")) "后备箱开着" else "有车门没关好"} → 现拉一次车况确认…")
                     val fresh = try {
                         withTimeoutOrNull(8_000L) { com.qinl.car.pub.cloud.WatchCloud.brief() }
                     } catch (_: Throwable) { null }
@@ -226,14 +321,17 @@ object CarActionRunner {
                             for ((k, v) in fresh) runCatching { jo.put(k, v) }
                             CarStateGate.record(jo.toString(), at)
                         } catch (_: Throwable) {}
-                        val stillOpen = when {
+                        // ★ 2026-10-29「5 门验证」：后备箱与四门都要判 —— 谁开着都维持拦截
+                        val trunkStillOpen = when {
                             fresh["trunk_open"] != null -> fresh["trunk_open"] == true
                             else -> try { CarStateGate.trunkOpenKnown() } catch (_: Throwable) { null } == true
                         }
-                        if (!stillOpen) {
-                            AppLog.add("$trigger$name → 现拉车况显示后备箱**已关** → 解除拦截，继续控车")
+                        val doorStillOpen = try { CarStateGate.anyDoorOpenKnown() } catch (_: Throwable) { null } == true
+                        if (!trunkStillOpen && !doorStillOpen) {
+                            AppLog.add("$trigger$name → 现拉车况显示门/箱**已关** → 解除拦截，继续控车")
                         } else {
-                            val why = "后备箱开启中 → 不执行锁车（刚现拉车况确认仍开着，请先关好后备箱）"
+                            val what = if (trunkStillOpen) "后备箱开启中" else "车门未关好"
+                            val why = "$what → 不执行锁车（刚现拉车况确认仍未关，请先关好）"
                             AppLog.add("$trigger$name → 已阻止：$why")
                             CmdLogStore.add(app, CmdLogStore.Item(
                                 ts = System.currentTimeMillis(), action = action, cn = name,
@@ -287,10 +385,27 @@ object CarActionRunner {
         //   直连没就绪才回落到「一次性会话」老路径（BydBleSignClient，每次建连+认证+800ms 后断）。
         val directLive = try { BleDirectSession.isLive() } catch (_: Throwable) { false }
 
-        val bleLive = directLive || (
-            BleScanService.isRunning &&
-                (BleScanService.lastFound || BleScanService.handshakeVerified)
-            )
+        /* ★★★ 3.20.58：这条判据终于**真的**和主界面同源了（原来注释写着"与 WebBridge 逐字同源"，
+           实际差一整代）。
+           旧：`isRunning && (lastFound || handshakeVerified)`。这两个字段只是「当轮 bleValid」的
+           复制（`BleScanService:3650  lastFound = bleValid`），而 `bleValid = probeFresh || advFresh`，
+           **已绑定 MAC 时广播扫描是停掉的 ⇒ advFresh 恒 false**，于是它退化成
+           "那条长连接 3 秒内给过 RSSI 没有" —— 认证期 RSSI 心跳一断就 false，
+           锁屏/通知卡控车**直接跳云端、一次蓝牙都不试**，且不会自愈（广播扫描不会自己回来）。
+           主界面 3.16.78 就把这里换成了 90 秒四源时间窗，锁屏这条路一直没跟。
+           现在逐字同源：`蓝牙适配器开着 && 服务在跑 && (直连 LIVE || 90 秒内四源见过车机)`。 */
+        val bleLive = btAdapterOn(app) && BleScanService.isRunning && (
+            directLive || run {
+                val seenAt = try {
+                    maxOf(
+                        BleScanService.lastSeenAt,
+                        BleDirectSession.lastAliveAt,
+                        BleDirectSession.lastConnectedAt,
+                        BleDirectSession.lastDropAt
+                    )
+                } catch (_: Throwable) { 0L }
+                seenAt > 0L && System.currentTimeMillis() - seenAt <= BLE_GATE_FRESH_MS
+            })
 
         var bleWhy = ""
         /* ★ 3.20.3：判定口径与主界面 `WebBridge.cmd()` 完全一致 —— 取得到蓝牙码就走蓝牙。
@@ -325,14 +440,23 @@ object CarActionRunner {
             BydNativeBtBridge.dumpCodesOnce("卡片控车 action=$action")
             AppLog.add("$trigger$name → 蓝牙码 0x%02x".format(code))
             val r = try {
-                // ★ 3.16.77：复用长连接失败 ⇒ 立刻改用「新建连接 + 认证」重发一次
-                //   （长连接可能已被车机回收，见 BleLinkage 同款说明）
+                // ★★★ 3.20.41（用户 2026-10-28「蓝牙不等回执 只发送」）：复用活连接时**只写帧**。
+                //   原来这 8 秒回执除了拖住 UI/`actionBusy`、把 `cmdBusy` 占满，
+                //   什么也没换来 —— 车机对幂等动作常常压根不回，等满 8 秒照样得判"不知道"。
+                //   现在判据 = 帧有没有交给蓝牙栈。
+                // ★★★ 3.20.42：写帧失败也**不再新建连接**，交给同一条长连接重连后补发
+                //   （3.16.77 的「新建连接重发」整条退役 —— 那是车机双连接互踢的根源）。
+                //   ⚠ `noteBlePower` 的失败计数因此只在**真的没发出去**时才累加 ——
+                //     否则"发出即成功"会让 0x02/0x09 的自动学习永远学不到"本车不支持"
+                //     （那个判定依赖"发了但没回"，见 BleRuntime）。
                 if (directLive) {
-                    val first = BleDirectSession.sendCommand(code)
+                    val first = BleDirectSession.sendCommandNoWait(code)
                     if (first.isFailure) {
-                        AppLog.add("$trigger$name → 复用长连接失败（${first.exceptionOrNull()?.message ?: "未知"}）→ 改新建连接重发")
+                        // ★★★ 3.20.42：不再"新建连接重发" —— 交给 executeSignedCommand 等同一条
+                        //   长连接重连后补发。车机只允许一条 BLE 连接，另开一条只会互踢。
+                        AppLog.add("$trigger$name → 写帧失败（${first.exceptionOrNull()?.message ?: "未知"}）→ 等长连接重连后补发（不新建连接）")
                         BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
-                    } else first
+                    } else first.map { "已发出（不等回执）" }
                 } else BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
             } catch (t: Throwable) {
                 Result.failure(t)

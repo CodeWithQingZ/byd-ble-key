@@ -96,6 +96,18 @@ class BleAuthSession(
     private var sessionId = 0
     private var rx: ((ByteArray) -> Unit)? = null
 
+    /* ★★★ 3.20.71（diag-20261030-145204 定案）：**回调代次**。
+       现场：4 轮认证里 3 轮「每一步都发两份帧」（版本→KA→用户ID→口令 全部 ×2），
+       车机只认第一份，第二份把它推到下一格 ⇒ 两边错位 ⇒ 车机不再回包 ⇒ 15s 超时断开。
+       根因不在 CAS（`authStarted` 只挡"开始认证"重入），而在 [attach]：
+         `io.attachRx { handler.post { listener(payload) } }` —— 下行帧被重复上报一次时，
+         两条都**已经 post 进 handler 队列**；`detach()` 只把 `rx` 置空，
+         挡不住队列里已经排好的那一条。等它执行时 listener 还是旧闭包，
+         于是又把状态机推进一步（并且把**下一步刚 attach 的** sink 一起 detach 掉）。
+       ⇒ 每次 attach / detach 都换一代，回调执行时校验代次，过期一律丢弃。
+         同一帧的第二份到达时，第一份已经 detach 过（代次已变）⇒ 第二份无效。 */
+    @Volatile private var rxToken = 0
+
     /** ★ 3.16.2：本次 DK 会话的两个 8 字节随机数
      *  （carRandom8 取自车端 2ad6 应答 payload[3:11]；appRandom8 取自 AppRnd 帧[3:11]）。
      *  认证帧/控制帧要按「软件手表算法」构造时，需要它们与 dk 一起派生会话密钥。 */
@@ -110,6 +122,7 @@ class BleAuthSession(
     }
 
     private fun detach() {
+        rxToken++            // ★ 3.20.71：让已 post 进 handler 队列的旧回调立即失效
         rx?.let { io.detachRx() }
         rx = null
     }
@@ -158,16 +171,27 @@ class BleAuthSession(
         // 参考：onWriteSuccess → postDelayed(200ms) → createAppRndFrame(keyNo)
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
-            val k = keyNo.coerceIn(0L, 255L).toByte()
-            val appRnd = try { BtJniUtils.createAppRndFrame(k) } catch (t: Throwable) { fail("createAppRndFrame: ${t.message}"); return@postDelayed }
-            if (appRnd == null || appRnd.isEmpty()) { fail("createAppRndFrame null"); return@postDelayed }
-            log("AppRnd len=${appRnd.size} keyNo=${k.toInt() and 0xFF} hex=${hex(appRnd)}")
-            expectNewKeyRandomThenAuth(sid, dk, appRnd, k.toInt() and 0xFF)
+            // ★ =96 死循环根本修复：用「候选列表 + 当前下标」驱动整轮握手。
+            //   keyState≠1 与 认证结果≠1(=96 拒签) 都推进下标换下一 keyNo，
+            //   候选耗尽才判死 —— 不再只在 keyState≠1 时才换槽。
+            val cands = keyNoCandidates(keyNo.toInt())
+            log("DK 候选 keyNo 序列：${cands.joinToString("/")}（存值=${keyNo.toInt() and 0xFF}）")
+            startDkHandshake(sid, dk, cands, 0)
         }, WAKE_TO_APPRND_MS)
     }
 
+    /** 用候选列表第 [idx] 个 keyNo 发起一轮「AppRnd 交换 → 认证帧」握手。
+     *  失败（keyState≠1 或 认证=96 拒签）由各自回调推进 [idx] 重发下一候选，同连接复用。 */
+    private fun startDkHandshake(sid: Int, dk: String, cands: List<Int>, idx: Int) {
+        val k = cands[idx].coerceIn(0, 255).toByte()
+        val appRnd = try { BtJniUtils.createAppRndFrame(k) } catch (t: Throwable) { fail("createAppRndFrame: ${t.message}"); return }
+        if (appRnd == null || appRnd.isEmpty()) { fail("createAppRndFrame null"); return }
+        log("AppRnd len=${appRnd.size} keyNo=${k.toInt() and 0xFF} hex=${hex(appRnd)}")
+        expectNewKeyRandomThenAuth(sid, dk, cands, idx, appRnd)
+    }
+
     /**
-     * ★★★ 3.16.31（2026-10-17，PLATE_0009 02:00:00:00:00:09 实机日志铁证）：
+     * ★★★ 3.16.31（2026-10-17，PLATE_0013 02:00:00:00:00:13 实机日志铁证）：
      *   **keyNo 脏值自愈** —— 车机回 keyState=0x00 时不再直接判死，换槽位重试。
      *
      *   证据：同一台车、同一把 dk（15DB4A…C443）
@@ -180,11 +204,8 @@ class BleAuthSession(
      *   候选序（全量日志实测的合法槽位）：[存值] → 0 → 1。keyNo=0/1 都验证过能过。
      *   同一 GATT 连接内重发，成功后回写 BLE_KEY_NO 并重建 spDks，下次零成本。
      */
-    private fun expectNewKeyRandomThenAuth(sid: Int, dk: String, appRnd: ByteArray, keyNo: Int) {
+    private fun expectNewKeyRandomThenAuth(sid: Int, dk: String, cands: List<Int>, idx: Int, appRnd: ByteArray) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeExchangeRandom() }
-        val cands = keyNoCandidates(keyNo)
-        var curIdx = 0
-        var curAppRnd = appRnd
         attach(sid) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
@@ -196,30 +217,25 @@ class BleAuthSession(
             if (!ok || crc != 1) { fail("随机数交换失败 parseOk=$ok crc8=$crc"); return@attach }
             if (ks != 1) {
                 // 车机明确说「这个槽位没有钥匙」→ 换下一个候选 keyNo 再问一次
-                val bad = cands[curIdx]
-                if (curIdx + 1 >= cands.size) {
+                val bad = cands[idx]
+                if (idx + 1 >= cands.size) {
                     fail("钥匙未激活 keyState=0x${ks.toString(16)} —— keyNo 候选 ${cands.joinToString("/")} 全部被车机拒绝")
                     return@attach
                 }
-                curIdx++
-                val next = cands[curIdx]
+                val next = cands[idx + 1]
                 log("⚠ keyState=0x${ks.toString(16)}：keyNo=$bad 车机不认 → 换 keyNo=$next 重发 AppRnd（同连接）")
                 handler.postDelayed({
                     if (!alive(sid)) return@postDelayed
-                    val f = try { BtJniUtils.createAppRndFrame(next.toByte()) } catch (_: Throwable) { null }
-                    if (f == null || f.isEmpty()) { fail("重试 AppRnd 造帧失败"); return@postDelayed }
-                    log("AppRnd(重试) len=${f.size} keyNo=$next hex=${hex(f)}")
-                    curAppRnd = f
-                    io.write(f)
+                    startDkHandshake(sid, dk, cands, idx + 1)
                 }, RETRY_APPRND_MS)
                 return@attach
             }
             detach()
-            if (curIdx > 0) learnKeyNo(dk, cands[curIdx])
-            val goodAppRnd = curAppRnd
+            if (idx > 0) learnKeyNo(dk, cands[idx])
+            val goodAppRnd = appRnd
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
-                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
                 //   同一把 dk（指纹 E58434…），两版走出相反结果：
                 //     · 3.15.103 实发「软件手表算法」帧 → 车机 2bd8 payload=[1,255] 通过 → 控车成功；
                 //     · 3.16.1  实发「原厂 so」帧     → 车机 2bd8=60(96) 拒绝。
@@ -240,20 +256,37 @@ class BleAuthSession(
                 val auth = swFr?.takeIf { it.isNotEmpty() } ?: nativeFr
                 if (auth == null || auth.isEmpty()) { fail("软件与原厂都没造出认证帧"); return@postDelayed }
                 log("本次实发认证帧来源 = " + (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
-                expectNewKeyAuthResult(sid)
+                expectNewKeyAuthResult(sid, dk, cands, idx)
                 io.write(auth)
             }, AUTH_INTERVAL_MS)
         }
         io.write(appRnd)
     }
 
-    private fun expectNewKeyAuthResult(sid: Int) {
+    private fun expectNewKeyAuthResult(sid: Int, dk: String, cands: List<Int>, idx: Int) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeNewBtKeyAuth() }
         attach(sid) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val r = try { BtJniUtils.parseAuthResultFrame(payload) and 0xFF } catch (_: Throwable) { -1 }
-            if (r != 1) { fail("新钥匙认证结果=$r（成功应为 1）"); return@attach }
+            if (r != 1) {
+                // ★ =96 死循环根本修复：认证帧被拒(签名不过) 时也换下一个候选 keyNo 重试，
+                //   不再只在 keyState≠1 时才换槽。槽是活的(keyState=1)但密钥不匹配时，
+                //   必须换 keyNo 让车机用对应槽的密钥验签（C346BEEA7FE2 实测 keyNo=3 死循环、
+                //   keyNo=2 一次过 —— 候选必须覆盖 2/3）。
+                val bad = cands[idx]
+                if (idx + 1 >= cands.size) {
+                    fail("新钥匙认证结果=$r（成功应为 1）—— keyNo 候选 ${cands.joinToString("/")} 全部被车机拒签")
+                    return@attach
+                }
+                val next = cands[idx + 1]
+                log("⚠ 认证结果=$r：keyNo=$bad 车机拒签 → 换 keyNo=$next 重发 AppRnd（同连接）")
+                handler.postDelayed({
+                    if (!alive(sid)) return@postDelayed
+                    startDkHandshake(sid, dk, cands, idx + 1)
+                }, RETRY_APPRND_MS)
+                return@attach
+            }
             detach()
             log("DK 认证通过 parseAuthResultFrame=1")
             ok("DK 认证通过")
@@ -380,13 +413,15 @@ class BleAuthSession(
 
     // ───────────────────────── 工具 ─────────────────────────
 
-    /** keyNo 候选序列：[存值] → 0 → 1（0/1 是实测被车机受理的槽位，见上）。最多 3 次。 */
+    /** keyNo 候选序列：先把存值放最前（零成本命中），再穷举全部合法槽位 0/1/2/3。
+     *  ★ 旧版只列 [存值,0,1]，漏掉 keyNo=2/3 —— 实测有车机的授权槽恰在 2/3
+     *   （C346BEEA7FE2：keyNo=3 恒定拒签、keyNo=2 一次过），导致换槽自愈永远试不到对的槽。
+     *   现在穷举全部 4 槽，任一槽被车机受理即停。 */
     private fun keyNoCandidates(stored: Int): List<Int> {
         val out = LinkedHashSet<Int>()
         out.add(stored.coerceIn(0, 255))
-        out.add(0)
-        out.add(1)
-        return out.toList().take(3)
+        for (s in listOf(0, 1, 2, 3)) out.add(s)
+        return out.toList().take(5)
     }
 
     /**
@@ -415,8 +450,11 @@ class BleAuthSession(
     private fun attach(sid: Int, listener: (ByteArray) -> Unit) {
         detach()
         rx = listener
+        val token = ++rxToken
         io.attachRx { payload ->
-            handler.post { if (alive(sid)) listener(payload) }
+            /* ★ 3.20.71：代次校验必须在 handler **执行时**做（不能只在 post 时）——
+               同一帧重复上报的第二份，是在第一份触发 detach 之前就排进队列的。 */
+            handler.post { if (alive(sid) && rxToken == token) listener(payload) }
         }
     }
 

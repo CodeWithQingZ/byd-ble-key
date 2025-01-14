@@ -70,6 +70,12 @@ object CredentialManager {
     //   本机首建后写这里（加密存储），由 syncUp 随凭据一起上传 → 服务器写回 /dev/shm。
     const val DEVICE_FP = "device_fp"
 
+    // ★★★ 2026-10-29（用户：「Ai api？？？」—— 他翻配置存档说明时看到这三个字，问哪儿来的 AI）：
+    //   ⚠ 下面三个常量是**死代码**。App 里**没有任何 AI 功能** ——
+    //     全工程 grep 零读取者（只有本文件的声明 + BemfaSync 的过滤表），
+    //     界面上也没有任何输入框，所以它们永远是空值。
+    //   留着不删只是因为「删常量」属于额外改动，没经用户批准不动；
+    //   但**不许**再往任何备份/白名单里引用它们（2026-10-29 已经误引过一次，已删）。
     // AI：不绑定任何厂商，Base URL / Key / 模型名 全部可配（OpenAI 兼容格式）
     const val AI_BASE_URL = "ai_base_url"
     const val AI_API_KEY = "ai_api_key"
@@ -96,7 +102,7 @@ object CredentialManager {
     const val BLE_KEY_NO = "ble_key_no"                 // empowerBluetoothKeyNo（进 appRnd 帧）
     // ★★★ 3.16.31：keyNo 的**归属指纹**（写入时那把 dk 的前 8 位）。
     //   keyNo 是「这台车上这把钥匙的槽位号」，换车/换钥匙后旧值必须作废 ——
-    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0009 实证）。
+    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0013 实证）。
     const val BLE_KEY_NO_FP = "ble_key_no_fp"
     const val BLE_WATCH_MAC = "ble_watch_mac"           // 服务器登记 MAC（伪地址，仅供参考）
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
@@ -200,6 +206,18 @@ object CredentialManager {
     //     · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
     const val LOCK_STEPS = "lock_steps"
 
+    // ★★★ 3.20.39（用户 2026-10-27）：「把锁车和熄火的顺序做成可调的，让用户可以选择先做哪个。
+    //   但最后一步一定是关车窗。这个顺序用户改完之后，云端和蓝牙都要做出相对应的变化。」
+    //
+    //   值：`"lock"`（默认）= 锁车 → 熄火 → 关车窗；`"off"` = 熄火 → 锁车 → 关车窗。
+    //   · **关车窗永远是最后一步** —— 云端关车窗有前置校验（车必须已熄火，否则固定回 code=283），
+    //     而且它是"收尾"动作，排在中间会让后续步骤重新把车唤醒。
+    //   · 两个值之外的一律回落 `"lock"`（默认 = 3.16.87 起的老行为，老用户升级体感不变）。
+    //   · 三条通道共用：蓝牙 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain] /
+    //     云端 [CloudLockChain.chain] / 小爱 [com.qinl.car.pub.cloud.BemfaMqtt.lockChainActs]
+    //     全部经 [lockChainOrder] 取顺序，不存在"界面改了、某条通道还按老顺序跑"。
+    const val LOCK_ORDER = "lock_order"
+
     /* ★ 3.15.17（#228）：原 LOCK_ALARM_SOUND（锁车失败告警音）常量已删除 ——
        整条「锁车告警」链路（60 秒云端复核 + 循环铃 + 告警通知）都不要了，见 BleScanService。 */
 
@@ -265,6 +283,8 @@ object CredentialManager {
 
     fun put(key: String, value: String) { p()?.edit()?.putString(key, value)?.apply() }
     fun get(key: String, default: String = ""): String = p()?.getString(key, default) ?: default
+    /** 真正删除一个键（与 put(key,"") 不同：后者会留一个空字符串值，会让「存在性」判据误判）。 */
+    fun remove(key: String) { p()?.edit()?.remove(key)?.apply() }
     fun putInt(key: String, value: Int) { p()?.edit()?.putInt(key, value)?.apply() }
     fun getInt(key: String, default: Int = 0): Int = p()?.getInt(key, default) ?: default
 
@@ -272,7 +292,7 @@ object CredentialManager {
      * ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
      *   不让用户手动选择」）：**车机蓝牙 MAC 规范化 + 形态校验**。
      *
-     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:08`（12 位 hex + 冒号），
+     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:21`（12 位 hex + 冒号），
      *   但分隔符/大小写/格式可能因车型或接口版本而异。**脏值写进 [BLE_TARGET_MAC] 比不写还糟**
      *   —— 那样会直接连一台根本不存在的设备，用户看到的是"一直连不上"。
      *   ⇒ 统一成 `AA:BB:CC:DD:EE:FF`（大写、冒号）；**不合格返回空串**，调用方据此放弃绑定。
@@ -349,6 +369,46 @@ object CredentialManager {
     }
 
     /**
+     * ★★★ 3.20.39（用户 2026-10-27）：锁车联动里「锁车」与「熄火」谁先。
+     *
+     *   返回 `"lock"`（默认，锁车在前）或 `"off"`（熄火在前）。
+     *   脏值 / 空值一律回落 `"lock"` —— 那是 3.16.87 定案的既有行为，
+     *   老用户升级后不看这个设置也不会变。
+     */
+    fun lockOrder(): String {
+        val v = get(LOCK_ORDER, "lock").trim().lowercase()
+        return if (v == "off") "off" else "lock"
+    }
+
+    fun putLockOrder(v: String) {
+        put(LOCK_ORDER, if (v.trim().lowercase() == "off") "off" else "lock")
+    }
+
+    /**
+     * ★★★ 3.20.39：**含必选 lock 的完整执行序列**（三条锁车通道唯一取顺序的入口）。
+     *
+     *   两种顺序，**关车窗永远在最后**：
+     *     · `lock`（默认）：锁车 → 熄火 → 关车窗
+     *     · `off`         ：熄火 → 锁车 → 关车窗
+     *
+     *   「熄火」与「熄火候选」互斥（见 [lockSteps]），所以中间最多只有一步。
+     *   都没勾 ⇒ 只有 `["lock"]`。
+     *
+     *   ⚠ 为什么关车窗必须最后：云端关车窗前置校验要求整车已熄火，排在熄火之前会固定回
+     *     code=283；而且关窗是"收拾完"的收尾动作，夹在中间等于把刚睡下的车又叫起来。
+     */
+    fun lockChainOrder(): List<String> {
+        val picked = lockSteps()                       // 已按 off → ac_off → windows 固定序清洗
+        val offPart = picked.filter { it == "off" || it == "ac_off" }
+        val winPart = picked.filter { it == "windows" }
+        return if (lockOrder() == "off") {
+            offPart + "lock" + winPart
+        } else {
+            listOf("lock") + offPart + winPart
+        }
+    }
+
+    /**
      * ★ 3.14.150（3.14.177 起改由 [lockSteps] 推导）：锁车**联动**是否开启。
      *
      * 语义 = 「锁车时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
@@ -374,14 +434,14 @@ object CredentialManager {
      *   （WatchBlueToThKeyStatInfo 同源 22 字段），不猜、不降级。
      *
      * ── 2026-10-15 实机定性（用户亲口 + 日志铁证）──
-     *   PLATE_0001（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
+     *   测试车（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
      *     2bd8 payload=[1,255] 认证通过，实证）
-     *   PLATE_0004（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
+     *   PLATE_0010（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
      *
      * ── 作废的中间方向（勿回退）──
      *   3.16.x 曾试过「按物料分流」（有蓝牙密码+手机号就走老钥匙，出自手机端参考实现
      *   BydBle.watchKeyMaterialReady）。该判据把手表端场景套到我们链路上，把 DK 车
-     *   （PLATE_0001 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
+     *   （测试车 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
      *   用户定性 + 两台日志反证：手表端三条件才是本链路的正确路由。
      */
     fun isNewBtKeyAuthMode(): Boolean {
@@ -433,7 +493,7 @@ object CredentialManager {
         }
         encryToken?.let { put(BLE_ENCRY_TOKEN, it.trim()) }
         signToken?.let { put(BLE_SIGN_TOKEN, it.trim()) }
-        // ★★★ 3.16.31（PLATE_0009 keyState=0x00 根因）：
+        // ★★★ 3.16.31（PLATE_0013 keyState=0x00 根因）：
         //   旧代码 `keyNo?.let { put(...) }` —— 云端**不给** keyNo 时不动旧值，
         //   历史残留（如登录直取写的 2）就永远压着，而重建 spVehiclieBtDKs 用的是
         //   `keyNo ?: 0` ⇒ AppRnd 发 2、spDks 记 0，两处打架，车机直接 keyState=0。

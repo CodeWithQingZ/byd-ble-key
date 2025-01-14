@@ -351,6 +351,18 @@ object DiagExport {
         row("媒体蓝牙抑制", onOff(runCatching { MediaBtProbe.enabled() }.getOrDefault(false)),
             "开 = 车机媒体蓝牙（音乐/电话）连着时不自动解锁（人在车里听歌、手机在兜里晃，别把车反复解锁）。★ 只抑制解锁，不抑制锁车。")
 
+        // ★★★ 3.20.65：「切了图标桌面没看到」最容易扯皮 —— 这里把三套别名的**系统状态**和
+        //   系统报告的入口数一起写出来：入口数=1 说明包是有图标的（桌面自己没刷新/没放回去），
+        //   入口数=0 说明组件真被禁光了（App 会在下次启动自愈）。
+        sb.appendLine()
+        sb.appendLine("【桌面图标】")
+        runCatching {
+            row("图标入口", com.qinl.car.pub.IconSwitcher.stateText(ctx),
+                "三套图标靠 activity-alias 的启用状态切换，同一时刻只该有 1 个启用。" +
+                    "「系统入口数」是问系统这个包有几个桌面入口：1 = 正常（桌面没显示就是桌面没刷新，从应用列表拖回即可）；" +
+                    "0 = 组件全被禁用（下次启动 App 会自动恢复）；>1 = 重复，自愈时会只留当前那套。")
+        }
+
         sb.appendLine()
         sb.appendLine("【判定阈值】")
         val en = runCatching { CredentialManager.getInt(CredentialManager.RSSI_ENTER, -70) }.getOrDefault(-70)
@@ -359,11 +371,47 @@ object DiagExport {
             "净化值升到这条线以上 = 认为车在附近。数值越大（越接近 0）= 要求越近才认。")
         row("离开阈值", "$ex dBm",
             "净化值掉到这条线以下并持续若干秒 = 认为人走远。数值越小 = 要求离得更远才锁。")
+        // ★★★ 3.20.62：口袋遮挡补偿 —— 上面两条是**基准值**，实际判定用的是"基准 − 补偿"。
+        //   现场复盘「日志里写着阈值 -70，为什么 -78 就开门了」时，答案就在这里。
+        runCatching {
+            val pocketDb = com.qinl.car.pub.PocketSense.offsetDb()
+            row("口袋遮挡补偿",
+                if (pocketDb > 0) "-$pocketDb dB（基准 $en/$ex → 实际判定 ${en - pocketDb}/${ex - pocketDb} dBm）"
+                else "0 dB（当前未生效）",
+                "手机揣兜/放包里（息屏 + 距离传感器被挡）时把两条阈值一起下移。下移量自动学习（基准见「固定补偿量」，0=自动）。状态：" +
+                    com.qinl.car.pub.PocketSense.stateLabel())
+        }
+        // ★★★ 3.20.63：后台停扫（WiFi 信号门槛）—— 排查「到家了怎么还在扫/怎么不扫了」必看。
+        runCatching {
+            val st = com.qinl.car.pub.wui.BleRuntime
+            val cfg = st.bgWifiSsids(ctx)
+            val thr = st.bgWifiRssi(ctx)
+            val link = st.wifiLink(ctx)
+            val on = st.wifiPauseActive(ctx)
+            val sig = when {
+                link == null -> "未连 WiFi"
+                !link.rssiKnown -> "信号值不可读"
+                else -> "${link.rssi} dBm"
+            }
+            row("后台停扫（WiFi）",
+                if (cfg.isEmpty()) "未设置"
+                else "名单=$cfg ｜ 当前=${link?.ssid ?: "-"}（$sig）｜ 门槛 $thr（退出 ${thr - com.qinl.car.pub.wui.BleRuntime.BG_WIFI_RSSI_HYST}）｜ " +
+                    (if (on) "正在停扫" else "照常扫描"),
+                "连上名单里的 WiFi 且信号不弱于门槛才停后台扫描（省电）。WiFi 边缘（还连着但信号已弱）不停 —— 那通常是人正往车那边走，停了会让自动解锁整段失效。")
+            if (st.wifiVerdict.isNotEmpty()) sb.appendLine("  · 判定 = ${st.wifiVerdict}")
+        }
         sb.appendLine()
         sb.appendLine("【锁车联动步骤】（锁车指令必发，下面这些是附加动作）")
         val steps = runCatching { CredentialManager.lockSteps() }.getOrDefault(emptyList())
         sb.appendLine("  · 当前 = ${if (steps.isEmpty()) "只锁车（不做附加动作）" else steps.joinToString(" + ")}")
         sb.appendLine("      说明：勾了哪几项，每次（蓝牙/云端/小爱任一路）锁车都会顺带做。熄火与“关空调熄火”互斥。")
+        // ★★★ 3.20.39：**实际执行顺序**也打出来 —— 顺序可调后，"勾了什么"已经不足以复盘，
+        //   排查「先锁车还是先熄火」必须看这一行（关车窗永远最后）。
+        val seq = runCatching { CredentialManager.lockChainOrder() }.getOrDefault(listOf("lock"))
+        val cn = mapOf("lock" to "锁车", "off" to "熄火", "ac_off" to "熄火候选", "windows" to "关车窗")
+        sb.appendLine("  · 执行顺序 = " + seq.map { cn[it] ?: it }.joinToString(" → ") +
+            "（用户设置：${if (runCatching { CredentialManager.lockOrder() }.getOrDefault("lock") == "off") "先熄火" else "先锁车"}" +
+            "；关车窗固定最后）")
         return sb.toString()
     }
 

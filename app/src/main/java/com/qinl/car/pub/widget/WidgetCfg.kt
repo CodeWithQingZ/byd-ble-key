@@ -94,12 +94,17 @@ object WidgetCfg {
     )
 
     val CATALOG: List<BtnDef> = listOf(
-        BtnDef("smart_lock", "车门锁（智能）", R.drawable.ic_w_unlock, Kind.SMART_LOCK),
+        // ★ 3.20.56 图标去重（用户 2026-10-29：「检查其他图标是否也有这个问题」）——
+        //   原来 smart_lock / unlock 共用 ic_w_unlock、ac_on / ac_off / smart_ac 共用 ic_w_ac、
+        //   start / door_start_toggle 共用 ic_w_start、near_unlock / bg_toggle 共用 ic_w_near。
+        //   同一个图标在"选功能"列表里出现两次，用户分不清哪个是哪个（卡片上更分不清）。
+        //   规则：**语义不同的功能，形状必须不同**；仅"同一个动作的开/关"才允许共用形状 + 换色/加斜杠。
+        BtnDef("smart_lock", "车门锁（智能）", R.drawable.ic_w_smart_lock, Kind.SMART_LOCK),
         BtnDef("unlock", "车门解锁", R.drawable.ic_w_unlock, Kind.FIXED, "unlock"),
         BtnDef("lock", "车门锁车", R.drawable.ic_w_lock, Kind.FIXED, "lock"),
         BtnDef("smart_ac", "空调（智能）", R.drawable.ic_w_ac, Kind.SMART_AC),
         BtnDef("ac_on", "开启空调", R.drawable.ic_w_ac, Kind.FIXED, "ac_on"),
-        BtnDef("ac_off", "关闭空调", R.drawable.ic_w_ac, Kind.FIXED, "ac_off"),
+        BtnDef("ac_off", "关闭空调", R.drawable.ic_w_ac_off, Kind.FIXED, "ac_off"),
         BtnDef("find", "闪灯鸣笛", R.drawable.ic_w_find, Kind.FIXED, "find"),
         BtnDef("flash", "闪灯", R.drawable.ic_w_flash, Kind.FIXED, "flash"),
         BtnDef("windows", "关闭车窗", R.drawable.ic_w_windows, Kind.FIXED, "windows"),
@@ -110,6 +115,14 @@ object WidgetCfg {
         //   （同一份 BleRuntime prefs），在卡片上也能直接翻，不用进 App。
         BtnDef("near_unlock_toggle", "走近解锁（开关）", R.drawable.ic_w_near, Kind.TOGGLE, "near_unlock_toggle"),
         BtnDef("temp_park_toggle", "临时下车（开关）", R.drawable.ic_w_temp, Kind.TOGGLE, "temp_park_toggle"),
+        // ★ 客户需求（2026-10-29）：「智能上电加卡片里」—— 翻「拉门自动上电」开关（不是发 0x02）。
+        //   与设置页同一份 prefs（BleRuntime.DOOR_START），卡片上直接开关，不用进 App。
+        // ★ 3.20.56：图标由 ic_w_start → ic_w_door_start（门+闪电），不再和「远程启动」撞脸。
+        BtnDef("door_start_toggle", "拉门自动上电（开关）", R.drawable.ic_w_door_start, Kind.TOGGLE, "door_start_toggle"),
+        // ★ 客户需求（2026-10-29）：「走近开关 → 开采集 / 关采集更省电」。
+        //   关 = 停后台全部动作（断连+停服务+不排闹钟），开 = 重新拉起。语义见 CarActionRunner.ACTION_BG_TOGGLE。
+        // ★ 3.20.56：图标由 ic_w_near → ic_w_collect（数据柱），不再和「走近解锁」撞脸。
+        BtnDef("bg_toggle", "后台采集（开关）", R.drawable.ic_w_collect, Kind.TOGGLE, "bg_toggle"),
     )
 
     fun byId(id: String): BtnDef? = CATALOG.firstOrNull { it.id == id }
@@ -209,21 +222,44 @@ object WidgetCfg {
         DataDef("mileage", "总里程"),
         DataDef("consumption", "能耗"),
         DataDef("in_car_temp", "车内温度"),
-        DataDef("tires", "胎压"),
         DataDef("energy_smart", "能耗（智能·充电态切换）"),
     )
 
+    /**
+     * ★ 3.20.56 用户 2026-10-29：「取消卡片显示自定义选项里面胎压」。
+     *
+     * 胎压已固定占**最右一整块**（第一行 正常/异常，下面 4 个值，见 car_widget.xml 的
+     * `w_tire_*`）—— 它不再是 4 个数据格里可以挑的一项。
+     * 从这里删掉后，[dataIds] 的 `in valid` 判断会把存量配置里的 `tires` 当非法项，
+     * 自动回填成 [DATAS_DEF] 对应位的默认值 —— 老用户升级不会留空格。
+     */
     private const val KEY_DATAS = "datas"
 
-    /** 4 个数据格绑定（恒返回 [DATA_N] 个；缺失 / 非法项回填默认，下标即「车况数据N」） */
+    /** 4 个数据格绑定（恒返回 [DATA_N] 个；缺失 / 非法项补位，下标即「车况数据N」） */
     fun dataIds(ctx: Context): List<String> {
         val raw = try { prefs(ctx).getString(KEY_DATAS, null) } catch (_: Throwable) { null }
             ?: return DATAS_DEF
         val parts = raw.split(",").map { it.trim() }
         val valid = DATA_CATALOG.map { it.id }.toSet()
-        return (0 until DATA_N).map { i ->
-            parts.getOrNull(i)?.takeIf { it in valid } ?: DATAS_DEF[i]
+        // ★ 3.20.56：`tires` 从目录里撤掉后，存量配置的那一格会变成非法项。
+        //   直接回填 DATAS_DEF[i] 有可能和别的格子撞成两项相同（比如原本就是 battery），
+        //   所以补位分两步：先按默认值填，默认值已被占用就取目录里第一个没用过的。
+        //   ⇒ 老用户升级后 4 格依旧各不相同，不会出现"两个电量"。
+        val out = ArrayList<String>(DATA_N)
+        for (i in 0 until DATA_N) {
+            val id = parts.getOrNull(i)?.takeIf { it in valid && it !in out }
+            out.add(id ?: "")
         }
+        for (i in 0 until DATA_N) {
+            if (out[i].isNotEmpty()) continue
+            val prefer = DATAS_DEF.getOrNull(i)
+            out[i] = when {
+                prefer != null && prefer !in out -> prefer
+                else -> DATA_CATALOG.map { it.id }.firstOrNull { it !in out }
+                    ?: DATA_CATALOG.first().id
+            }
+        }
+        return out
     }
 
     /** 改单个数据格（越界 / 非法 id 忽略；其余格保持） */

@@ -40,6 +40,10 @@ import org.json.JSONObject
  *
  * 音效开关存 SharedPreferences("qinl_runtime").sound_enabled（默认开），
  * 主页右上角 🔊/🔇 一键切换（WebBridge.setSoundEnabled）。
+ *   ★★★ 3.20.49（用户：「让它对 APP 所有的音效生效」）：这个开关现在是**全局静音**
+ *   —— 关掉后：本类的官方提示音、自动控车自定义音、前端合成音、
+ *   手动按钮自定义音（WebBridge.playBtnSound，它也同步判本开关）、音效试听——全部不响。
+ *   ⚠ 通知本身不受影响（只是音效开关，不是通知开关；通知开关是 notif_enabled）。
  *
  * 通知走独立渠道 qinl_actions_v2（IMPORTANCE_DEFAULT）：
  *   与前台服务的静默通知（qinl_ble_service_v2，IMPORTANCE_LOW）互不干扰；
@@ -95,6 +99,13 @@ object ActionFeedback {
         "ac_on" -> "开空调"
         "ac_off" -> "关空调"
         "temp_park_toggle" -> "临时下车"
+        // ★ 2026-10-29：开关类动作原来没在这里登记，通知标题会回落成英文 id
+        //   （"near_unlock_toggle" 这种）。顺手补齐，纯文案，不改任何行为。
+        "auto_toggle" -> "自动化"
+        "near_unlock_toggle" -> "走近解锁"
+        "far_lock_toggle" -> "离开锁车"
+        "door_start_toggle" -> "拉门自动上电"
+        "bg_toggle" -> "后台采集"
         else -> action
     }
 
@@ -109,6 +120,21 @@ object ActionFeedback {
     @Volatile
     var lastUnlockOkAt: Long = 0L
         private set
+
+    /**
+     * ★★★ 3.20.58：把 [lastUnlockOkAt] 退回「没解锁过」。
+     *
+     * 为什么需要：自动解锁的主链是「先记账、立即反馈」，`report(ok = true)` 会在**帧写出去之前**
+     * 就把这一刻记成"刚解锁成功"。如果协程随后发现帧根本没写出去（断线重连中/未 LIVE），
+     * 台账能改判、通知能改成失败，但这个时刻已经污染了锁车判据 ——
+     * 接下来 8 秒的 [BleScanService.UNLOCK_LOCK_SUPPRESS_MS] 抑制窗凭空生效，车本来锁着也没人判。
+     * ⇒ 判失败时必须一起退回，否则「改判」只改了表面。
+     *
+     * 只清时刻，不动锁车冷却（那是另一条链的状态）。
+     */
+    fun clearLastUnlockOk() {
+        lastUnlockOkAt = 0L
+    }
 
     /**
      * 统一入口：发通知 + 播音效。

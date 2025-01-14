@@ -710,7 +710,7 @@ internal object BydCloud {
             AppLog.add("[云] ⚠ code=22 且**无载荷** → 会话已被新登录顶掉，自动重登一次再试")
             throw BydException(
                 "22", endpoint,
-                "会话已被新登录顶掉（code=22 无载荷）：云端要求重新登录后请求才生效"
+                "账号已失效，请重新登录（code=22 无载荷：会话已被新登录顶掉，云端要求重新登录后请求才生效）"
             )
         }
 

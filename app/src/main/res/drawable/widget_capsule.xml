@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.20.54 胶囊徽章（昼·正常）：半透明深灰底，压在白底卡片上 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#141B2A41" />
+    <corners android:radius="99dp" />
+</shape>

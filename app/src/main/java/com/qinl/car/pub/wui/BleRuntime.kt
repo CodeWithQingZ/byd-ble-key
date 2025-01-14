@@ -105,8 +105,8 @@ object BleRuntime {
     //             最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
     //
     //   背景（2026-10-26 三台车实证）：0x3D 车况帧不是每台车机都推 ——
-    //     PLATE_0011 推（175 帧，拉门上电 6 次命中全成功）；
-    //     PLATE_0007 / PLATE_0010 **一帧 0x3D 都没有**，35 次 op=0x01 查询连 0x2b 都不回。
+    //     PLATE_0003 推（175 帧，拉门上电 6 次命中全成功）；
+    //     PLATE_0005 / PLATE_0012 **一帧 0x3D 都没有**，35 次 op=0x01 查询连 0x2b 都不回。
     //     ⇒ 那些车上「蓝牙判据」永远没有输入，功能等于不存在。
     //   云端判据是给这类车留的第二条路：靠云端 `leftFrontDoor` 字段（0=关 / 1=开 / -1=未上报）。
     //
@@ -239,8 +239,329 @@ object BleRuntime {
         return on
     }
 
-    // ── ★★★ 3.20.22：拉车门自动上电（2 选 1 指令） ──────────────────
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 客户需求（2026-10-29）：「桌面卡片和媒体卡片的走近开关，做成开采集/关采集更省电」
+    //
+    //   用户定案（追问"关到什么程度"时的原话）：「**关直接停后台所有动作，开重新拉起**」。
+    //   所以这不是降频，是**硬停**：
+    //     · 关 ⇒ BleScanService 不再自启（onStartCommand 进门就 stopSelf）、长连接断开、
+    //       RSSI / 0x3D 轮询全停 ⇒ 后台彻底安静，耗电归零；
+    //     · 开 ⇒ 重新 startForegroundService 拉起服务，服务自己 ensureStarted 把长连接接回来。
+    //
+    //   ⚠ 关掉之后**自动解锁 / 离开锁车全部失效**（没有 RSSI 就判不出远近），这是用户要的语义；
+    //     手动控车不受影响（走云端），只是慢 2~3 秒、且不再有蓝牙快通道。
+    //   ⚠ 绝不清 `BLE_TARGET_MAC` 等凭据 —— 重新打开要能立刻恢复，不用重新认车。
+    // ══════════════════════════════════════════════════════════════════
 
+    /** 后台采集总开关：true = 已暂停（后台全部动作停止）。默认 false。 */
+    const val BG_PAUSE = "ble_bg_pause"
+
+    /**
+     * ★ 3.20.51（用户）：「连接特定 WiFi 停止后台扫描」——
+     * 逗号分隔的 SSID 列表，**连上其中任一个就自动暂停后台**（车在家里，不需要扫描）；
+     * 断开自动恢复。空串 = 功能关。
+     * ⚠ Android 9+ 读 SSID 需要「精确定位」权限 + 系统位置服务开着；
+     *   拿不到 SSID 时**不暂停**（宁可多扫，也不悄悄把自动化停了）。
+     */
+    const val BG_WIFI_SSIDS = "ble_bg_wifi_pause"
+
+    /** ★ 3.20.51：「定时启动和停止后台扫描」—— "HH:mm-HH:mm"（如 01:30-07:00）。
+     *  在这个时间段内自动暂停后台，出段自动恢复。支持跨午夜（23:00-06:30）。空串 = 功能关。 */
+    const val BG_SCHED_OFF = "ble_bg_sched_off"
+
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.20.63（用户 2026-10-29 23:42）：「Wifi启停加入信号值判定」
+    //
+    //   WiFi 停扫原来只看「SSID 对得上」就停后台（3.20.51）。漏的是 **WiFi 边缘**：
+    //   人已经走到楼道口 / 院子里 / 楼下，手机还挂在 -78~-85dBm 的弱信号上 ——
+    //   SSID 没变，后台却早停了 ⇒ 这一路走出来**自动解锁是死的**，
+    //   而且它压根不知道「我其实已经在离开家的覆盖区了」。
+    //   ⇒ 再加一道信号值判定：名单 SSID **且** 信号够强（默认 >= -70dBm，视为人确实在家）
+    //     才停扫；掉到门槛以下 ⇒ 当成已经离开家的覆盖区，照常后台扫描。
+    //
+    //   ① 迟滞：门槛一刀切会在门口反复翻（-69/-71 抖 ⇒ 服务停↔起 反复）。
+    //      进入用门槛、**退出用「门槛 − 5dB」**。这里和口袋补偿「进/离同移」口径不同是
+    //      有意的：那边要的是整体平移保持带宽，这边要的是**翻转抑制**。
+    //   ② 读不到 RSSI（少数 ROM 第三方拿不到）⇒ 仍按 SSID 停扫，不因为读不到信号值
+    //      就把整个功能废掉；诊断/日志里如实写「信号值不可读，仅按 SSID 判定」，不静默掩盖。
+    //   ③ 门槛的真值在 AdvancedConfig 的 `bgstop.wifiRssi`（单一真相，诊断页/重置都走它），
+    //      这里只做带默认值的封装读取。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 停扫门槛的默认值（dBm）。家里正常覆盖 -40~-65；出门/楼道 -75 以下。 */
+    const val BG_WIFI_RSSI_DEF = -70
+
+    /** 退出迟滞：已处于停扫时，信号要掉到「门槛 − 5dB」以下才恢复扫描。 */
+    const val BG_WIFI_RSSI_HYST = 5
+
+    /** 当前 WiFi 链路（SSID + RSSI）。[rssiKnown] = false 表示系统没给信号值。 */
+    data class WifiLink(val ssid: String, val rssi: Int, val rssiKnown: Boolean)
+
+    /** 进入停扫的信号门槛（dBm），取自 AdvancedConfig `bgstop.wifiRssi`。 */
+    fun bgWifiRssi(ctx: Context): Int = try {
+        com.qinl.car.pub.AdvancedConfig.int("bgstop.wifiRssi").coerceIn(-95, -40)
+    } catch (_: Throwable) {
+        BG_WIFI_RSSI_DEF
+    }
+
+    /**
+     * 现在的 WiFi 链路；没连 WiFi / 拿不到 SSID ⇒ null（= 不按 WiFi 停扫）。
+     *
+     * ⚠ 为什么两条路读 RSSI：`transportInfo` 是 API 29+ 才有，老机型拿不到；
+     *   `WifiManager.connectionInfo.rssi` 虽然 deprecated，但在所有版本上都能读。
+     *   先 29+ 的现代路径，读不到（-127 / 0）再用老的兜一次。
+     */
+    fun wifiLink(ctx: Context): WifiLink? {
+        var ssid = ""
+        var rssi = -127
+        /** 只要确认「确实关联着某个 AP」就置真 —— 与能不能读到名字无关。 */
+        var linkUp = false
+
+        // ── ① 现代路径：遍历**所有**网络找 WIFI transport。
+        // ★★★ 3.20.72 修：这里原来只查 `cm.activeNetwork`，正是「连着 WiFi 却显示未连接」的本体。
+        //   WiFi 连上但**没外网**（家里路由器没拨号 / 公司要 portal 认证 / 内网只有车机和 NAS /
+        //   路由器只做局域网）时，Android 会把**默认网络**判给蜂窝，
+        //   activeNetwork 就不再是 WiFi 了 ⇒ `hasTransport(WIFI)` = false ⇒ 返回 null
+        //   ⇒ 界面写"未连 WiFi"、WiFi 停扫场景全部不命中、功能看着像坏的。
+        //   **默认网络 ≠ 唯一网络**，必须遍历全部网络。
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            if (cm != null) {
+                @Suppress("DEPRECATION")
+                val nets = cm.allNetworks
+                if (nets != null) {
+                    for (n in nets) {
+                        val cap = cm.getNetworkCapabilities(n) ?: continue
+                        if (!cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) continue
+                        linkUp = true
+                        if (android.os.Build.VERSION.SDK_INT >= 29) {
+                            val ti = try { cap.transportInfo as? android.net.wifi.WifiInfo } catch (_: Throwable) { null }
+                            if (ti != null) {
+                                try {
+                                    val s = (ti.ssid ?: "").removeSurrounding("\"")
+                                    if (s.isNotEmpty() && s != "<unknown ssid>") ssid = s
+                                } catch (_: Throwable) {
+                                }
+                                try { rssi = ti.rssi } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        // ── ② 兜底（全版本）：WifiManager。
+        // ★★★ 3.20.72 修：原来"ssid 读不到就直接 return null"，把这一整段兜底跳过了 ——
+        //   API 29 以下根本没有 transportInfo，老机型等于**这条功能从来没生效过**；
+        //   API 31+ 没给「精确定位」时 ssid 也拿不到，同样掉进 null。
+        //   现在改成：**先用 networkId 判"有没有连上"**，能不能读到名字是另一件事。
+        try {
+            val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+            if (wm != null) {
+                @Suppress("DEPRECATION")
+                val info = wm.connectionInfo
+                if (info != null) {
+                    @Suppress("DEPRECATION")
+                    val nid = info.networkId
+                    if (nid != -1) linkUp = true
+                    if (ssid.isEmpty()) {
+                        try {
+                            val s = (info.ssid ?: "").removeSurrounding("\"")
+                            if (s.isNotEmpty() && s != "<unknown ssid>") ssid = s
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    if (rssi == -127 || rssi == 0) {
+                        try { rssi = info.rssi } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        if (!linkUp) return null
+        // ★ 连着但名字读不到 ⇒ 返回空 ssid 的对象，**不许假装没连**：
+        //   调用方要如实告诉用户"已连 WiFi，但系统不给名字，去开精确定位"，
+        //   否则用户永远查不出为什么 WiFi 停扫不生效。
+        val nameKnown = ssid.isNotEmpty() && ssid != "<unknown ssid>"
+        return WifiLink(if (nameKnown) ssid else "", rssi, rssi != -127 && rssi != 0)
+    }
+
+    /**
+     * 停扫判定的**迟滞内存态**：true = 上一次判定为「信号够强，可以停扫」。
+     * 只活在本进程内 —— 进程被杀后复位成 false（= 用进入门槛重新判一次），
+     * 这是有意的：重启后宁可多扫一次，也不要继承一个可能已经过期的"继续停"决定。
+     */
+    @Volatile
+    private var wifiRssiAbove = false
+
+    /**
+     * ★★★ 3.20.68：迟滞记忆**属于哪一条场景**。
+     *
+     * 多场景之后 `wifiRssiAbove` 不能再是全局的：家里门槛 -50、公司 -75，
+     * 从家里走到公司时如果继承"信号够强"这个结论，公司的 -70 就会被当成可以停扫
+     * ⇒ 人正在往车那边走，后台却停着。所以 SSID 一换就把记忆清掉，用新场景的进入门槛重判。
+     */
+    @Volatile
+    private var wifiHoldSsid = ""
+
+    /**
+     * ★★★ 3.20.68：**信号是不是正贴在门槛边上**（|rssi − hold| < 8dB）。
+     *
+     * 只给 [com.qinl.car.pub.AutoPause.recheckIntervalMs] 用：贴边说明人正在门口/楼道里
+     * 往外走，这一段最需要及时恢复扫描（自动解锁就靠它）。这种时候复核闹钟不许退避，
+     * 否则"为了省电把解锁掐掉"，本末倒置。
+     */
+    @Volatile
+    var wifiNearEdge: Boolean = false
+        private set
+
+    /** 仅给诊断/日志用：上一次判定为什么停/不停。 */
+    @Volatile
+    var wifiVerdict: String = ""
+        private set
+
+    fun bgWifiSsids(ctx: Context): String = try {
+        prefs(ctx).getString(BG_WIFI_SSIDS, "") ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    fun setBgWifiSsids(ctx: Context, v: String) {
+        try { prefs(ctx).edit().putString(BG_WIFI_SSIDS, v.trim()).apply() } catch (_: Throwable) {}
+    }
+
+    fun bgSchedOff(ctx: Context): String = try {
+        prefs(ctx).getString(BG_SCHED_OFF, "") ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    fun setBgSchedOff(ctx: Context, v: String) {
+        try { prefs(ctx).edit().putString(BG_SCHED_OFF, v.trim()).apply() } catch (_: Throwable) {}
+    }
+
+    /**
+     * 现在连着的 WiFi 在不在某个**可用场景**里，且信号够那条场景的门槛。
+     *
+     * ★★★ 3.20.68：从「一份名单 + 一个全局门槛」改成「多场景、每条自带门槛」。
+     *   旧口径表达不了"家里路由器 -50 / 公司 AP -70"这种事，一个全局门槛必然一头误停一头白扫。
+     *   现在是"或"：任一场景命中 ⇒ 停扫；SSID 不命中任何场景 ⇒ 照常扫描。
+     */
+    fun wifiPauseActive(ctx: Context): Boolean {
+        wifiNearEdge = false
+        val scenes = com.qinl.car.pub.BgScene.wifi(ctx).filter { it.usable }
+        if (scenes.isEmpty()) {
+            wifiVerdict = "未设 WiFi 场景"
+            wifiRssiAbove = false
+            wifiHoldSsid = ""
+            return false
+        }
+        return try {
+            val link = wifiLink(ctx)
+            if (link == null) {
+                wifiVerdict = "未连 WiFi"
+                wifiRssiAbove = false
+                wifiHoldSsid = ""
+                return false
+            }
+            // ★★★ 3.20.72：连着但读不到名字 —— 不能当成"未连"（用户会以为 WiFi 功能坏了），
+            //   也不能拿空 ssid 去 endsWith（恒真 ⇒ 随便哪个 WiFi 都命中场景 ⇒ 乱停后台）。
+            if (link.ssid.isEmpty()) {
+                wifiVerdict = "已连 WiFi，但系统不给 WiFi 名（要开「精确定位」权限 + 系统定位服务）→ 无法匹配场景"
+                wifiRssiAbove = false
+                wifiHoldSsid = ""
+                return false
+            }
+            // 后缀匹配沿用旧口径：个别 ROM 会在 SSID 尾部补空格/后缀。
+            // ★ 3.20.72：补上反方向 —— 场景填短名（MyHome）、实际连的是 MyHome-5G 也要能命中。
+            val hit = scenes.firstOrNull {
+                link.ssid == it.ssid || link.ssid.endsWith(it.ssid) || it.ssid.endsWith(link.ssid)
+            }
+            if (hit == null) {
+                wifiVerdict = "当前 ${link.ssid} 不在任何场景"
+                wifiRssiAbove = false
+                wifiHoldSsid = ""
+                return false
+            }
+            // ★ 迟滞记忆跟着场景走（见 [wifiHoldSsid]）
+            if (wifiHoldSsid != hit.ssid) {
+                wifiHoldSsid = hit.ssid
+                wifiRssiAbove = false
+            }
+            if (!link.rssiKnown) {
+                // 读不到信号值：按 SSID 照旧停扫，但如实记下"没判信号"
+                wifiVerdict = "${link.ssid}（信号值不可读，仅按 SSID 判定）"
+                wifiRssiAbove = true
+                return true
+            }
+            val enter = hit.rssi
+            val exit = enter - BG_WIFI_RSSI_HYST
+            val hold = if (wifiRssiAbove) exit else enter
+            val ok = link.rssi >= hold
+            // ★ 3.20.68：贴边判定（只喂复核退避，不参与"停不停"本身）
+            wifiNearEdge = kotlin.math.abs(link.rssi - hold) < 8
+            wifiVerdict = if (ok) {
+                "${link.ssid} ${link.rssi}dBm ≥ $hold（本场景门槛 $enter）→ 停扫"
+            } else {
+                "${link.ssid} ${link.rssi}dBm < $hold（本场景门槛 $enter）→ 信号已弱，照常扫描"
+            }
+            wifiRssiAbove = ok
+            ok
+        } catch (t: Throwable) {
+            wifiVerdict = "判定异常：" + (t.message ?: t.javaClass.simpleName)
+            false
+        }
+    }
+
+    /** 现在在不在**任一可用定时场景**里（支持跨午夜；格式坏 ⇒ 该条不参与）。 */
+    fun schedPauseActive(ctx: Context): Boolean {
+        val now = com.qinl.car.pub.BgScene.nowMin()
+        return try {
+            com.qinl.car.pub.BgScene.times(ctx).any { it.usable && com.qinl.car.pub.BgScene.timeHit(it.start, it.end, now) }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 后台采集是否暂停 = 用户总开关 **或** 连着停扫 WiFi **或** 处于停扫时段。
+     * ⚠ 追加在判定层（而不是改每个调用点）：onStartCommand 拒启、看门狗 return、
+     *   onDestroy 不排复活闹钟 —— 所有现有判定点自动生效，一处不改。
+     */
+    fun bgPaused(ctx: Context): Boolean {
+        if (userPauseOn(ctx)) return true
+        return wifiPauseActive(ctx) || schedPauseActive(ctx)
+    }
+
+    /** ★ 3.20.63：**用户总开关**是否关着（与 WiFi/定时那种"自动停"分开读）。
+     *  只有总开关关的时候，WiFi 信号复核闹钟没必要排 —— 服务本来就该停，
+     *  信号变强变弱结论都一样，排了就是每 5 分钟白唤醒一次。 */
+    fun userPauseOn(ctx: Context): Boolean =
+        try { prefs(ctx).getBoolean(BG_PAUSE, false) } catch (_: Throwable) { false }
+
+    fun setBgPaused(ctx: Context, on: Boolean) {
+        try { prefs(ctx).edit().putBoolean(BG_PAUSE, on).apply() } catch (_: Throwable) {}
+    }
+
+    // ── ★★★ 客户需求（2026-10-29）：巴法云「双向」里的**上报**方向 ──────────
+    /** 车况/执行结果是否回传到巴法云（**默认关** —— 不填 UID 的人根本用不上，白耗流量）。 */
+    const val BEMFA_SYNC = "bemfa_state_sync"
+
+    fun bemfaSync(ctx: Context): Boolean =
+        try { prefs(ctx).getBoolean(BEMFA_SYNC, false) } catch (_: Throwable) { false }
+
+    fun setBemfaSync(ctx: Context, on: Boolean) {
+        try { prefs(ctx).edit().putBoolean(BEMFA_SYNC, on).apply() } catch (_: Throwable) {}
+        // 打开/关闭都清指纹：打开后下一次车况立刻报，不用等那 5 分钟心跳
+        try { com.qinl.car.pub.cloud.BemfaState.reset() } catch (_: Throwable) {}
+    }
+
+    // ── ★★★ 3.20.22：拉车门自动上电（2 选 1 指令） ──────────────────
     /** 拉门自动上电是否开启（**默认关**）。 */
     fun doorStart(ctx: Context): Boolean = prefs(ctx).getBoolean(DOOR_START, false)
 
@@ -296,7 +617,7 @@ object BleRuntime {
      * ⇒ 第 n 次的时刻 = 延迟 + (n-1)×间隔。要让最后一次不越过窗口：
      *   n_max = (窗 − 延迟) ÷ 间隔 = (60000 − 0) ÷ 1000 = **60 次**（最后一次落在 59s）。
      *
-     * ⚠ 3.20.31 之前是硬编码 5 次 ⇒ 8 秒读完就放弃，两起现场（PLATE_0002 / PLATE_0007）
+     * ⚠ 3.20.31 之前是硬编码 5 次 ⇒ 8 秒读完就放弃，两起现场（PLATE_0002 / PLATE_0005）
      *   都是「人还没走到车门，窗已经关了」。
      *
      * ★ 3.20.38 注：60 是**查询次数**；真采样次数约 30 次（每采到值要换新串号，见

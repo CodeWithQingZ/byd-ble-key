@@ -111,13 +111,18 @@ internal object BydLoginKeyFetch {
         }
         emit(1, "登录", true, "账号 / 密码正确（$maskedUser）· 远程控制密码：$pinStatus")
 
-        // ── ② 判定账户身份（主账户 / 授权账户）─────────────────────────────
-        val ownerPhone = try {
-            fetchOwnerPhone(cfg, session, vin0).first
-        } catch (_: Throwable) { "" }
-        emit(2, "账户身份", true,
-            if (ownerPhone.isNotEmpty()) "授权账户（车主号 ${maskPhone(ownerPhone)}）"
-            else "主账户（车主本人）")
+        // ── ② 判定账户身份（主账户 / 授权账户 / 挖号失败）────────────────────
+        // ★ 修复（2026-11-02）：原先 fetchOwnerPhone 抛异常或被吞时一律回 "" 并标「主账户」，
+        //   授权账户「挖号请求失败」会被静默当成主账户 → uid11 退回登录账号号 → 车机 code=40。
+        //   现区分三种结果：挖到号 / 主账户（请求成功但无车主号）/ 挖号失败（请求失败，不擅自判定）。
+        val probe2 = runCatching { fetchOwnerPhone(cfg, session, vin0) }
+            .getOrDefault(OwnerPhoneProbe.Failed("(挖号调用异常)"))
+        val step2Msg = when (probe2) {
+            is OwnerPhoneProbe.Got -> "授权账户（车主号 ${maskPhone(probe2.phone)}）"
+            is OwnerPhoneProbe.Primary -> "主账户（车主本人）"
+            is OwnerPhoneProbe.Failed -> "挖号失败（${probe2.diag}）—— 无法判定主/授权账户，钥匙可能需重试"
+        }
+        emit(2, "账户身份", true, step2Msg)
 
         // ── ③ 获取车辆 VIN ─────────────────────────────────────────────────
         emit(3, "车辆 VIN", vin0.isNotEmpty(), vin0.ifEmpty { "未取到 VIN" })
@@ -281,9 +286,12 @@ internal object BydLoginKeyFetch {
 
         // ★ ① 先从**账号体系**挖「车机认的手机号」（车主号）。
         //   车机认的 uid11 是"车级车主手机号"，不是"当前登录账号的手机号"（授权账户 code=40 的真因）。
-        val (ownerPhone, phoneDiag) = runCatching { fetchOwnerPhone(cfg, session, vin) }
-            .getOrElse { "" to ("(挖号异常：" + (it.message ?: it.javaClass.simpleName) + ")") }
-        AppLog.add("[蓝牙直连] 车主号挖掘：" + phoneDiag.replace("\n", " | "))
+        // ★ 修复（2026-11-02）：fetchOwnerPhone 现返回 OwnerPhoneProbe，区分
+        //   「挖到号 / 主账户（请求成功但无车主号）/ 挖号失败（请求失败）」。
+        //   挖号失败时**严禁**用登录账号号冒充车主号（授权账户会 code=40），也**不覆盖**已存的车主号。
+        val probe = runCatching { fetchOwnerPhone(cfg, session, vin) }
+            .getOrElse { OwnerPhoneProbe.Failed("(挖号调用异常：" + (it.message ?: it.javaClass.simpleName) + ")") }
+        AppLog.add("[蓝牙直连] 车主号挖掘：" + probe.diag.replace("\n", " | "))
 
         // ★ ② watchInfo：pwd14（设备级，与账号无关，同车同一把）+ 协议族 + 云端车机 MAC。
         val info = call(cfg, session, BydCloud.EP_BTKEY_WATCH_INFO, vin)
@@ -314,7 +322,7 @@ internal object BydLoginKeyFetch {
             //     ① **别误清已有钥匙**：本机之前若已存过 pwd，就沿用（本次取不到不影响使用）；
             //     ② **给可执行引导**：判定为「设备占用」时，明确告诉用户走「扫码授权钥匙」
             //        （或先在原设备退出登录）—— 该入口在当前版本已存在（蓝牙页扫码）。
-            // ★★★ 2026-10-14（唐DMi-PLATE_0012 实机定位）：旧实现在①分支**照样 return** ⇒ 紧跟在
+            // ★★★ 2026-10-14（唐DMi-PLATE_0026 实机定位）：旧实现在①分支**照样 return** ⇒ 紧跟在
             //   后面的「③ 写 uid11=车主号」整段被跳过 —— 授权账户挖到的 `empowerMobile`（车主号）
             //   **白挖**，uid11 退回账号手机号 ⇒ 车机 21E2 **code=40 恒拒**（挖号日志里车主号明明是对的）。
             //   ⇒ 沿用本机已存 pwd 时**必须继续往下走**，把 uid11 / MAC / 协议族照常落盘。
@@ -346,14 +354,22 @@ internal object BydLoginKeyFetch {
         //   （清空职责在扫码线 saveKey，登录直取不清 state，避免误清扫码写下的值）。
         if (protoState.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_AUTH_PROTO_STATE, protoState)
 
-        // ★★★ ③ uid11 **一律落"车主号"**（用户 2026-10-11 定稿）：
-        //   · **主账户**：登录账号本人就是车主 ⇒ 账号体系**不返回** empowerMobile（挖号必空）
-        //     ⇒ 直接填**登录账号手机号**（=车主号）。
-        //   · **授权账户**：登录账号 ≠ 车主号 ⇒ 填挖到的 `empowerMobile`（=车主号）。
-        //   ⇒ BLE_WATCH_PHONE 恒为"车主号"，与 isLegacyReady()/resolveLogin() 的口径彻底一致，
-        //     不再依赖运行时 ifEmpty 兜底（界面角标 / 握手 / 日志三者同源，杜绝"能控车却显示缺失"）。
+        // ★★★ ③ uid11 **落"车主号"**（用户 2026-10-11 定稿），2026-11-02 修复挖号失败误判：
+        //   · **Got（挖到号）**：无论主/授权账户，值即车机认的车主号 → 直接落。
+        //   · **Primary（请求成功但无车主号）**：即主账户，登录账号本人就是车主 ⇒ 填登录账号手机号。
+        //   · **Failed（挖号请求失败）**：**严禁**用登录账号号冒充车主号（授权账户会 code=40），
+        //     也不覆盖已存的车主号；本机已有则沿用，没有则本次不写，等网络恢复后重试。
         val beforePhone = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE).trim()
-        val carOwnerPhone = ownerPhone.ifEmpty { CredentialManager.get(CredentialManager.BYD_USERNAME).trim() }
+        val carOwnerPhone: String = when (probe) {
+            is OwnerPhoneProbe.Got -> probe.phone
+            is OwnerPhoneProbe.Primary -> CredentialManager.get(CredentialManager.BYD_USERNAME).trim()
+            is OwnerPhoneProbe.Failed -> {
+                AppLog.add("[蓝牙直连] ✗ 车主号挖取失败（${probe.diag}）→ 不擅自用登录账号号代替；" +
+                    (if (beforePhone.isNotEmpty()) "沿用已存车主号 ${maskPhone(beforePhone)}"
+                     else "本机无已存车主号，请检查网络后重试，钥匙暂不就绪"))
+                beforePhone
+            }
+        }
         if (carOwnerPhone.isNotEmpty()) {
             val existing = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE_CANDS, "").trim()
             val merged = (listOf(carOwnerPhone) + existing.split(',').map { it.trim() })
@@ -413,13 +429,17 @@ internal object BydLoginKeyFetch {
         val t = buildString {
             append("✓ 蓝牙直连已就绪（登录直取 · 未扫码）\n")
             append("  uid11 来源：")
-            if (ownerPhone.isNotEmpty()) {
-                append("授权账户 → 挖到车主号 ${maskPhone(ownerPhone)}")
-                if (beforePhone.isNotEmpty() && beforePhone != ownerPhone) {
-                    append("（原 ${maskPhone(beforePhone)} 已替换）")
+            when (probe) {
+                is OwnerPhoneProbe.Got -> {
+                    append("授权账户 → 挖到车主号 ${maskPhone(probe.phone)}")
+                    if (beforePhone.isNotEmpty() && beforePhone != probe.phone) {
+                        append("（原 ${maskPhone(beforePhone)} 已替换）")
+                    }
                 }
-            } else {
-                append("主账户 → 登录账号即车主号 $masked")
+                is OwnerPhoneProbe.Primary -> append("主账户 → 登录账号即车主号 $masked")
+                is OwnerPhoneProbe.Failed -> append("挖号失败 → " +
+                    (if (carOwnerPhone.isNotEmpty()) "沿用已存车主号 ${maskPhone(carOwnerPhone)}（未重新挖取）"
+                     else "本机无车主号，钥匙暂不就绪，请检查网络后重试"))
             }
             append("\n  pwd14 = " +
                 (if (pwd.isNotEmpty()) "云端 blueToothPassword" else "本机已存（云端本次未回）") +
@@ -472,13 +492,26 @@ internal object BydLoginKeyFetch {
      *
      * @return Pair(挖到的 11 位手机号 或 "", 诊断文本)
      */
-    private fun fetchOwnerPhone(cfg: BydConfig, session: BydSession, vin: String): Pair<String, String> {
+    /**
+     * 挖「车机认的车主号」的结果（2026-11-02 修复：区分三种情形，杜绝「挖号失败」被误判成「主账户」）。
+     *  · [Got]      请求成功且挖到合法 11 位车主号（主/授权账户都可能有，值即车机认的号）。
+     *  · [Primary]  请求成功，但账号体系未给出车主号 —— 即主账户，登录账号本人就是车主，可安全回落登录账号号。
+     *  · [Failed]   请求失败（网络/云端/无记录）—— 无法判定账户类型，**严禁**用登录账号号冒充车主号。
+     */
+    private sealed class OwnerPhoneProbe {
+        abstract val diag: String
+        data class Got(val phone: String, override val diag: String) : OwnerPhoneProbe()
+        data class Primary(override val diag: String) : OwnerPhoneProbe()
+        data class Failed(override val diag: String) : OwnerPhoneProbe()
+    }
+
+    private fun fetchOwnerPhone(cfg: BydConfig, session: BydSession, vin: String): OwnerPhoneProbe {
         val res = runCatching {
             BydCloud.postTokenJson(
                 http, cfg, session, BydCloud.EP_VEHICLE_LIST,
                 BydCloud.buildCnInnerBase(cfg, System.currentTimeMillis())
             )
-        }.getOrNull() ?: return "" to "(车辆列表请求失败/为空)"
+        }.getOrNull() ?: return OwnerPhoneProbe.Failed("(车辆列表请求失败/为空)")
 
         // 摊平所有 map（与 BydLocal.refreshVehicleInfo 同款 collect；额外覆盖 JSON 对象）
         val maps = ArrayList<Map<*, *>>()
@@ -508,7 +541,7 @@ internal object BydLoginKeyFetch {
         }
         val pick = maps.firstOrNull { vinOf(it).equals(vin, true) }
             ?: maps.firstOrNull { vinOf(it).isNotEmpty() }
-            ?: return "" to "(车辆列表里没找到含 VIN 的记录)"
+            ?: return OwnerPhoneProbe.Primary("(车辆列表里没找到含 VIN 的记录)")
 
         // 收集「含 phone/mobile/tel 的键 → 值」（对 pick 做有限深度深搜）
         val hits = LinkedHashMap<String, String>()
@@ -537,7 +570,7 @@ internal object BydLoginKeyFetch {
             }
         }
 
-        if (hits.isEmpty()) return "" to "(车辆记录里没有 phone/mobile/tel 类字段 —— 账号体系不给手机号)"
+        if (hits.isEmpty()) return OwnerPhoneProbe.Primary("(车辆记录里没有 phone/mobile/tel 类字段 —— 账号体系不给手机号)")
 
         fun digits(sv: String) = sv.filter { it.isDigit() }
         fun ok11(sv: String): Boolean { val d = digits(sv); return d.length == 11 && d[0] == '1' }
@@ -563,7 +596,9 @@ internal object BydLoginKeyFetch {
                 append("\n  ⇒ 字段里没有 11 位合法手机号")
             }
         }
-        return chosen to diag
+        // ★ 2026-11-02 修复：挖到合法号 → Got；否则视为主账户（请求成功但无车主号），不再笼统回 ""。
+        return if (chosen.isNotEmpty()) OwnerPhoneProbe.Got(chosen, diag)
+        else OwnerPhoneProbe.Primary(diag)
     }
 
 

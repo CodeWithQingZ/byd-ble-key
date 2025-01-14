@@ -570,6 +570,35 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    /**
+     * ★★★ 3.20.81（用户）：「隐藏最近任务卡片」改为运行时处理。
+     *
+     * 开启后，用户**一切到后台**（按 Home / 多任务 / 通知跳去别的 App / 锁屏）就把自己从多任务
+     * 列表移除 —— 卡片不再出现、也无法从最近任务划掉（正好堵住「划掉后保活拉不起来」）。
+     *
+     * 为什么不用 3.20.80 的 excludeFromRecents 隐藏 alias：
+     *   ① 切换 alias 会禁用当前运行的组件 → 点开开关 App 直接关闭；
+     *   ② 部分 ROM 切到隐藏入口后报告 launcherCount=0 → [IconSwitcher.sync] 回退把开关重置成关
+     *      → 于是「切后台依旧有卡片」。
+     *
+     * 这里只在用户**真正离开**时动作：只移除多任务卡片，**进程与前台保活服务都不受影响**（服务独立
+     * 运行，finishAndRemoveTask 只结束 Activity 与其任务栈）。配置变更（旋转 / 多窗）不触发本回调，
+     * 仍加一道 isChangingConfigurations 兜底，避免误杀。
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isChangingConfigurations) return
+        try {
+            // ★ 3.20.82：系统选择器（选音效/选图/选图标）是独立 activity，拉起时会触发本回调；
+            //   此时 finishAndRemoveTask 会把本 App 任务在选文件途中直接干掉（选自定义音效闪退 + 重开黑屏）。
+            //   选择器打开期间 bridge?.isPicking()==true，跳过移除。
+            if (com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true) {
+                finishAndRemoveTask()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onDestroy() {
         bridge?.detachBleLog()
         bridge?.destroy()
@@ -590,7 +619,15 @@ class MainActivity : AppCompatActivity() {
                 "var s=document.getElementById('sheetQr');if(s&&!s.hidden){s.hidden=true;return '1';}return '0';})();"
         ) { r ->
             if (r == null || !r.contains("1")) {
-                moveTaskToBack(true)
+                // ★ 3.20.81：开启「隐藏最近任务卡片」时，退回后台同样要把任务从多任务列表移除，
+                //   否则按返回键退到后台仍会留在最近任务里、与「隐藏」开关矛盾。
+                //   onUserLeaveHint 只在用户手势离开时触发，按返回键走的是这里，所以要单独处理。
+                // ★ 3.20.82：选择器打开时（bridge?.isPicking()）不在此移除任务，避免把选文件途中打断。
+                if (com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true) {
+                    finishAndRemoveTask()
+                } else {
+                    moveTaskToBack(true)
+                }
             }
         }
     }

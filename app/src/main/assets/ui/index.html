@@ -34,7 +34,19 @@
 
     <div class="tb-right">
 
-      <button class="icon-btn" id="btnSound" title="操作音效开关（每次解锁/锁车后播放对应提示音）">
+      <!-- ★★★ 3.20.49（用户 2026-10-29：「那个静音的按钮不能取消。我的意思是让它对 APP 所有的音效生效」）：
+
+           这颗按钮**保留**，但语义从「只管解锁/锁车提示音」改成**全局静音**：
+
+             · 关掉 ⇒ App 里**任何声音都不响**：按钮点击合成音、自定义按钮音、车动作完成的官方提示音（自动解锁/走远锁车/桌面卡/锁屏卡/通知欄）、
+
+               内置音效试听 —— 全部哑。通知、日志、控车本身**不受影响**。
+
+             · 打开 ⇒ 按各个按钮自己的音效配置正常播。
+
+           按钮外观完全不变（梅花印章那颗），开/关靠 `off` 类降不透明度。 -->
+
+      <button class="icon-btn" id="btnSound" title="音效总开关（关掉后 App 里所有提示音都不响）">
 
         <svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 00-2.5-4v8a4.5 4.5 0 002.5-4z"/></svg>
 
@@ -73,6 +85,18 @@
     </div>
 
   </header>
+
+  <!-- ★★★ 客户需求（2026-10-29）：「报警要通知栏 + 首页警示」的**警示条**。
+       常驻在顶栏与内容之间（flex 子元素，不随内容滚动、切页也在），
+       只在有未解除报警时显示；数据源 = 原生 AlarmCenter（push 走 onAlarm，回前台走 alarmState）。 -->
+  <div class="alarm-bar" id="alarmBar" hidden>
+    <div class="ab-ico">⚠</div>
+    <div class="ab-body">
+      <div class="ab-title" id="abTitle"></div>
+      <div class="ab-detail" id="abDetail"></div>
+    </div>
+    <button class="ab-ack" id="abAck" type="button">知道了</button>
+  </div>
 
 
 
@@ -246,7 +270,15 @@
 
            · 云端 —— App 直连比亚迪云下发（本地化后不再经过任何服务器） -->
 
-      <div class="sec-title">车辆控制<span class="chan-tag" id="chanTag">通道检测中</span></div>
+      <!-- ★★★ 客户需求（2026-10-29，用户当晚改口径）：「防误触开关加到这里，默认关闭，
+           别放在设置里面」—— 挂在「车辆控制」标题行右侧（就在通道标签后面），
+           默认**关**（点一下直接执行），要防手滑的人自己打开。
+           开关状态存 localStorage：qinl_confirm_cmd = '1' 才弹。纯前端行为，不进原生。
+
+           ⚠ id 仍是 swConfirmCmd（app.js 的 initCfm 绑的就是它），设置页那张卡已删掉，
+             不会出现两个同 id 元素。 -->
+
+      <div class="sec-title has-sw">车辆控制<span class="chan-tag" id="chanTag">通道检测中</span><span class="sw-mini" id="swConfirmCmd" role="switch" aria-checked="false" title="控车二次确认：开=点按钮先弹确认框，关=点一下直接执行"><i></i></span></div>
 
       <!-- ★ 3.16（用户指定布局）：5×2 = 10 钮 ——
 
@@ -730,13 +762,32 @@
 
             <div class="tune-sec" id="tuneSecCommon">
 
-              <div class="tune-sec-t">信号与灵敏度</div>
+              <div class="tune-sec-t">信号</div>
 
               <div id="tuneCommonSig"><div class="empty">读取中…</div></div>
 
-              <div class="tune-sec-t tune-sub">自动灵敏度</div>
+              <!-- ★★★ 3.20.56（用户 2026-10-29）：「自动灵敏度 这个不应该是个标签吗」
+                   +「精简所有描述性的文字」：
+                   原来这里是 `tune-sub`（灰色小字）+ 一整段蓝框说明（讲进入/离开阈值怎么拖、
+                   趋势解锁用的是什么位置容差），足足五行 —— 参数一个都没多，先把人劝退了。
+                   现在：它就是和上面「信号」同级的**分节标签**，下面直接是参数；
+                   阈值拖动在波形上是可见可拖的，不再用文字讲一遍。 -->
+              <div class="tune-sec-t">自动灵敏度</div>
 
-              <div class="tune-tip sec-tip">进入 / 离开阈值：在上方波形上长按对应虚线上下拖动设定。<b>开启「趋势解锁」后解锁不再要求上穿进入阈值线</b>（改用「形状 + 进入阈值 −8dB 的位置容差」，绿线仍然画着、仍可拖），锁车方向始终看离开阈值。</div>
+              <!-- ★★★ 3.20.71（用户 2026-10-30）：「曲率可以不用设置了。只用判断正负就行。
+                   曲率设置默认关，在关闭的状态不显示曲率的设置输入。打开的时候才显示。
+                   不判断曲率，直接判断上穿或者下穿。」
+                   ⇒ 开关默认关；关着的时候下面三行曲率输入（波形曲率平滑 / 解锁曲率基准 /
+                     锁车曲率基准）由 scopeRenderParams 按本开关过滤掉，界面上根本不出现。 -->
+              <div class="kv switch-row"><span class="kv-k">曲率判定</span>
+
+                <span class="switch" id="swCurvEnable"><i></i></span></div>
+
+              <div class="hint" id="curvHint">
+
+                关＝只看信号上穿 / 下穿阈值，不判曲率；开＝再加一道方向校验（走近不能是下弯、走远不能是上弯）。信号稳定就别开。
+
+              </div>
 
               <div id="tuneCommonSens"><div class="empty">读取中…</div></div>
 
@@ -807,7 +858,7 @@
                  ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
 
                为什么要这个选项：0x3D 车况帧**不是每台车机都推**
-               （2026-10-26 三台车实测：PLATE_0011 推；PLATE_0007 / PLATE_0010 一帧都没有，
+               （2026-10-26 三台车实测：PLATE_0003 推；PLATE_0005 / PLATE_0012 一帧都没有，
                 op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
                云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
           <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
@@ -827,11 +878,7 @@
                （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
 
           <div class="hint" id="doorStartHint" style="display:none">
-            解锁（自动 / 手动）后 <b>60 秒</b>内有效，一次解锁最多发一次。<br>
-            · <b>蓝牙车况</b>：车况帧报「左前门 关→开」就发。<br>
-            · <b>云端车况</b>：解锁后立即开始查，<b>整个 60 秒窗内一直查</b>（每次都重新向车机取新数据），读到主驾驶门开就发。<br>
-            · <b>发哪条</b>：<b>判据蓝牙车况 → 只走蓝牙</b>；<b>判据云端车况 → 只走云端</b>。<br>
-            车已上电则不补发。
+            解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
           </div>
 
           <!-- ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关（**默认关**）+「趋势跨度」输入框。
@@ -872,20 +919,11 @@
 
           <div class="hint" id="nearTrendHint">
 
-            手机<b>揣在兜里 / 被身体遮挡</b>时，蓝牙信号会整体弱 10~15dB，导致人贴到车边也不解锁（罚站）。<br>
+            兜里揣着、被身体挡住时信号会弱 10~15dB，贴到车边也不解锁 —— 那就打开它：<br>
 
-            打开本开关后：解锁改用<b>「趋势 + 曲率」判定</b> —— 只要在「趋势跨度」这段时间内信号是<b>一路走近的坡</b>（绕路比合格）、
+            解锁改用「趋势」判定，不要求信号到阈值线，但位置不能离谱、突变不算数。只放宽解锁，锁车方向不变。<br>
 
-            且这一步不是突变窜过来的，就认走近；<b>不要求信号强到那条固定的「进入阈值线」</b>。<br>
-
-            <b>位置仍要合理</b>：判定值要高于「进入阈值 − 8dB」（默认阈值 -70 ⇒ 门槛 -78），且高于按你上次锁车基线算的动态地板 ——
-            <b>形状对了 + 位置不离谱</b>才开门，不会在几十米外被开门。<br>
-
-            <b>速度无关</b>：慢蹭走近照样解锁；「手机从兜里掏出来」的台阶式跳变会被<b>曲率尖峰检查</b>拦住，不会误解。<br>
-
-            <b>只放宽解锁</b>（安全方向）；离开自动锁车的防误锁确认<b>完全不受影响</b>。<br>
-
-            信号正常、解锁一切正常的机器<b>不用开</b>。
+            信号正常、解锁一直好用的机器<b>不用开</b>。
 
           </div>
 
@@ -901,11 +939,7 @@
 
           <div class="hint" id="nearTrendWinHint" style="display:none">
 
-            往回看多久内的信号作为判定窗（<b>时间旋钮</b>）。<b>5~300 秒</b>，默认 <b>10</b> 秒。<br>
-
-            调大 = 窗更长、看更多历史 = <b>更稳更不灵敏</b>；调小 = 更跟手但更易抖。<br>
-
-            解锁灵敏度 = 本「跨度（时间）」+ 高级设置里的「<b>绕路比上限</b>（形状）」两个旋钮一起调；改动即时生效。
+            判定窗长度（5~300 秒，默认 10）。调大更稳更慢，调小更跟手但容易抖。
 
           </div>
 
@@ -941,6 +975,40 @@
 
           <div class="hint" id="lockChainHint"></div>
 
+          <!-- ★★★ 3.20.39（用户 2026-10-27）：「把锁车和熄火的顺序做成可调的，让用户可以选择先做哪个。
+
+               但最后一步一定是关车窗。这个顺序用户改完之后，云端和蓝牙都要做出相对应的变化。」
+
+               · 两枚 radio（沿用 .opt-row / .opt 选项片，选中态 JS 加 .on）：
+
+                 「先锁车」= 锁车 → 熄火 → 关车窗（**默认**，3.16.87 起的既有行为）；
+
+                 「先熄火」= 熄火 → 锁车 → 关车窗。
+
+               · **关车窗永远是最后一步**，不参与排序 —— 云端关窗有前置校验（车必须已熄火，
+
+                 否则固定回 code=283），夹在中间还会把刚睡下的车又叫醒。
+
+               · 落盘 = CredentialManager.LOCK_ORDER，三条通道同源读：
+
+                 蓝牙 BleLinkage / 云端 CloudLockChain / 小爱 BemfaMqtt 的 carlock006。 -->
+
+          <div class="kv" id="lockOrder">
+
+            <span class="kv-k">执行顺序</span>
+
+            <div class="opt-row">
+
+              <label class="opt on"><input type="radio" name="lockOrder" value="lock">先锁车</label>
+
+              <label class="opt"><input type="radio" name="lockOrder" value="off">先熄火</label>
+
+            </div>
+
+          </div>
+
+          <div class="hint" id="lockOrderHint"></div>
+
           <!-- ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，让用户
 
                根据他自己的车辆去自定义。默认就是二五版本的」。
@@ -965,8 +1033,7 @@
 
           <div class="hint" id="lockGapHint">
 
-            每一步之间等多久再发下一条，<b>默认 500 毫秒</b>，范围 0~3000（填 0 = 立刻发下一条）。<br>
-            <b>蓝牙锁车、云端锁车都按这个值</b>；车机回「车端操作失败」时，填 <b>1000~2000</b>。
+            每一步之间等多久再发下一条，默认 500 毫秒。车机回「车端操作失败」就填 1000~2000。
 
           </div>
 
@@ -987,8 +1054,7 @@
 
           <div class="hint" id="lockRecheckHint">
 
-            蓝牙锁车后最多等这么久，去云端核实到底锁上没有；<b>车机回执一到就判</b>，不等满。<br>
-            读得慢就调大（4000~8000），默认 3000。只在锁车生效。
+            蓝牙锁车后最多等这么久去云端核实，默认 3000。读得慢就调大（4000~8000）。
 
           </div>
 
@@ -1010,17 +1076,9 @@
 
           <div class="hint" id="tempParkHint">
 
-            勾选后，<b>仅在确认车辆未熄火时</b>：人离开<b>不会自动锁车</b>；
+            勾选后：确认车辆<b>未熄火</b>时，人离开不自动锁车，走近仍照常解锁。<br>
 
-            走近<b>照常自动解锁</b>（3.16.21 起不再拦解锁 —— 揣着手机回来、在车边站定就该开门）。<br>
-
-            —— 适合临时下车买瓶水、取个件，回来取消勾选即恢复原来的自动控制。<br>
-
-            <b>车辆一旦已熄火，本豁免立即失效</b>；<b>读不到车辆状态时也不豁免</b>
-
-            （按正常流程走，宁可锁上也不盲信）。<br>
-
-            手动点「锁车 / 解锁」按钮始终不受影响。
+            熄火或读不到车况 → 豁免失效（宁可锁上）。手动按钮不受影响。
 
           </div>
 
@@ -1048,11 +1106,7 @@
 
           <div class="hint" id="btSupHint">
 
-            开启后：<b>媒体蓝牙（车机）已连接时不执行自动解锁</b>。只看连接状态，不读信号值。<br>
-
-            <b>只拦自动解锁，不影响自动锁车</b>（车机通电不等于门锁着，锁车方向一律不做抑制）。<br>
-
-            需先在下面绑定车机媒体蓝牙。
+            媒体蓝牙连着车机时不自动解锁（只看连接状态）。只拦解锁，锁车照旧。
 
           </div>
 
@@ -1071,6 +1125,77 @@
             </div>
 
             <div id="btSupList" hidden style="margin-top:8px"></div>
+
+          </div>
+
+          <!-- ★★★ 3.20.61（用户 2026-10-29 23:1x）：「WiFi 定时停扫 这个和蓝牙抑制放到一起；
+               wifi 用选择连接过的 wifi，定时用时间选择器；注意弹窗和 ui 保持主题一致 好看」。
+
+               从「保活」卡搬过来，和媒体蓝牙抑制合成一块"后台抑制"：
+                 · WiFi：点「选择」→ 弹层多选（原生 wifiCandidates 给当前/保存过/周边三源）
+                 · 定时：点「选择」→ 弹层滚轮选起止（自绘，跟随 App 主题，不弹系统白框）
+               `inpBgWifi` / `inpBgSched` 仍留作**数据载体**（hidden）：loadConfig 回填、
+               change → saveConfig 两条老路一字不改，只是不再让人对着输入框打字。 -->
+          <!-- ★★★ 3.20.62（用户 2026-10-29 23:24「加入口袋遮挡自动调节信号值功能」）：
+               手机揣兜/放包里时，同一位置 RSSI 低 10~15dB（实测 -63 → -73~-78），
+               固定阈值必然一头罚站一头误开。这里让阈值按**真实遮挡量**自动下移、掏出即还原：
+                 · 判定源 = 距离传感器（息屏 + 被挡住才算），见 PocketSense.kt；
+                 · 下移量 = 塞进/掏出时前后信号差自动学（0 = 自动），也可在这里填固定值；
+                 · 翻转瞬间有 10~15dB 台阶 ⇒ 静默 3 秒、净化窗重建，不判方向。
+               ⚠ 本机没有距离/光感传感器时整块不生效，会直接写"本机无传感器"。 -->
+          <div class="bgstop">
+
+            <div class="bgstop-t">口袋遮挡补偿</div>
+
+            <div class="kv switch-row"><span class="kv-k">自动调节信号</span>
+
+              <span class="switch" id="swPocket"><i></i></span></div>
+
+            <div class="kv switch-row"><span class="kv-k">仅解锁（锁车不补偿）</span>
+
+              <span class="switch" id="swPocketUnlockOnly"><i></i></span></div>
+
+            <div class="bgstop-v" id="pocketVal">读取中…</div>
+
+            <div class="kv"><span class="kv-k">补偿量(dB)</span>
+
+              <input class="tune-input" id="pocketOffsetIn" type="text" inputmode="numeric" autocomplete="off" placeholder="0 = 自动"></div>
+
+            <div class="tune-tip">0 = 自动学这台手机的遮挡衰减；填 1~25 = 固定下移这么多，不再学。</div>
+
+          </div>
+
+          <!-- ★★★ 2026-11-02：锁车「没锁好」报警自定义铃声 -->
+          <div class="bgstop">
+
+            <div class="bgstop-t">锁车报警铃声</div>
+
+            <div class="kv switch-row"><span class="kv-k">锁车没锁好·自定义铃声</span>
+
+              <span class="switch" id="swLockAlarmSound"><i></i></span></div>
+
+            <div class="bgstop-v" id="lockAlarmSoundHint">读取中…</div>
+
+            <div class="kv"><span class="kv-k">选择铃声</span>
+
+              <button class="btn-mini" id="btnLockAlarmSoundPick">选择音效</button></div>
+
+            <div class="tune-tip">开启后，锁车复核发现「车门没锁好 / 锁车没做完」会播放你挑的这段音效（通知照常弹、照常振动）。点「选择音效」从手机里挑一段音频；再点一次可更换。</div>
+
+          </div>
+
+          <div class="bgstop">
+
+            <div class="bgstop-t">后台扫描抑制</div>
+
+            <!-- ★★★ 3.20.68（用户 2026-10-30）：「WiFi 和定时 功能 做成一个按钮。点开之后是
+                 这两个的设置页。这个里面可以设置多场景」——
+                 原来这里是「到家（WiFi）选择 + 一个全局信号门槛 + 一个定时段」三行平铺，
+                 现在收成一行入口；详细配置（多场景、每场景独立门槛）在 page-bgstop 子页。 -->
+            <div class="kv"><span class="kv-k">WiFi 与定时</span>
+              <button class="btn-mini" id="btnBgOpen">打开设置</button></div>
+
+            <div class="bgstop-v" id="bgSummary">读取中…</div>
 
           </div>
 
@@ -1126,7 +1251,7 @@
 
 
 
-      <div class="sec-title">本地采样记录</div>
+      <div class="sec-title">行程记录</div>
 
       <div class="card">
 
@@ -1138,9 +1263,11 @@
 
         </div>
 
+        <div class="trip-hint">按「上电 → 熄火」记一次行程，里程取两次总里程之差；断联不算一次行程。</div>
+
         <div class="trip-list" id="tripList">
 
-          <div class="empty">还没有采样记录，下拉刷新车况即会自动记录</div>
+          <div class="empty">还没有行程记录 —— 车一上电开始记、熄火结束。判不出上电状态时不会记（不拿断联凑数）</div>
 
         </div>
 
@@ -1434,6 +1561,32 @@
 
           <label class="fld"><span>巴法云 UID</span><input id="cfBemfa" type="password" placeholder="32 位私钥 UID（小爱语音用，不填就不启用）" autocomplete="off"></label>
 
+          <!-- ★★★ 客户需求（2026-10-29，用户原话）：
+                 「八法云同步的意思是 用户卸载重装之后，每次都要重新配置 重新训练小爱。
+                  我的意思是用户卸载重装后，填入 ID 之后点同步就把八法云的配置拉到我们 APP。」
+
+                 丢的从来不是云端那 12 个设备（它们一直在账号里、名字固定，小爱训练绑的是
+                 设备名，所以**一条训练都不用重做**），丢的是 App 本机这两样：
+                   · 勾了哪几张卡（决定去订阅谁）
+                   · 自定义卡的名字 / 执行命令 / 参数（重配最费事）
+                 点这个按钮 = 把这两样从云端存档（topic qinlcarconf）拉回来，然后自动重新订阅。 -->
+
+          <div class="ble-actions" style="margin-top:8px">
+            <button class="btn btn-ghost" id="btnBemfaPull">⤓ 从巴法云同步配置</button>
+          </div>
+
+          <div class="hint">换手机 / 卸载重装后：填上巴法云 UID → 点上面这个按钮，<b>勾选和自定义卡一次性拉回来</b>，不用重新训练小爱。</div>
+
+          <!-- ★★★ 3.20.67（用户 2026-10-30）：「**手动备份的这个按钮删除。修改完自动保存备份**」。
+               ⇒ 「立即备份到手机」按钮已删除。现在任何一处配置改动（卡片勾选 / 自定义卡 /
+                 高级参数 / 界面设置 / 图标）都会自动写一份到 Download，10 秒节流，
+                 改完立刻清数据也能读回来 —— 用户不需要记得点任何东西。 -->
+          <div class="confbak">
+            <div class="confbak-t">手机本地备份</div>
+            <div class="confbak-p">Download/qinl-car-conf.json</div>
+            <div class="confbak-s" id="confBakState">改完自动保存；清数据 / 重装后首次启动自动读取</div>
+          </div>
+
           <div class="hint">
 
             勾选要用的卡片 → 点「开启所选」，App 直接在你巴法云账号里建好这些设备卡；
@@ -1639,17 +1792,19 @@
 
              APP 是否在后台运行**，如果不能就让用户自己去做后台保活」）：
 
-             保活卡**第一行**就是「后台运行」—— 判据是**我们自己的运行事实**
+             ★ 客户需求（2026-10-29）：「后台运行时间 保活设置里显示取消 不然重复了」
 
-             （服务 24 小时内被系统重建了几次），不是查权限、也不是查系统设置。
+             —— 这一行**已从保活卡删除**（设置页第一张「耗电分析」卡里已经有同一份读数
 
-               · 保住了：「已连续运行 2 小时 13 分」（正面证据）；
+             `#pwUptime`，两处显示同一个数就是重复）。判据仍是**我们自己的运行事实**
 
-               · 没保住：「今日被清理 5 次」+ 下面长出「去修保活」按钮。
+             （服务被系统清理后靠自己爬回来的次数），不是查权限、也不是查系统设置。
 
-             通知栏里那行「后台：…」读的是同一份判定（原生 KeepAliveHelper.runtime）。 -->
+             保活卡现在第一行是「电池优化白名单」；判"保没保住"仍然决定下面
 
-        <div class="kv" id="keepRuntime"><span class="kv-k">后台运行</span><span class="kv-v">--</span></div>
+             要不要长出「去修保活」按钮。通知栏那行「后台：…」读同一份判定
+
+             （原生 KeepAliveHelper.runtime）。 -->
 
         <div class="kv" id="keepBattery"><span class="kv-k">电池优化白名单</span><span class="kv-v">--</span></div>
 
@@ -1741,6 +1896,16 @@
 
           <span class="switch" id="swLowScan"><i></i></span></div>
 
+        <!-- ★★★ 3.20.80（用户）：「保活设置里加个按钮，隐藏最近任务卡片」。
+             开启 = 桌面入口改用 excludeFromRecents=true 的隐藏 alias，App 不进多任务列表，
+             用户无法从最近任务划掉它（正好堵住「划掉卡片后保活拉不起来」）。
+             代价：只能从桌面图标进入，不能从最近任务划回 —— 这里写清楚。 -->
+        <div class="kv switch-row"><span class="kv-k">隐藏最近任务卡片<br>
+
+          <span style="font-size:12px;color:var(--muted)">开启后 App 不出现在多任务列表，无法误划杀（只能从桌面图标进入）</span></span>
+
+          <span class="switch" id="swHideRecents"><i></i></span></div>
+
         <div class="hint" id="keepReport"></div>
 
         </div><!-- /fold-body -->
@@ -1769,6 +1934,22 @@
         </div>
       </div>
 
+      <!-- ★★★ 3.20.64（用户 2026-10-30）：「把这三个图标裁剪好 去除边界，更换图标为白色这个，
+           然后把其他两个内置，在设置里面可以更换」。
+           三套都打进包里，点一下换一套；缩略图由原生转 base64 发过来（WebView 引用不了 @mipmap）。
+           ★ 3.20.67 两条补充（用户同日）：
+             ① 「让用户能自定义图片」→ 第四项「自定义图片」，点它打开相册选图；
+             ② 「这个标签也是默认折叠的」→ 整卡改 foldable + folded，默认只留标题和当前名字。 -->
+      <div class="card foldable folded" id="iconCard">
+        <div class="sec-inline fold-head">桌面图标<span class="chan-tag ghost" id="tagIcon">读取中</span></div>
+        <div class="fold-body">
+          <div class="hint">点一下换一套。切换后桌面上的旧图标会消失、新图标出现（1~2 秒），这是系统行为，不是装了两个 App。<br>如果切完桌面上一个都没看到 —— 去「应用列表/应用抽屉」里找到 <b>BYD 控车</b>，长按拖回桌面即可（部分桌面不会自动放回原位）。<br><b>自定义图片</b>：系统不允许运行时改启动图标，自定义那张图会用「桌面快捷方式 + 通知大图标 + 媒体卡片封面」三个地方，形状是方的（自动居中裁切）。</div>
+          <div class="icogrid" id="iconGrid"></div>
+          <div class="ble-actions" style="margin-top:10px">
+            <button class="btn btn-ghost" id="btnIconPin">把图标放回桌面</button>
+          </div>
+        </div>
+      </div>
 
 
       <!-- ★★★ 3.14.177（用户 2026-10-08：「外观选项这个卡片去掉。因为在 APP 上面的
@@ -1855,10 +2036,16 @@
 
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
 
-        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
+        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">用户</span></div>
 
         <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
-        <div class="kv"><span class="kv-k">抖音</span><span class="kv-v" id="abDouyin">YOUR_DOUYIN</span></div>
+        <!-- ★★★ 3.20.68（用户 2026-10-30）：「好多人反馈说你添加那个抖音ID他找不到。点击一下复制」
+             抖音号是带下划线的 `YOUR_DOUYIN`，用户照着屏幕念/敲几乎必错（`_` 看成空格、大小写拼错），
+             搜不到人 ⇒ **整行可点**，点一下抄进剪贴板（走原生 ClipboardManager，见 WebBridge.copyText）。 -->
+        <div class="kv kv-cp" data-copy="YOUR_DOUYIN" data-copy-pic="1">
+          <span class="kv-k">抖音</span>
+          <span class="kv-v" id="abDouyin">YOUR_DOUYIN<em class="cp-tag">点击复制</em></span>
+        </div>
 
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
 
@@ -1911,6 +2098,51 @@
     </section>
 
 
+
+
+    <!-- ═══════════════════ ⑥ WiFi 与定时（3.20.68，从设置页「后台扫描抑制」进入）═══════════════════ -->
+    <section class="page" id="page-bgstop">
+
+      <div class="bgp-head">
+        <button class="bgp-back" id="btnBgBack">‹ 返回</button>
+        <span class="bgp-title">WiFi 与定时</span>
+      </div>
+
+      <div class="hint" style="margin-bottom:10px">
+        两条互相独立的「后台停扫」条件，<b>任一命中就停</b>：<br>
+        · <b>WiFi 场景</b>：连上这个 WiFi 且信号不弱于该场景自己的门槛；<br>
+        · <b>定时场景</b>：在这个时段内（可跨夜，如 23:00 → 06:30）。<br>
+        停扫期间不扫蓝牙、不做自动解锁/锁车，<b>后台动作全停</b>，这是最省电的状态。
+      </div>
+
+      <div class="card">
+        <div class="sec-inline">WiFi 场景<span class="chan-tag ghost" id="tagWifiCnt">1</span></div>
+        <div class="tune-tip">每个场景一个 WiFi + 一个专属门槛。家里路由器信号强、公司 AP 弱，各设各的，不会一头误停一头白扫。</div>
+        <div id="wifiSceneList" class="scenelist"></div>
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-ghost" id="btnAddWifi">＋ 添加 WiFi 场景</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-inline">定时场景<span class="chan-tag ghost" id="tagTimeCnt">1</span></div>
+        <div class="tune-tip">到点自动恢复扫描；多段之间互相独立，可以配成「夜里 + 午休」两段。</div>
+        <div id="timeSceneList" class="scenelist"></div>
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-ghost" id="btnAddTime">＋ 添加定时场景</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-inline">现在</div>
+        <div class="bgstop-v" id="bgSigLine">读取中…</div>
+        <div class="tune-tip" style="margin-top:6px">
+          停扫期间复核走轻量广播（只拉起进程、不启服务、不连 MQTT），且连续几次结论不变会自己放宽到 10 / 20 分钟；
+          信号贴到门槛边上时保持 5 分钟一次，不会把自动解锁掐掉。
+        </div>
+      </div>
+
+    </section>
 
   </main>
 
@@ -2208,7 +2440,8 @@
 
          <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
 
-         抖音：<b>YOUR_DOUYIN</b>（抖音搜这个号就能找到我，更新和使用问题也会发在上面）</p>
+         <!-- ★ 3.20.68：同一个号，弹层里也给一处可点复制（这里没有 kv 格子，用行内样式）。 -->
+         抖音：<b class="cp-inline" data-copy="YOUR_DOUYIN" data-copy-pic="1">YOUR_DOUYIN<em class="cp-tag">点击复制</em></b>（抖音搜这个号就能找到我，更新和使用问题也会发在上面）</p>
 
     </div>
 
@@ -2217,6 +2450,33 @@
       <button class="btn btn-primary" id="aboutClose">我知道了</button>
 
     </div>
+
+  </div>
+
+</div>
+
+<!-- ★★★ 3.20.68（用户 2026-10-30）：「把这张图片美化一下。点击作者的抖音ID之后，复制的同时弹出这个图片」
+     ── 抖音名片弹层 ──
+     图是 assets/ui/douyin-card.webp（1125×1680，90KB）。
+     为什么是图片不是 HTML 画的：
+       中间那圈抖音码是**原图裁下来的位图**，重画会扫不出来；而外围背景/文字/图标重画一遍
+       比原图清晰得多（原图文字是糊的）。⇒ 「二维码保留 + 其余重排」最后导出成一张位图最稳。
+     点「保存到相册」走原生 saveAssetImage，把这张 webp 写进系统相册（用户可以发给别人扫）。 -->
+<div class="sheet" id="sheetDouyin" hidden>
+
+  <div class="sheet-card dy-card">
+
+    <img class="dy-pic" id="dyPic" src="douyin-card.webp" alt="抖音名片">
+
+    <div class="sheet-actions">
+
+      <button class="btn" id="dySave">保存图片</button>
+
+      <button class="btn btn-primary" id="dyClose">关闭</button>
+
+    </div>
+
+    <div class="hint" style="margin-top:10px">抖音号已复制到剪贴板 · 也可以长按上面这张图保存</div>
 
   </div>
 
@@ -2263,6 +2523,77 @@
 
 
 
+
+<!-- ★★★ 客户需求（2026-10-29）：控车二次确认弹窗（防误触）。
+     由 app.js 的 cfmAsk() 驱动，总开关 = 首页「车辆控制」标题行的 #swConfirmCmd（默认关）；样式见 styles.css 的 .cfm-*。 -->
+<div class="cfm" id="cfmSheet" hidden>
+  <div class="cfm-mask" id="cfmMask"></div>
+  <div class="cfm-card" role="dialog" aria-modal="true" aria-labelledby="cfmTitle">
+    <div class="cfm-ico" id="cfmIco">🔒</div>
+    <div class="cfm-title" id="cfmTitle">确认执行</div>
+    <div class="cfm-sub" id="cfmSub"></div>
+    <div class="cfm-acts">
+      <button class="cfm-btn ghost" id="cfmCancel" type="button">取消</button>
+      <button class="cfm-btn go" id="cfmOk" type="button">确认</button>
+    </div>
+    <div class="cfm-tip">可在「设置 → 控车防误触」里关掉这个确认</div>
+  </div>
+</div>
+
+<!-- ═══ 3.20.61：到家停扫 WiFi 选择（多选，来源=原生 wifiCandidates）═══ -->
+<div class="sheet" id="sheetBgWifi" hidden>
+
+  <div class="sheet-card">
+
+    <div class="sheet-title">到家停扫的 WiFi</div>
+
+    <div class="sheet-sub">连上这些 WiFi 时自动停掉后台扫描，断开自动恢复，可多选。</div>
+
+    <div class="wlist" id="wifiList"></div>
+
+    <input class="wmanual" id="wifiManual" type="text" placeholder="也可以手动输入 WiFi 名，回车添加" autocomplete="off">
+
+    <div class="sheet-actions three">
+      <button class="btn btn-ghost" id="btnWifiCancel" type="button">取消</button>
+      <button class="btn btn-ghost" id="btnWifiClear" type="button">清空</button>
+      <button class="btn btn-primary" id="btnWifiSave" type="button">保存</button>
+    </div>
+
+  </div>
+
+</div>
+
+<!-- ═══ 3.20.61：定时停扫时段（自绘滚轮，跟随 App 主题）═══ -->
+<div class="sheet" id="sheetBgSched" hidden>
+
+  <div class="sheet-card">
+
+    <div class="sheet-title">定时停扫时段</div>
+
+    <div class="sheet-sub">这段时间内停掉后台扫描，出段自动恢复；可以跨夜，比如 23:00 → 06:30。</div>
+
+    <div class="tseg">
+      <button class="tseg-b on" id="tsegStart" type="button">23:00</button>
+      <span class="tseg-ar">→</span>
+      <button class="tseg-b" id="tsegEnd" type="button">06:30</button>
+    </div>
+
+    <div class="tpick">
+      <div class="tpick-band"></div>
+      <div class="tpick-col" id="tpH"></div>
+      <div class="tpick-colon">:</div>
+      <div class="tpick-col" id="tpM"></div>
+    </div>
+
+    <div class="sheet-actions three">
+      <button class="btn btn-ghost" id="btnSchedCancel" type="button">取消</button>
+      <button class="btn btn-ghost" id="btnSchedClear" type="button">不用定时</button>
+      <button class="btn btn-primary" id="btnSchedSave" type="button">保存</button>
+    </div>
+
+  </div>
+
+</div>
 
 <div class="toast" id="toast"></div>
 

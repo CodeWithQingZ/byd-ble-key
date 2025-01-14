@@ -119,6 +119,8 @@ class CarWidgetProvider : AppWidgetProvider() {
         private val TOGGLE_ROUTE = setOf(
             CarActionRunner.ACTION_NEAR,      // near_unlock_toggle
             CarActionRunner.ACTION_TEMP_PARK, // temp_park_toggle
+            CarActionRunner.ACTION_DOOR_START, // door_start_toggle（拉门自动上电）
+            CarActionRunner.ACTION_BG_TOGGLE,  // bg_toggle（后台采集 开/关）
         )
 
         /** 开关处于「关」态时图标的不透明度（0-255）：与常态 255 / 控车中 90 区分开 */
@@ -182,17 +184,37 @@ class CarWidgetProvider : AppWidgetProvider() {
         }
 
         /**
-         * 能耗显示（第 4 格「能耗」态）：本工程的 `brief.consumption` 是**字符串**
-         * （可能 "17.0"，也可能带单位 "6.7kW·h/100km"）—— 纯数字就省掉无意义的小数（19），
-         * 带单位的原样显示（格位有 autoSize，会自动缩小字号）。
+         * 能耗显示（第 4 格「能耗」态）。
+         *
+         * ★★★ 3.20.60（用户 2026-10-29 23:0x）：「**能耗 只显示电量和油耗，不显示百公里，
+         *   不然字体太小不匹配**」。
+         *   原来带单位的原样显示 ⇒ 卡片上出现 `6.7kW·h/100km` 这种 13 个字符的串，
+         *   格子只有 ~70dp 宽，autoSize 直接把字号按到 9sp，跟旁边「电量 82%」完全不在一个字号上。
+         *
+         *   新口径：**只留数，单位一律不要**。
+         *     · 单个值（纯电 `6.7kW·h/100km` / 纯数字 `17.0`）  ⇒ `6.7`
+         *     · 两个值（混动 `(6.7度+2.6升)/百公里`）          ⇒ `6.7/2.6`  —— 前电后油
+         *   先剥掉 `/100km`、`100公里`、`百公里` 这类**带数字的分母**再取数，
+         *   否则 "6.7kW·h/100km" 会被抓成 6.7 和 100 两个数，显示成 "6.7/100"（错的）。
+         *   取不到任何数字才回落 "--"，绝不编 0。
          */
         private fun fmtConsumption(s: String): String {
             val t = s.trim()
             if (t.isEmpty()) return "--"
-            val d = t.toDoubleOrNull() ?: return t
-            val r = Math.round(d * 10.0) / 10.0
-            return if (r == Math.floor(r)) r.toInt().toString()
-            else String.format(java.util.Locale.getDefault(), "%.1f", r)
+            // ① 先干掉"每百公里"这类**含数字的单位尾巴**，避免把 100 当成油耗
+            val body = t
+                .replace(Regex("(?i)/?\\s*100\\s*(km|公里|千米)"), " ")
+                .replace(Regex("百公里|每百公里"), " ")
+            val nums = Regex("\\d+(?:\\.\\d+)?").findAll(body).map { it.value }.toList()
+            if (nums.isEmpty()) return "--"
+            fun norm(x: String): String {
+                val d = x.toDoubleOrNull() ?: return x
+                val r = Math.round(d * 10.0) / 10.0
+                return if (r == Math.floor(r)) r.toInt().toString()
+                else String.format(java.util.Locale.getDefault(), "%.1f", r)
+            }
+            return if (nums.size == 1) norm(nums[0])
+            else norm(nums[0]) + "/" + norm(nums[1])
         }
 
         private fun render(ctx: Context, mgr: AppWidgetManager, id: Int) {
@@ -229,6 +251,69 @@ class CarWidgetProvider : AppWidgetProvider() {
             }
             root.findViewById<android.widget.TextView>(R.id.w_time)?.run {
                 text = s.timeTxt; setTextColor(s.timeColor)
+            }
+            // ★ 3.20.56：标题行的通道图标（纯图标、无文字，用户「在刷新按钮前面加…不用加文字」）
+            root.findViewById<android.widget.ImageView>(R.id.w_link_ico)?.run {
+                setImageResource(if (s.linkBle) R.drawable.ic_w_ble else R.drawable.ic_w_cloud)
+            }
+            // ★ 3.20.56：左列 5 枚徽章（每枚带 10dp 小图标）—— 预览与桌面同一份快照
+            val capResP = if (s.dark) R.drawable.widget_capsule_n else R.drawable.widget_capsule
+            val stRowIdsP = intArrayOf(
+                R.id.w_st_row1, R.id.w_st_row2, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
+            )
+            val stTxtIdsP = intArrayOf(
+                R.id.w_st_lock, R.id.w_st_door, R.id.w_st_win, R.id.w_st_engine, R.id.w_st_charge,
+            )
+            val stIcoIdsP = intArrayOf(
+                R.id.w_st_ico1, R.id.w_st_ico2, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
+            )
+            for (i in stRowIdsP.indices) {
+                val rowV = root.findViewById<android.view.View>(stRowIdsP[i])
+                if (i < s.states.size) {
+                    val item = s.states[i]
+                    rowV?.setBackgroundResource(if (item.alert) R.drawable.widget_capsule_alert else capResP)
+                    rowV?.visibility = android.view.View.VISIBLE
+                    root.findViewById<android.widget.TextView>(stTxtIdsP[i])?.run {
+                        text = item.text
+                        setTextColor(if (item.alert) 0xFFFFFFFF.toInt() else s.labColor)
+                    }
+                    root.findViewById<android.widget.ImageView>(stIcoIdsP[i])?.run {
+                        setImageResource(if (item.alert && item.iconAlert != 0) item.iconAlert else item.icon)
+                    }
+                } else rowV?.visibility = android.view.View.INVISIBLE
+                // ★ 3.20.67：这里必须是 **INVISIBLE 不是 GONE** —— 5 行是 weight=1 等分的，
+                //   少一行会让剩下的 4 行各撑高 1/4，右栏还是 5 行 ⇒ 左右立刻错位。
+                //   INVISIBLE 保留占位，只是不画（用户「顶边低边保持对齐」）。
+            }
+            // ★ 3.20.56 胎压块：第一行状态 + 下面 4 个轮子
+            // ★ 3.20.67：4 个值拆成 4 个 TextView（右栏 5 行等高，与左栏 5 枚胶囊对齐）
+            root.findViewById<android.widget.TextView>(R.id.w_tire_state)?.run {
+                text = s.tireState
+                setTextColor(
+                    when {
+                        // ★ 3.20.67：异常那行是**红底**（widget_capsule_alert），字必须是白的，
+                        //   不能再涂红色（红底红字 = 看不清）
+                        s.tireBad -> 0xFFFFFFFF.toInt()
+                        s.tireState.endsWith("--") -> s.labColor
+                        else -> ctx.getColor(R.color.w_ico_tire_ok)
+                    }
+                )
+            }
+            val tireIdsP = intArrayOf(R.id.w_tire_v1, R.id.w_tire_v2, R.id.w_tire_v3, R.id.w_tire_v4)
+            // ★ 3.20.67：右栏 5 行与左栏 5 枚**同一套胶囊底**（昼/夜各一套；胎压异常那行用红底）
+            val tireRowIdsP = intArrayOf(
+                R.id.w_tire_state, R.id.w_tire_v1, R.id.w_tire_v2, R.id.w_tire_v3, R.id.w_tire_v4,
+            )
+            for (i in tireRowIdsP.indices) {
+                root.findViewById<android.view.View>(tireRowIdsP[i])?.setBackgroundResource(
+                    if (i == 0 && s.tireBad) R.drawable.widget_capsule_alert else capResP
+                )
+            }
+            for (i in tireIdsP.indices) {
+                root.findViewById<android.widget.TextView>(tireIdsP[i])?.run {
+                    text = s.tire4.getOrElse(i) { "--" }
+                    setTextColor(s.valColor)
+                }
             }
             // 四格动态标签 + 数值（★ 3.16.90：数据格内容可在卡片设置里自定义）
             val labIds = intArrayOf(R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage, R.id.w_lab_energy)
@@ -285,31 +370,79 @@ class CarWidgetProvider : AppWidgetProvider() {
             val refreshing: Boolean,
             /** 图片模式的不透明度 0-255（★3.16.32：直接打在 w_bg_img 上，不再用画布遮挡） */
             val imgAlpha: Int = 255,
+            /**
+             * ★ 3.20.54（用户「布局不好看」）：状态行改**胶囊徽章**。
+             * ★ 3.20.56（用户「左边显示5个车况带小图标」）：每枚再挂一枚 10dp 小图标。
+             * 空列表 = 一项都取不到 ⇒ 整列隐藏。
+             * 异常枚（未上锁 / 门开 / 窗开）红底白字白图标，正常枚按昼夜用半透明胶囊底。
+             */
+            val states: List<State> = emptyList(),
+            /** 卡片当前是否深色主题（选昼/夜胶囊底用）。 */
+            val dark: Boolean = false,
+            /**
+             * ★ 3.20.55（用户「车型显示就是车型显示，车牌号显示就是车牌号，不要车型里面带车牌号」）：
+             * 车牌单独存一份。★ 3.20.56 起标题**点一下就在车型 / 车牌之间互换**
+             * （prefs `qinl_runtime.widget_title_plate`），所以这里同时给出 [title] 和 [plate]，
+             * 由渲染时决定 w_title 上写哪个 —— 不再像 3.20.55 那样两块并排抢宽度。
+             */
+            val plate: String = "",
+            /**
+             * ★ 3.20.55（用户「显示蓝牙或者云端标志」）：当前通道。
+             * true = 蓝牙长连接已认证（LIVE，可直控）；false = 走云端。
+             * 判据只有 `BleDirectSession.isLive()` —— 与控车实际走哪条路同一个开关，
+             * 不另立口径（否则卡片说蓝牙、实际发云端，就是两套话）。
+             */
+            val linkBle: Boolean = false,
+            /** ★ 3.20.56 右侧胎压块：第一行状态（胎压正常/胎压异常），下面 4 个值两排。 */
+            val tireState: String = "胎压",
+            /** 胎压是否异常（决定 w_tire_state 的字色：正常绿 / 异常红）。 */
+            val tireBad: Boolean = false,
+            /** 「左前 --」×4 —— ★ 3.20.67 起拆成 4 个独立值（右栏一行一个轮子，与左栏 5 枚胶囊同高）。 */
+            val tire4: Array<String> = arrayOf("左前 --", "右前 --", "左后 --", "右后 --"),
+        )
+
+        /**
+         * ★ 3.20.56：一枚状态徽章 —— 文本 + 是否异常 + 10dp 小图标。
+         *
+         * 图标与文本**必须同源**（同一个 brief 字段决定），绝不允许"文字说已关门、图标画一扇开着的门"。
+         * [iconAlert] = 异常枚（红底白字）专用的**白色版**图标：
+         * RemoteViews 里改色只能用 setInt("setColorFilter", color)，而 launcher 会复用 view 树，
+         * 旧的 filter 会残留到下一帧、又没法传 null 清掉 —— 所以白色版备成独立 drawable（3 个）。
+         * 0 = 该状态不会出现异常态，直接用 [icon]。
+         */
+        data class State(
+            val text: String, val alert: Boolean, val icon: Int, val iconAlert: Int = 0,
         )
 
         private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180): Snap {
             val json = try { prefs(ctx).getString("last_brief", "") ?: "" } catch (_: Throwable) { "" }
             val b = try { if (json.isBlank()) null else JSONObject(json) } catch (_: Throwable) { null }
 
-            // ① 车型 + 年份 + 车牌（口径见 [splitYear]：车型 空格 年份款，不带品牌、年份 2 位）
+            // ① 车型名（★ 3.20.55 用户：「卡片年份是什么鬼」「车型显示就是车型显示，
+            //    车牌号显示就是车牌号，不要车型里面带车牌号」）
+            //    · 标题 = **只有车型名**：不拼年份款、不拼车牌；
+            //    · 车牌单独存一份（★ 3.20.56 起点标题在车型/车牌之间互换，不再并排显示）；
+            //      年份不再出现在卡片上。
+            //    仍过一遍 splitYear —— 只为把「2023款秦PLUS DM-i」的「2023款」尾巴削掉，
+            //    取 .first（车型名），年份 .second 直接丢弃。
             val modelOverride = try {
                 CredentialManager.get(CredentialManager.CAR_NAME_OVERRIDE, "").trim()
             } catch (_: Throwable) { "" }
             val rawModel = modelOverride.ifEmpty { b?.optString("model", "").orEmpty().trim() }
-            val (modelName, yearFromName) = splitYear(rawModel)
-            val year = yearFromName.ifEmpty { vinYearOf().takeLast(2) }
+            val modelTitle = splitYear(rawModel).first.ifEmpty { "BYD 控车" }
             val plate = b?.optString("plate", "").orEmpty().trim()
-            // ★ 2026-10-17（用户）：点标题位置 → 切换成显示车牌号；再点切回
-            val titlePlateMode = try {
-                prefs(ctx).getBoolean("widget_title_plate", false)
+            // ★ 3.20.56（用户「型号就显示型号，车牌显示车牌，点击可以互换」）：
+            //   标题行**一次只显示一个**，点一下换另一个 —— 开关就是这个 prefs，
+            //   由 [ACTION_TOGGLE_TITLE] 翻（3.20.55 曾把它关掉改成"点标题进 App"，现在恢复）。
+            //   · 没车牌时开关不生效（否则点了变成一个空标题）；
+            //   · `plate` 仍原样留在 Snap 里，渲染和以后的口径都还要用。
+            val showPlate = try {
+                ctx.getSharedPreferences("qinl_runtime", Context.MODE_PRIVATE)
+                    .getBoolean("widget_title_plate", false)
             } catch (_: Throwable) { false }
-            val title = if (titlePlateMode && plate.isNotEmpty()) {
-                plate
-            } else buildString {
-                append(modelName.ifEmpty { "BYD 控车" })
-                if (year.isNotEmpty()) append(" ").append(year).append("款")
-                if (plate.isNotEmpty()) append(" · ").append(plate)
-            }
+            val title = if (showPlate && plate.isNotEmpty()) plate else modelTitle
+            // 通道标志：蓝牙长连接已认证 ⇒ 蓝牙；否则 ⇒ 云端。判据与控车选路同源。
+            val linkBle = try { com.qinl.car.pub.bluetooth.BleDirectSession.isLive() } catch (_: Throwable) { false }
 
             // ①.5 刷新时间 / 失败原因（失败原因由 [refreshBrief] 写 widget_err；**失败不许静默**）
             val at = try { prefs(ctx).getLong("last_brief_at", 0L) } catch (_: Throwable) { 0L }
@@ -382,12 +515,92 @@ class CarWidgetProvider : AppWidgetProvider() {
             val bgRes = try { WidgetCfg.bgResOf(ctx) } catch (_: Throwable) { R.drawable.widget_bg }
             val imgA = try { WidgetCfg.imgAlpha(ctx) } catch (_: Throwable) { 255 }
 
+            // ④.6 胶囊徽章列（3.20.54）+ 每枚一枚小图标（3.20.56）。
+            //      铁律不变：**brief 里没有的字段一枚都不显示** —— 宁可少一枚，也不编一个"已关门"。
+            //      图标与文本必须同一个字段决定，否则会出现"文字说已关门、图标画着开门"。
+            val st = ArrayList<State>()
+            if (b != null && !b.isNull("locked")) {
+                if (b.optBoolean("locked")) st.add(State("已上锁", false, R.drawable.ic_w_lock))
+                else st.add(State("未上锁", true, R.drawable.ic_w_unlock, R.drawable.ic_w_unlock_w))
+            }
+            val doorKnown = b?.optInt("door_open_known", 0) ?: 0
+            if (doorKnown > 0) {
+                val openN = b?.optInt("door_open_n", 0) ?: 0
+                if (openN > 0) st.add(
+                    State("$openN 门未关", true, R.drawable.ic_w_st_door, R.drawable.ic_w_st_door_w)
+                ) else st.add(State("已关门", false, R.drawable.ic_w_st_door))
+            }
+            val winClosed = if (b == null || b.isNull("windows_closed")) null else b.optBoolean("windows_closed")
+            when (winClosed) {
+                true -> st.add(State("已关窗", false, R.drawable.ic_w_windows))
+                false -> {
+                    val openWin = b?.optInt("windows_open_n", 0) ?: 0
+                    st.add(
+                        State(
+                            (if (openWin > 0) "$openWin 窗未关" else "窗未关"),
+                            true, R.drawable.ic_w_windows, R.drawable.ic_w_windows_w,
+                        )
+                    )
+                }
+                null -> {}
+            }
+            val engineOn = if (b == null || b.isNull("engine_on")) null else b.optBoolean("engine_on")
+            when (engineOn) {
+                false -> st.add(State("已熄火", false, R.drawable.ic_w_st_engine))
+                true -> st.add(State("已上电", false, R.drawable.ic_w_st_engine))
+                null -> {}
+            }
+            val phase = b?.optString("charge_phase", "").orEmpty()
+            when (phase) {
+                "charging" -> st.add(State("充电中", false, R.drawable.ic_w_st_charge))
+                "gun" -> st.add(State("已插枪", false, R.drawable.ic_w_st_charge))
+                "off" -> st.add(State("未充电", false, R.drawable.ic_w_st_charge))
+                else -> {}
+            }
+
+            // ④.7 ★ 3.20.56 右侧胎压块：状态 + 四个值（用户「第一行显示胎压正常/异常，下面4个胎压值」）
+            val tire4 = tireFour(b)
+            val (tireSt, tireBad) = tireStatus(b)
+
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
                 vals, labs, bgRes, bgBmp,
                 ico, cmd, busyArr, offArr, refreshing.get(),
                 imgA,
+                st, dark,
+                plate, linkBle,
+                tireSt, tireBad, tire4,
             )
+        }
+
+        /**
+         * ★ 3.20.56：胎压总判 —— 返回 (状态文本, 是否异常)。
+         *
+         * 判据只用车本身的数：`tires` 4 个值。
+         *   · 全部缺失（"--"）⇒ 「胎压 --」，**不算异常**（没数不等于坏）；
+         *   · 任一 < 200 或 > 300 kPa ⇒ 「胎压异常」（乘用车冷态正常区间 230~250，
+         *     200/300 是"明显偏低/偏高"的保守边界，不会因为 245/255 这种正常差报红）；
+         *   · 其余 ⇒ 「胎压正常」。
+         *
+         * ⚠ 云端 `vehicleRealTimeResult` 里没有"胎压报警"这类布尔字段（只有四个压力值），
+         *   所以只能本地判 —— 判据写在这一个函数里，卡片和以后别的地方都用它，不重复实现。
+         */
+        private fun tireStatus(b: JSONObject?): Pair<String, Boolean> {
+            val arr = try { b?.optJSONArray("tires") } catch (_: Throwable) { null }
+                ?: return "胎压 --" to false
+            var any = false
+            var bad = false
+            for (i in 0 until arr.length()) {
+                val v = try { arr.optDouble(i, Double.NaN) } catch (_: Throwable) { Double.NaN }
+                if (v.isNaN() || v <= 0.0) continue
+                any = true
+                if (v < 200.0 || v > 300.0) bad = true
+            }
+            return when {
+                !any -> "胎压 --" to false
+                bad -> "胎压异常" to true
+                else -> "胎压正常" to false
+            }
         }
 
         /**
@@ -398,6 +611,9 @@ class CarWidgetProvider : AppWidgetProvider() {
             when (action) {
                 CarActionRunner.ACTION_NEAR -> BleRuntime.autoNear(ctx)
                 CarActionRunner.ACTION_TEMP_PARK -> BleRuntime.tempPark(ctx)
+                CarActionRunner.ACTION_DOOR_START -> BleRuntime.doorStart(ctx)
+                // ★ 采集开关是"反向"的：存的是 bgPaused（暂停=关），卡片要显示"开/关采集"
+                CarActionRunner.ACTION_BG_TOGGLE -> !BleRuntime.bgPaused(ctx)
                 else -> false
             }
         } catch (_: Throwable) { false }
@@ -418,7 +634,8 @@ class CarWidgetProvider : AppWidgetProvider() {
                     try { b?.optString("consumption", "").orEmpty() } catch (_: Throwable) { "" })
                 "in_car_temp" -> "车内温度" to
                     (if (num("in_car_temp") > -50.0) "${num("in_car_temp").toInt()}°" else "--")
-                "tires" -> "胎压" to tireAvg(b)
+                // ★ 3.20.56：`tires` 从这里撤掉 —— 胎压已固定占最右一整块（见 [tireFour] /
+                //   [tireStatus]），不再是可以挑的数据格。WidgetCfg.DATA_CATALOG 里也删了它。
                 "energy_smart" -> {
                     // 智能格：充电中→「充满 X分」/ 已插枪→「充电」/ 其余→能耗（与旧版第 4 格同口径）
                     val phase = try { b?.optString("charge_phase", "").orEmpty() } catch (_: Throwable) { "" }
@@ -436,18 +653,47 @@ class CarWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        /** 四胎平均胎压（bar，一位小数）；无数据 → "--" */
-        private fun tireAvg(b: JSONObject?): String {
+        /**
+         * ★★★ 客户需求（2026-10-29）：「卡片选胎压只显示一个 要显示四个」
+         *   +「四个显示 257 257 257 257，让显示这样不要带小数点，上下两排」。
+         *
+         * 口径：
+         *   · 顺序 = **左前 右前 / 左后 右后**，**两行**（第一行前轮、第二行后轮）；
+         *   · **整数、不带小数点** —— 云端 `leftFrontTirepressure` 这类字段本身就是
+         *     kPa 整数（实测 257），以前套 `%.1f` 变成 "257.0"，四个数加小数点根本塞不进
+         *     一格，被 ellipsize 截成只剩一个 ⇒ 用户看到的就是"只显示一个"。
+         *   · 某条缺数据写 "--"，**不拿平均值顶替**（宁可看得出缺，也不编一个数）。
+         *
+         * ⚠ 换行用 "\n" 转义，配套在 [buildViews] 里按"这个格有没有换行"动态
+         *   `setMaxLines(2/1)` —— 不去改 XML 的全局 maxLines：那一改会连带把
+         *   电量/续航这些单行数字的 autoSize 结果一起变掉。
+         */
+        private fun tireFour(b: JSONObject?): Array<String> {
+            /* ★★★ 3.20.59（用户 2026-10-29）：「胎压竖排显示 前面加两个字。左前 这样的」
+               ⇒ 由「两行两列 `250 250 / 245 245`」改成**一行一个轮子**：
+                  左前 250
+                  右前 250
+                  左后 245
+                  右后 245
+               顺序 = `BydLocal` 组数组的顺序（leftFront / rightFront / leftRear / rightRear），
+               不是这里另猜的 —— 换顺序就等于给用户指错轮子。
+               ⚠ 右栏只有 58dp：字号必须跟着从 11sp 降到 9sp（XML 里同步改了），
+                 否则「左前 250」会被 ellipsize 成「左前…」，前缀就白加了。
+               ★ 3.20.67（用户「右边胎压 和左边 高度顶边低边和样式保持对齐」）：
+                 返回 4 个独立字符串 —— 右栏改成和左栏一样的 5 行等高布局，
+                 每行一个 TextView（不再是一块多行文本，多行文本撑不出等高）。 */
+            val names = arrayOf("左前", "右前", "左后", "右后")
             return try {
-                val arr = b?.optJSONArray("tires") ?: return "--"
-                if (arr.length() == 0) return "--"
-                var s = 0.0; var n = 0
-                for (i in 0 until arr.length()) {
-                    val v = arr.optDouble(i, Double.NaN)
-                    if (!v.isNaN()) { s += v; n++ }
+                val arr = b?.optJSONArray("tires")
+                Array(4) { i ->
+                    val v = try { arr?.optDouble(i, Double.NaN) ?: Double.NaN } catch (_: Throwable) { Double.NaN }
+                    // **不把 0 / 缺失渲染成 0**：没上报就是 "--"（如实），绝不编一个数字出来。
+                    val num = if (v.isNaN() || v <= 0.0) "--" else v.toInt().toString()
+                    names[i] + " " + num
                 }
-                if (n == 0) "--" else String.format(java.util.Locale.getDefault(), "%.1f", s / n)
-            } catch (_: Throwable) { "--" }
+            } catch (_: Throwable) {
+                Array(4) { i -> names[i] + " --" }
+            }
         }
 
         /** 构建一份完整的 RemoteViews（桌面 [render] 用；数据与设置页预览共用 [snap]） */
@@ -472,6 +718,15 @@ class CarWidgetProvider : AppWidgetProvider() {
             v.setTextViewText(R.id.w_range, s.vals[1])
             v.setTextViewText(R.id.w_mileage, s.vals[2])
             v.setTextViewText(R.id.w_energy, s.vals[3])
+            /* ★ 客户需求（2026-10-29）「胎压…上下两排」：
+               只有内容里真的带换行的格才放开到 2 行（当前只有胎压这么拼），
+               其它格保持 1 行 —— XML 里若统一改成 maxLines=2，
+               电量/续航这些单行数字的 autoSize 结果会跟着变（字号/高度都动）。 */
+            val valIds = intArrayOf(R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy)
+            for (i in valIds.indices) {
+                val lines = if (s.vals[i].indexOf('\n') >= 0) 2 else 1
+                try { v.setInt(valIds[i], "setMaxLines", lines) } catch (_: Throwable) {}
+            }
             // ★ 3.16.90：标签也动态（数据格内容可自定义）
             v.setTextViewText(R.id.w_lab_battery, s.labs[0])
             v.setTextViewText(R.id.w_lab_range, s.labs[1])
@@ -482,6 +737,87 @@ class CarWidgetProvider : AppWidgetProvider() {
             //   从此永远停在旧渲染上，刷新拉到新数据也不落文字。必须补回。
             v.setTextViewText(R.id.w_title, s.title)
             v.setTextViewText(R.id.w_time, s.timeTxt)
+            // ★ 3.20.56：通道图标（蓝牙/云端）—— 纯图标，挂在刷新钮左边。
+            //   恒显示：没连上蓝牙就是走云端，不存在"未知"状态。
+            try {
+                v.setImageViewResource(
+                    R.id.w_link_ico,
+                    if (s.linkBle) R.drawable.ic_w_ble else R.drawable.ic_w_cloud,
+                )
+            } catch (_: Throwable) {}
+            // ★ 3.20.56：左列 5 枚徽章 —— 每枚 = 容器(胶囊底) + 10dp 图标 + 文本。
+            //   缺数据的枚整行 GONE（竖列自然收紧，不留空位）；异常枚红底白字白图标。
+            val stRowIds = intArrayOf(
+                R.id.w_st_row1, R.id.w_st_row2, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
+            )
+            val stTxtIds = intArrayOf(
+                R.id.w_st_lock, R.id.w_st_door, R.id.w_st_win, R.id.w_st_engine, R.id.w_st_charge,
+            )
+            val stIcoIds = intArrayOf(
+                R.id.w_st_ico1, R.id.w_st_ico2, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
+            )
+            val capRes = if (s.dark) R.drawable.widget_capsule_n else R.drawable.widget_capsule
+            for (i in stRowIds.indices) {
+                if (i < s.states.size) {
+                    val item = s.states[i]
+                    v.setViewVisibility(stRowIds[i], android.view.View.VISIBLE)
+                    try {
+                        v.setInt(
+                            stRowIds[i], "setBackgroundResource",
+                            if (item.alert) R.drawable.widget_capsule_alert else capRes,
+                        )
+                    } catch (_: Throwable) {}
+                    v.setTextViewText(stTxtIds[i], item.text)
+                    try {
+                        v.setTextColor(
+                            stTxtIds[i], if (item.alert) 0xFFFFFFFF.toInt() else s.labColor,
+                        )
+                    } catch (_: Throwable) {}
+                    try {
+                        v.setImageViewResource(
+                            stIcoIds[i],
+                            if (item.alert && item.iconAlert != 0) item.iconAlert else item.icon,
+                        )
+                    } catch (_: Throwable) {}
+                } else {
+                    // ★ 3.20.67：INVISIBLE（占位），理由同预览里那段注释 —— 5 行 weight=1 必须恒满
+                    v.setViewVisibility(stRowIds[i], android.view.View.INVISIBLE)
+                }
+            }
+            // ★ 3.20.56 胎压块：第一行状态 + 两排四个值
+            v.setTextViewText(R.id.w_tire_state, s.tireState)
+            try {
+                v.setTextColor(
+                    R.id.w_tire_state,
+                    when {
+                        s.tireBad -> ctx.getColor(R.color.w_ico_tire_bad)
+                        s.tireState.endsWith("--") -> s.labColor
+                        else -> ctx.getColor(R.color.w_ico_tire_ok)
+                    },
+                )
+            } catch (_: Throwable) {}
+            // ★ 3.20.67：右栏 4 个轮子拆成 4 行（与左栏 5 枚胶囊等高对齐）
+            // ★ 3.20.67：右栏 5 行背景与左栏同一套（昼/夜）；第一行胎压异常时红底白字
+            val tireRowIds = intArrayOf(
+                R.id.w_tire_state, R.id.w_tire_v1, R.id.w_tire_v2, R.id.w_tire_v3, R.id.w_tire_v4,
+            )
+            for (i in tireRowIds.indices) {
+                try {
+                    v.setInt(
+                        tireRowIds[i], "setBackgroundResource",
+                        if (i == 0 && s.tireBad) R.drawable.widget_capsule_alert else capRes,
+                    )
+                } catch (_: Throwable) {}
+            }
+            val tireViewIds = intArrayOf(R.id.w_tire_v1, R.id.w_tire_v2, R.id.w_tire_v3, R.id.w_tire_v4)
+            for (i in tireViewIds.indices) {
+                v.setTextViewText(tireViewIds[i], s.tire4.getOrElse(i) { "--" })
+                try { v.setTextColor(tireViewIds[i], s.valColor) } catch (_: Throwable) {}
+            }
+            // 胎压异常那一行是红底 ⇒ 字必须是白的（与左栏异常胶囊一致）
+            try {
+                if (s.tireBad) v.setTextColor(R.id.w_tire_state, 0xFFFFFFFF.toInt())
+            } catch (_: Throwable) {}
             // ★ 主题联动文字色（数值=白/深一套，标签同套；静态标签三格也一并刷）
             for (id in intArrayOf(
                 R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,
@@ -525,7 +861,10 @@ class CarWidgetProvider : AppWidgetProvider() {
                 v.setOnClickPendingIntent(R.id.w_refresh, selfPi(ctx, ACTION_REFRESH, null, 2))
                 // ★ 2026-10-17（用户）：刷新钮太小 → 点「更新时间」也当刷新
                 v.setOnClickPendingIntent(R.id.w_time, selfPi(ctx, ACTION_REFRESH, null, 3))
-                v.setOnClickPendingIntent(R.id.w_title, selfPi(ctx, ACTION_TOGGLE_TITLE, null, 9))
+                // ★ 3.20.56（用户「型号就显示型号，车牌显示车牌，点击可以互换」）：
+                //   点标题 = 在车型 / 车牌之间切换（翻 widget_title_plate 后整卡重绘）。
+                //   进 App 点卡片空白处（w_root）即可，不占标题这一下。
+                v.setOnClickPendingIntent(R.id.w_title, selfPi(ctx, ACTION_TOGGLE_TITLE, null, 4))
                 v.setOnClickPendingIntent(R.id.w_settings, settingsPi(ctx))
                 v.setOnClickPendingIntent(R.id.w_root, openAppPi(ctx))
             }
@@ -549,23 +888,9 @@ class CarWidgetProvider : AppWidgetProvider() {
             return name.ifEmpty { raw } to m.groupValues[1]
         }
 
-        /** VIN 第 10 位 = ISO 3779 年款码（与 WebBridge.vinYearOf 同表，两处须同步改） */
-        private fun vinYearOf(): String {
-            val vin = try {
-                CredentialManager.get(CredentialManager.BLE_WATCH_VIN).trim()
-                    .ifEmpty { CredentialManager.get(CredentialManager.BYD_VIN).trim() }
-                    .uppercase()
-            } catch (_: Throwable) { "" }
-            if (vin.length < 10) return ""
-            return (
-                mapOf(
-                    'A' to 2010, 'B' to 2011, 'C' to 2012, 'D' to 2013, 'E' to 2014,
-                    'F' to 2015, 'G' to 2016, 'H' to 2017, 'J' to 2018, 'K' to 2019,
-                    'L' to 2020, 'M' to 2021, 'N' to 2022, 'P' to 2023, 'R' to 2024,
-                    'S' to 2025, 'T' to 2026, 'V' to 2027, 'W' to 2028, 'X' to 2029, 'Y' to 2030,
-                )[vin[9]]
-            )?.toString() ?: ""
-        }
+        // ★ 3.20.55：vinYearOf()（VIN 第 10 位 → 年款码）已删 —— 卡片不再显示年份
+        //   （用户：「卡片年份是什么鬼」），该函数从此没有调用方，留着就是死代码。
+        //   WebBridge 里那份同表函数仍服务于 App 顶栏，与卡片无关。
 
         // ── 位图（自定义背景，带进程内缓存）───────────────────────────────
 
@@ -858,6 +1183,44 @@ class CarWidgetProvider : AppWidgetProvider() {
 
         // ── 控车（门控 → 蓝牙/云端 → 反馈 → 刷车况）──────────────────────
 
+        /**
+         * ★★★ 3.20.66（用户 2026-10-30）：「媒体卡片或者桌面卡片。点击按钮 **控制日志必须同步显示**。
+         *   然后反映个别按钮点击执行后控制日志没有显示。」
+         *
+         * 本类（桌面卡片）原来只调 `ActionFeedback.report`（发通知 + 播音效），**一行台账都不落**；
+         * 而卡片上「闪灯 / 车窗 / 寻车 / 启动 / 熄火 / 空调」这 7 条**不走** [CarActionRunner]
+         * （见 [BLE_ROUTE] 注释），于是点完控制日志里一片空白。
+         *
+         * 这个 helper 是卡片所有按钮的唯一落笔口：成功 / 失败 / 未确认 / 未执行（被门控挡）四态都记，
+         * 口径与自动控车、首页手动完全一致（`via="未执行"` + `skipped=true` = 灰色「未执行」）。
+         */
+        private fun logCmd(
+            app: Context,
+            action: String,
+            detail: String,
+            t0: Long,
+            ok: Boolean = false,
+            skipped: Boolean = false,
+            uncertain: Boolean = false,
+        ) {
+            try {
+                com.qinl.car.pub.CmdLogStore.add(app, com.qinl.car.pub.CmdLogStore.Item(
+                    ts = System.currentTimeMillis(),
+                    action = action,
+                    cn = ActionFeedback.cn(action),
+                    via = if (skipped) "未执行" else "云端",
+                    ok = ok,
+                    detail = detail,
+                    costMs = System.currentTimeMillis() - t0,
+                    trigger = TRIGGER,
+                    rssi = 0,
+                    phone = com.qinl.car.pub.CmdLogStore.phoneState(app),
+                    uncertain = uncertain,
+                    skipped = skipped,
+                ))
+            } catch (_: Throwable) {}
+        }
+
         private fun doCommand(ctx: Context, action: String) {
             // ★ 3.20.31：本机开关（走近解锁 / 临时下车）—— 不是控车命令，单独一条路
             if (action in TOGGLE_ROUTE) { doToggle(ctx, action); return }
@@ -867,6 +1230,7 @@ class CarWidgetProvider : AppWidgetProvider() {
             busyCmdAt = System.currentTimeMillis()
             updateAll(app)
             scope.launch {
+                val t0 = System.currentTimeMillis()
                 try {
                     if (action in BLE_ROUTE) {
                         // 解锁 / 锁车 / 开后备箱：交给与锁屏卡**完全同源**的执行器
@@ -880,9 +1244,20 @@ class CarWidgetProvider : AppWidgetProvider() {
                         when (g) {
                             is CarStateGate.Decision.Block -> {
                                 ActionFeedback.report(app, action, false, "本机", g.why)
+                                // ★★★ 3.20.66（用户 2026-10-30）：「**个别按钮点击执行后控制日志没有显示**」。
+                                //   真因就在这里 —— 本类原来只调 ActionFeedback.report（只发通知/音效），
+                                //   **一行台账都不落**。桌面卡上「闪灯/车窗/寻车/启动/熄火/空调」这 7 条
+                                //   全走这个分支 ⇒ 点完控制日志里一片空白，用户只能得出"没执行"的结论。
+                                //   被门控挡下记 skipped=true（灰色「未执行」），与自动控车同一口径。
+                                logCmd(app, action, skipped = true, detail = g.why, t0 = t0)
                                 return@launch
                             }
-                            is CarStateGate.Decision.Done -> return@launch
+                            is CarStateGate.Decision.Done -> {
+                                // 车况已经是目标状态（如已经锁着再点锁车）—— 也记一条，别静默。
+                                logCmd(app, action, skipped = true,
+                                    detail = g.why.ifBlank { "车况已经是目标状态，本次无需执行" }, t0 = t0)
+                                return@launch
+                            }
                             else -> {}
                         }
                         CloudCmdQueue.submit(action, emptyMap(), object : CloudCmdQueue.Callback {
@@ -892,15 +1267,21 @@ class CarWidgetProvider : AppWidgetProvider() {
                                 id: Int, ok: Boolean, note: String, detail: String,
                                 cancelled: Boolean, costMs: Long,
                             ) {
-                                ActionFeedback.report(
-                                    app, action, ok && !cancelled, "云端",
-                                    when {
-                                        cancelled -> CloudCmdQueue.CANCEL_TEXT
-                                        detail.isNotBlank() -> detail
-                                        note.isNotBlank() -> "$note（${costMs}ms）"
-                                        ok -> "已下发云端（${costMs}ms）"
-                                        else -> "未执行"
-                                    },
+                                val text = when {
+                                    cancelled -> CloudCmdQueue.CANCEL_TEXT
+                                    detail.isNotBlank() -> detail
+                                    note.isNotBlank() -> "$note（${costMs}ms）"
+                                    ok -> "已下发云端（${costMs}ms）"
+                                    else -> "未执行"
+                                }
+                                ActionFeedback.report(app, action, ok && !cancelled, "云端", text)
+                                // ★ 3.20.66：同上 —— 补台账。cancelled 记 skipped（用户主动取消，不是失败）。
+                                logCmd(
+                                    app, action,
+                                    ok = ok && !cancelled,
+                                    skipped = cancelled,
+                                    uncertain = !ok && !cancelled && detail.isBlank(),
+                                    detail = text, t0 = t0,
                                 )
                             }
                         }, guarded = false)   // 小组件 = 用户主动点击 ⇒ 不受「靠近自动」那套风控保护

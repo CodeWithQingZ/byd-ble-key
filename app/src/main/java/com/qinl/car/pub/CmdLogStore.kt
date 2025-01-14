@@ -29,6 +29,29 @@ object CmdLogStore {
     private const val KEY = "items"
     private const val MAX = 200
 
+    /**
+     * ★★★ 3.20.66（用户 2026-10-30）：「**媒体卡片或者桌面卡片。点击按钮 控制日志必须同步显示**。
+     *   然后反映个别按钮点击执行后控制日志没有显示。」
+     *
+     * 台账一变就通知界面重渲染（WebBridge 在构造时挂上来、destroy 时摘掉）。
+     * 改之前控制日志面板只在「进设置页 / 手动点刷新」时读一次 ⇒ 桌面卡片、锁屏媒体卡、
+     * 通知栏这些**不经过界面的入口**点了以后，面板里一直看不到新记录，观感就是"没执行"。
+     * 挂回调而不是让 CmdLogStore 直接依赖 WebView：本类在包根、要保持可被任何入口调用。
+     */
+    @Volatile
+    private var onChange: (() -> Unit)? = null
+
+    fun setOnChange(cb: (() -> Unit)?) {
+        onChange = cb
+    }
+
+    private fun fireChange() {
+        try {
+            onChange?.invoke()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 一条控制记录 */
     data class Item(
         val ts: Long,          // 完成时刻（毫秒）
@@ -167,6 +190,7 @@ object CmdLogStore {
                     "${item.detail.take(120)}｜${item.costMs}ms｜信号 ${rssiTxt}｜${item.trigger}｜${item.phone}"
             )
         } catch (_: Throwable) {}
+        fireChange()
     }
 
     fun load(ctx: Context): List<Item> {
@@ -219,6 +243,7 @@ object CmdLogStore {
                 AppLog.add("[控制·复核] ${old.cn}｜$via｜${if (ok) "成功" else "失败"}｜${detail.take(100)}")
             } catch (_: Throwable) {}
         } catch (_: Throwable) {}
+        fireChange()
     }
 
     /**
@@ -279,6 +304,7 @@ object CmdLogStore {
         try {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
         } catch (_: Throwable) {}
+        fireChange()
     }
 
     /** 给前端的 JSON（界面直接翻这个） */

@@ -53,6 +53,26 @@ class QinlApp : Application() {
             AdvancedConfig.init(this)
         } catch (_: Throwable) {
         }
+        // ★★★ 3.20.65：桌面入口自愈。图标切换靠 activity-alias 的启用状态，
+        //   一旦三个别名全被禁用，这个包在桌面上就**彻底没有入口**（用户连 App 都找不到）。
+        //   只在真正异常（0 个 / 多个启用）时才动手，正常状态下是纯读，一次 PackageManager 查询。
+        try {
+            com.qinl.car.pub.IconSwitcher.selfHeal(this)
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.20.66（用户 2026-10-30）：「每次 APP 清除数据或者卸载重装，都先从这个里面
+        //   扫一下配置」。先看 /sdcard/Download/qinl-car-conf.json。
+        //   ★ 3.20.67 改判据（用户：「app 首次安装第一次启动自动读取备份」）：
+        //     不再是"加密库里没认过车"，而是 **本机第一次启动**（prefs 没有 conf_first_boot_at）——
+        //     清数据 / 卸载重装 prefs 清零 ⇒ 下次启动立刻自动读取；正常跑过的机器不会再读。
+        //   后台线程：要读文件 + 解密写回，不能卡启动。
+        try {
+            val app = this
+            Thread({
+                try { com.qinl.car.pub.cloud.ConfFile.autoRestore(app) } catch (_: Throwable) {}
+            }, "conf-restore").start()
+        } catch (_: Throwable) {
+        }
         // ★★★ 3.20.11：云控「结果确认」的 Context + WatchCloud 会话上下文。
         //   云控队列（CloudCmdQueue）本身不持有 Context，而确认要写台账、要拉车况，
         //   所以在这里登记一次 —— 锁屏卡 / 通知按钮那条路径（MainActivity 都没起来）
@@ -82,6 +102,110 @@ class QinlApp : Application() {
         //   让"小爱控车"不依赖蓝牙守护是否在岗。
         try {
             com.qinl.car.pub.cloud.BemfaMqtt.start(this)
+        } catch (_: Throwable) {
+        }
+        // ★★★ 客户需求（2026-10-29）「巴法云同步」：
+        //   用户：「用户卸载重装之后，每次都要重新配置、重新训练小爱」。
+        //   本机配置（勾了哪几张卡 / 自定义卡表）**只存在本机**，卸载即丢；
+        //   云端那 12 张卡不丢（小爱训练绑的是设备名），丢的是"App 该订阅谁、每张自定义卡干嘛"。
+        //   ⇒ 这里在启动后补推一次存档（幂等、失败静默）：
+        //     升级上来的老用户本机早有配置、云端还没存档，不补这一次，他将来重装就白丢。
+        //   ⚠ 延迟 40 秒：避开启动瞬间的登录 / 车况拉取，别抢网络。
+        //   ★ 3.20.50：首推之后再挂一条 15 分钟心跳。因为**界面设置**（主题 / 防误触 /
+        //     每个按钮的音效 id 与音量 / 车牌隐藏）只活在前端 localStorage，
+        //     原生不知道它什么时候变了 —— 前端每 30 秒把快照丢进本地 prefs，
+        //     这里定时把它一起推到云端；不挂心跳，用户改完界面设置当天就重装 = 白改。
+        try {
+            Thread({
+                try {
+                    Thread.sleep(40_000)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                while (true) {
+                    try {
+                        val uid = com.qinl.car.pub.cloud.BemfaCards.uid()
+                        if (uid.isNotEmpty()) com.qinl.car.pub.cloud.BemfaSync.push(this, uid)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        Thread.sleep(15 * 60_000L)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+            }, "bemfa-archive-boot").start()
+        } catch (_: Throwable) {
+        }
+        // ★ 3.20.51（用户）：「连接特定 WiFi 停止后台扫描」+「定时启停后台扫描」。
+        //   判定在 BleRuntime（bgPaused 追加 WiFi/时段条件），这里是**状态翻转的执行者**：
+        //   ① 进程起来先校准一次（兜底：进程死了期间条件变化的，回来时扳正）；
+        //   ② WiFi 网络 available/lost 回调里再校准（连上名单 SSID → 停；断开 → 恢复）。
+        //   ⚠ onAvailable 时 transportInfo 里的 SSID 可能还没就绪，延 3 秒再判；
+        //     onLost 不需要 SSID，立刻判。
+        try {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            if (cm != null) {
+                val req = android.net.NetworkRequest.Builder()
+                    .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                cm.registerNetworkCallback(req, object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            try { AutoPause.sync(applicationContext, "WiFi 连上") } catch (_: Throwable) {}
+                        }, 3000L)
+                    }
+
+                    override fun onLost(network: android.net.Network) {
+                        try { AutoPause.sync(applicationContext, "WiFi 断开") } catch (_: Throwable) {}
+                    }
+
+                    /**
+                     * ★★★ 3.20.63（用户 2026-10-29 23:42「Wifi启停加入信号值判定」）：
+                     * 停扫现在还要看**信号值** —— 而信号是渐变量，没有"连上/断开"这种事件。
+                     * 人从客厅走到楼道，WiFi 还连着、SSID 没变，只有 RSSI 从 -55 掉到 -78；
+                     * 没有这条回调，就得等下一次网络事件才会重判 ⇒ 走出来这一路后台一直是停的。
+                     * 所以这里在能力变化（含 RSSI 更新）时也校准一次。
+                     * ⚠ 节流 20 秒：`bgPaused` 会被服务/看门狗/卡片点击反复调，sync 虽然幂等，
+                     *   但每个 RSSI 跳变都去读 prefs + 系统服务没有意义；20 秒足够跟上一个
+                     *   人走路的速度（走出覆盖区要几十秒）。
+                     */
+                    private val lastCapSyncAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+                    override fun onCapabilitiesChanged(
+                        network: android.net.Network,
+                        caps: android.net.NetworkCapabilities
+                    ) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val prev = lastCapSyncAt.get()
+                        if (now - prev < 20_000L) return
+                        if (!lastCapSyncAt.compareAndSet(prev, now)) return
+                        try { AutoPause.sync(applicationContext, "WiFi 信号变化") } catch (_: Throwable) {}
+                    }
+                })
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            AutoPause.sync(this, "进程启动校准")
+        } catch (_: Throwable) {
+        }
+        // ★ 3.20.72：进程被杀期间若刚好处于 WiFi 停扫，复核闹钟可能随进程一起没了。
+        //   每次进程起来都补一道（幂等，仅当 WiFi 仍在停扫才排），保证「走出 WiFi 覆盖区
+        //   → 后台扫描恢复」这条恢复路径不中断；否则只能等用户重新打开 App 才有反应。
+        try {
+            if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(this)) {
+                com.qinl.car.pub.AutoPause.scheduleWifiRecheck(this)
+            }
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.20.68（用户 2026-10-30「把运动检测给放出来」）：
+        //   停扫期间进程被任何原因拉起来（复核广播 / 闹钟 / 用户开 App），都**顺手重新武装**
+        //   显著运动监听 —— `TriggerEventListener` 的注册活在进程里，进程一旦被杀就没了，
+        //   所以每个进程启动点都得补一次，否则"人走到车旁能醒"只在进程恰好活着时成立。
+        //   （内部自带判断：没在停扫就直接返回，正常使用零影响。）
+        try {
+            MotionWake.armIfPaused(this)
         } catch (_: Throwable) {
         }
         // ★ 2026-09-26：把 Context 交给设备指纹模块。
@@ -169,7 +293,7 @@ class QinlApp : Application() {
         // ★★★ 3.14.149（实机铁证：公版「划掉后台就没反应」）：
         //   **进程被任何原因拉起时，必须把蓝牙守护服务一起拉回来。**
         //
-        //   证据（用户车机 02:00:00:00:00:0D，3.14.148）：
+        //   证据（用户车机 02:00:00:00:00:20，3.14.148）：
         //     20:12:11 本方法跑了（连打 4 行「启动⓪」），但**服务没起** ——
         //     之后 64 秒零日志（连每秒一条的「靠近诊断」都停），直到 20:13:15
         //     用户手动打开 App（走 MainActivity 的「启动④」）才恢复。
@@ -197,5 +321,28 @@ class QinlApp : Application() {
         } catch (_: Throwable) {
         }
 
+        // ★★★ 3.20.73（用户「不论如何，用什么方式获取车况后，把桌面小卡片同步更新一下」）：
+        //   桌面小组件只读 qinl_runtime/last_brief，本进程内所有取车况的路径最终都会写它
+        //   （WebBridge.saveBrief 云端刷新 / mergeBleBrief 蓝牙直读 / 后台扫码轮询等）。
+        //   这里挂一个**常驻**监听器，key 一变就推一次小组件重绘 ——
+        //   这样即便某个取数路径忘了显式 updateAll，或后台场景下 WebBridge 的 act 为 null
+        //   导致 saveBrief 内的 updateAll 被 catch 吞掉，小组件也能跟着刷新，做到"不论何种方式"。
+        try {
+            val rt = getSharedPreferences("qinl_runtime", MODE_PRIVATE)
+            val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == "last_brief") {
+                    try { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(this) } catch (_: Throwable) {}
+                }
+            }
+            rt.registerOnSharedPreferenceChangeListener(l)
+            widgetBriefListener = l
+        } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        /** 常驻引用，避免被 SharedPreferences 的弱引用收掉（见 onCreate 内的注册） */
+        @Volatile
+        var widgetBriefListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
     }
 }

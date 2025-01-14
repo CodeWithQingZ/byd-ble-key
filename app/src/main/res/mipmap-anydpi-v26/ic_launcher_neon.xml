@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.20.64：霓虹蓝。深蓝底 + 荧光车 + 信号波纹。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_bg_neon"/>
+    <foreground android:drawable="@drawable/ic_fg_neon"/>
+</adaptive-icon>

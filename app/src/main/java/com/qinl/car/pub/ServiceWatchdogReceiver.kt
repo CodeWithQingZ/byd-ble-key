@@ -25,7 +25,7 @@ import android.util.Log
  * ★ 为什么不能只靠 START_STICKY：START_STICKY 只在「系统因内存回收进程」时有效，
  *   而且系统可以拖很久才重启；厂商的后台清理更是完全不理它。定时闹钟可靠得多。
  *
- * ── 3.14.149 实测证据（用户车机 02:00:00:00:00:0D，3.14.148，划掉后台后）──
+ * ── 3.14.149 实测证据（用户车机 02:00:00:00:00:20，3.14.148，划掉后台后）──
  *   · 20:11:04 → 20:11:56 静默 52 秒（连每秒一条的「靠近诊断」都停）；
  *   · 20:12:11 → 20:13:15 静默 64 秒（进程活着但服务没起）；
  *   · 全程 0 条 `[CDM探针]`、0 条「App 已从后台划掉」⇒ onTaskRemoved 与 CDM（已于 3.16.71 移除）都没被调用。
@@ -46,6 +46,17 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
         private const val BACKUP_REQUEST_CODE = 1002
 
         /**
+         * ★★★ 3.20.76（用户 2026-11-01「划掉后台有时候拉不起来保活」）：**划掉后台即时复活**。
+         *   与 [REQUEST_CODE]/[BACKUP_REQUEST_CODE] 不同的 requestCode，三条独立 PendingIntent 互不覆盖。
+         *   用 `setAlarmClock` —— 它是 Android 上**唯一不被 Doze / 电池优化 / 后台限制**影响的闹钟类型，
+         *   划掉后台的瞬间立刻排一个 ~1.5s 后的 FGS 闹钟，系统到点必定把前台服务拉回。
+         *   兜底仍走 [schedule]（setExactAndAllowWhileIdle）+ [scheduleLadder]（15/60/180s 三级），
+         *   本方法只是把"划完那一下的断档"从几秒压到 1~2 秒，且更抗 ROM 后台清理。
+         *   ⚠ setAlarmClock 会在状态栏显示一次闹钟图标（仅 1.5s，基本无感）；若系统版本过低则回退精确闹钟。
+         */
+        private const val RESPAWN_REQUEST_CODE = 1003
+
+        /**
          * ★★★ 3.14.47：阶梯重试（15s / 60s / 180s）。
          * 闹钟**直接指向 BleScanService**（不经过本接收器），action 只用于日志辨识。
          */
@@ -63,6 +74,10 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          *   对「看门狗」这个用途完全够用，我们本来就不要求毫秒级准时。
          */
         fun schedule(ctx: Context, delayMs: Long) {
+            // ★★★ 2026-10-29：后台采集已关 ⇒ **一条闹钟都不排**。
+            //   关了就该彻底安静，不能靠"排了闹钟→拉起来→服务发现已关→再退出"这种空转收敛，
+            //   那每轮都要唤醒一次进程。
+            if (com.qinl.car.pub.wui.BleRuntime.bgPaused(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val pi = pendingIntent(ctx, REQUEST_CODE, ACTION_HEARTBEAT) ?: return
@@ -97,6 +112,8 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          * 服务本身是幂等的（已在跑只会多走一次 onStartCommand 自检），多起几次无害。
          */
         fun scheduleLadder(ctx: Context) {
+            // ★ 2026-10-29：后台采集已关 ⇒ 三级阶梯也一条不排（同 [schedule]）
+            if (com.qinl.car.pub.wui.BleRuntime.bgPaused(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val now = System.currentTimeMillis()
@@ -112,6 +129,30 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
                 AppLog.add("阶梯重试：已排 $ok/3 级（15s / 60s / 180s）拉起蓝牙服务")
             } catch (t: Throwable) {
                 Log.w(TAG, "scheduleLadder 失败", t)
+            }
+        }
+
+        /**
+         * ★★★ 3.20.76：划掉后台的**即时复活**通道（见 [RESPAWN_REQUEST_CODE] 说明）。
+         *   优先 setAlarmClock（最抗清理），低版本回退 setExactAndAllowWhileIdle。
+         */
+        fun scheduleRespawnNow(ctx: Context, delayMs: Long = 1500L) {
+            if (com.qinl.car.pub.wui.BleRuntime.bgPaused(ctx)) return
+            try {
+                val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val pi = pendingIntent(ctx, RESPAWN_REQUEST_CODE, ACTION_HEARTBEAT) ?: return
+                val triggerAt = System.currentTimeMillis() + delayMs
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, pi), pi)
+                } else {
+                    try {
+                        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    } catch (_: SecurityException) {
+                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "scheduleRespawnNow 失败", t)
             }
         }
 

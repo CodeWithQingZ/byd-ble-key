@@ -234,35 +234,80 @@ object WatchCloud {
      *
      * @throws WatchApiError 会话缺失 / 通道不可用 / 云端拒绝 / 轮询超时
      */
-    suspend fun brief(): Map<String, Any?> = withContext(Dispatchers.IO) {
+    suspend fun brief(
+        minTimeMs: Long = 0L,
+        pollMax: Int = RT_POLL,
+    ): Map<String, Any?> = withContext(Dispatchers.IO) {
         val (c, vin, vb) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
         val version = c.appVersion ?: WatchApiClient.WATCH_APP_VERSION
+        val maxPoll = pollMax.coerceAtLeast(1)
 
         // ① 触发（拿 requestSerial）
-        val first = netWrap("车况触发") {
+        var serial = netWrap("车况触发") {
             c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
-        }
-        val serial = first.optString("requestSerial", "")
-        if (serial.isEmpty()) {
-            AppLog.add("[$TAG] 车况触发没回 requestSerial：" + first.toString().take(200))
-            throw WatchApiError("云端没回车况串号（requestSerial）")
-        }
+        }.also {
+            if (it.optString("requestSerial", "").isEmpty()) {
+                AppLog.add("[$TAG] 车况触发没回 requestSerial：" + it.toString().take(200))
+            }
+        }.optString("requestSerial", "")
+        if (serial.isEmpty()) throw WatchApiError("云端没回车况串号（requestSerial）")
         rememberSerial(serial)
 
-        // ② 同串号轮询：time==0/null = 车机还没把数推上来（等 1.2s 再问）
+        /* ② 轮询：time==0/null = 车机还没把数推上来（等 1.2s 再问）
+         *
+         * ★★★ 3.20.45（用户 2026-10-28「不要和上次一样，云端重复拉取，读取的是第一次的缓存。
+         *   每次都拉新的」）—— 新增**新鲜度闸** [minTimeMs]：
+         *
+         *   实测（PLATE_0003 10-28 16:40）：锁车帧 16:40:27 写出，车机当秒 0x3D 已报四门锁=2，
+         *   而 16:40:28 拿到的云端车况 `time` 还是锁车**之前**那一条 ⇒ `locked=false`
+         *   ⇒ 判"蓝牙锁车失败"，白补发一次云端，直到 16:40:35 云端才追上。
+         *
+         *   根因与 3.20.38「拉门判据」完全同源：`vehicleRealTimeResult` 返回的是**该
+         *   requestSerial 对应的那一份快照**，不是「当前最新」。车机还没推新数据时，
+         *   新串号拿回来的仍是旧快照（`time` 非 0，所以旧代码 `!tZero` 直接收下）。
+         *
+         *   现在：`time` 早于调用方要求时刻 ⇒ **丢弃 + 换新串号重新触发**，不采信、不返回。
+         *   这样每次 `brief()` 拿到的都必然是「本次触发之后车机真推上来的」那一份。
+         *
+         *   ⚠ 默认 `minTimeMs = 0` ⇒ 老调用方行为完全不变（不启用闸门）。
+         */
         var data: JSONObject? = null
-        for (i in 0 until RT_POLL) {
+        var staleDropped = 0
+        for (i in 0 until maxPoll) {
             val r = netWrap("车况轮询") {
                 c.vehicleRealTimeResult(
                     vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
                 )
             }
-            val t = r.opt("time")
-            val tZero = t == null || (t.toString().toLongOrNull() ?: 0L) == 0L
-            if (!tZero) { data = r; break }
-            if (i < RT_POLL - 1) delay(RT_GAP_MS)
+            val tRaw = r.opt("time")
+            val tv = (tRaw as? Number)?.toLong()
+                ?: tRaw?.toString()?.trim()?.toLongOrNull() ?: 0L
+            if (tv == 0L) {
+                if (i < maxPoll - 1) delay(RT_GAP_MS)
+                continue
+            }
+            if (minTimeMs > 0L && tv * 1000L < minTimeMs) {
+                staleDropped++
+                AppLog.add(
+                    "[$TAG] 车况第 ${i + 1}/$maxPoll 次：快照 time=$tv 早于要求 " +
+                        "${minTimeMs / 1000}（滞后 ${(System.currentTimeMillis() - tv * 1000L) / 1000}s）" +
+                        "→ 陈旧，丢弃并换新串号重触发"
+                )
+                val s2 = try {
+                    netWrap("车况重触发") {
+                        c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+                    }.optString("requestSerial", "")
+                } catch (_: Throwable) { "" }
+                if (s2.isNotEmpty()) { serial = s2; rememberSerial(s2) }
+                if (i < maxPoll - 1) delay(RT_GAP_MS)
+                continue
+            }
+            data = r; break
         }
-        if (data == null) throw WatchApiError("车况轮询超时（车机未上报，请稍后重试）")
+        if (data == null) throw WatchApiError(
+            if (staleDropped > 0) "车况全是陈旧快照（丢弃 $staleDropped 次，车机还没推新数据上来）"
+            else "车况轮询超时（车机未上报，请稍后重试）"
+        )
 
         // ③ 空调/座舱快照（对齐账户线 fetchHvac：realtime 不推空调，必须单独拉）。
         //    失败不阻断主体车况（hvac=null → 空调组显示「未上报」，不编数据）。
@@ -302,7 +347,7 @@ object WatchCloud {
      * ## 为什么必须放在扫码线（这条注释是本功能唯一的成因记录，别再挪回账户线）
      * 3.20.26 第一版把它写成了 `BydLocal.awaitDriverDoorOpen()`（账户域 `withSession`）。
      * 而本 App 的产品前提就是**不要比亚迪账号密码**、只有扫码会话（3.16.32 定案）。
-     * 现场日志铁证（PLATE_0001 / 02:00:00:00:00:01）：
+     * 现场日志铁证（测试车 / 02:00:00:00:00:01）：
      *   · `拉门上电：云端判据异常：还没填比亚迪账号 / 密码` × 6 次，每次都 `云端 0 次都没读到…`；
      *   · 同一分钟里 `[WatchCloud] 车况 OK：106 字段` —— **扫码线本来就是通的**。
      * ⇒ 不是轮询写错，是**通道选错**：一条永远走不通的路，功能等于不存在。

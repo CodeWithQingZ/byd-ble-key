@@ -996,7 +996,7 @@ object BydLocal {
         val leftMin = if (h != null && m != null) h * 60 + m else null
 
         val out = LinkedHashMap<String, Any?>()
-        // ★★★ 3.16.31（2026-10-17，PLATE_0005 02:00:00:00:00:05 实机日志铁证）：
+        // ★★★ 3.16.31（2026-10-17，PLATE_0007 02:00:00:00:00:07 实机日志铁证）：
         //   **空壳车况必须标记为 stale，绝不能拿去判「已达成」。**
         //   实证（同一次自动锁车，相隔 2 秒的两份报文）：
         //     · EP_REALTIME_REQUEST 的响应 → 114 字段、onlineStatus=-1、time=0、elecPercent=0、
@@ -1023,7 +1023,7 @@ object BydLocal {
         out["fuel_range"] = rawNum("oilEndurance")
         out["mileage"] = rawNum("totalMileage")
         // ★★★ 3.16.34（用户 2026-10-18 报「里程问题依旧错误，改了好几次了」）：
-        //   实锤：PLATE_0013 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
+        //   实锤：PLATE_0025 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
         //   **比亚迪云端自己把混动里程发成脏数据**（比总里程还大，物理不可能）。
         //   前端「纯电 = 总 − 混动」如实计算 ⇒ 显示 −69508。App 不造数，但也不该把
         //   云端的脏数据原样摆到界面上。兜底：**混动 > 总里程 ⇒ 判为云端脏值，丢弃**：

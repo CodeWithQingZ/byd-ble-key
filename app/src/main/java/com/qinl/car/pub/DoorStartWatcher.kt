@@ -179,13 +179,13 @@ object DoorStartWatcher {
      * ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消，因为 60 秒的窗口期
      *   3 秒的延时已经不重要了」⇒ **延迟 0，解锁即开始，整窗 60 次**。
      *   「最多调用 5 次」作废 —— 那是把 5 次当成了窗口（读完 8 秒就放弃），
-     *   实测（PLATE_0002 / PLATE_0007）人还没走到车门窗就关了。
+     *   实测（PLATE_0002 / PLATE_0005）人还没走到车门窗就关了。
      *
      * 流程：解锁 → 立即拉云端车况 [BleRuntime.doorStartCloudMaxPolls] 次、每次间隔
      *   [BleRuntime.DOOR_START_CLOUD_INTERVAL_MS] → 读到 `leftFrontDoor == 1` 立即 [fire]。
      *
      * ## 为什么这里**完全不碰** 0x3D
-     *   选云端的前提就是「这台车机不推 0x3D」（PLATE_0007 / PLATE_0010 / PLATE_0001 实测一帧都没有，
+     *   选云端的前提就是「这台车机不推 0x3D」（PLATE_0005 / PLATE_0012 / 测试车 实测一帧都没有，
      *   op=0x01 查询 30+ 次连 0x2b 都不回）。两套判据同时开火只会重复点火，
      *   所以 [onCondition] 在云端模式下直接 return。
      *

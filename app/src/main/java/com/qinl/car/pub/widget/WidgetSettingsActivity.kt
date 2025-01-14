@@ -440,16 +440,46 @@ class WidgetSettingsActivity : AppCompatActivity() {
 
     // ── ⓪ 预览 ───────────────────────────────────────────────────────
 
-    /** 刷新顶部预览卡：RemoteViews 真布局重建 —— 改背景 / 改功能 / 拖滑条后调用 */
+    /** ★ 3.20.67：预览渲染序号 —— 只画最后一次，防叠层（见 [refreshPreview]）。 */
+    private var previewSeq = 0
+
+    /**
+     * 刷新顶部预览卡：RemoteViews 真布局重建 —— 改背景 / 改功能 / 拖滑条后调用。
+     *
+     * ★★★ 3.20.67（用户 2026-10-30）：「**桌面小组件设置里面预览渲染有问题**」。
+     *   两个真问题，都在这里：
+     *
+     *   ① **叠层**：原来是「先 removeAllViews()，再 box.post { addView() }」。
+     *      连续改设置（拖滑条一秒钟触发十几次）会排十几个 post，每个 post 都 addView 一次
+     *      ⇒ 同一个预览框里叠了十几层 RemoteViews，看着就是花屏 / 半透明重影 / 文字互相压。
+     *      现在用 [previewSeq]：post 里先比对序号，只让最后一次真正上屏。
+     *
+     *   ② **比例不对**：XML 里预览框写死 146dp，而卡片设计值是 4×2 = 320×156dp
+     *      （去 11dp 上下内边距 = 134dp 可用：标题行 20 + 中间区 78 + 按钮行 36）。
+     *      146dp 的框只有 ~124dp 可用，中间区被压到 66dp —— 左栏 5 枚 + 右栏 5 行
+     *      每行只剩 12dp，9sp 的字直接被裁掉一半（用户看到的就是"渲染有问题"）。
+     *      现在按 **320:156 的真实比例**同时设容器高与渲染参数，预览 = 桌面缩小的同一张图。
+     */
     private fun refreshPreview() {
         val box = findViewById<FrameLayout>(R.id.wsPreviewBox) ?: return
-        box.removeAllViews()
-        // ★ 预览也按容器真实尺寸渲染（背景圆角与桌面同一套换算）
+        val seq = ++previewSeq
         box.post {
+            if (seq != previewSeq) return@post   // 后来者已排队，这次直接作废（防叠层）
             try {
+                box.removeAllViews()
                 val den = resources.displayMetrics.density
-                val wDip = if (box.width > 0) (box.width / den).toInt() else 320
-                val hDip = if (box.height > 0) (box.height / den).toInt() else 180
+                val wDip = if (box.width > 0) (box.width / den).toInt()
+                else ((resources.displayMetrics.widthPixels / den).toInt() - 40).coerceAtLeast(240)
+                // 4×2 卡设计值 320×156 ⇒ 高 = 宽 × 0.4875；容器跟着一起改，
+                // 否则 ScrollView 里给的是 XML 的固定高度，内容照样被压。
+                val hDip = (wDip * 156f / 320f).toInt().coerceAtLeast(120)
+                val px = (hDip * den).toInt()
+                box.layoutParams?.let { lp ->
+                    if (lp.height != px) {
+                        lp.height = px
+                        box.layoutParams = lp
+                    }
+                }
                 val pv = CarWidgetProvider.previewView(this, wDip, hDip) ?: return@post
                 box.addView(
                     pv,

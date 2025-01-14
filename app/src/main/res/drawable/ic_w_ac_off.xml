@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.20.56「关闭空调」专属图标（雪花 + 斜杠）。
+     查重时发现的第二处：`smart_ac` / `ac_on` / `ac_off` 三者原来全是 ic_w_ac（同尺寸同色同形），
+     卡片上放「开启空调」和「关闭空调」两枚，看上去就是同一个按钮。
+     · smart_ac / ac_on 共用彩色雪花（都是"要开"的方向，且 smart 会按状态切文案），保留；
+     · ac_off 换成灰雪花 + 斜杠 —— 关的动作必须和开的明显不同。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp" android:height="20dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path
+        android:pathData="M12,2.6 L12,21.4"
+        android:strokeColor="@color/w_ico_ac_off" android:strokeWidth="1.5"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path
+        android:pathData="M4,7.3 L20,16.7"
+        android:strokeColor="@color/w_ico_ac_off" android:strokeWidth="1.5"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path
+        android:pathData="M20,7.3 L4,16.7"
+        android:strokeColor="@color/w_ico_ac_off" android:strokeWidth="1.5"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <!-- 斜杠：唯一用来区分"开/关"的一笔，压在雪花上 -->
+    <path
+        android:pathData="M3.4,3.4 L20.6,20.6"
+        android:strokeColor="@color/w_ico_ac_off" android:strokeWidth="2.4"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+</vector>

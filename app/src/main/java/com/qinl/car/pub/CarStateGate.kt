@@ -19,6 +19,10 @@ import org.json.JSONObject
  *      后备箱开着时锁车可能夹人/夹物、也常锁不上 —— 用户 2026-10-11 指令「后备箱开启的状态不进
  *      行锁车指令」。后备箱状态**单独记忆**（见 [trunkOpenFresh]），不随 20 秒新鲜窗口一起过期，
  *      这样"人已走远、车况缓存过期"时仍能挡住锁车。
+ *   ⑤ `lock`   且已知「**有车门开着**」→ **拒绝锁车**（`Block`，客户需求 2026-10-29「上锁加入
+ *      5 门验证」）。与 ④ 合成「5 门」= 四门 + 后备箱。同样走独立长记忆（[doorOpenFreshN]）。
+ *      ⚠ 引擎盖不在其中：0x3D 帧里**确实有** `doorFrontEngine`，但云端 brief 没有这个字段，
+ *        而且客户当时选的就是「四门+后备箱」。要做随时可加，只是要先确认云端口径。
  *   没有命中（状态未知 / 缓存过期 / 超时）→ **放行**（`Pass`）。
  *
  * ═══ 为什么「1 秒判定」读的是**缓存**，而不是现拉一次车况 ═══════════════════════
@@ -91,6 +95,23 @@ object CarStateGate {
     private var trunkAt: Long = 0L
 
     /**
+     * ★★★ 客户需求（2026-10-29）：「上锁加入 5 门验证」—— 四扇车门里**开着几扇**。
+     *
+     *   5 门 = 四门 + 后备箱（后备箱走独立的 [trunkOpen]，引擎盖不在这条里，见下）。
+     *   与 [trunkOpen] 同一套做法：**独立长记忆**（[TRUNK_MEMO_MS]，默认 15 分钟），
+     *   不随 20 秒新鲜窗过期 —— 要判的就是「开门下车、人已走远」那一刻，缓存必然早过期。
+     *
+     *   null = 从未上报；0 = 四门全关；1..4 = 开着的门数。
+     *   ⚠ 只记"车机真的报过几扇"（[doorOpenKnown] > 0）的读数 —— 未上报不能当"关着"。
+     */
+    @Volatile
+    private var doorOpenN: Int? = null
+
+    /** [doorOpenN] 的时间戳（判记忆是否过期）。 */
+    @Volatile
+    private var doorAt: Long = 0L
+
+    /**
      * ★★★ 3.16.8（用户 2026-10-16）：「车辆是否已熄火」的**独立记忆**。
      *
      *   为什么需要它：原话「临时下车勾选后，必须是在**车辆没有熄火**的前提下，才不进行自动锁车；
@@ -116,6 +137,15 @@ object CarStateGate {
             if (!o.isNull("trunk_open")) {
                 trunkOpen = o.optBoolean("trunk_open")
                 trunkAt = atMs
+            }
+            // ★ 2026-10-29「5 门验证」：车门开合也进独立长记忆。
+            //   只认「车机真的报过至少一扇门」的读数（door_open_known > 0）——
+            //   未上报（known=0）时 open_n 恒为 0，照收就会把"不知道"记成"全关"，
+            //   那这条拦截对老钥匙/车机休眠的车等于没有。
+            val openKnown = if (o.isNull("door_open_known")) -1 else o.optInt("door_open_known", -1)
+            if (openKnown > 0 && !o.isNull("door_open_n")) {
+                doorOpenN = o.optInt("door_open_n", 0).coerceIn(0, 4)
+                doorAt = atMs
             }
             // ★ 3.16.8：`engine_on == false` ⇔ 已熄火 / 下电（口径同 BydLocal 里 `off` 指令的前置判定）。
             if (!o.isNull("engine_on")) {
@@ -176,6 +206,24 @@ object CarStateGate {
                 trunkAt = atMs
             }
 
+            /* ★★★ 客户需求（2026-10-29）「上锁加入 5 门验证」：0x3D 帧里**四门开合是现成的**。
+             *
+             *   官方 `CarConditionStatus` 的 24 字段里 doorLeftFront / doorRightFront /
+             *   doorLeftRear / doorRightRear（还有 doorFrontEngine 引擎盖）一应俱全。
+             *   编码与尾门同族：**1=关 / 2=开**（实测日志：114 次全 1；28 次 LF=2；
+             *   各 1 次 RF=2 / LR=2 —— 没有第三种取值）。
+             *
+             *   ⚠ 只收 1/2，其它值（未上报 / 车型差异）不算已知，绝不把"不知道"记成"关着"。
+             */
+            val doorBytes = listOf(s.doorLeftFront, s.doorRightFront, s.doorLeftRear, s.doorRightRear)
+                .map { it.toInt() and 0xFF }
+            val doorKnown = doorBytes.count { it == 1 || it == 2 }
+            val doorOpened = doorBytes.count { it == 2 }
+            if (doorKnown > 0) {
+                doorOpenN = doorOpened
+                doorAt = atMs
+            }
+
             val cloudFresh = briefJson.isNotBlank() && briefAt > 0L && (atMs - briefAt) <= FRESH_MS
             val out = if (cloudFresh) {
                 runCatching { JSONObject(briefJson) }.getOrNull() ?: JSONObject()
@@ -187,6 +235,11 @@ object CarStateGate {
             if (gear in 1..9) out.put("power_gear", gear)
             // ★ 3.16.82：蓝牙读数也进同一份 brief，界面/复核读到的 trunk 口径一致
             if (rearDoor == 1 || rearDoor == 2) out.put("trunk_open", rearDoor == 2)
+            // ★ 2026-10-29：四门开合同样补进 brief（蓝牙是实时帧，比云端那份新，直接覆盖）
+            if (doorKnown > 0) {
+                out.put("door_open_n", doorOpened)
+                out.put("door_open_known", doorKnown)
+            }
             out.put("src", "ble")
 
             briefJson = out.toString()
@@ -202,6 +255,8 @@ object CarStateGate {
         briefAt = 0L
         trunkOpen = null
         trunkAt = 0L
+        doorOpenN = null
+        doorAt = 0L
         engineOff = null
         engineOffAt = 0L
     }
@@ -211,6 +266,16 @@ object CarStateGate {
         if (trunkAt <= 0L) return null
         if (System.currentTimeMillis() - trunkAt > TRUNK_MEMO_MS) return null
         return trunkOpen
+    }
+
+    /**
+     * ★ 2026-10-29「5 门验证」：四门里**已知且仍在记忆窗口内开着的门数**（null = 判不出 / 过期）。
+     *   记忆窗口与后备箱同一个（[TRUNK_MEMO_MS]，默认 15 分钟）。
+     */
+    private fun doorOpenFreshN(): Int? {
+        if (doorAt <= 0L) return null
+        if (System.currentTimeMillis() - doorAt > TRUNK_MEMO_MS) return null
+        return doorOpenN
     }
 
     /**
@@ -224,6 +289,17 @@ object CarStateGate {
      * @return true = 已知开启；false = 已知关闭；null = 从没上报过 / 记忆过期
      */
     fun trunkOpenKnown(): Boolean? = trunkOpenFresh()
+
+    /**
+     * ★ 2026-10-29「5 门验证」：四门里是否有**已知且仍在记忆窗口内**开着的（null = 判不出 / 过期）。
+     *
+     *   与 [trunkOpenKnown] 同一用途：门控把锁车拦下之后，调用方现拉一次车况确认，
+     *   拉到了但没带 `door_open_n` 时回落到这条记忆判据，避免"刚关好门仍被拦"。
+     */
+    fun anyDoorOpenKnown(): Boolean? {
+        val n = doorOpenFreshN() ?: return null
+        return n > 0
+    }
 
     /**
      * ★★★ 3.20.4（用户 2026-10-25）：「中间的播放和暂停按一次后要调用云端车况更新按钮状态，
@@ -246,6 +322,34 @@ object CarStateGate {
             if (o.isNull("locked")) null else o.optBoolean("locked")
         } catch (_: Throwable) { null }
     }
+
+    /**
+     * ★★★ 3.20.46（用户 2026-10-29「那就全部改用云端。**上电不能作为依据**」）
+     * —— **自动锁车前必须吃到的车速，只有云端能给**。
+     *
+     * 背景：需求是「非 P 档不允许锁车」。判据几经确认，最后定死两条：
+     *   ① **不看 `power_gear` / `engine_on`（上电）** —— 停车通电、车里开空调都会 = 3/true，
+     *      拿它拦锁车等于"上车通电就锁不上"，用户明确否掉；
+     *   ② **只看云端 `speed`** —— 0x3D 帧（`CarConditionStatus`）里根本没有车速字段，
+     *      原厂 so 也没吐变速箱档位（P/R/N/D 从来没有过），所以蓝牙态**结构上**判不出"在不在跑"。
+     *
+     * 由此产生的调用约束（用户 2026-10-29 选择）：
+     *   · **自动离开锁车（走远触发）→ 强制现拉**：那一刻人已走远、界面早停刷，车况缓存
+     *     必然超出 20 秒新鲜窗，[gate] 里的 speed 判据等于不存在 ⇒ 必须先刷一次。
+     *   · **手动点锁车 → 不拉**：照旧只吃 20 秒内缓存，过期就直接锁（用户体感优先）。
+     *   · **拉不到 ⇒ 照锁，不拦**（用户原话「正常锁就行」），日志如实写「车速未知，未拦截」。
+     *     ⚠ 绝不用 `power_gear` 兜这个缺口 —— 那正是被否掉的做法。
+     *
+     * @return 车况距今毫秒数；-1 = 从没有过读数（冷启动未刷新 / 刚 clear 过）
+     */
+    fun freshAgeMs(): Long {
+        if (briefJson.isBlank() || briefAt <= 0L) return -1L
+        val age = System.currentTimeMillis() - briefAt
+        return if (age < 0L) 0L else age
+    }
+
+    /** 车况新鲜窗（毫秒）。给调用方判"要不要先现拉一次"用，口径与 [gate] 内部一致。 */
+    fun freshWindowMs(): Long = FRESH_MS
 
     /**
      * ★★★ 3.20.4（用户 2026-10-25）：动作**成功后**的**乐观更新** —— 只改这一个动作能确定的键。
@@ -347,6 +451,37 @@ object CarStateGate {
                     return Decision.Block(why)
                 }
                 AppLog.add("[车况门控] ✓ 后备箱记忆=开，但 ${now - briefAt}ms 前的车况=**已关** → 以新鲜为准放行 $action")
+            }
+
+            /* ★★★ 客户需求（2026-10-29）：「上锁加入 5 门验证」。
+             *
+             *   5 门 = 四扇车门 + 后备箱。后备箱那段在上面（3.15.50 就有），这里补四门。
+             *   数据来源两条，同一份记忆：云端 `door_open_n`/`door_open_known`，
+             *   蓝牙 0x3D 的 doorLeftFront/RightFront/LeftRear/RightRear（1=关 / 2=开）。
+             *
+             *   为什么用长记忆而不是 20 秒新鲜窗：要拦的正是「开门下车、人已走远」那一刻，
+             *   车况缓存必然早过期，用新鲜窗这条拦截对自动锁车等于不存在。
+             *
+             *   同时照抄后备箱 3.16.82 的**新鲜优先**规则：记忆说开着、但 20 秒内的车况
+             *   明确说四门全关 ⇒ 以新鲜为准放行。否则用户「关好门站在车边锁车」会被旧值
+             *   拦到 15 分钟，体感就是"门明明关了锁不上"。
+             */
+            val openDoors = doorOpenFreshN()
+            if (openDoors != null && openDoors > 0) {
+                val freshSaysAllClosed = try {
+                    if (briefJson.isNotBlank() && briefAt > 0L && now - briefAt <= FRESH_MS) {
+                        val o = JSONObject(briefJson)
+                        val known = if (o.isNull("door_open_known")) -1 else o.optInt("door_open_known", -1)
+                        val opened = if (o.isNull("door_open_n")) -1 else o.optInt("door_open_n", -1)
+                        known > 0 && opened == 0
+                    } else false
+                } catch (_: Throwable) { false }
+                if (!freshSaysAllClosed) {
+                    val why = "车门未关好（$openDoors 扇开着）→ 不执行锁车（请先关好车门）"
+                    AppLog.add("[车况门控] ✗ 拒绝 $action：$why")
+                    return Decision.Block(why)
+                }
+                AppLog.add("[车况门控] ✓ 车门记忆=$openDoors 扇开，但 ${now - briefAt}ms 前的车况=**已全关** → 以新鲜为准放行 $action")
             }
         }
 

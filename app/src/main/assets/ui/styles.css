@@ -905,6 +905,7 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
    四张卡重新回到同一档视觉重量。 */
 .stat-v.long{font-size:16px;line-height:1.3;word-break:keep-all}
 .stat-k{font-size:12px;color:var(--muted);margin-top:6px}
+.trip-hint{color:var(--sub);font-size:12px;line-height:1.45;padding:2px 0 10px}
 .trip-list{max-height:300px;overflow-y:auto}
 .trip-item{
   display:flex;justify-content:space-between;padding:11px 0;
@@ -1636,3 +1637,404 @@ html[data-theme="light"] .tune-tip.sec-tip{background:rgba(25,118,210,.06)}
   background: transparent; color: inherit; font-size: 14px;
 }
 .snd-item.on { border-color: var(--accent, #3b82f6); background: rgba(59,130,246,.15); }
+
+/* ═══════════════ 控车二次确认弹窗（防误触）═══════════════════════════
+   ★★★ 客户需求（2026-10-29）：「防误触确定键做成开关样式，弹窗界面做好看」。
+   设计口径：
+     · 遮罩用「径向渐变 + 毛玻璃」，比纯黑半透明更有层次，背后的车况卡片仍有质感虚化；
+     · 卡片顶面亮、底面暗（165deg 线性渐变），配内外两层高光描边 = 浮起来的实体感；
+     · 图标做成 64px 光环（径向渐变 + inset 描边 + 外发光），危险动作整卡换红；
+     · 按钮 48px 高、15.5px 半粗、按压 scale(.97)，主按钮带同色投影。
+   ⚠ 全部走 styles.css 已有的 CSS 变量（--txt/--muted/--sub），浅色主题自动跟随；
+     危险色单独写死两套（深色亮红 / 浅色深红），因为 --danger 在浅色下偏暗、放按钮上发闷。 */
+.cfm{
+  position:fixed;top:0;right:0;bottom:0;left:0;z-index:120;
+  display:flex;align-items:center;justify-content:center;padding:24px;
+}
+.cfm[hidden]{display:none}
+.cfm-mask{
+  position:absolute;top:0;right:0;bottom:0;left:0;
+  background:radial-gradient(circle at 50% 38%, rgba(8,14,26,.66), rgba(3,6,12,.92));
+  backdrop-filter:blur(14px) saturate(120%);
+  -webkit-backdrop-filter:blur(14px) saturate(120%);
+  animation:cfmFade .16s ease-out;
+}
+@keyframes cfmFade{from{opacity:0}to{opacity:1}}
+.cfm-card{
+  position:relative;width:100%;max-width:332px;padding:26px 22px 16px;
+  border-radius:26px;text-align:center;
+  background:linear-gradient(165deg, rgba(32,45,70,.97), rgba(13,19,32,.99));
+  border:1px solid rgba(255,255,255,.10);
+  box-shadow:0 28px 64px -14px rgba(0,0,0,.8),
+             0 1px 0 rgba(255,255,255,.09) inset,
+             0 0 0 1px rgba(255,255,255,.03) inset;
+  animation:cfmPop .26s cubic-bezier(.34,1.56,.64,1);
+}
+@keyframes cfmPop{from{opacity:0;transform:translateY(16px) scale(.95)}to{opacity:1;transform:none}}
+html[data-theme="light"] .cfm-card{
+  background:linear-gradient(165deg,#FFFFFF,#F1F5FB);
+  border-color:rgba(16,32,56,.10);
+  box-shadow:0 28px 60px -16px rgba(18,32,56,.42),
+             0 1px 0 rgba(255,255,255,.95) inset;
+}
+.cfm-ico{
+  width:64px;height:64px;margin:2px auto 15px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+  font-size:29px;line-height:1;
+  background:radial-gradient(circle at 50% 28%, rgba(59,158,255,.32), rgba(59,158,255,.05));
+  box-shadow:0 0 0 1px rgba(59,158,255,.38) inset, 0 10px 26px -10px rgba(59,158,255,.75);
+}
+.cfm-title{font-size:18.5px;font-weight:700;letter-spacing:.4px;color:var(--txt);line-height:1.35}
+.cfm-sub{font-size:13px;color:var(--muted);margin-top:9px;line-height:1.65;min-height:20px}
+.cfm-acts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px}
+.cfm-btn{
+  height:48px;border:none;border-radius:15px;font-size:15.5px;font-weight:600;
+  letter-spacing:.4px;cursor:pointer;transition:transform .12s ease, filter .12s ease;
+  font-family:inherit;
+}
+.cfm-btn:active{transform:scale(.97)}
+.cfm-btn.ghost{
+  background:rgba(255,255,255,.07);color:var(--txt);
+  box-shadow:0 0 0 1px rgba(255,255,255,.11) inset;
+}
+html[data-theme="light"] .cfm-btn.ghost{
+  background:rgba(16,32,56,.05);box-shadow:0 0 0 1px rgba(16,32,56,.10) inset;
+}
+.cfm-btn.go{
+  color:#fff;
+  background:linear-gradient(180deg,#4AA5FF,#1F6FD2);
+  box-shadow:0 12px 24px -12px rgba(59,158,255,.95), 0 1px 0 rgba(255,255,255,.25) inset;
+}
+.cfm-tip{font-size:11px;color:var(--sub);margin-top:13px;line-height:1.5}
+
+/* 危险动作：整卡转红（熄火 / 开后备箱 / 升窗 / 启动） */
+.cfm.danger .cfm-ico{
+  background:radial-gradient(circle at 50% 28%, rgba(255,107,107,.34), rgba(255,107,107,.06));
+  box-shadow:0 0 0 1px rgba(255,107,107,.42) inset, 0 10px 26px -10px rgba(255,80,80,.8);
+}
+.cfm.danger .cfm-btn.go{
+  background:linear-gradient(180deg,#FF7C6D,#DC3A2B);
+  box-shadow:0 12px 24px -12px rgba(226,58,43,.95), 0 1px 0 rgba(255,255,255,.22) inset;
+}
+.cfm.danger .cfm-title{color:#FF9086}
+html[data-theme="light"] .cfm.danger .cfm-title{color:#C0332A}
+
+/* ═══════════════ 首页报警警示条（客户需求 · 2026-10-29）═══════════════
+   位置：顶栏与内容之间，属于 .app 的 flex 子元素 ⇒ 不随内容滚动、切页依然常驻。
+   视觉：暖红渐变底 + 左侧感叹号光点，跟危险色同一族但更柔和（它是"提醒"，不是"爆炸"）。 */
+.alarm-bar{
+  display:flex;align-items:center;gap:11px;
+  margin:8px 14px 0;padding:11px 13px;border-radius:15px;
+  background:linear-gradient(120deg, rgba(255,92,80,.16), rgba(255,61,43,.09));
+  border:1px solid rgba(255,92,80,.34);
+  box-shadow:0 8px 22px -14px rgba(255,61,43,.85), 0 0 0 1px rgba(255,255,255,.02) inset;
+  animation:abIn .24s cubic-bezier(.34,1.36,.64,1);
+}
+.alarm-bar[hidden]{display:none}
+@keyframes abIn{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+.alarm-bar .ab-ico{
+  flex:0 0 30px;width:30px;height:30px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;font-size:16px;
+  background:rgba(255,92,80,.20);box-shadow:0 0 0 1px rgba(255,92,80,.42) inset;
+  animation:abPulse 1.8s ease-in-out infinite;
+}
+@keyframes abPulse{0%,100%{box-shadow:0 0 0 1px rgba(255,92,80,.42) inset}
+  50%{box-shadow:0 0 0 1px rgba(255,92,80,.42) inset,0 0 12px 1px rgba(255,92,80,.42)}}
+.alarm-bar .ab-body{flex:1;min-width:0}
+.alarm-bar .ab-title{font-size:13.5px;font-weight:600;color:var(--txt);line-height:1.35}
+.alarm-bar .ab-detail{
+  font-size:11.5px;color:var(--muted);margin-top:3px;line-height:1.45;
+  overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+}
+.alarm-bar .ab-ack{
+  flex:0 0 auto;height:30px;padding:0 12px;border-radius:10px;border:none;
+  background:rgba(255,92,80,.20);color:#FF8E82;font-size:12.5px;font-weight:600;
+  font-family:inherit;cursor:pointer;transition:transform .12s;
+}
+.alarm-bar .ab-ack:active{transform:scale(.95)}
+html[data-theme="light"] .alarm-bar{
+  background:linear-gradient(120deg, rgba(211,47,47,.10), rgba(211,47,47,.05));
+  border-color:rgba(211,47,47,.28);
+}
+html[data-theme="light"] .alarm-bar .ab-ack{background:rgba(211,47,47,.12);color:#B3312A}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   ★★★ 客户需求（2026-10-29，用户）：「把防误触开关加到这里（车辆控制标题行右侧），
+        默认关闭，别放在设置里面。」
+
+   · 位置：紧贴「车辆控制」后面那枚「云端/蓝牙」通道标签的右边，`margin-left:auto` 顶到行尾；
+   · 尺寸：36×21 迷你开关 —— 标题行高度每多 1px 都会把下面 5×2 的按钮往下推，
+     所以它必须比设置页那枚 54×30 小一号。点击热区用伪元素撑到 44px 高（拇指好点）；
+   · 默认关（不留 `.on` 类）：点亮 = 青色 = "会弹确认"，灰 = "点了直接执行"。
+   ⚠ 只给 `.sec-title.has-sw` 开 flex，别改全局 `.sec-title` ——
+     别处的标题行（含通道标签）是靠 inline 排列的，改成 flex 会整体错位。
+   ═══════════════════════════════════════════════════════════════════════════ */
+.sec-title.has-sw{
+  display:flex;align-items:center;gap:8px;
+}
+.sec-title.has-sw .sw-mini{margin-left:auto}
+.sw-mini{
+  width:36px;height:21px;border-radius:12px;flex:none;position:relative;
+  background:var(--card2);border:1px solid var(--line);cursor:pointer;
+  transition:background .22s cubic-bezier(.4,0,.2,1),border-color .22s cubic-bezier(.4,0,.2,1);
+  -webkit-tap-highlight-color:transparent;
+}
+/* 热区外扩：视觉 36×21，实际可点 48×40 */
+.sw-mini::after{
+  content:'';position:absolute;left:-6px;right:-6px;top:-10px;bottom:-10px;
+}
+.sw-mini i{
+  position:absolute;top:1.5px;left:2px;width:16px;height:16px;border-radius:50%;
+  background:var(--sub);display:block;
+  transition:left .22s cubic-bezier(.4,0,.2,1),background .22s cubic-bezier(.4,0,.2,1);
+  box-shadow:0 1px 3px rgba(0,0,0,.28);
+}
+.sw-mini.on{background:var(--ok-bg);border-color:var(--ok-line)}
+.sw-mini.on i{left:16px;background:var(--ok);box-shadow:0 1px 6px rgba(0,230,118,.45)}
+/* 浅色主题：轨道要更实一点，否则米白卡片上看不出开关边界 */
+html[data-theme="light"] .sw-mini{background:#e9edf2;border-color:#d3dae3}
+html[data-theme="light"] .sw-mini i{background:#fff;box-shadow:0 1px 3px rgba(20,30,45,.25)}
+html[data-theme="light"] .sw-mini.on{background:var(--ok-bg);border-color:var(--ok-line)}
+html[data-theme="light"] .sw-mini.on i{background:var(--ok)}
+
+/* ═══════════ 自定义输入框的「重置」小按钮（3.20.59）═══════════
+   用户：「每个自定义输入框旁边 重置按钮呢」——
+   按钮由 app.js 的 initResetBtns() 动态插到每个输入框容器末尾，
+   所以这里只管长相，不用改 index.html 的 12 处结构（少改 = 少出错）。
+   ⚠ flex:none：.fld input 是 flex:1，按钮绝不能跟着伸缩，否则会被压成一条缝。 */
+.rst{
+  flex:none;padding:0 9px;height:30px;
+  border:1px solid var(--line);border-radius:10px;background:transparent;
+  color:var(--muted);font-size:12px;font-family:inherit;line-height:1;
+  cursor:pointer;transition:all .15s;-webkit-tap-highlight-color:transparent;
+}
+.rst:active{background:var(--card2);color:var(--accent);border-color:var(--accent)}
+/* 数字参数行（.kv）里的输入框本来固定 118px，给按钮让 10px 出来，行不会被撑破 */
+.kv .tune-input{flex:0 1 118px;width:auto;min-width:70px}
+/* 趋势跨度这一行是 id 选择器定的死宽（96px），加了重置按钮后要允许收缩，否则挤爆标签 */
+#nearTrendWinRow .tune-input{flex:0 1 96px;width:auto;min-width:64px}
+
+/* ═══════════ 参数行（.tune-row 动态重建）的「重置」按钮（3.20.60）═══════════
+   这些行每次轮询都 innerHTML 重建，按钮写死在模板里（见 scopeRenderParams.render）。
+   .tune-input 原来是死宽 118px，加按钮后整行会挤爆：收成可伸缩、给按钮让位。 */
+.tune-line .tune-input{flex:0 1 100px;width:auto;min-width:66px}
+.tune-rst{height:28px;padding:0 8px;border-radius:9px;font-size:11.5px;flex:none}
+
+/* ═══════════════ 3.20.61 后台扫描抑制（蓝牙页，和媒体蓝牙抑制同卡）═══════════════
+   用户：「WiFi 定时停扫 这个和蓝牙抑制放到一起；wifi 用选择连接过的 wifi，
+   定时用时间选择器；注意弹窗和 ui 保持主题一致 好看」。
+   全部吃 CSS 变量，深浅色自动跟随，不写死任何颜色。 */
+.bgstop{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.bgstop-t{font-size:12px;font-weight:700;letter-spacing:1px;color:var(--accent);margin:0 0 4px;padding-left:2px}
+.bgstop .kv{padding:8px 0 4px;align-items:center}
+.bgstop-v{font-size:12px;color:var(--muted);line-height:1.5;padding:0 0 10px 2px;word-break:break-all}
+.btn-mini{
+  flex:none;height:30px;padding:0 12px;border-radius:9px;
+  border:1px solid var(--line);background:var(--card2);color:var(--txt);
+  font-size:12.5px;font-family:inherit;line-height:1;
+  cursor:pointer;transition:border-color .15s,color .15s,background .15s;
+  -webkit-tap-highlight-color:transparent;
+}
+.btn-mini:active{border-color:var(--accent);color:var(--accent)}
+
+/* ── WiFi 多选列表 ── */
+.wlist{
+  max-height:46vh;overflow-y:auto;margin:2px 0 10px;
+  border:1px solid var(--line);border-radius:12px;background:var(--card2);
+}
+.wlist:empty{display:none}
+.wrow{display:flex;align-items:center;gap:10px;padding:12px;border-bottom:1px solid var(--line);cursor:pointer}
+.wrow:last-child{border-bottom:0}
+.wrow:active{background:var(--bg2)}
+.wdot{width:18px;height:18px;border-radius:50%;border:2px solid var(--line);flex:none;position:relative;transition:all .15s}
+.wrow.on .wdot{border-color:var(--accent);background:var(--accent)}
+.wrow.on .wdot::after{content:'';position:absolute;inset:4px;border-radius:50%;background:var(--card)}
+.wname{flex:1;min-width:0;font-size:14px;color:var(--txt);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wtag{flex:none;font-size:11px;color:var(--muted);padding:2px 6px;border-radius:6px;background:var(--bg2)}
+.wrow.on .wtag{color:var(--accent)}
+.wempty{padding:16px 12px;font-size:12.5px;color:var(--muted);line-height:1.6}
+.wmanual{
+  width:100%;box-sizing:border-box;margin:0 0 12px;padding:11px 12px;
+  border:1px solid var(--line);border-radius:11px;background:var(--card2);
+  color:var(--txt);font-size:14px;font-family:inherit;outline:none;
+}
+.wmanual:focus{border-color:var(--accent)}
+
+/* ── 时间滚轮（自绘，不用系统 TimePicker，主题才一致）── */
+.tseg{display:flex;align-items:center;gap:10px;margin:4px 0 10px}
+.tseg-b{
+  flex:1;height:46px;border-radius:12px;border:1px solid var(--line);background:var(--card2);
+  color:var(--txt);font-size:21px;font-weight:700;font-variant-numeric:tabular-nums;
+  font-family:inherit;cursor:pointer;transition:all .15s;-webkit-tap-highlight-color:transparent;
+}
+.tseg-b.on{border-color:var(--accent);color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.15)}
+.tseg-ar{flex:none;color:var(--muted);font-size:16px}
+.tpick{
+  position:relative;display:flex;justify-content:center;align-items:center;height:170px;
+  overflow:hidden;border-radius:14px;
+  -webkit-mask-image:linear-gradient(180deg,transparent 0,#000 26%,#000 74%,transparent 100%);
+          mask-image:linear-gradient(180deg,transparent 0,#000 26%,#000 74%,transparent 100%);
+}
+.tpick-band{
+  position:absolute;left:12%;right:12%;top:calc(50% - 17px);height:34px;border-radius:10px;
+  background:var(--card2);border:1px solid var(--line);pointer-events:none;
+}
+.tpick-col{
+  position:relative;height:100%;width:82px;overflow-y:scroll;
+  scroll-snap-type:y mandatory;scrollbar-width:none;
+  -webkit-overflow-scrolling:touch;
+}
+/* ⚠ 首尾留白必须用**伪元素**、不能用 padding：
+   padding 会让滚动容器自身高度变成 170+136=306，clientHeight 虚高 ⇒
+   最后几项永远滚不到中间（试过的写法）。伪元素参与 scrollHeight 但不影响 clientHeight。 */
+.tpick-col::before,.tpick-col::after{content:'';display:block;height:68px}
+.tpick-col::-webkit-scrollbar{display:none;width:0;height:0}
+.tpick-it{
+  height:34px;line-height:34px;text-align:center;
+  font-size:19px;font-weight:600;font-variant-numeric:tabular-nums;
+  color:var(--muted);scroll-snap-align:center;transition:color .12s;
+}
+.tpick-it.sel{color:var(--txt);font-weight:800}
+.tpick-colon{flex:none;font-size:19px;font-weight:700;color:var(--muted);padding:0 2px}
+
+/* 这两个弹层是三个按钮（取消/清空/保存），.sheet-actions 默认两列会挤成 2+1 */
+.sheet-actions.three{grid-template-columns:1fr 1fr 1fr}
+/* .sheet-card 是 text-align:center，列表里的名字/说明要压回左对齐 */
+.wname,.wempty{text-align:left}
+
+/* ══ ★ 3.20.64：桌面图标选择（三套内置，点一下换） ═══════════════════ */
+/* ★ 3.20.67：图标从 3 项变 4 项（多了「自定义图片」）—— 3 列会排成 3+1（最后一项孤零零一行），
+   改成 2 列 = 整齐的 2×2，缩略图还能大一点。 */
+.icogrid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:12px}
+.icoitem{
+  display:flex;flex-direction:column;align-items:center;gap:6px;
+  padding:12px 6px 10px;border:1px solid var(--line);border-radius:16px;
+  background:var(--card2);cursor:pointer;
+  transition:border-color .15s,transform .1s,box-shadow .15s;
+}
+.icoitem img{width:58px;height:58px;border-radius:16px;display:block}
+.icoitem b{font-size:12px;font-weight:600;color:var(--txt)}
+.icoitem small{font-size:10px;line-height:1.3;color:var(--muted);text-align:center}
+.icoitem.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.icoitem.on b{color:var(--accent)}
+.icoitem:active{transform:scale(.97)}
+
+/* ★ 3.20.65：缩略图取不到时的占位（色块 + 名字首字），绝不留裂图 */
+.icoitem .icoph{
+  width:58px;height:58px;border-radius:16px;
+  display:flex;align-items:center;justify-content:center;
+  font-size:22px;font-weight:700;color:var(--txt);
+  background:linear-gradient(135deg,rgba(127,127,127,.26),rgba(127,127,127,.10));
+  border:1px solid var(--line);
+}
+
+/* ★ 3.20.66：手机本地备份（Download/qinl-car-conf.json）*/
+.confbak{margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:14px;background:var(--card2)}
+.confbak-t{font-size:13px;font-weight:600;color:var(--txt)}
+.confbak-p{font-size:11px;color:var(--muted);margin-top:5px;letter-spacing:.2px}
+.confbak-s{font-size:11px;color:var(--muted);margin-top:6px;line-height:1.55}
+
+/* ═══ 3.20.68：WiFi 与定时 多场景设置页（page-bgstop）═══ */
+.bgp-head{display:flex;align-items:center;gap:10px;margin:2px 0 10px}
+.bgp-back{
+  padding:7px 13px;border:1px solid var(--line);border-radius:12px;
+  background:var(--card2);color:var(--txt);font-size:13px;font-weight:600;
+  font-family:inherit;cursor:pointer;
+}
+.bgp-back:active{transform:scale(.96)}
+.bgp-title{font-size:16px;font-weight:700;color:var(--txt)}
+
+.scenelist{display:flex;flex-direction:column;gap:9px;margin-top:10px}
+.scene{
+  border:1px solid var(--line);border-radius:14px;background:var(--card2);
+  padding:11px 12px;
+}
+.scene.off{opacity:.55}
+.scene-h{display:flex;align-items:center;gap:9px}
+.scene-nm{
+  flex:1;min-width:0;font-size:14px;font-weight:600;color:var(--txt);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.scene-nm.empty{color:var(--sub);font-weight:500}
+.scene-tg{
+  padding:5px 10px;border:1px solid var(--line);border-radius:10px;
+  background:transparent;color:var(--accent);font-size:12px;font-weight:600;
+  font-family:inherit;cursor:pointer;flex:none;
+}
+.scene-tg:active{transform:scale(.95)}
+.scene-del{
+  width:28px;height:28px;flex:none;border:0;border-radius:9px;
+  background:var(--danger-bg);color:var(--danger);font-size:17px;line-height:1;
+  font-family:inherit;cursor:pointer;
+}
+.scene-del:active{transform:scale(.92)}
+.scene-m{
+  display:flex;align-items:center;gap:8px;margin-top:9px;
+  padding-top:9px;border-top:1px dashed var(--line);
+}
+.scene-k{font-size:12px;color:var(--muted);flex:none}
+.scene-thr{
+  width:74px;text-align:center;padding:6px 8px;font-size:13px;font-weight:700;
+  border:1px solid var(--line);border-radius:10px;
+  background:var(--bg3);color:var(--txt);font-family:inherit;
+}
+.scene-u{font-size:11px;color:var(--sub)}
+.scene-cur{margin-left:auto;font-size:11px;color:var(--ok);font-weight:600}
+.scene-cur.weak{color:var(--warn)}
+.scene-time{
+  flex:1;font-size:15px;font-weight:700;color:var(--txt);letter-spacing:.3px;
+}
+.scene-time.empty{color:var(--sub);font-weight:500;font-size:13px}
+.scene-night{font-size:11px;color:var(--muted);font-weight:500}
+
+/* ★ 3.20.68：场景行里的小开关（54×30 那套放不下「名字+按钮」一行）*/
+.scene-sw{
+  width:38px;height:22px;border-radius:12px;flex:none;position:relative;
+  background:var(--card2);border:1px solid var(--line);cursor:pointer;
+  transition:background .2s,border-color .2s;
+}
+.scene-sw i{
+  position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
+  background:var(--sub);display:block;transition:left .2s,background .2s;
+}
+.scene-sw.on{background:var(--ok-bg);border-color:var(--ok-line)}
+.scene-sw.on i{left:18px;background:var(--ok)}
+
+/* ═══ 3.20.68：一键复制（抖音号这类带下划线的 ID，用户照着屏幕手打必错）═══ */
+.kv-cp{cursor:pointer}
+.kv-cp:active{background:var(--card2)}
+.cp-tag{
+  margin-left:7px;padding:2px 7px;border-radius:8px;
+  background:var(--bg3);color:var(--accent);
+  font-size:10px;font-style:normal;font-weight:600;letter-spacing:0;
+  vertical-align:middle;white-space:nowrap;
+}
+.cp-inline{cursor:pointer;border-bottom:1px dashed currentColor}
+.cp-inline:active{opacity:.6}
+
+/* ═══ 3.20.68：抖音名片弹层（点抖音号 = 复制 + 弹这张美化图）═══
+   图本身是 750×1120（比例 0.669）；弹层卡片按 78vw 收窄，手机上高度约 1.34 倍宽，
+   再加两颗按钮 —— 1080p 车机/手机都放得下，不需要滚动。 */
+.dy-card{max-width:330px;padding:18px 18px 16px}
+.dy-pic{
+  display:block;width:100%;height:auto;border-radius:18px;
+  box-shadow:0 10px 30px rgba(0,0,0,.34);
+  background:#4B25C9;          /* 图加载前不留白闪 */
+}
+.dy-card .sheet-actions{margin-top:14px}
+.dy-card .hint{font-size:11.5px;line-height:1.5;min-height:0}
+
+/* ═══ 3.20.82：链路三态（已直连 / 待命 / 未连接）═══
+   环与曲线的判定源换成 ATT 层真证据后，界面必须能表达「登记着、还没连上」这一档；
+   把 standby 和 down 都画成灰，等于把「其实蓝牙在」又藏回去了。
+   颜色口径：绿=已直连，琥珀=待命，灰=未连接（沿用现有 done 绿）。 */
+#btnBleConn.standby{
+  background:rgba(255,180,84,.14);
+  border-color:rgba(255,180,84,.55);
+  color:#ffb454;
+}
+#btnBleConn.standby::before{content:"◌ ";font-weight:700}
+.scope-live-v.link-live{color:#37d07f}
+.scope-live-v.link-standby{color:#ffb454}
+/* 待命时控制卡片角标弱化但不点亮：告诉用户「蓝牙在，还没认证完」。 */
+body.ble-standby .ble-badge{opacity:.45;transform:scale(.92)}

@@ -30,17 +30,17 @@
             android:textColor="?attr/q_text_sub"
             android:textSize="13sp" />
 
-        <!-- ① 小组件实时预览（九改，用户：「把小组件卡片放到设置页最上方，改车控功能后同步更新」）：
-             wsPreviewBox 由 WidgetSettingsActivity.refreshPreview 用 CarWidgetProvider.previewView
-             （RemoteViews 真布局 apply）填充 —— 与桌面小组件同源，改功能/透明度即所见即所得。
-             高度 146dp ≈ 4×2 槽典型高；⚠ 预览里按钮不可点（防在设置页误触控车）。 -->
+        <!-- ★ 3.20.67（用户「桌面小组件设置里面预览渲染有问题」）：
+             高度不再写死 146dp —— 由 WidgetSettingsActivity.refreshPreview 按 320:156
+             （4×2 真卡比例）算出来设置；写死会把中间区压扁、9sp 的字被裁掉。
+             预览里按钮不可点（防在设置页误触控车）。 -->
         <TextView style="@style/SectionHeader"
             android:text="小组件预览" />
 
         <FrameLayout
             android:id="@+id/wsPreviewBox"
             android:layout_width="match_parent"
-            android:layout_height="146dp" />
+            android:layout_height="wrap_content" />
 
         <!-- ② 卡片背景（★★★ 2026-10-16 用户：「卡片背景要能自定义替换」）：
              ⓵ 背景图片 —— 从相册选一张图铺满卡片（底层 ImageView，代码裁圆角）；

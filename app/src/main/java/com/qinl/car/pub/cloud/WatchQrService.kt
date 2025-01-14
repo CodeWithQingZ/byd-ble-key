@@ -384,7 +384,7 @@ object WatchQrService {
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
         // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是判新钥匙的关键第三条件
         //   （官方参考实现 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
-        //   此前从没挖过这个字段 ⇒ PLATE_0004 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
+        //   此前从没挖过这个字段 ⇒ PLATE_0010 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
         val STATE_KEYS = arrayOf("authBluetoothProtocolState", "bluetoothAuthProtocolState")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")
@@ -669,6 +669,15 @@ object WatchQrService {
         )
     }
 
+    /** 安全读取已落盘会话 JSON。即使 SESSION_KEY 缺失 / 存了空串 / 内容损坏，也返回空对象而非抛异常。 */
+    private fun sessionObj(): JSONObject {
+        val s = CredentialManager.get(SESSION_KEY, "{}")
+        if (s.isBlank()) return JSONObject()
+        return try { JSONObject(s) } catch (_: Throwable) { JSONObject() }
+    }
+
+    private fun sessionStr(field: String): String = sessionObj().optString(field, "")
+
     private fun sessionJson(c: WatchApiClient, vin: String): String {
         val o = JSONObject()
         fun p(k: String, v: Any?) {
@@ -707,16 +716,16 @@ object WatchQrService {
 
     /** 车况/云控三件套的取用顺序：本次扫码解析值 → 已落盘会话值（兼容旧会话重存）。 */
     private fun autoTypeOf(): String = lastBasic.optString("autoType", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("auto_type", "") }
+        .ifEmpty { sessionStr("auto_type") }
     private fun energyTypeOf(): String = lastBasic.optString("energyType", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("energy_type", "") }
+        .ifEmpty { sessionStr("energy_type") }
     private fun tboxVersionOf(): String = lastBasic.optString("tboxVersion", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("tbox_version", "") }
+        .ifEmpty { sessionStr("tbox_version") }
     // ★ 3.15.113：车牌/车型（同三件套的取用顺序）
     private fun plateOf(): String = lastBasic.optString("plate", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("plate", "") }
+        .ifEmpty { sessionStr("plate") }
     private fun modelOf(): String = lastBasic.optString("model", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("model", "") }
+        .ifEmpty { sessionStr("model") }
 
     /** OPENAIR 的 remoteMode 依据：vehicleBasic.airType（取不到返回空串 → 调用方按 0 处理）。 */
     private fun airTypeOf(): String {
@@ -725,7 +734,7 @@ object WatchQrService {
         // 兼容嵌套形态 airConditionSet.airType（官方 readVehicleAirType 同款兜底）
         val nested = lastBasic.optJSONObject("airConditionSet")?.optString("airType", "")
         if (!nested.isNullOrEmpty()) return nested
-        return JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("air_type", "")
+        return sessionStr("air_type")
     }
 
     // ───────────────────────── 静默刷新（免再扫）─────────────────────────
@@ -794,7 +803,12 @@ object WatchQrService {
      * ⚠ 不清蓝牙钥匙（dk 单独存放在 CredentialManager 的 BLE 键里，与本会话解耦）。
      */
     fun clearSession() {
-        CredentialManager.put(SESSION_KEY, "")
+        // ★ 3.20.79 修复：之前是 put(SESSION_KEY, "")，会把键**留下一个空字符串值**。
+        //   之后 saveKey→sessionJson→autoTypeOf 读 SESSION_KEY 时，get(key,"{}") 因为键「存在」而返回 ""，
+        //   随即 new JSONObject("") 抛「End of input at character 0 of 」——整个扫码流程在最后一步崩掉，
+        //   表现就是「扫码授权失败」（9001 顶号后任何一次重扫都必崩）。
+        //   正确做法是真正删除键，让 get 回落到默认 "{}"。
+        CredentialManager.remove(SESSION_KEY)
         AppLog.add("[扫码] 会话已失效被清除（云端 9001：其他设备登录）")
     }
 

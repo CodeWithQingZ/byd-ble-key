@@ -18,6 +18,15 @@
          neverForLocation 后同样需要。 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- ★ 3.20.61：读 WiFi 名单（当前 SSID / 保存过的 / 周边扫描）要这个 normal 权限。
+         安装即授予、不弹窗；不声明时 `transportInfo` 会返回 null ⇒
+         「到家自动停后台」永远判不出 SSID（等于功能没生效过），列表也是空的。 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- ★ 3.20.66：配置备份写 /sdcard/Download。
+         Android 10（API 29）起走 MediaStore.Downloads，**完全不需要权限**；
+         这里只为 API 28 及以下留一条，maxSdkVersion 卡住，新系统上不会申请。 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <!-- ★★★ 3.14.43（用户报「切后台/熄屏扫描压根不动作」根因②）：
          去掉 neverForLocation 后，BLE 扫描吃定位权限；而定位权限在**后台**必须
          「始终允许」（ACCESS_BACKGROUND_LOCATION）才生效 —— 只有「仅使用期间」时，
@@ -28,6 +37,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- ★★★ 3.20.73：精确闹钟权限。AutoPause.scheduleWifiRecheck / scheduleResume 已改用
+         setExactAndAllowWhileIdle（Doze 下也准时唤醒）；Android 12 自动授予，Android 13+ 需在
+         「设置→应用→闹钟和提醒」里允许，未授予时代码已回退 setAndAllowWhileIdle，行为不变（仅被延迟）。 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- ★★★ 3.14.196（用户 2026-10-09：「**运动检测要灵敏**」）：
          **活动识别**权限 —— Android 10(API 29) 起，计步器（TYPE_STEP_DETECTOR）归
@@ -98,7 +111,7 @@
     <application
         android:name=".QinlApp"
         android:allowBackup="false"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher_white"
         android:label="BYD 控车"
         android:theme="@style/Theme.QinL"
         android:networkSecurityConfig="@xml/network_security_config">
@@ -111,11 +124,98 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="BYD 控车">
+        </activity>
+
+        <!-- ★★★ 3.20.64（用户 2026-10-30）：「更换图标为白色这个，把其他两个内置，设置里可以更换」。
+             桌面图标运行时改不了，唯一官方做法 = 挂多个 activity-alias（同一入口、不同 icon），
+             用 PackageManager.setComponentEnabledSetting 只留一个。见 IconSwitcher.kt。
+             ⚠ 白色（默认）enabled=true，黑/蓝两个 false。切换后桌面上旧图标会消失、新图标出现，
+                这是系统行为，不是装了两个 App。顺序上原生先启用目标、再禁用其它，避免出现"零入口"瞬间。 -->
+        <activity-alias
+            android:name=".IconWhite"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="true"
+            android:icon="@mipmap/ic_launcher_white"
+            android:label="BYD 控车">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconBlack"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:icon="@mipmap/ic_launcher_black"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconNeon"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:icon="@mipmap/ic_launcher_neon"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- ★★★ 3.20.80（用户）：「保活设置里加个按钮，隐藏最近任务卡片」。
+             三套内置图标的「隐藏入口」镜像：与上面三套同 icon / 同 label / 同 target，
+             唯一区别是 excludeFromRecents=true。开启「隐藏最近任务卡片」时由 IconSwitcher
+             启用对应这套、禁用普通那套 —— App 启动后不进多任务列表，用户无法从最近任务划掉它。
+             ⚠ 默认全部 disabled，与 IconWhite 互斥，运行时只会有 1 个 LAUNCHER 入口生效。 -->
+        <activity-alias
+            android:name=".IconWhiteHidden"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher_white"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconBlackHidden"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher_black"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconNeonHidden"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher_neon"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- ★ 2026-09-25 清理：蓝牙解锁测试页（BleUnlockTestActivity）与林枢协议云端远控页
              （CloudRemoteActivity）已整体删除，不再保留这两个模块：
@@ -182,6 +282,20 @@
              exported=false：只有本应用自己的 AlarmManager 会用到它。 -->
         <receiver
             android:name=".ServiceWatchdogReceiver"
+            android:exported="false" />
+
+        <!-- ★★★ 3.20.68（用户 2026-10-30）：「APP 最耗电的是 CPU 唤醒，能不能在限制的情况下
+             把 CPU 也降低？」—— **WiFi 停扫期间的轻量复核**。
+
+             原来复核用的是 `PendingIntent.getForegroundService(BleScanService)`：每 5 分钟把
+             整个前台服务拉起来跑一遍 onCreate（恢复状态 / 建通知 / 扫描看门狗 / MQTT / 凭据）
+             再 stopSelf —— 为了一个布尔判断先把 App 启动一遍。
+
+             换成这个静态接收器：闹钟由 `PendingIntent.getBroadcast` 投递，进程拉起后只跑
+             onReceive，不建服务、不进通知栏、不连 MQTT。exported=false 足够：投递方是本应用
+             自己创建的 PendingIntent，以本应用身份投递。 -->
+        <receiver
+            android:name=".BgRecheckReceiver"
             android:exported="false" />
 
         <!-- ★★★ 3.14.174：**开机自启接收器**（工程里此前从未有过）。

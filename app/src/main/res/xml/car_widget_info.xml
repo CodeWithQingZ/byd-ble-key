@@ -6,16 +6,22 @@
      + 车模｜行3 控车按钮（6 槽动态）。
      尺寸：minHeight 128dp = 固定内容（padding 22 + 行1 22 + 行2 40 + 行3 36 = 120dp）
      再留 8dp 最小空隙 —— 槽位偏矮时按钮不至于被裁；正常 4×2 槽（≈146dp）下空隙更舒展。
+     ★★★ 3.20.56：卡片改成三段式（标题行 / 中间三栏 / 按钮行），中间区多出左栏 5 枚状态，
+     最小高度需求从 128dp 抬到 148dp：
+       minHeight 148 = padding 22 + 标题行 24 + 中间区 64 + 按钮行(2 间距 + 36) = 148
+       中间区 64dp 刚好装下左栏 5 枚徽章（每枚 ≈11.4dp × 5 + 4 × 0.5dp 间距 ≈ 59dp）。
+     ⚠ 不要把它调回 128：那样中间区只剩 44dp，第 4、5 枚状态会被裁掉一半
+       （4×2 实际槽高一般 145~160dp，正常够用；148 是"最小不裁"的底线）。
      targetCellWidth/Height 给 Android 12+（含 HyperOS）精确 4×2 摆放提示，旧系统自动忽略。
      updatePeriodMillis=30 分钟（系统下限）仅做**兜底重渲染**（只读 App 缓存，不联网）——
      数据策略：只有点刷新钮 / 点控车钮才从云端拉取（见 CarWidgetProvider 头注释）。 -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:minWidth="250dp"
-    android:minHeight="128dp"
+    android:minHeight="148dp"
     android:targetCellWidth="4"
     android:targetCellHeight="2"
     android:minResizeWidth="180dp"
-    android:minResizeHeight="100dp"
+    android:minResizeHeight="120dp"
     android:updatePeriodMillis="1800000"
     android:initialLayout="@layout/car_widget"
     android:previewLayout="@layout/car_widget"
