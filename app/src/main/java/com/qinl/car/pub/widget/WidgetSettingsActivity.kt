@@ -85,7 +85,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
         // ⓪ 小组件预览：圆角描边容器模拟桌面边界 + 初始渲染
         try {
             findViewById<FrameLayout>(R.id.wsPreviewBox).background = GradientDrawable().apply {
-                cornerRadius = dpF(24f)
+                cornerRadius = dpF(com.qinl.car.pub.widget.WidgetCfg.BG_CORNER_DP)
                 setStroke(dp(1), colorAttr(com.qinl.car.pub.R.attr.q_stroke))
             }
         } catch (_: Throwable) {}
@@ -99,6 +99,9 @@ class WidgetSettingsActivity : AppCompatActivity() {
 
         // ① —— ⓷ 卡片主题（白 / 黑 / 跟随系统）
         setupThemeSection()
+
+        // ① —— ⓸ 卡片版式（★ 3.21.08：简约版 / 详情版）
+        setupModeSection()
 
         // ② 车控功能 1..4
         buildSlotRows()
@@ -136,6 +139,56 @@ class WidgetSettingsActivity : AppCompatActivity() {
             try {
                 findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
                     WidgetCfg.setTheme(this, t)
+                    sync()
+                    refreshPreview()
+                    CarWidgetProvider.updateAll(this)
+                }
+            } catch (_: Throwable) {}
+        }
+        sync()
+    }
+
+    /**
+     * ★★★ 3.21.08（用户 2026-11-04）：「在桌面卡片设置里面做一个选择按钮 简约版 / 详情版，
+     * 用户点简约版卡片就渲染成简约，选详情就是现在这样；其他配置需要同步，不另外单独设置。」
+     *
+     * ⇒ 只写一个 `layout_mode` 开关；4 个数据格 / 4 个车控键 / 背景 / 主题 / 不透明度
+     *   **两版共用同一份 prefs**，切版式不碰它们，也不会多出一套设置项。
+     */
+    private fun setupModeSection() {
+        val defs = listOf(
+            R.id.wsModeSimple to WidgetCfg.MODE_SIMPLE,
+            R.id.wsModeDetail to WidgetCfg.MODE_DETAIL,
+        )
+        fun sync() {
+            val cur = try { WidgetCfg.mode(this) } catch (_: Throwable) { WidgetCfg.MODE_DETAIL }
+            defs.forEach { (id, m) ->
+                try {
+                    findViewById<com.google.android.material.button.MaterialButton>(id).apply {
+                        /* ★★★ 3.21.26（用户 2026-11-04「桌面卡片设置里也采用…去除边框」）：
+                           原来靠 1dp/2dp 描边区分选中，跟"去边框"的新风格打架。
+                           现在改成**填充块**：选中 = 强调色实底 + 白字；未选中 = 卡片底色 + 次级字。
+                           圆角 18dp，与前端按钮、与小组件按钮（16dp）同一族。 */
+                        val sel = cur == m
+                        cornerRadius = dp(18)
+                        strokeWidth = 0
+                        backgroundTintList = android.content.res.ColorStateList.valueOf(
+                            try { colorAttr(if (sel) R.attr.q_accent else R.attr.q_surface) }
+                            catch (_: Throwable) { android.graphics.Color.TRANSPARENT }
+                        )
+                        setTextColor(
+                            if (sel) android.graphics.Color.WHITE
+                            else try { colorAttr(R.attr.q_text_sub) }
+                            catch (_: Throwable) { android.graphics.Color.GRAY }
+                        )
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+        defs.forEach { (id, m) ->
+            try {
+                findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
+                    WidgetCfg.setMode(this, m)
                     sync()
                     refreshPreview()
                     CarWidgetProvider.updateAll(this)

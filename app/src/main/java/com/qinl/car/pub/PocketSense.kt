@@ -83,6 +83,15 @@ object PocketSense {
     @Volatile private var proximityRaw = -1f
     @Volatile private var lightRaw = -1f
 
+    /** ★ 3.20.94：探测到的"本机到底有没有传感器"的真话，给界面用，不再只会说"没有传感器"。 */
+    @Volatile private var probeAll = 0            // SensorManager 报出来的传感器总数
+    @Volatile private var probeProxName = ""      // 距离传感器的系统名（空=系统没给）
+    @Volatile private var probeLightName = ""     // 光感传感器的系统名（空=系统没给）
+    @Volatile private var probeWhy = ""           // 不可用时的人类可读原因
+    @Volatile private var probed = false          // 是否真的探过（区分"探到 0 个"和"从没探过"）
+    @Volatile private var proxRegOk = false       // registerListener 的返回值为真才算注册成功
+    @Volatile private var lightRegOk = false
+
     private var sm: SensorManager? = null
     private var proxSensor: Sensor? = null
     private var lightSensor: Sensor? = null
@@ -144,14 +153,51 @@ object PocketSense {
         pendingWant = null
         proxAvailable = false
         lightAvailable = false
+        proxRegOk = false
+        lightRegOk = false
+        probeAll = 0
+        probeProxName = ""
+        probeLightName = ""
+        probeWhy = ""
+        probed = false
         AppLog.add("[口袋遮挡] ■ 已停止（补偿还原为 0）")
     }
 
     fun isAvailable(): Boolean = proxAvailable || lightAvailable
 
+    /**
+     * ★ 3.20.94（用户 2026-11-04「我手机是有这个硬件功能的，你没申请权限反倒说手机不支持」）：
+     *
+     * 之前界面只有一句「本机没有距离/光感传感器」，等于把"系统把传感器关了 / ROM 屏蔽了 /
+     * registerListener 返回 false"全糊成一句谎话。现在把**探测到的原始事实**原样交出去：
+     *   · all         SensorManager 里一共有多少个传感器（0 ⇒ 系统级「传感器已关闭」）
+     *   · proxName    距离传感器的系统名（空 ⇒ getDefaultSensor 真没返回）
+     *   · lightName   光感传感器的系统名
+     *   · proxReg     注册结果（getDefaultSensor 有、但 registerListener 返回 false 是另一回事）
+     *   · why         拼好的原因
+     *
+     * ⚠ 这两个传感器**不需要任何运行时权限**（Android 从来没有为 TYPE_PROXIMITY/TYPE_LIGHT
+     *   设过权限）。拿不到只可能是：硬件没有 / 系统「传感器已关闭」/ 被 ROM 屏蔽 / 注册被拒。
+     */
+    fun probeJson(): String = try {
+        org.json.JSONObject()
+            .put("probed", if (probed) 1 else 0)
+            .put("all", probeAll)
+            .put("proxName", probeProxName)
+            .put("lightName", probeLightName)
+            .put("prox", if (proxAvailable) 1 else 0)
+            .put("light", if (lightAvailable) 1 else 0)
+            .put("proxReg", if (proxRegOk) 1 else 0)
+            .put("lightReg", if (lightRegOk) 1 else 0)
+            .put("why", probeWhy)
+            .toString()
+    } catch (_: Throwable) {
+        "{}"
+    }
+
     /** 诊断/界面用的一句话状态。 */
     fun stateLabel(): String {
-        if (!isAvailable()) return "本机无传感器（不启用）"
+        if (!isAvailable()) return if (probeWhy.isNotEmpty()) probeWhy else "本机无传感器（不启用）"
         val src = if (proxAvailable) "距离" else "光感"
         val on = if (inPocket) "遮挡中" else "未遮挡"
         val pv = if (proximityRaw >= 0f) "${proximityRaw.toInt()}cm" else "—"
@@ -201,21 +247,41 @@ object PocketSense {
         val mgr = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         sm = mgr
         try { mgr?.unregisterListener(listener) } catch (_: Throwable) {}
+        proximityRaw = -1f
+        lightRaw = -1f
+        proxRegOk = false
+        lightRegOk = false
         if (mgr == null) {
             proxAvailable = false
             lightAvailable = false
+            probeAll = 0
+            probeWhy = "系统没有传感器服务（SensorManager 为 null）"
             AppLog.add("[口袋遮挡] 没有传感器服务 → 不启用（行为与之前完全一致）")
             return
         }
+
+        /* ★ 3.20.94：先把本机传感器名单完整探一遍 —— 这是"手机到底有没有"的唯一可信来源。
+           `SensorManager.getSensorList(TYPE_ALL)` 在「传感器已关闭」(Android 12+ 开发者选项)
+           时返回**空列表**，这是可判定的，不用猜。 */
+        var all = 0
+        try { all = mgr.getSensorList(Sensor.TYPE_ALL)?.size ?: 0 } catch (_: Throwable) { all = 0 }
+        probeAll = all
+        probed = true
+
         proxSensor = try { mgr.getDefaultSensor(Sensor.TYPE_PROXIMITY) } catch (_: Throwable) { null }
         lightSensor = try { mgr.getDefaultSensor(Sensor.TYPE_LIGHT) } catch (_: Throwable) { null }
+        probeProxName = try { proxSensor?.name ?: "" } catch (_: Throwable) { "" }
+        probeLightName = try { lightSensor?.name ?: "" } catch (_: Throwable) { "" }
 
+        // ⚠ registerListener 返回 boolean。之前直接 try{...; true} 忽略返回值，
+        //   系统拒绝注册时仍被记成"可用" —— 现在按返回值判。
         proxAvailable = if (proxSensor != null) {
             try {
-                mgr.registerListener(listener, proxSensor, SensorManager.SENSOR_DELAY_NORMAL)
-                true
+                proxRegOk = mgr.registerListener(listener, proxSensor, SensorManager.SENSOR_DELAY_NORMAL)
+                if (!proxRegOk) AppLog.add("[口袋遮挡] 距离传感器注册被系统拒绝（registerListener=false）")
+                proxRegOk
             } catch (t: Throwable) {
-                AppLog.add("[口袋遮挡] 距离传感器注册失败（${t.javaClass.simpleName}）")
+                AppLog.add("[口袋遮挡] 距离传感器注册失败（${t.javaClass.simpleName}: ${t.message}）")
                 false
             }
         } else false
@@ -223,16 +289,36 @@ object PocketSense {
         // 光感只在没有距离传感器时才注册（省一路回调；有距离传感器时它已经够用）。
         lightAvailable = if (!proxAvailable && lightSensor != null) {
             try {
-                mgr.registerListener(listener, lightSensor, SensorManager.SENSOR_DELAY_NORMAL)
-                true
+                lightRegOk = mgr.registerListener(listener, lightSensor, SensorManager.SENSOR_DELAY_NORMAL)
+                if (!lightRegOk) AppLog.add("[口袋遮挡] 光感注册被系统拒绝（registerListener=false）")
+                lightRegOk
             } catch (t: Throwable) {
-                AppLog.add("[口袋遮挡] 光感注册失败（${t.javaClass.simpleName}）")
+                AppLog.add("[口袋遮挡] 光感注册失败（${t.javaClass.simpleName}: ${t.message}）")
                 false
             }
         } else false
 
+        probeWhy = when {
+            all == 0 -> "系统关闭了传感器（Android 12+ 开发者选项「传感器已关闭 / Sensors off」，或 ROM 屏蔽）"
+            proxAvailable -> ""
+            lightAvailable -> ""
+            proxSensor == null && lightSensor == null ->
+                "本机 $all 个传感器里确实没有距离/光感（硬件没有或驱动未暴露）"
+            proxSensor != null && !proxRegOk ->
+                "距离传感器存在（$probeProxName）但系统拒绝注册（多半是后台限制或省电策略）"
+            lightSensor != null && !lightRegOk ->
+                "光感存在（$probeLightName）但系统拒绝注册（多半是后台限制或省电策略）"
+            else -> "没有可用的距离/光感传感器"
+        }
+
+        AppLog.add(
+            "[口袋遮挡] 探针：共 $all 个传感器｜距离=" +
+                (if (probeProxName.isEmpty()) "无" else "${probeProxName}(注册=$proxRegOk)") +
+                "｜光感=" + (if (probeLightName.isEmpty()) "无" else "${probeLightName}(注册=$lightRegOk)")
+        )
+
         if (!proxAvailable && !lightAvailable) {
-            AppLog.add("[口袋遮挡] 本机没有可用的距离/光感传感器 → 不启用（补偿恒 0）")
+            AppLog.add("[口袋遮挡] 不启用（补偿恒 0）：$probeWhy")
             return
         }
         AppLog.add(

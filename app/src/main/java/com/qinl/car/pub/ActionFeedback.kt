@@ -163,7 +163,16 @@ object ActionFeedback {
              自定义音形同虚设。现在：动作先映射到对应按钮（unlock→解锁按钮、lock/far→锁车按钮…），
              **该按钮配了自定义音就播它**；没配回落官方原声。让位规则不变（手动已播 → 这里闭嘴）。 */
         if (soundEnabled(ctx) && !BtnSoundMark.justPlayed(action)) {
-            if (!playCustomForAction(ctx, action)) playOfficial(ctx, action, ok)
+            /* ★★★ 3.21.16（用户 2026-11-04「点击后发送成功是成功音效，失败是失败音效」）：
+               点击时那一声已删（见 app.js 首页按钮），report 成为**唯一**发声点。
+               · 成功 → 该按钮自定义音优先，没配走官方成功音；
+               · 失败 → **一律官方失败音**。自定义音只有一段，成功失败都播它就等于
+                 用户听不出"到底成没成"，违背本次要求。 */
+            if (ok && playCustomForAction(ctx, action)) {
+                // 成功且配了自定义音：只播这一段
+            } else {
+                playOfficial(ctx, action, ok)
+            }
         }
     }
 
@@ -223,6 +232,16 @@ object ActionFeedback {
      */
     private fun playCustomForAction(ctx: Context, action: String): Boolean {
         val act = customActFor(action) ?: return false
+        /* ★★★ 3.20.83（用户：「自定义音效点了『默认』不恢复」）：
+           以前只看「文件在不在」—— 用户在音效面板点了「默认」后，文件若残留
+           （旧版本升级 / delBtnSound 删除失败），自动控车 / 锁屏卡片 / 通知栏就一直播自定义音。
+           现在先问原生偏好：该按钮明确选了「默认」（qinl_btnsnd id.<act> 存在且 ≠ custom）
+           ⇒ 直接回落官方音。偏好为空（老用户 / 旧版本）保持原判：文件在就播。 */
+        val pid = try {
+            ctx.getSharedPreferences("qinl_btnsnd", android.content.Context.MODE_PRIVATE)
+                .getString("id.$act", "")
+        } catch (_: Throwable) { null } ?: ""
+        if (pid.isNotEmpty() && pid != "custom") return false
         val f = customSoundFile(ctx, act)
         if (!f.isFile || f.length() <= 0L) return false
         val v = customVol(ctx, act) / 100f
@@ -233,7 +252,7 @@ object ActionFeedback {
                 mp.setDataSource(f.absolutePath)
                 mp.setAudioAttributes(
                     android.media.AudioAttributes.Builder()
-                        .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                         .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build()
                 )
@@ -268,15 +287,32 @@ object ActionFeedback {
      * ⚠ 必须主线程：MediaPlayer 的回调（onCompletion / onError）投到当前线程 Looper，
      *   BLE 回调线程没有 Looper → 回调永远不来 → 实例泄漏。这里统一 post。
      */
-    private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
-        // ★★★ 3.15.94（用户）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
+    internal fun playOfficial(ctx: Context, action: String, ok: Boolean) {
+        // ★★★ 3.20.90（用户「默认的控制提示音还是走媒体通道，自定义没问题」）：
+        //   根因 = **顺序错了**。原来写的是
+        //       mp = MediaPlayer.create(ctx, resId)   // create() 内部已经把实例 prepare 完了
+        //       mp.setAudioAttributes(...RINGTONE)    // 对已 prepare 的实例**不生效**
+        //   Android 要求 setAudioAttributes 必须在 prepare 之前 ⇒ 它一直保持 create 时的默认
+        //   属性 USAGE_MEDIA，所以官方音全部走媒体通道；而自定义音那条是用
+        //   `new MediaPlayer() → setDataSource → setAudioAttributes → prepare`，顺序对，所以正常。
+        //   现在照自定义音的手工顺序重写，两条路都落在铃声道。
         val resId = officialRes(action, ok)
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null
             try {
-                mp = MediaPlayer.create(ctx.applicationContext, resId)
-                if (mp == null) { playTone(ctx, action, ok); return@post }
-                mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
+                mp = MediaPlayer()
+                // ① 先定属性（必须在 setDataSource / prepare 之前）
+                mp.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                // ② 再挂数据源。用 openRawResourceFd 而不是 android.resource:// URI ——
+                //    后者要走 ContentResolver，个别 ROM 上对 raw 的映射不稳。
+                val afd = ctx.applicationContext.resources.openRawResourceFd(resId)
+                if (afd == null) { mp.release(); playTone(ctx, action, ok); return@post }
+                afd.use { mp.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
                 mp.setOnCompletionListener { p ->
                     try { p.release() } catch (_: Throwable) {}
                 }
@@ -285,6 +321,7 @@ object ActionFeedback {
                     playTone(ctx, action, ok)          // 官方音播不出来 → 合成音兜底
                     true
                 }
+                mp.prepare()
                 mp.start()
             } catch (_: Throwable) {
                 try { mp?.release() } catch (_: Throwable) {}
@@ -572,7 +609,7 @@ object ActionFeedback {
         Thread {
             var tg: ToneGenerator? = null
             try {
-                tg = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+                tg = ToneGenerator(AudioManager.STREAM_RING, 80)
                 fun beep(tone: Int, ms: Int, gap: Long = 160) {
                     tg?.startTone(tone, ms)
                     Thread.sleep(ms + gap)

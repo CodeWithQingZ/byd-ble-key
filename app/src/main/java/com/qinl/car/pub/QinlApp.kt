@@ -19,6 +19,9 @@ class QinlApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashHandler.install(this)
+        // ★★★ 3.21.03：主线程卡顿看门狗 —— 卡住超过 2.5 秒就把主线程调用栈写进日志，
+        //   下次「界面不刷新、点不动」时不用再猜，导出诊断日志直接看卡在哪个方法。
+        try { MainThreadWatchdog.start() } catch (_: Throwable) {}
         // 版本号供日志使用（AppLog 里不能直接用 BuildConfig：AGP 8 默认关闭 buildConfig）
         try {
             @Suppress("DEPRECATION")
@@ -293,7 +296,7 @@ class QinlApp : Application() {
         // ★★★ 3.14.149（实机铁证：公版「划掉后台就没反应」）：
         //   **进程被任何原因拉起时，必须把蓝牙守护服务一起拉回来。**
         //
-        //   证据（用户车机 02:00:00:00:00:20，3.14.148）：
+        //   证据（用户车机 02:00:00:00:00:0A，3.14.148）：
         //     20:12:11 本方法跑了（连打 4 行「启动⓪」），但**服务没起** ——
         //     之后 64 秒零日志（连每秒一条的「靠近诊断」都停），直到 20:13:15
         //     用户手动打开 App（走 MainActivity 的「启动④」）才恢复。

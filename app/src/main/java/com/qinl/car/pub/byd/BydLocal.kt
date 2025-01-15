@@ -682,6 +682,10 @@ object BydLocal {
     @Volatile private var vehModel: String = ""
     @Volatile private var vehAt: Long = 0L
     @Volatile private var vehOk: Boolean = false
+    /** 上次「空调开/关」判定链，用于日志去重（3.20.87）。 */
+    @Volatile private var lastAcJudge: String = ""
+    /** HVAC 字段清单是否已记过一次（3.20.89，只记一次，别刷屏）。 */
+    @Volatile private var hvacKeysLogged: Boolean = false
     private const val VEH_TTL_OK = 60 * 60_000L      // 成功：1 小时
     private const val VEH_TTL_FAIL = 5 * 60_000L     // 失败：5 分钟内不重试（别拖慢每次刷新）
 
@@ -996,7 +1000,7 @@ object BydLocal {
         val leftMin = if (h != null && m != null) h * 60 + m else null
 
         val out = LinkedHashMap<String, Any?>()
-        // ★★★ 3.16.31（2026-10-17，PLATE_0007 02:00:00:00:00:07 实机日志铁证）：
+        // ★★★ 3.16.31（2026-10-17，测试车165 02:00:00:00:00:0B 实机日志铁证）：
         //   **空壳车况必须标记为 stale，绝不能拿去判「已达成」。**
         //   实证（同一次自动锁车，相隔 2 秒的两份报文）：
         //     · EP_REALTIME_REQUEST 的响应 → 114 字段、onlineStatus=-1、time=0、elecPercent=0、
@@ -1023,7 +1027,7 @@ object BydLocal {
         out["fuel_range"] = rawNum("oilEndurance")
         out["mileage"] = rawNum("totalMileage")
         // ★★★ 3.16.34（用户 2026-10-18 报「里程问题依旧错误，改了好几次了」）：
-        //   实锤：PLATE_0025 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
+        //   实锤：测试车065 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
         //   **比亚迪云端自己把混动里程发成脏数据**（比总里程还大，物理不可能）。
         //   前端「纯电 = 总 − 混动」如实计算 ⇒ 显示 −69508。App 不造数，但也不该把
         //   云端的脏数据原样摆到界面上。兜底：**混动 > 总里程 ⇒ 判为云端脏值，丢弃**：
@@ -1208,24 +1212,79 @@ object BydLocal {
         //   已删除。该字段实测**恒为 0**（开双闪也不变）⇒ 云端不上报双闪状态，留着无用。
 
         // ── 空调 / 座舱（hvac 拿不到就整组 null，界面显示"未上报"，不写"已关闭"）──
-        // ⚠ 空调开关的编码（2026-09-16 实测，SKILL 里有记录）：**1 = 关 / 2 = 开**。
-        //   写成 ==1 会把空调状态整个反过来（车里空调明明开着，界面显示已关）。
-        val acSwitch = hvacNum("ac_switch", "acSwitch", "airRunState")
-        out["air_on"] = if (acSwitch == null) null else (acSwitch.toInt() == 2)
-        out["in_car_temp"] = saneTemp(hvacNum("temp_in_car", "tempInCar", "tempInCarAccuracy"))
-        out["out_car_temp"] = saneTemp(hvacNum("temp_out_car", "tempOutCar", "tempOutCarAccuracy"))
-        out["ac_set_temp"] = saneTemp(hvacNum("main_setting_temp_new", "mainSettingTempNew",
+        // ★★★ 3.20.89：判据全部收回到 **HVAC 子树**，并改用官方模型里的真实字段名。
+        //   依据 pybyd_china/models/hvac.py（官方对照分析的权威模型）：
+        //     · `status`               HvacOverallStatus      **ON=1 / OFF=2** ← 空调总开关（库函数 is_ac_on 读它）
+        //     · `air_conditioning_mode` AirConditioningMode   **OFF=0 / AUTO=1 / MANUAL=2**
+        //     · `wind_position`        HvacWindPosition       **OFF=0 / POSITION_1..7** ← 风量档位（0=没吹）
+        //     · `ac_switch`            AcSwitch              枚举只定义 UNKNOWN=-1（语义不明，只作末位兜底）
+        //   两个致命坑（都是这次"空调关着却显示开"的嫌疑）：
+        //   ① 官方 `HvacStatus._unwrap_status_now()` 明写：**真正 HVAC 数据在 `statusNow` 子树里**。
+        //      顶层若还有 `status`，那是**业务状态码（1=成功）** —— 拿它判空调必然恒「开」。
+        //      ⇒ 只在「确认含 HVAC 专属字段」的节点里取 status。
+        //   ② `firstWind` 是**控制指令**里的设定风量（关空调后仍保留上次档位），不是状态；
+        //      状态侧要用 `wind_position`（OFF=0）。
+        //   ③ `air_run_state` 官方语义是 AirCirculationMode（内外循环），**永远不参与开关判定**。
+        val hvacNode: Map<*, *>? = when {
+            hvac == null -> null
+            hvac["statusNow"] is Map<*, *> -> hvac["statusNow"] as Map<*, *>
+            hvac["raw"] is Map<*, *> -> hvac["raw"] as Map<*, *>
+            else -> hvac
+        }
+        val hvacMarkKeys = listOf(
+            "wind_position", "windPosition", "ac_switch", "acSwitch",
+            "air_conditioning_mode", "airConditioningMode", "cycle_choice", "cycleChoice",
+            "main_setting_temp", "mainSettingTemp", "temp_in_car", "tempInCar",
+        )
+        val nodeHasHvac = hvacNode != null && hvacMarkKeys.any { hvacNode.containsKey(it) }
+        fun nodeNum(vararg ks: String): Double? {
+            if (hvacNode == null) return null
+            for (k in ks) {
+                val v = hvacNode[k] ?: continue
+                val d = when (v) { is Number -> v.toDouble(); is String -> v.trim().toDoubleOrNull(); else -> null }
+                if (d != null && d.isFinite()) return d
+            }
+            return null
+        }
+        /** HVAC 子树优先，取不到再回落到顶层 hvac（兼容两种返回层级）。 */
+        fun acNum(vararg ks: String): Double? = nodeNum(*ks) ?: hvacNum(*ks)
+
+        val hStatus = if (nodeHasHvac) nodeNum("status") else null
+        val hMode = nodeNum("air_conditioning_mode", "airConditioningMode")
+        val hWindPos = nodeNum("wind_position", "windPosition")
+        val hAcSw = nodeNum("ac_switch", "acSwitch")
+        out["air_on"] = when {
+            hStatus == 1.0 -> true
+            hStatus == 2.0 -> false
+            hMode == 0.0 -> false
+            hMode != null && hMode >= 1.0 && hMode <= 2.0 -> true
+            hWindPos == 0.0 -> false
+            hWindPos != null && hWindPos >= 1.0 && hWindPos <= 7.0 -> true
+            hAcSw == 1.0 -> false
+            hAcSw == 2.0 -> true
+            else -> null
+        }
+        // 判定链留痕（结论变化才记一条）+ 首次把 HVAC 键名摊开 —— 再不对就不用猜了，直接看日志。
+        run {
+            val tag = "status=$hStatus mode=$hMode windPos=$hWindPos acSwitch=$hAcSw hasHvac=$nodeHasHvac → air_on=${out["air_on"]}"
+            if (tag != lastAcJudge) {
+                lastAcJudge = tag
+                AppLog.add("空调判定：$tag")
+                if (hvacNode != null && !hvacKeysLogged) {
+                    hvacKeysLogged = true
+                    AppLog.add("空调字段清单（${hvacNode.size} 项）：" + hvacNode.keys.joinToString(","))
+                }
+            }
+        }
+        out["in_car_temp"] = saneTemp(acNum("temp_in_car", "tempInCar", "tempInCarAccuracy"))
+        out["out_car_temp"] = saneTemp(acNum("temp_out_car", "tempOutCar", "tempOutCarAccuracy"))
+        out["ac_set_temp"] = saneTemp(acNum("main_setting_temp_new", "mainSettingTempNew",
             "main_setting_temp", "mainSettingTemp", "tempMainSettingTempAccuracy"))
-        out["ac_wind_pos"] = hvacNum("wind_position", "windPosition")
-        out["ac_cycle"] = hvacNum("cycle_choice", "cycleChoice")
-        out["ac_front_defrost"] = hvacNum("front_defrost_status", "frontDefrostStatus")
-        // 真实风量档（1-7）：接口放在 hvac 的 raw 里。**只在 1~7 之间才算真值**
-        //（0 表示"没开风"，-1 之类是哨兵，都不能当档位显示）
-        val hvacRaw = hvac?.get("raw") as? Map<*, *>
-        val wind = listOf("firstWind", "secondWind").firstNotNullOfOrNull { hvacRaw?.get(it) }
-            ?: hvacNum("firstWind", "windLevel")
-        out["ac_wind"] = (wind as? Number)?.toDouble()?.takeIf { it >= 1.0 && it <= 7.0 }
-            ?: (wind?.toString()?.trim()?.toDoubleOrNull()?.takeIf { it >= 1.0 && it <= 7.0 })
+        out["ac_wind_pos"] = acNum("wind_position", "windPosition")
+        out["ac_cycle"] = acNum("cycle_choice", "cycleChoice")
+        out["ac_front_defrost"] = acNum("front_defrost_status", "frontDefrostStatus")
+        // 风量档（1-7）显示值；0 / 越界 / null 都不当档位显示（判定已在上面 air_on 用 wind_position）
+        out["ac_wind"] = hWindPos?.takeIf { it >= 1.0 && it <= 7.0 }
 
         // 车牌 / 车型：车况接口不给 —— 来自「车辆列表」的 autoPlate / modelName（见 refreshVehicleInfo）。
         //   取不到才退回本机手填值（老版本可能在设置页填过）。两者都没有就 null（界面显示"——"）。

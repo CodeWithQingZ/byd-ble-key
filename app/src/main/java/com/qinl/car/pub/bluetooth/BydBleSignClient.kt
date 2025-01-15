@@ -187,7 +187,7 @@ class BydBleSignClient private constructor(private val context: Context) {
          *   所以这里把 keyAt(i) 还原成前 2 字节、再拼上 4 字节 payload，合成 6 字节 MAC。
          *
          *   ⇒ 车机的**广播地址**是随机的、每次会变（实测同一真身出现过
-         *     `02:00:00:00:00:26` / `02:00:00:00:00:27` 两个地址），但这段「真身」不变；
+         *     `02:00:00:00:00:02` / `02:00:00:00:00:0D` 两个地址），但这段「真身」不变；
          *     云端下发的 `bluetoothMacAddress` 正是这个真身。
          *     **以前把它当「连接地址」用 ⇒ 永远找不到车**（用户原话：「压根就不存在」）。
          *
@@ -229,7 +229,7 @@ class BydBleSignClient private constructor(private val context: Context) {
          *   ⇒ Android 的 `manufacturerSpecificData` 已经把 companyId 剥掉，其 `valueAt(i)` 直接就是
          *   **这 4 字节身份**（偏移 0、长度 4）。本函数原样吐出它的十六进制（例：`da57faad`）。
          *   官方 L3 的「车Id」即此 4 字节；[mfrIdentityMac] 把 companyId 拼回前 2 字节后，
-         *   正好还原成 6 字节真身 MAC（02:00:00:00:00:28）—— 二者是**同一身份**，只是表示形式不同。
+         *   正好还原成 6 字节真身 MAC（02:00:00:00:00:06）—— 二者是**同一身份**，只是表示形式不同。
          *
          *   取不到（非 BYD 服务 / 无厂商数据）返回 ""。
          *

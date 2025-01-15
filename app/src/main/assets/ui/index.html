@@ -16,6 +16,23 @@
 
 <body>
 
+<svg style="display: none">
+  <filter id="glass-distortion" x="0%" y="0%" width="100%" height="100%" filterUnits="objectBoundingBox">
+    <feTurbulence type="fractalNoise" baseFrequency="0.001 0.005" numOctaves="1" seed="17" result="turbulence" />
+    <feComponentTransfer in="turbulence" result="mapped">
+      <feFuncR type="gamma" amplitude="1" exponent="10" offset="0.5" />
+      <feFuncG type="gamma" amplitude="0" exponent="1" offset="0" />
+      <feFuncB type="gamma" amplitude="0" exponent="1" offset="0.5" />
+    </feComponentTransfer>
+    <feGaussianBlur in="turbulence" stdDeviation="3" result="softMap" />
+    <feSpecularLighting in="softMap" surfaceScale="5" specularConstant="1" specularExponent="100" lighting-color="white" result="specLight">
+      <fePointLight x="-200" y="-200" z="300" />
+    </feSpecularLighting>
+    <feComposite in="specLight" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="litImage" />
+    <feDisplacementMap in="SourceGraphic" in2="softMap" scale="50" xChannelSelector="R" yChannelSelector="G" />
+  </filter>
+</svg>
+
 <div class="app">
 
 
@@ -442,7 +459,7 @@
 
         <!-- ★★★ 3.15.40（用户 2026-10-10）：「取消空调预约功能」—— 预约时间滑条整块删除。 -->
 
-        <div class="ac-hint" id="acBookTip">立即开启，运行 N 分钟后自动停止</div>
+        <div class="ac-hint" id="acBookTip" data-keep="1">立即开启，运行 N 分钟后自动停止</div>
 
 
 
@@ -676,7 +693,7 @@
 
       <!-- ① 示波器 -->
 
-      <div class="card">
+      <div class="card" id="bleTabScope">
 
         <div class="sec-inline">蓝牙信号波形<span class="sec-now" id="scopeMac">--</span></div>
 
@@ -700,13 +717,13 @@
 
           </div>
 
-          <div class="scope-hint" id="scopeHint">双指缩放 15 秒 ~ 10 分钟 · 单指左右拖动看历史 · 双击还原 · 长按 绿/橙 阈值线上下拖动设定</div>
+          <div class="scope-hint" id="scopeHint" data-keep="1">双指缩放 15 秒 ~ 10 分钟 · 单指左右拖动看历史 · 双击还原 · 长按 绿/橙 阈值线上下拖动设定</div>
 
         </div>
 
         <div class="scope-live">
 
-          <div class="scope-live-item"><span class="scope-live-k">连接</span><span class="scope-live-v" id="scopeConn">--</span></div>
+          <div class="scope-live-item"><span class="scope-live-hd"><span class="scope-live-k">连接</span><span class="qmark" id="qConn">?</span></span><span class="scope-live-v" id="scopeConn">--</span></div>
 
           <div class="scope-live-item"><span class="scope-live-k">信号</span><span class="scope-live-v accent" id="scopeRssi">--</span></div>
 
@@ -722,6 +739,17 @@
 
         </div>
 
+      </div>
+
+      <!-- ★★★ 3.20.99（用户 2026-11-04）：「示波器保持不变，在示波器下面显示横向标签，
+           把设置或者自定义功能归类的横向标签，做好看和 App 风格一样」。
+           ⇒ 示波器常驻顶部（调参时不用来回切），标签只切下面的设置卡：
+             波形调整 / 走近解锁 / 离开锁车 / 其它。 -->
+      <div class="ble-tabs no-swipe" id="bleTabs">
+        <button class="ble-tab on" data-tab="tune">波形调整</button>
+        <button class="ble-tab" data-tab="near">走近解锁</button>
+        <button class="ble-tab" data-tab="far">离开锁车</button>
+        <button class="ble-tab" data-tab="misc">其它</button>
       </div>
 
 
@@ -746,15 +774,17 @@
 
              并把范围卡死在 100~1000 —— 3.16.72 担心的"调到 2000 会把判定调坏"由上限兜住。 -->
 
-      <div class="card foldable folded">
+      <div class="card" id="bleTabTune">
 
-        <div class="sec-inline fold-head">波形采样调整</div>
+        <div class="sec-inline">波形调整</div>
 
         <div class="fold-body">
 
           <div class="kv switch-row"><span class="kv-k">息屏取样本</span>
 
             <span class="switch" id="swDiagKeep"><i></i></span></div>
+
+          <div class="hint">开着时，屏幕熄灭后仍按采样间隔继续取信号强度并画进波形，事后能回看整个走近过程；代价是待机耗电略增。平时关掉，只在排查问题或调阈值时打开。</div>
 
           <div id="scopeTuneBody">
 
@@ -803,83 +833,32 @@
 
       <!-- ③ 控车设置 -->
 
-      <div class="card foldable folded">
+            <div class="card" id="bleTabNear" style="display:none">
 
-        <div class="sec-inline fold-head">控车设置</div>
+        <div class="sec-inline">走近解锁</div>
 
         <div class="fold-body">
 
-          <div class="kv switch-row"><span class="kv-k">走近自动解锁</span>
+<div class="kv switch-row"><span class="kv-k">走近自动解锁</span>
 
             <span class="switch" id="swNear"><i></i></span></div>
 
-          <div class="kv switch-row"><span class="kv-k">离开自动锁车</span>
+          <!-- ★★★ 3.20.95（用户 2026-11-04）：「这三个只应该放出来一个 就是云端解锁兜底
+               做成开关的形式 应该放到自动靠近解锁下面」。
+               ble.unlockCloudFallback = 自动解锁时蓝牙帧确定没发出去（车没收到）→ 云端补发一次。
+               另外两项（ble.liveWatchdog 连上未认证强制重建 / ble.recoveryVerbose 自愈详细日志）
+               从界面撤掉：它们是自愈内部阈值，默认就是开着的，放出来只会让人误关出问题。
+               参数仍在 AdvancedConfig 里，dump() / advSet 照旧可读写，诊断包照样带。 -->
+          <div class="kv switch-row"><span class="kv-k">云端解锁兜底</span>
 
-            <span class="switch" id="swFar"><i></i></span></div>
+            <span class="switch" id="swUnlockCloudFb"><i></i></span></div>
 
-          <!-- ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电**（2 选 1 指令）。
+          <div class="hint" id="unlockCloudFbHint">
+            <b>开</b> = 自动解锁时蓝牙帧确认没发出去（车没收到），立刻云端补发一次；车机明确拒绝的不补发。
 
-               用户原话：「自动上电 指令0x02 或者 开空调指令 做成2选1。只要确保蓝牙连接状态，
-               用户拉车门，获取到这个拉车门这个状态就可以。然后用户选择指令 0x02，
-               或者开空调，这里去发送启动。」
-
-               · 开关默认关（不碰存量用户）；
-               · 开 ⇒ 解锁后 60 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
-               · 指令由用户在这里 2 选 1：上电(0x02) / 开空调(0x03)。
-
-               ★★★ 3.20.27（用户 2026-10-27）：「做成选项按钮 启动 上电 开空调 三选一」，
-                 并明确「（启动 = ）APP 首页的启动控制」⇒ 下拉框换成三枚 radio。
-               ★★★ 3.20.29（用户 2026-10-27）：「取消启动 保留上电 开空调」⇒ 收回两枚 radio。
-                 · 上电（默认）= 只发蓝牙 0x02（不进云端，拉门的人就在车边）；
-                 · 开空调 = 0x03（蓝牙失败可回落云端）。
-                 ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
-                   所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
-
-            <span class="switch" id="swDoorStart"><i></i></span></div>
-
-          <!-- ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
-               去掉 start（启动）：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
-               留着只是多一个让人纠结的选项。默认 = 上电。存量选过「启动」的，原生归一成上电。 -->
-          <div class="fld" id="doorStartRow" style="display:none"><span>拉门后发送</span>
-            <div class="opt-row">
-              <label class="opt on"><input type="radio" name="doorStartCmd" value="power">上电</label>
-              <label class="opt"><input type="radio" name="doorStartCmd" value="ac_on">开空调</label>
-            </div>
           </div>
 
-          <!-- ★★★ 3.20.26（用户 2026-10-26）：**判据来源 云端 / 蓝牙 二选一**。
-
-               用户原话：「那就出个选项 云端蓝牙二选一。如果选云端，就让用户自定义解锁后
-               延迟多少秒开始调取云端车况，默认3秒，之后间隔一秒一次，直到车辆开主驾驶门，
-               最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
-
-               ★ 用户当日修订：「这个二选一不要做成选择框，做成单选按钮」
-                 ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
-
-               为什么要这个选项：0x3D 车况帧**不是每台车机都推**
-               （2026-10-26 三台车实测：PLATE_0003 推；PLATE_0005 / PLATE_0012 一帧都没有，
-                op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
-               云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
-          <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
-            <div class="opt-row">
-              <label class="opt on"><input type="radio" name="doorStartSrc" value="ble">蓝牙车况</label>
-              <label class="opt"><input type="radio" name="doorStartSrc" value="cloud">云端车况</label>
-            </div>
-          </div>
-
-          <!-- ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
-               不再显示延时自定义输入」⇒ 原来的「解锁后延迟（秒）」输入框整块删除。
-               ⚠ 不是"藏起来"，是删掉：延迟已是原生常量（BleRuntime.DOOR_START_CLOUD_DELAY_MS），
-               留着输入框只会让用户以为还能改。
-               ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消」⇒ 该常量已改 0，
-               解锁即开始查，文案同步成「解锁后立即每秒查一次」（不再写 3 秒）。
-               ★ 3.20.38（用户 2026-10-27，三个诊断包定案）：以前「一直查」其实是在查同一份数据
-               （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
-
-          <div class="hint" id="doorStartHint" style="display:none">
-            解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
-          </div>
+          <div id="nearSub">
 
           <!-- ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关（**默认关**）+「趋势跨度」输入框。
 
@@ -937,148 +916,9 @@
 
           </div>
 
-          <div class="hint" id="nearTrendWinHint" style="display:none">
+          <div class="hint" id="nearTrendWinHint" data-keep style="display:none">
 
             判定窗长度（5~300 秒，默认 10）。调大更稳更慢，调小更跟手但容易抖。
-
-          </div>
-
-          <div class="kv" style="margin-bottom:2px"><span class="kv-k">锁车动作</span>
-
-            <span class="kv-v" style="font-size:13px;color:var(--muted)">锁车必选 · 其余可多选</span></div>
-
-          <!-- ★★★ 3.16.15（用户 2026-10-16：「把熄火和熄火候选也加进去，但熄火和熄火候选只能选一个，
-
-               保持这几个按钮在同一排」）：
-
-               四项 —— 锁车（必选）/ 熄火 / 熄火候选 / 关车窗，永远挤在同一排（.locksteps 用 nowrap）。
-
-               · 「熄火」     = 发车机熄火帧；
-
-               · 「熄火候选」 = 发关空调指令来熄火（部分车型只认这个）；
-
-               · **两者互斥** —— 勾一个自动取消另一个（逻辑见 app.js 的 LOCK_STEP_EXCL）。
-
-               ⚠ 顺序不能改：云端关车窗要求车已熄火（否则 code=283），熄火 / 熄火候选必须排在关车窗前。 -->
-
-          <div class="locksteps" id="lockSteps">
-
-            <label class="lstep locked"><input type="checkbox" data-step="lock" checked disabled><span>锁车（必选）</span></label>
-
-            <label class="lstep"><input type="checkbox" data-step="off"><span>熄火</span></label>
-
-            <label class="lstep"><input type="checkbox" data-step="ac_off"><span>熄火候选</span></label>
-
-            <label class="lstep"><input type="checkbox" data-step="windows"><span>关车窗</span></label>
-
-          </div>
-
-          <div class="hint" id="lockChainHint"></div>
-
-          <!-- ★★★ 3.20.39（用户 2026-10-27）：「把锁车和熄火的顺序做成可调的，让用户可以选择先做哪个。
-
-               但最后一步一定是关车窗。这个顺序用户改完之后，云端和蓝牙都要做出相对应的变化。」
-
-               · 两枚 radio（沿用 .opt-row / .opt 选项片，选中态 JS 加 .on）：
-
-                 「先锁车」= 锁车 → 熄火 → 关车窗（**默认**，3.16.87 起的既有行为）；
-
-                 「先熄火」= 熄火 → 锁车 → 关车窗。
-
-               · **关车窗永远是最后一步**，不参与排序 —— 云端关窗有前置校验（车必须已熄火，
-
-                 否则固定回 code=283），夹在中间还会把刚睡下的车又叫醒。
-
-               · 落盘 = CredentialManager.LOCK_ORDER，三条通道同源读：
-
-                 蓝牙 BleLinkage / 云端 CloudLockChain / 小爱 BemfaMqtt 的 carlock006。 -->
-
-          <div class="kv" id="lockOrder">
-
-            <span class="kv-k">执行顺序</span>
-
-            <div class="opt-row">
-
-              <label class="opt on"><input type="radio" name="lockOrder" value="lock">先锁车</label>
-
-              <label class="opt"><input type="radio" name="lockOrder" value="off">先熄火</label>
-
-            </div>
-
-          </div>
-
-          <div class="hint" id="lockOrderHint"></div>
-
-          <!-- ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，让用户
-
-               根据他自己的车辆去自定义。默认就是二五版本的」。
-
-               · 车机执行完一条指令有个处理窗口，紧跟的第二条可能会被直接拒（实测本车：锁车后
-
-                 40ms 发熄火 → 回「车端操作失败」；隔 2 秒再发 → 成功且真熄火）。
-
-               · 窗口长短逐车型不同 ⇒ 放开给用户填。★ 3.20.33（用户 2026-10-27）：默认改为 **500ms**。
-
-               ⚠ 它不在「高级设置」里出现（那个页面只列 GROUPS 内的参数），唯一入口就是这里。 -->
-
-          <div class="kv">
-
-            <span class="kv-k">步骤间隔（毫秒）</span>
-
-            <input class="tune-input" id="inLockGap" type="number" inputmode="numeric"
-
-                   min="0" max="3000" step="100" value="500">
-
-          </div>
-
-          <div class="hint" id="lockGapHint">
-
-            每一步之间等多久再发下一条，默认 500 毫秒。车机回「车端操作失败」就填 1000~2000。
-
-          </div>
-
-          <!-- ★ 用户 2026-10-26：「锁车复核时间 放在联动选择的那个下面」。
-               原生 Param = auto.recheckLockMs（AdvancedConfig，cloud 组，默认 3000 / 500~20000），
-               读取点 BleScanService.lockRecheckDelayMs()。以前藏在「波形采样调整 → 自动灵敏度」里，
-               跟锁车联动不在一处，现在挪到锁车动作卡，紧接多选与步骤间隔。
-               写入复用 advSet 桥（key 不变，落盘口径与之前完全一致）。 -->
-          <div class="kv">
-
-            <span class="kv-k">锁车复核（毫秒）</span>
-
-            <input class="tune-input" id="inLockRecheck" type="number" inputmode="numeric"
-
-                   min="500" max="20000" step="500" value="3000">
-
-          </div>
-
-          <div class="hint" id="lockRecheckHint">
-
-            蓝牙锁车后最多等这么久去云端核实，默认 3000。读得慢就调大（4000~8000）。
-
-          </div>
-
-          <!-- ★ 3.15.114 新增「临时下车」（用户：「如果用户勾选了，临时下车选项 车辆在不熄火的
-
-               情况下，不进行自动控制。这个按钮下方要进行文字说明。」）：
-
-               勾选 = 暂停「走近自动解锁 / 离开自动锁车」，不动用户原来的两个开关设置，
-
-               取消勾选即恢复；手动控车不受影响，也不熄火。
-
-               ★★★ 3.16.21（用户 2026-10-16）：「临时下车」**只豁免锁车，不再拦解锁** ——
-
-               勾着它走近车边也要能开门（旧行为会把人拦在门外罚站）。 -->
-
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">临时下车</span>
-
-            <span class="switch" id="swTempPark"><i></i></span></div>
-
-          <div class="hint" id="tempParkHint">
-
-            勾选后：确认车辆<b>未熄火</b>时，人离开不自动锁车，走近仍照常解锁。<br>
-
-            熄火或读不到车况 → 豁免失效（宁可锁上）。手动按钮不受影响。
 
           </div>
 
@@ -1165,6 +1005,194 @@
 
           </div>
 
+          <!-- ★★★ 3.20.93（用户：「这几个不应该都是按钮吗？不应该让用户自定义」）：
+               微动/后备箱按压解锁只给**一个开关**，数字项不常驻。
+               3.20.94（用户 2026-11-04）：「打开了这个开关，信号值调节窗口必须出现；关闭就隐藏」
+               ⇒ 门槛行改成**随开关联动显隐**（#microRssiRow），不是永久摆在界面上。 -->
+          <div class="bgstop">
+
+            <div class="bgstop-t">微动按压解锁</div>
+
+            <div class="kv switch-row"><span class="kv-k">按门把手 / 后备箱微动自动解锁</span>
+
+              <span class="switch" id="swMicroUnlock"><i></i></span></div>
+
+            <!-- 只在开关打开时出现（默认 display:none，由 initMicroUnlock 联动） -->
+            <div class="kv" id="microRssiRow" style="display:none">
+              <span class="kv-k">解锁信号门槛(dBm)</span>
+              <input class="tune-input" id="microRssiIn" type="text" inputmode="numeric" autocomplete="off" placeholder="-62">
+            </div>
+
+            <div class="tune-tip" id="microTip">车已上锁 + 手机贴近（信号够强）+ 车机在 Notify 通道成对推两条 0x3D，三条同时成立才补发解锁。</div>
+
+          </div>
+
+          <!-- ★★★ 3.21.24（用户 2026-11-04）：「这些锁车和解锁的选项应该放在锁车和上锁的页面里面，
+               不应该出现在调节示波器里面」。
+               解锁方向的可调参数从「波形调整」搬到这里 —— 数据源仍是同一份 TUNE_ITEMS，
+               只是加了 host='near' 标记，渲染到本容器；写入照走 advSet，key 一字未动。 -->
+          <div class="tune-sec" id="nearTuneSec" style="margin-top:12px">
+            <div class="tune-sec-t">解锁灵敏度</div>
+            <div id="nearTuneSens"><div class="empty">读取中…</div></div>
+          </div>
+
+          </div>
+
+                  </div>
+
+      </div>
+
+      <div class="card" id="bleTabFar" style="display:none">
+
+        <div class="sec-inline">离开锁车</div>
+
+        <div class="fold-body">
+
+<div class="kv switch-row"><span class="kv-k">离开自动锁车</span>
+
+            <span class="switch" id="swFar"><i></i></span></div>
+
+          <div id="farSub">
+
+          <div class="kv" style="margin-bottom:2px"><span class="kv-k">锁车动作</span>
+
+            <span class="kv-v" style="font-size:13px;color:var(--muted)">锁车必选 · 其余可多选</span></div>
+
+          <!-- ★★★ 3.16.15（用户 2026-10-16：「把熄火和熄火候选也加进去，但熄火和熄火候选只能选一个，
+
+               保持这几个按钮在同一排」）：
+
+               四项 —— 锁车（必选）/ 熄火 / 熄火候选 / 关车窗，永远挤在同一排（.locksteps 用 nowrap）。
+
+               · 「熄火」     = 发车机熄火帧；
+
+               · 「熄火候选」 = 发关空调指令来熄火（部分车型只认这个）；
+
+               · **两者互斥** —— 勾一个自动取消另一个（逻辑见 app.js 的 LOCK_STEP_EXCL）。
+
+               ⚠ 顺序不能改：云端关车窗要求车已熄火（否则 code=283），熄火 / 熄火候选必须排在关车窗前。 -->
+
+          <div class="locksteps" id="lockSteps">
+
+            <label class="lstep locked"><input type="checkbox" data-step="lock" checked disabled><span>锁车（必选）</span></label>
+
+            <label class="lstep"><input type="checkbox" data-step="off"><span>熄火</span></label>
+
+            <label class="lstep"><input type="checkbox" data-step="ac_off"><span>熄火候选</span></label>
+
+            <label class="lstep"><input type="checkbox" data-step="windows"><span>关车窗</span></label>
+
+          </div>
+
+          <div class="hint" id="lockChainHint" data-keep></div>
+
+          <!-- ★★★ 3.20.39（用户 2026-10-27）：「把锁车和熄火的顺序做成可调的，让用户可以选择先做哪个。
+
+               但最后一步一定是关车窗。这个顺序用户改完之后，云端和蓝牙都要做出相对应的变化。」
+
+               · 两枚 radio（沿用 .opt-row / .opt 选项片，选中态 JS 加 .on）：
+
+                 「先锁车」= 锁车 → 熄火 → 关车窗（**默认**，3.16.87 起的既有行为）；
+
+                 「先熄火」= 熄火 → 锁车 → 关车窗。
+
+               · **关车窗永远是最后一步**，不参与排序 —— 云端关窗有前置校验（车必须已熄火，
+
+                 否则固定回 code=283），夹在中间还会把刚睡下的车又叫醒。
+
+               · 落盘 = CredentialManager.LOCK_ORDER，三条通道同源读：
+
+                 蓝牙 BleLinkage / 云端 CloudLockChain / 小爱 BemfaMqtt 的 carlock006。 -->
+
+          <div class="kv" id="lockOrder">
+
+            <span class="kv-k">执行顺序</span>
+
+            <div class="opt-row">
+
+              <label class="opt on"><input type="radio" name="lockOrder" value="lock">先锁车</label>
+
+              <label class="opt"><input type="radio" name="lockOrder" value="off">先熄火</label>
+
+            </div>
+
+          </div>
+
+          <div class="hint" id="lockOrderHint" data-keep></div>
+
+          <!-- ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，让用户
+
+               根据他自己的车辆去自定义。默认就是二五版本的」。
+
+               · 车机执行完一条指令有个处理窗口，紧跟的第二条可能会被直接拒（实测本车：锁车后
+
+                 40ms 发熄火 → 回「车端操作失败」；隔 2 秒再发 → 成功且真熄火）。
+
+               · 窗口长短逐车型不同 ⇒ 放开给用户填。★ 3.20.33（用户 2026-10-27）：默认改为 **500ms**。
+
+               ⚠ 它不在「高级设置」里出现（那个页面只列 GROUPS 内的参数），唯一入口就是这里。 -->
+
+          <div class="kv">
+
+            <span class="kv-k">步骤间隔（毫秒）</span>
+
+            <input class="tune-input" id="inLockGap" type="number" inputmode="numeric"
+
+                   min="0" max="3000" step="100" value="500">
+
+          </div>
+
+          <div class="hint" id="lockGapHint">
+
+            每一步之间等多久再发下一条，默认 500 毫秒。车机回「车端操作失败」就填 1000~2000。
+
+          </div>
+
+          <!-- ★ 用户 2026-10-26：「锁车复核时间 放在联动选择的那个下面」。
+               原生 Param = auto.recheckLockMs（AdvancedConfig，cloud 组，默认 3000 / 500~20000），
+               读取点 BleScanService.lockRecheckDelayMs()。以前藏在「波形采样调整 → 自动灵敏度」里，
+               跟锁车联动不在一处，现在挪到锁车动作卡，紧接多选与步骤间隔。
+               写入复用 advSet 桥（key 不变，落盘口径与之前完全一致）。 -->
+          <div class="kv">
+
+            <span class="kv-k">锁车复核（毫秒）</span>
+
+            <input class="tune-input" id="inLockRecheck" type="number" inputmode="numeric"
+
+                   min="500" max="20000" step="500" value="3000">
+
+          </div>
+
+          <div class="hint" id="lockRecheckHint">
+
+            蓝牙锁车后最多等这么久去云端核实，默认 3000。读得慢就调大（4000~8000）。
+
+          </div>
+
+          <!-- ★ 3.15.114 新增「临时下车」（用户：「如果用户勾选了，临时下车选项 车辆在不熄火的
+
+               情况下，不进行自动控制。这个按钮下方要进行文字说明。」）：
+
+               勾选 = 暂停「走近自动解锁 / 离开自动锁车」，不动用户原来的两个开关设置，
+
+               取消勾选即恢复；手动控车不受影响，也不熄火。
+
+               ★★★ 3.16.21（用户 2026-10-16）：「临时下车」**只豁免锁车，不再拦解锁** ——
+
+               勾着它走近车边也要能开门（旧行为会把人拦在门外罚站）。 -->
+
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">临时下车</span>
+
+            <span class="switch" id="swTempPark"><i></i></span></div>
+
+          <div class="hint" id="tempParkHint">
+
+            勾选后：确认车辆<b>未熄火</b>时，人离开不自动锁车，走近仍照常解锁。<br>
+
+            熄火或读不到车况 → 豁免失效（宁可锁上）。手动按钮不受影响。
+
+          </div>
+
           <!-- ★★★ 2026-11-02：锁车「没锁好」报警自定义铃声 -->
           <div class="bgstop">
 
@@ -1174,14 +1202,102 @@
 
               <span class="switch" id="swLockAlarmSound"><i></i></span></div>
 
+            <div class="kv switch-row"><span class="kv-k">锁车报警·震动</span>
+
+              <span class="switch" id="swLockAlarmVibrate"><i></i></span></div>
+
             <div class="bgstop-v" id="lockAlarmSoundHint">读取中…</div>
 
             <div class="kv"><span class="kv-k">选择铃声</span>
 
               <button class="btn-mini" id="btnLockAlarmSoundPick">选择音效</button></div>
 
-            <div class="tune-tip">开启后，锁车复核发现「车门没锁好 / 锁车没做完」会播放你挑的这段音效（通知照常弹、照常振动）。点「选择音效」从手机里挑一段音频；再点一次可更换。</div>
+            <div class="tune-tip">开启后，锁车复核发现「车门没锁好 / 锁车没做完」会播放你挑的这段音效（通知照常弹；是否震动见上方「锁车报警·震动」开关）。点「选择音效」从手机里挑一段音频；再点一次可更换。</div>
 
+          </div>
+
+          <!-- ★★★ 3.21.24（用户 2026-11-04）：「这些锁车和解锁的选项应该放在锁车和上锁的页面里面」。
+               锁车方向的参数从「波形调整」搬到这里（host='far'）。
+               ★ 3.21.25：「锁车确认时长」已**整项移除**（既然不能改就不显示），本卡只剩 4 项。 -->
+          <div class="tune-sec" id="farTuneSec" style="margin-top:12px">
+            <div class="tune-sec-t">锁车灵敏度</div>
+            <div id="farTuneSens"><div class="empty">读取中…</div></div>
+          </div>
+
+          </div>
+
+                  </div>
+
+      </div>
+
+      <div class="card" id="bleTabMisc" style="display:none">
+
+        <div class="sec-inline">其它</div>
+
+        <div class="fold-body">
+
+<!-- ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电**（2 选 1 指令）。
+
+               用户原话：「自动上电 指令0x02 或者 开空调指令 做成2选1。只要确保蓝牙连接状态，
+               用户拉车门，获取到这个拉车门这个状态就可以。然后用户选择指令 0x02，
+               或者开空调，这里去发送启动。」
+
+               · 开关默认关（不碰存量用户）；
+               · 开 ⇒ 解锁后 60 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
+               · 指令由用户在这里 2 选 1：上电(0x02) / 开空调(0x03)。
+
+               ★★★ 3.20.27（用户 2026-10-27）：「做成选项按钮 启动 上电 开空调 三选一」，
+                 并明确「（启动 = ）APP 首页的启动控制」⇒ 下拉框换成三枚 radio。
+               ★★★ 3.20.29（用户 2026-10-27）：「取消启动 保留上电 开空调」⇒ 收回两枚 radio。
+                 · 上电（默认）= 只发蓝牙 0x02（不进云端，拉门的人就在车边）；
+                 · 开空调 = 0x03（蓝牙失败可回落云端）。
+                 ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
+                   所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
+
+            <span class="switch" id="swDoorStart"><i></i></span></div>
+
+          <!-- ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
+               去掉 start（启动）：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
+               留着只是多一个让人纠结的选项。默认 = 上电。存量选过「启动」的，原生归一成上电。 -->
+          <div class="fld" id="doorStartRow" style="display:none"><span>拉门后发送</span>
+            <div class="opt-row">
+              <label class="opt on"><input type="radio" name="doorStartCmd" value="power">上电</label>
+              <label class="opt"><input type="radio" name="doorStartCmd" value="ac_on">开空调</label>
+            </div>
+          </div>
+
+          <!-- ★★★ 3.20.26（用户 2026-10-26）：**判据来源 云端 / 蓝牙 二选一**。
+
+               用户原话：「那就出个选项 云端蓝牙二选一。如果选云端，就让用户自定义解锁后
+               延迟多少秒开始调取云端车况，默认3秒，之后间隔一秒一次，直到车辆开主驾驶门，
+               最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
+
+               ★ 用户当日修订：「这个二选一不要做成选择框，做成单选按钮」
+                 ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
+
+               为什么要这个选项：0x3D 车况帧**不是每台车机都推**
+               （2026-10-26 三台车实测：测试车021 推；测试车039 / 测试车106 一帧都没有，
+                op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
+               云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
+          <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
+            <div class="opt-row">
+              <label class="opt on"><input type="radio" name="doorStartSrc" value="ble">蓝牙车况</label>
+              <label class="opt"><input type="radio" name="doorStartSrc" value="cloud">云端车况</label>
+            </div>
+          </div>
+
+          <!-- ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
+               不再显示延时自定义输入」⇒ 原来的「解锁后延迟（秒）」输入框整块删除。
+               ⚠ 不是"藏起来"，是删掉：延迟已是原生常量（BleRuntime.DOOR_START_CLOUD_DELAY_MS），
+               留着输入框只会让用户以为还能改。
+               ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消」⇒ 该常量已改 0，
+               解锁即开始查，文案同步成「解锁后立即每秒查一次」（不再写 3 秒）。
+               ★ 3.20.38（用户 2026-10-27，三个诊断包定案）：以前「一直查」其实是在查同一份数据
+               （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
+
+          <div class="hint" id="doorStartHint" data-keep style="display:none">
+            解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
           </div>
 
           <div class="bgstop">
@@ -1192,7 +1308,10 @@
                  这两个的设置页。这个里面可以设置多场景」——
                  原来这里是「到家（WiFi）选择 + 一个全局信号门槛 + 一个定时段」三行平铺，
                  现在收成一行入口；详细配置（多场景、每场景独立门槛）在 page-bgstop 子页。 -->
-            <div class="kv"><span class="kv-k">WiFi 与定时</span>
+            <!-- ★★★ 3.21.24（用户 2026-11-04）：「WiFi 停扫和定时这个里面我们加了电量，
+                 但你卡片上没更新文字」⇒ 标签补上「充电」。
+                 里面现在有三条并列的停采条件：WiFi / 定时 / 充电。 -->
+            <div class="kv"><span class="kv-k">WiFi / 定时 / 充电</span>
               <button class="btn-mini" id="btnBgOpen">打开设置</button></div>
 
             <div class="bgstop-v" id="bgSummary">读取中…</div>
@@ -1211,8 +1330,8 @@
 
     <section class="page" id="page-trips">
 
-      <!-- ★★★ 3.15.40：加 id 以便纯电车隐藏「混动里程」卡，并把统计行由 2 列改 3 列。 -->
-
+      <!-- ★★★ 3.20.96（用户 2026-11-04）：「谁让你改我里程的 UI 界面了？恢复里程之前的 UI 界面」。
+           四张统计卡原样恢复（grid2 + card.stat），一格都没动。 -->
       <div class="grid2" id="tripStats">
 
         <div class="card stat">
@@ -1249,8 +1368,9 @@
 
       </div>
 
-
-
+      <!-- ★★★ 3.20.97（用户）：「我只是让你做成能查询的历史，当天正常显示每条，
+           查询历史也要查询的详细的每条」⇒ 3.20.96 的"每天一行"撤掉，
+           恢复每条行程一行（上电→熄火一段一条），当天与历史同口径。 -->
       <div class="sec-title">行程记录</div>
 
       <div class="card">
@@ -1263,17 +1383,15 @@
 
         </div>
 
-        <div class="trip-hint">按「上电 → 熄火」记一次行程，里程取两次总里程之差；断联不算一次行程。</div>
+        <div class="trip-hint">每条一段：上电开始记、熄火结算，里程取两次总里程之差；断联不算。</div>
 
         <div class="trip-list" id="tripList">
 
-          <div class="empty">还没有行程记录 —— 车一上电开始记、熄火结束。判不出上电状态时不会记（不拿断联凑数）</div>
+          <div class="empty">还没有采样 —— 每天第一次拿到车况就会记一笔</div>
 
         </div>
 
       </div>
-
-
 
       <!-- ═══ 车辆能耗（★ 3.15.17 / #226）═══
 
@@ -1347,7 +1465,7 @@
 
           <div class="en-bars" id="enTrend"><span class="empty">正在查询…</span></div>
 
-          <div class="hint" id="enHint">进本页时自动查询（<b>扫码授权即可，不用登录账号</b>）</div>
+          <div class="hint" id="enHint" data-keep="1">进本页时自动查询（<b>扫码授权即可，不用登录账号</b>）</div>
 
         </div>
 
@@ -1499,7 +1617,7 @@
 
         </div>
 
-        <div class="hint" id="cfgHint"></div>
+        <div class="hint" id="cfgHint" data-keep="1"></div>
 
         <!-- ★★★ 2026-10-11（用户规格）：点「登录」后四步逐条点亮 —— 用户能看见登录走到哪一步：
 
@@ -1507,7 +1625,7 @@
 
              四步全绿后，上面的按钮才从「保存账户并测试」变成「退出登录」。 -->
 
-        <div id="loginSteps" style="display:none;margin-top:6px"></div>
+        <div id="loginSteps" data-keep-tree style="display:none;margin-top:6px"></div>
 
         <!-- ★★★ 3.14.177（用户 2026-10-08：「诊断 车况获取不到点他 这个按钮取消，
 
@@ -1577,15 +1695,11 @@
 
           <div class="hint">换手机 / 卸载重装后：填上巴法云 UID → 点上面这个按钮，<b>勾选和自定义卡一次性拉回来</b>，不用重新训练小爱。</div>
 
-          <!-- ★★★ 3.20.67（用户 2026-10-30）：「**手动备份的这个按钮删除。修改完自动保存备份**」。
-               ⇒ 「立即备份到手机」按钮已删除。现在任何一处配置改动（卡片勾选 / 自定义卡 /
-                 高级参数 / 界面设置 / 图标）都会自动写一份到 Download，10 秒节流，
-                 改完立刻清数据也能读回来 —— 用户不需要记得点任何东西。 -->
-          <div class="confbak">
-            <div class="confbak-t">手机本地备份</div>
-            <div class="confbak-p">Download/qinl-car-conf.json</div>
-            <div class="confbak-s" id="confBakState">改完自动保存；清数据 / 重装后首次启动自动读取</div>
-          </div>
+          <!-- ★★★ 3.21.24（用户 2026-11-04）：「手机本地备份这个描述和这个卡片直接取消」
+               ⇒ 整块 .confbak（标题 / 路径 / 状态行）已删除。
+                 自动写盘的能力照旧（ConfFile + bemfaArchive），只是不再在界面上宣传 ——
+                 宣传了反而误导：卸载重装时 Download 里那份文件会被系统一并清掉，
+                 用户照着提示去找会以为"备份还在、只是没恢复"。 -->
 
           <div class="hint">
 
@@ -1597,7 +1711,7 @@
 
           </div>
 
-          <div id="cardList"></div>
+          <div id="cardList" data-keep-tree></div>
 
 
 
@@ -1627,7 +1741,7 @@
 
           </div>
 
-          <div id="customList"></div>
+          <div id="customList" data-keep-tree></div>
 
           <div class="ble-actions" style="margin-top:8px">
 
@@ -1647,7 +1761,7 @@
 
           </div>
 
-          <div class="hint" id="cardsHint">填好上面的巴法云 UID 并保存后，点「刷新状态」。</div>
+          <div class="hint" id="cardsHint" data-keep="1">填好上面的巴法云 UID 并保存后，点「刷新状态」。</div>
 
         </div>
 
@@ -1728,7 +1842,13 @@
 
              只留一句结论，**不写具体怎么清**（各系统清理后台的入口/手势都不同，写了反而误导）。 -->
 
-        <div class="hint" style="color:var(--danger);font-weight:600">⚡ 省电提醒：App 在<b>前台最耗电</b>，<b>清理后台最省电</b>。</div>
+        <!-- ★★★ 3.21.24（用户 2026-11-04）：「耗电分析里面的文字描述有问题，改一下」。
+             原文案是 3.15.57 写的「App 在前台最耗电」，已经不符合现在的实现了：
+             3.21.22 起有**休眠态** —— 服务活着但采集全停，那才是真正省电的状态；
+             而"前台/后台"跟耗电没有直接因果关系，用户在后台照样在采集。 -->
+        <div class="hint" style="color:var(--danger);font-weight:600">⚡ 最费电 = 持续采集（保持蓝牙连接 + 反复读信号）；最省电 = 停采状态。停止采集的条件在「蓝牙 → WiFi / 定时 / 充电」里配。</div>
+
+        <div class="kv" id="pwMode"><span class="kv-k">采集状态</span><span class="kv-v">--</span></div>
 
         <div class="kv" id="pwUptime"><span class="kv-k">后台运行</span><span class="kv-v">--</span></div>
 
@@ -1742,10 +1862,28 @@
 
         <div class="kv" id="pwLastStart"><span class="kv-k">最近拉起</span><span class="kv-v">--</span></div>
 
-        <div class="hint" id="pwHint">耗电主要来自「常驻蓝牙连接（每 0.5 秒读一次信号）」与「云端车况轮询」。取不到的项显示 --（不估算、不编造）。</div>
+        <div class="hint" id="pwHint">耗电只有两处：<b>保持蓝牙连接</b>（采集期，默认每 0.5 秒读一次信号）和<b>云端车况轮询</b>。停采期间两者都停，只剩一条很轻的心跳（3 分钟一次）。取不到的项显示 --（不估算、不编造）。</div>
 
         </div><!-- /fold-body -->
 
+      </div>
+
+      <!-- ★★★ 3.21.24（用户 2026-11-04）：「卸载后我新装没有给我恢复之前的设置，然后又生成了一个
+           那个文件」—— 真根因是文件被系统在卸载时清掉了，见 AndroidManifest 里
+           MANAGE_EXTERNAL_STORAGE 那段说明。这里给一个开关入口，开了之后备份文件不再归本 App 所有，
+           卸载重装也还留在 Download 里，开机自动恢复才真正成立。 -->
+      <div class="card" id="cardConfBak">
+        <div class="sec-inline">配置备份</div>
+        <div class="kv switch-row">
+          <span class="kv-k">卸载重装也能自动恢复</span>
+          <button class="btn-mini" id="btnConfAllFiles">去开启</button>
+        </div>
+        <div class="bgstop-v" id="confAllFilesState">读取中…</div>
+        <div class="tune-tip" id="confAllFilesHint">
+          开启「所有文件访问」后，备份会写成一个普通的 Download 文件（不再归本 App 所有），
+          卸载 App 不会把它一起删掉，重装第一次开机就能自动读回来。<br>
+          不开也能用，但只对「清除数据」有效 —— 卸载时系统会把备份连同文件一起清掉。
+        </div>
       </div>
 
 
@@ -1862,7 +2000,7 @@
 
              旧实现只把用户甩到启动管理**列表页**、一个字都不说，这是"保活不住"里最便宜的一环。 -->
 
-        <div class="hint" id="autoStartSteps" style="display:none"></div>
+        <div class="hint" id="autoStartSteps" style="display:none" data-keep="1"></div>
 
         <!-- ★★★ 3.14.174：**保活体检** —— 机型 / 服务启动次数 / 最近一次被拉起的时间与原因。
 
@@ -1906,7 +2044,7 @@
 
           <span class="switch" id="swHideRecents"><i></i></span></div>
 
-        <div class="hint" id="keepReport"></div>
+        <div class="hint" id="keepReport" data-keep="1"></div>
 
         </div><!-- /fold-body -->
 
@@ -2010,7 +2148,7 @@
 
         </div>
 
-        <div class="hint" id="diagExportHint">还没导出过。文件会存到「/sdcard/Download/」（手机/车机文件管理器里的「下载」）。</div>
+        <div class="hint" id="diagExportHint" data-keep="1">还没导出过。文件会存到「/sdcard/Download/」（手机/车机文件管理器里的「下载」）。</div>
 
       </div>
 
@@ -2032,7 +2170,7 @@
 
         </div>
 
-        <div class="hint" id="updateHint">启动时自动检查一次；有新版本会在这里和通知里提示（<b>不强制更新</b>）。</div>
+        <div class="hint" id="updateHint" data-keep="1">启动时自动检查一次；有新版本会在这里和通知里提示（<b>不强制更新</b>）。</div>
 
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
 
@@ -2105,13 +2243,14 @@
 
       <div class="bgp-head">
         <button class="bgp-back" id="btnBgBack">‹ 返回</button>
-        <span class="bgp-title">WiFi 与定时</span>
+        <span class="bgp-title">WiFi / 定时 / 充电</span>
       </div>
 
       <div class="hint" style="margin-bottom:10px">
-        两条互相独立的「后台停扫」条件，<b>任一命中就停</b>：<br>
+        三条互相独立的「后台停扫」条件，<b>任一命中就停</b>：<br>
         · <b>WiFi 场景</b>：连上这个 WiFi 且信号不弱于该场景自己的门槛；<br>
-        · <b>定时场景</b>：在这个时段内（可跨夜，如 23:00 → 06:30）。<br>
+        · <b>定时场景</b>：在这个时段内（可跨夜，如 23:00 → 06:30）；<br>
+        · <b>充电场景</b>：手机插着充电器（默认关，需在上面打开）。<br>
         停扫期间不扫蓝牙、不做自动解锁/锁车，<b>后台动作全停</b>，这是最省电的状态。
       </div>
 
@@ -2130,6 +2269,19 @@
         <div id="timeSceneList" class="scenelist"></div>
         <div class="ble-actions" style="margin-top:10px">
           <button class="btn btn-ghost" id="btnAddTime">＋ 添加定时场景</button>
+        </div>
+      </div>
+
+      <!-- ★★★ 3.21.15（用户 2026-11-04）：「加入手机充电关闭采集开关 默认关
+           和定时wifi功能一样 不充电就开始采集」 -->
+      <div class="card">
+        <div class="sec-inline">充电时停止采集</div>
+        <div class="kv switch-row"><span class="kv-k">充电就停，拔掉就恢复<br>
+          <span style="font-size:12px;color:var(--muted)">默认关。开了之后：插着充电器时后台不采集（最省电）；拔掉立刻恢复扫描与自动解锁。</span></span>
+          <span class="switch" id="swChargePause"><i></i></span></div>
+        <div class="tune-tip" style="margin-top:6px">
+          与上面两条（WiFi / 定时）并列，<b>任一命中就停</b>。停采期间插拔充电器即时生效；
+          若系统吞广播，15 分钟内也会自己复核一次。
         </div>
       </div>
 
@@ -2260,7 +2412,7 @@
 
 
 
-    <div class="hint" id="wqHint">二维码会自动换新，请勿使用旧截图。</div>
+    <div class="hint" id="wqHint" data-keep="1">二维码会自动换新，请勿使用旧截图。</div>
 
 
 
@@ -2295,14 +2447,14 @@
     <div class="sheet-sub">长按主页任意控制按钮弹出此面板；只有「默认」和「自定义」两种。</div>
 
     <!-- ★ 3.20.1：每个按钮的音效独立保存，这里明确显示正在配哪个按钮 -->
-    <div class="hint" id="sndTarget" style="margin:10px 0 8px;font-weight:600"></div>
+    <div class="hint" id="sndTarget" style="margin:10px 0 8px;font-weight:600" data-keep="1"></div>
 
     <div class="snd-grid" id="sndGrid">
       <button class="snd-item" data-snd="default">🔔 默认音效</button>
       <button class="snd-item" data-snd="custom">🎵 自定义音效</button>
     </div>
 
-    <div class="hint" id="sndCustomName" style="display:none"></div>
+    <div class="hint" id="sndCustomName" style="display:none" data-keep="1"></div>
 
     <label class="fld" style="margin-top:12px"><span>音量 <b id="sndVolVal">70</b>%</span>
       <input type="range" id="sndVol" min="0" max="100" value="70">
@@ -2328,7 +2480,7 @@
 
     <label class="fld"><span>车型名称</span><input id="cfCarName" maxlength="24" placeholder="例如：我的小迪 / 秦L / 小白" autocomplete="off"></label>
 
-    <div class="hint" id="carNameHint">最多 24 个字；留空保存 = 自动显示「车型 + 年份款」（例如 秦PLUS DM-i 24款）。</div>
+    <div class="hint" id="carNameHint" data-keep="1">最多 24 个字；留空保存 = 自动显示「车型 + 年份款」（例如 秦PLUS DM-i 24款）。</div>
 
     <div class="sheet-actions">
 
@@ -2366,7 +2518,7 @@
 
     <label class="fld"><span>执行命令</span><select id="cfCustomCmd"></select></label>
 
-    <div class="hint" id="customHint">最多 10 张自定义卡片；名称最多 12 个字。</div>
+    <div class="hint" id="customHint" data-keep="1">最多 10 张自定义卡片；名称最多 12 个字。</div>
 
     <div class="sheet-actions">
 
@@ -2504,7 +2656,7 @@
 
     <pre class="log" id="updLog" style="max-height:42vh;white-space:pre-wrap">—</pre>
 
-    <div class="hint" id="updHint">更新完全自愿：不更新也能照常用，功能不会因为版本旧被停用。</div>
+    <div class="hint" id="updHint" data-keep="1">更新完全自愿：不更新也能照常用，功能不会因为版本旧被停用。</div>
 
     <div class="sheet-actions">
 
@@ -2598,6 +2750,157 @@
 <div class="toast" id="toast"></div>
 
 
+
+<!-- 👇 终极版：按需拖拽 + 全局滑块过渡 -->
+<script>
+  document.addEventListener("DOMContentLoaded", () => {
+    // 1. 动态调整车型名字号（修复了父元素被撑爆导致计算失效的问题）
+    const carNameEl = document.getElementById('carName');
+    if (carNameEl) {
+      const adjustCarNameFont = () => {
+        carNameEl.style.fontSize = '24px';
+        // 获取卡片内容容器的真实宽度作为计算基准
+        const container = carNameEl.closest('.hero-body');
+        if (!container) return;
+        
+        const maxWidth = container.offsetWidth * 0.50; // 车型名最多占 50% 宽度
+        let currentSize = 24;
+        
+        // 不断缩小直到宽度满足
+        while (carNameEl.scrollWidth > maxWidth && currentSize > 14) {
+          currentSize -= 1;
+          carNameEl.style.fontSize = currentSize + 'px';
+        }
+      };
+      
+      adjustCarNameFont();
+      // 字体加载或延迟渲染时兜底再算两次
+      setTimeout(adjustCarNameFont, 200);
+      setTimeout(adjustCarNameFont, 800);
+      window.addEventListener('resize', adjustCarNameFont);
+      new MutationObserver(adjustCarNameFont).observe(carNameEl, { childList: true, characterData: true, subtree: true });
+    }
+
+    // 2. 禁止主体区域的左右滑动
+    const content = document.querySelector('.content');
+    if (content) {
+      let startX = 0, startY = 0;
+      content.addEventListener('touchstart', (e) => {
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+      }, { passive: true });
+
+      content.addEventListener('touchmove', (e) => {
+        const deltaX = e.touches[0].clientX - startX;
+        const deltaY = e.touches[0].clientY - startY;
+        if (Math.abs(deltaX) > 10 && Math.abs(deltaX) > Math.abs(deltaY)) {
+          if (e.cancelable) e.preventDefault();
+          e.stopPropagation();
+        }
+      }, { capture: true, passive: false });
+      
+      // 监听内容区滚动，切换顶栏毛玻璃
+      const topbar = document.querySelector('.topbar');
+      if (topbar) {
+        content.addEventListener('scroll', () => {
+          if (content.scrollTop > 10) {
+            topbar.classList.add('scrolled');
+          } else {
+            topbar.classList.remove('scrolled');
+          }
+        }, { passive: true });
+      }
+    }
+
+    // 3. 底栏交互
+    const navbar = document.querySelector('.navbar');
+    const navItems = Array.from(document.querySelectorAll('.navbar .nav-item'));
+    if (!navbar) return;
+
+    let currentIndex = navItems.findIndex(el => el.classList.contains('active'));
+    if (currentIndex === -1) currentIndex = 0;
+    navbar.style.setProperty('--nav-index', currentIndex);
+
+    navItems.forEach((item, index) => {
+      let startX = 0, startY = 0;
+      let isTouching = false;
+      let isClick = false;
+      let isDragging = false;
+
+      item.addEventListener('touchstart', (e) => {
+        isTouching = true;
+        isClick = true;
+        const touch = e.touches[0];
+        startX = touch.clientX;
+        startY = touch.clientY;
+
+        navbar.classList.add('navbar-pressed');
+
+        if (item.classList.contains('active')) {
+          isDragging = true;
+          navbar.classList.add('slider-pressed'); 
+          navbar.style.setProperty('--drag-offset', '0px');
+          navbar.style.setProperty('--drag-offset-y', '0px');
+          item.style.transition = 'none';
+          item.style.transform = 'scale(0.95)';
+        }
+        e.stopPropagation();
+      }, { passive: false, capture: true });
+
+      item.addEventListener('touchmove', (e) => {
+        if (!isTouching) return;
+        const touch = e.touches[0];
+        const deltaX = touch.clientX - startX;
+        const deltaY = touch.clientY - startY;
+
+        if (Math.abs(deltaX) > 10 || Math.abs(deltaY) > 10) isClick = false;
+        if (!isDragging) return; 
+
+        if (e.cancelable) e.preventDefault();
+
+        navbar.style.transition = 'none';
+
+        const dampX = 0.2;
+        const maxDeltaX = 4;
+        let moveX = Math.max(-maxDeltaX, Math.min(maxDeltaX, deltaX * dampX));
+
+        const dampY = 0.2;
+        const maxDeltaY = 6;
+        let moveY = Math.max(-maxDeltaY, Math.min(maxDeltaY, deltaY * dampY));
+
+        navbar.style.setProperty('--drag-offset', `${moveX}px`);
+        navbar.style.setProperty('--drag-offset-y', `${moveY}px`);
+        item.style.transform = `translate(${moveX}px, ${moveY}px) scale(0.95)`;
+        e.stopPropagation();
+      }, { passive: false, capture: true });
+
+      const resetState = () => {
+        if (!isTouching) return;
+        isTouching = false;
+        isDragging = false;
+
+        navbar.style.transition = '';
+        
+        navbar.classList.remove('navbar-pressed');
+        navbar.classList.remove('slider-pressed');
+        navbar.style.setProperty('--drag-offset', '0px');
+        navbar.style.setProperty('--drag-offset-y', '0px');
+        
+        item.style.transition = 'transform 0.4s cubic-bezier(0.34, 1.2, 0.64, 1)';
+        item.style.transform = 'scale(1)';
+
+        if (isClick) {
+          item.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          navbar.style.setProperty('--nav-index', index);
+        }
+        isClick = false;
+      };
+
+      item.addEventListener('touchend', (e) => { resetState(); e.stopPropagation(); }, { passive: true, capture: true });
+      item.addEventListener('touchcancel', (e) => { resetState(); e.stopPropagation(); }, { passive: true, capture: true });
+    });
+  });
+</script>
 
 <script src="app.js"></script>
 

@@ -102,7 +102,7 @@ object CredentialManager {
     const val BLE_KEY_NO = "ble_key_no"                 // empowerBluetoothKeyNo（进 appRnd 帧）
     // ★★★ 3.16.31：keyNo 的**归属指纹**（写入时那把 dk 的前 8 位）。
     //   keyNo 是「这台车上这把钥匙的槽位号」，换车/换钥匙后旧值必须作废 ——
-    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0013 实证）。
+    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（测试车120 实证）。
     const val BLE_KEY_NO_FP = "ble_key_no_fp"
     const val BLE_WATCH_MAC = "ble_watch_mac"           // 服务器登记 MAC（伪地址，仅供参考）
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
@@ -122,6 +122,16 @@ object CredentialManager {
 
     // ★ 3.14.79：蓝牙协议选择。空/"legacy" = 老钥匙（账号+密码，零扫码）；"dk" = 旧的手表 DK 路径。
     const val BLE_PROTO_MODE = "ble_proto_mode"
+
+    // ★★★ 3.21.06（用户 2026-11-04「未认证都是停扫/定时过后启动第一次」）：
+    //   上次**认证成功**的那个 uid 候选序号（`LegacyBleFrames.uidCandidates()` 的下标）。
+    //   以前这个序号只在内存里、且认证成功就被归零 ⇒ 进程每次重建（停扫恢复 / 系统回收 /
+    //   定时重启）都从"候选 0"重新开打。候选 0 只是**云端下发顺序的第一条**，对授权账号、
+    //   或云端还没同步回 shared_bt_phone 的冷启动瞬间，它并不是车机认的那个号 ⇒ 40。
+    //   日志实证（2026-11-01~04 全量）：冷启动后首次认证 40 率 14~15%，常规只有 8~9%。
+    //   落盘后冷启动直接命中上次成功的号，不再先撞一轮 40（每轮 = 断连重连 1.5~3s +
+    //   吃车机「未认证连接 24s 清理墙」的配额）。
+    const val BLE_UID_GOOD_IDX = "ble_uid_good_idx"
 
     // ★★★ 3.14.87：官方手机端「登录后下发」的 DK 材料（主域 getWatchBlueInfo/register/state/syn 返回）。
     //   全部是**新增键**，绝不覆盖 dk 相关旧键（守 3.14.78 铁律）。
@@ -292,7 +302,7 @@ object CredentialManager {
      * ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
      *   不让用户手动选择」）：**车机蓝牙 MAC 规范化 + 形态校验**。
      *
-     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:21`（12 位 hex + 冒号），
+     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:04`（12 位 hex + 冒号），
      *   但分隔符/大小写/格式可能因车型或接口版本而异。**脏值写进 [BLE_TARGET_MAC] 比不写还糟**
      *   —— 那样会直接连一台根本不存在的设备，用户看到的是"一直连不上"。
      *   ⇒ 统一成 `AA:BB:CC:DD:EE:FF`（大写、冒号）；**不合格返回空串**，调用方据此放弃绑定。
@@ -434,14 +444,14 @@ object CredentialManager {
      *   （WatchBlueToThKeyStatInfo 同源 22 字段），不猜、不降级。
      *
      * ── 2026-10-15 实机定性（用户亲口 + 日志铁证）──
-     *   测试车（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
+     *   甘0000000（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
      *     2bd8 payload=[1,255] 认证通过，实证）
-     *   PLATE_0010（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
+     *   测试车088（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
      *
      * ── 作废的中间方向（勿回退）──
      *   3.16.x 曾试过「按物料分流」（有蓝牙密码+手机号就走老钥匙，出自手机端参考实现
      *   BydBle.watchKeyMaterialReady）。该判据把手表端场景套到我们链路上，把 DK 车
-     *   （测试车 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
+     *   （甘0000000 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
      *   用户定性 + 两台日志反证：手表端三条件才是本链路的正确路由。
      */
     fun isNewBtKeyAuthMode(): Boolean {
@@ -493,7 +503,7 @@ object CredentialManager {
         }
         encryToken?.let { put(BLE_ENCRY_TOKEN, it.trim()) }
         signToken?.let { put(BLE_SIGN_TOKEN, it.trim()) }
-        // ★★★ 3.16.31（PLATE_0013 keyState=0x00 根因）：
+        // ★★★ 3.16.31（测试车120 keyState=0x00 根因）：
         //   旧代码 `keyNo?.let { put(...) }` —— 云端**不给** keyNo 时不动旧值，
         //   历史残留（如登录直取写的 2）就永远压着，而重建 spVehiclieBtDKs 用的是
         //   `keyNo ?: 0` ⇒ AppRnd 发 2、spDks 记 0，两处打架，车机直接 keyState=0。

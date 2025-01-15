@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
@@ -384,7 +385,7 @@ object WatchQrService {
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
         // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是判新钥匙的关键第三条件
         //   （官方参考实现 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
-        //   此前从没挖过这个字段 ⇒ PLATE_0010 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
+        //   此前从没挖过这个字段 ⇒ 测试车088 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
         val STATE_KEYS = arrayOf("authBluetoothProtocolState", "bluetoothAuthProtocolState")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")
@@ -553,7 +554,7 @@ object WatchQrService {
         //   3.15.83 那条能通的路靠「登录直取」落号（本车 10-12/10-13 日志：
         //      uid11=187****2304「主账户 → 登录账号即车主号」→ 车机 code=1）。
         //   纯扫码用户三个来源都缺 ⇒ 退化 superId 切片 ⇒ 车机 code=40
-        //      （10-16 PLATE_0002 日志原文：「蓝牙 uid 退化：手机号/号码候选/账号均缺」）。
+        //      （10-16 测试车148 日志原文：「蓝牙 uid 退化：手机号/号码候选/账号均缺」）。
         //   ⇒ 扫码时把 watch 域挖到的 phoneNumber 落成 uid11 首选。
         //   ⚠ 只做加法：本机已有合法 11 位号时**绝不覆盖**（守「拿来路不明的值清好号」铁律）。
         // ★★★ 3.16.19（对齐 3.14.163「纯扫码即可拿 uid11」的原实现）：
@@ -743,7 +744,17 @@ object WatchQrService {
      * 用已托管会话直接拉最新 dk（不弹窗、不扫码）。
      * @return (成功?, 说明)
      */
-    suspend fun refreshSilently(ctx: Context): Pair<Boolean, String> {
+    suspend fun refreshSilently(ctx: Context): Pair<Boolean, String> =
+        withContext(Dispatchers.IO) { refreshSilentlyBlocking(ctx) }
+
+    /**
+     * ★★★ 3.21.03（用户 2026-11-04「界面没有刷新也点不了」）：
+     *   本函数的调用方 [com.qinl.car.pub.wui.WebBridge] 的 scope 是 **Dispatchers.Main**，
+     *   而函数体里 fetchKeyMaterial 会真发网络请求 —— 原来**没有切线程**，
+     *   等于把 HTTP 直接压在主线程上：快则几百毫秒、慢则几秒，期间整个 WebView
+     *   既不刷新也不响应点击。现在入口处 withContext(IO)，原逻辑一行不动。
+     */
+    private suspend fun refreshSilentlyBlocking(ctx: Context): Pair<Boolean, String> {
         WatchChan.init(ctx)
         if (!WatchChan.isReady) return false to ("加密通道不可用：" + WatchChan.lastError)
 

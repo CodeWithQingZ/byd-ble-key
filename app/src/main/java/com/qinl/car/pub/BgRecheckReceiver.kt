@@ -48,6 +48,12 @@ class BgRecheckReceiver : BroadcastReceiver() {
             } catch (_: Throwable) {
                 false
             }
+            // ★ 3.21.15：第三条停采条件 —— 充电中（开关开着才生效）
+            val chargeStop = try {
+                com.qinl.car.pub.wui.BleRuntime.chargePauseActive(app)
+            } catch (_: Throwable) {
+                false
+            }
             // 用户总开关关着的话，服务本来就该停 —— 这种情况下"复核"没有意义。
             val userOff = try {
                 com.qinl.car.pub.wui.BleRuntime.userPauseOn(app)
@@ -55,10 +61,11 @@ class BgRecheckReceiver : BroadcastReceiver() {
                 false
             }
 
-            if (userOff || wifiStop || schedStop) {
+            if (userOff || wifiStop || schedStop || chargeStop) {
                 // 仍该停：只排下一颗，不进服务
                 AutoPause.bumpRecheckStreak(app)
                 AutoPause.scheduleWifiRecheck(app)
+                AutoPause.scheduleChargeRecheck(app)
                 // ★ 3.20.82：若「定时段还没结束」就触发了这颗复核（相邻 / 重叠时段，
                 //   上一时段到点时下一时段已经生效），重新排一颗定时恢复闹钟；
                 //   否则下一时段结束不会有任何东西来拉起后台，等于白停半天。
@@ -71,7 +78,9 @@ class BgRecheckReceiver : BroadcastReceiver() {
                 val n = AutoPause.recheckIntervalMs(app) / 60_000
                 AppLog.add(
                     "停扫复核：仍该停（" +
-                        (if (userOff) "后台采集总开关关" else com.qinl.car.pub.wui.BleRuntime.wifiVerdict) +
+                        (if (userOff) "后台采集总开关关"
+                         else if (chargeStop && !wifiStop && !schedStop) "手机正在充电"
+                         else com.qinl.car.pub.wui.BleRuntime.wifiVerdict) +
                         "）→ ${n} 分钟后再看，期间不启服务"
                 )
             } else {

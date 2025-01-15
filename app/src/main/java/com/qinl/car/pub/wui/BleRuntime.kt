@@ -105,8 +105,8 @@ object BleRuntime {
     //             最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
     //
     //   背景（2026-10-26 三台车实证）：0x3D 车况帧不是每台车机都推 ——
-    //     PLATE_0003 推（175 帧，拉门上电 6 次命中全成功）；
-    //     PLATE_0005 / PLATE_0012 **一帧 0x3D 都没有**，35 次 op=0x01 查询连 0x2b 都不回。
+    //     测试车021 推（175 帧，拉门上电 6 次命中全成功）；
+    //     测试车039 / 测试车106 **一帧 0x3D 都没有**，35 次 op=0x01 查询连 0x2b 都不回。
     //     ⇒ 那些车上「蓝牙判据」永远没有输入，功能等于不存在。
     //   云端判据是给这类车留的第二条路：靠云端 `leftFrontDoor` 字段（0=关 / 1=开 / -1=未上报）。
     //
@@ -127,7 +127,7 @@ object BleRuntime {
      * ★★★ 3.20.31（用户 2026-10-27）：「**云端开门上电窗口期 60 秒，延迟 3 秒固定，
      *   不再显示延时自定义输入**」⇒ 延迟**固定 3000ms**，界面上那一行连同输入框一起删掉。
      *
-     *   为什么必须固定：diag-20261027-104653（PLATE_0002）实测 —— 解锁那一刻 RSSI -69、人还在走，
+     *   为什么必须固定：diag-20261027-104653（测试车148）实测 —— 解锁那一刻 RSSI -69、人还在走，
      *   3 秒后开始拉、5 次共 8 秒全落在「还没到车门」的时段，读完就放弃；
      *   而 20dB 之后（10:45:22，人已在车内）窗早关了。让用户自己填「延迟」等于
      *   让他在不知道自己要多久走到车门前瞎猜，猜错的代价是这次上电完全不触发。
@@ -311,6 +311,20 @@ object BleRuntime {
      *   `WifiManager.connectionInfo.rssi` 虽然 deprecated，但在所有版本上都能读。
      *   先 29+ 的现代路径，读不到（-127 / 0）再用老的兜一次。
      */
+    /**
+     * ★ 3.20.94：「读不到 WiFi 名」时该给用户什么指引，按系统版本分开说。
+     *
+     *  · Android 13(API 33)+ ⇒ 有 `NEARBY_WIFI_DEVICES`（且声明 neverForLocation）就能读
+     *    SSID/RSSI，**不需要定位**。所以指引是"开附近的设备 → WiFi"。
+     *  · Android 12 及以下 ⇒ 平台层面只认 `ACCESS_FINE_LOCATION` + 定位服务开着，
+     *    没有别的路可走。这是系统限制，不是我们的选择。
+     */
+    fun wifiNameHint(): String =
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            "去系统设置给本 App 开「附近的设备 → WiFi」权限"
+        else
+            "要开「精确定位」权限 + 系统定位服务"
+
     fun wifiLink(ctx: Context): WifiLink? {
         var ssid = ""
         var rssi = -127
@@ -472,7 +486,7 @@ object BleRuntime {
             // ★★★ 3.20.72：连着但读不到名字 —— 不能当成"未连"（用户会以为 WiFi 功能坏了），
             //   也不能拿空 ssid 去 endsWith（恒真 ⇒ 随便哪个 WiFi 都命中场景 ⇒ 乱停后台）。
             if (link.ssid.isEmpty()) {
-                wifiVerdict = "已连 WiFi，但系统不给 WiFi 名（要开「精确定位」权限 + 系统定位服务）→ 无法匹配场景"
+                wifiVerdict = "已连 WiFi，但系统不给 WiFi 名（" + wifiNameHint() + "）→ 无法匹配场景"
                 wifiRssiAbove = false
                 wifiHoldSsid = ""
                 return false
@@ -535,8 +549,71 @@ object BleRuntime {
      */
     fun bgPaused(ctx: Context): Boolean {
         if (userPauseOn(ctx)) return true
-        return wifiPauseActive(ctx) || schedPauseActive(ctx)
+        return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx)
     }
+
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.21.15（用户 2026-11-04）：「加入手机充电关闭采集开关，默认关，
+    //   和定时 WiFi 功能一样 —— 不充电就开始采集」
+    //
+    // 语义：**开关打开后**，手机插着充电（充电中/已充满）⇒ 停采；
+    //      拔掉充电器 ⇒ 立刻恢复采集。开关默认 **关**（= 这个功能不启用，充电也照采）。
+    //
+    // 为什么默认关：很多用户就是"上车把手机往无线充一放"，这时恰恰最需要采集
+    //   （走近解锁、微动都要用）。只有明确"充电时别耗电"的人自己打开。
+    // ══════════════════════════════════════════════════════════════════
+
+    const val CHARGE_PAUSE = "ble_charge_pause"
+
+    fun chargePauseOn(ctx: Context): Boolean =
+        try { prefs(ctx).getBoolean(CHARGE_PAUSE, false) } catch (_: Throwable) { false }
+
+    fun setChargePauseOn(ctx: Context, on: Boolean) {
+        try { prefs(ctx).edit().putBoolean(CHARGE_PAUSE, on).apply() } catch (_: Throwable) {}
+    }
+
+    /** 手机此刻是否在充电（充电中 / 已充满都算）。读不到就当没充电（保守：别乱停）。 */
+    fun isCharging(ctx: Context): Boolean = try {
+        if (pluggedRecently()) {
+            // ★★★ 3.21.23（用户 2026-11-04 诊断 diag-215929 实证）：
+            //   **插上充电的那一刻，BatteryManager.isCharging 还是 false。**
+            //   现场：21:53:23 收到 `ACTION_POWER_CONNECTED`，可系统电源状态要几秒后才翻转，
+            //   于是当次判定 want=false ⇒ 什么都没停；一直到 72 秒后的心跳才补上休眠。
+            //   ⇒ 广播到达后的 8 秒内直接按「在充电」算（拔线事件会把标记清零，不会反向误判）。
+            true
+        } else if (android.os.Build.VERSION.SDK_INT >= 23) {
+            val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? android.os.BatteryManager
+            bm?.isCharging ?: false
+        } else {
+            val i = ctx.registerReceiver(
+                null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+            )
+            val st = i?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+            st == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+                st == android.os.BatteryManager.BATTERY_STATUS_FULL
+        }
+    } catch (_: Throwable) { false }
+
+    /** 最近一次「插上充电」广播的时刻（0 = 从未 / 已拔）。 */
+    @Volatile
+    private var pluggedAt: Long = 0L
+
+    /** 插电后的信任窗：这段时间内不再问系统电源状态（那时它还没翻过来）。 */
+    private const val PLUG_TRUST_MS = 8_000L
+
+    private fun pluggedRecently(): Boolean {
+        val t = pluggedAt
+        return t > 0L && System.currentTimeMillis() - t <= PLUG_TRUST_MS
+    }
+
+    /** 由充电广播接收器调用：插上置标记、拔掉清标记。 */
+    fun notePowerEvent(connected: Boolean) {
+        pluggedAt = if (connected) System.currentTimeMillis() else 0L
+    }
+
+    /** 充电停采是否**此刻生效** = 开关开着 且 正在充电。 */
+    fun chargePauseActive(ctx: Context): Boolean =
+        chargePauseOn(ctx) && isCharging(ctx)
 
     /** ★ 3.20.63：**用户总开关**是否关着（与 WiFi/定时那种"自动停"分开读）。
      *  只有总开关关的时候，WiFi 信号复核闹钟没必要排 —— 服务本来就该停，
@@ -617,7 +694,7 @@ object BleRuntime {
      * ⇒ 第 n 次的时刻 = 延迟 + (n-1)×间隔。要让最后一次不越过窗口：
      *   n_max = (窗 − 延迟) ÷ 间隔 = (60000 − 0) ÷ 1000 = **60 次**（最后一次落在 59s）。
      *
-     * ⚠ 3.20.31 之前是硬编码 5 次 ⇒ 8 秒读完就放弃，两起现场（PLATE_0002 / PLATE_0005）
+     * ⚠ 3.20.31 之前是硬编码 5 次 ⇒ 8 秒读完就放弃，两起现场（测试车148 / 测试车039）
      *   都是「人还没走到车门，窗已经关了」。
      *
      * ★ 3.20.38 注：60 是**查询次数**；真采样次数约 30 次（每采到值要换新串号，见

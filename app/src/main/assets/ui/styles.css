@@ -1495,6 +1495,9 @@ html[data-theme="light"] .scope-legend .lg{background:rgba(25,118,210,.05)}
   padding:11px 6px;background:var(--card);min-width:0;
 }
 .scope-live-k{font-size:12px;color:var(--sub);letter-spacing:.4px}
+/* ★ 3.20.99：连接状态那一格多一个说明角标，标签与角标同排（不撑高格子）。 */
+.scope-live-hd{display:flex;align-items:center;gap:2px}
+.scope-live-hd> .qmark{margin-left:2px}
 .scope-live-v{
   font-size:16px;font-weight:700;line-height:1.15;text-align:center;
   font-variant-numeric:tabular-nums;letter-spacing:.2px;
@@ -1530,6 +1533,20 @@ html[data-theme="light"] .scope-legend .lg{background:rgba(25,118,210,.05)}
   box-shadow:0 0 0 3px rgba(59,158,255,.18);
 }
 html[data-theme="light"] .tune-input:focus{background:rgba(25,118,210,.07)}
+
+/* ★★★ 3.21.24：只读参数值（「锁车确认时长」）。
+   用户：「锁车确认时间不能动，一动就用不了蓝牙功能了」——所以它只有值、没有输入框。
+   样式刻意做成"不可编辑的读数"，与旁边的可编辑框一眼能分辨。 */
+.tune-ro{
+  flex:0 0 auto;min-width:64px;text-align:right;
+  font-size:14px;font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:var(--muted);
+  padding:8px 10px;
+  background:transparent;
+  border:1px dashed var(--line);
+  border-radius:10px;
+}
 
 /* ★★★ 3.16.22（用户）：「趋势解锁」的「趋势跨度」输入行。
    只在开关打开时由 JS 显示（display:''），默认 display:none 由行内样式控制。
@@ -2038,3 +2055,293 @@ html[data-theme="light"] .sw-mini.on i{background:var(--ok)}
 .scope-live-v.link-standby{color:#ffb454}
 /* 待命时控制卡片角标弱化但不点亮：告诉用户「蓝牙在，还没认证完」。 */
 body.ble-standby .ble-badge{opacity:.45;transform:scale(.92)}
+
+/* ══════════════════════════════════════════════════════════════════════
+   3.20.99 · 蓝牙页横向标签 / 说明角标 / 按钮横排 / 行程行省略
+   （用户 2026-11-04）
+
+   ⚠⚠ 这个文件（styles.css）才是 index.html **唯一** <link> 的样式表。
+      guofeng.css / guofeng-319.css / hmi-v2.css 都是历史遗留、根本没被引用 ——
+      3.20.94~3.20.98 的样式写错文件，界面上一律没生效，这就是"越改越乱"的真因。
+      以后所有新样式一律写在这里。
+   ══════════════════════════════════════════════════════════════════════ */
+
+/* ── ① 蓝牙页：示波器常驻，下面一排功能标签（视觉对齐 App 现有 .seg-btn 分段控件） ── */
+.ble-tabs{display:flex;gap:6px;margin:0 0 12px}
+.ble-tab{
+  flex:1;padding:9px 0;border-radius:10px;
+  border:1px solid var(--line);background:transparent;
+  color:var(--muted);font-size:13px;letter-spacing:.02em;
+  -webkit-tap-highlight-color:transparent;
+  transition:background .15s,color .15s,border-color .15s;
+}
+.ble-tab.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+
+/* ── ② 说明角标（**只作用于蓝牙页**，其它页面一律不动）──
+   说明文字收起，角标直接挂在所属那一行的标签后面（行内，不另起一行），
+   点它弹出浮层写完整解释。浮层 position:fixed + 单独节点 ⇒ 绝不参与文档流，
+   不可能挤动或撑开任何已有排版。 */
+.qmark{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:14px;height:14px;border-radius:50%;flex:none;
+  border:1px solid var(--line);background:transparent;color:var(--sub);
+  font-size:9px;line-height:1;font-weight:700;font-family:inherit;
+  margin-left:5px;cursor:pointer;user-select:none;vertical-align:middle;
+  -webkit-tap-highlight-color:transparent;
+  transition:background .15s,color .15s,border-color .15s;
+}
+.qmark.on{background:rgba(59,158,255,.22);border-color:rgba(59,158,255,.55);color:var(--accent)}
+/* 紧跟标题文字时把间距收一点，别把标题和开关之间撑开 */
+.kv-k+ .qmark,.sec-inline> .qmark,.tune-k+ .qmark{margin-left:4px}
+/* 参数行行尾（重置按钮之后）的角标：吃掉一半 gap，别把输入框挤窄 */
+.tune-line> .qmark{margin-left:-6px}
+
+/* 浮层：点角标才出现，显示在该角标正下方（下面放不下就翻到上方） */
+.qtip{
+  position:fixed;z-index:9999;display:none;max-width:min(78vw,340px);
+  padding:10px 12px;border-radius:12px;
+  background:var(--card);border:1px solid rgba(59,158,255,.38);
+  color:var(--txt);font-size:12.5px;line-height:1.65;letter-spacing:.01em;
+  white-space:pre-line;
+  box-shadow:0 12px 32px rgba(0,0,0,.55);
+}
+.qtip.on{display:block}
+
+/* 参数行（.tune-row）的说明一律收起，文字只进浮层 */
+.tune-tip.qmarkable{display:none}
+
+/* ── ③ 按钮横排：同一容器里的动作按钮并排，不再竖着一列一个 ── */
+.ble-actions{flex-direction:row;flex-wrap:wrap;gap:8px}
+.ble-actions .btn{flex:1 1 40%;min-width:118px;white-space:nowrap}
+
+/* ── ④ 行程记录：一行放得下（时间侧超长省略，公里数侧不换行） ── */
+.trip-item .tm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.trip-item .mi{flex:none;margin-left:8px;white-space:nowrap}
+
+/* ══════════════════════════════════════════════════════════════
+   ★★★ 终极完美版：全局滑块过渡 + 按需拖拽 + 沉浸顶栏
+   ══════════════════════════════════════════════════════════════ */
+
+/* 1. 基础适配与版本号隐藏 */
+#appVer { display: none !important; }
+
+/* ── 核心：将顶栏脱离文档流悬浮，以便下方内容滑动穿透到其背后 ── */
+.topbar {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  right: 0 !important;
+  z-index: 100 !important;
+  background: transparent !important;
+  border-bottom: none !important;
+  /* ★ 修复：加大顶部安全区兜底，防止与状态栏重叠 */
+  padding: max(52px, calc(env(safe-area-inset-top, 0px) + 44px)) 18px 12px !important; 
+  pointer-events: none; 
+}
+.topbar > * {
+  pointer-events: auto;
+}
+
+/* ── 内容区增加顶部留白，防止初始加载时被顶栏盖住，并拉开间距 ── */
+.content { 
+  /* 顶栏真实高度约为 max(...) + 44px，这里再加 70px 留出充足呼吸空间 */
+  padding-top: calc(max(52px, calc(env(safe-area-inset-top, 0px) + 44px)) + 70px) !important; 
+  padding-bottom: 120px !important; 
+  touch-action: pan-y !important; 
+}
+
+/* ── 兼容报警条：若有报警提示，推至顶栏下方，避免被遮挡 ── */
+.alarm-bar:not([hidden]) {
+  margin-top: calc(max(52px, calc(env(safe-area-inset-top, 0px) + 44px)) + 10px) !important;
+  position: relative;
+  z-index: 90;
+}
+.alarm-bar:not([hidden]) ~ .content {
+  /* 报警条占据高度后，主内容区不再需要额外大留白 */
+  padding-top: 12px !important;
+}
+
+/* ── 顶栏无缝渐变毛玻璃背景 ── */
+.topbar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: -60px; /* 向下延伸，覆盖内容穿透的区域 */
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0;
+  
+  /* 强模糊与饱和度 */
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  
+  /* 半透明底色，强化毛玻璃视觉，逐渐向下透明 */
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0) 100%);
+  
+  /* 遮罩：上面 0% 完全保留模糊，往下逐渐融化为透明，达到“上模糊下清晰”且无分界线 */
+  -webkit-mask-image: linear-gradient(to bottom, black 0%, black 0%, transparent 100%);
+  mask-image: linear-gradient(to bottom, black 0%, black 0%, transparent 100%);
+  
+  transition: opacity 0.3s ease;
+}
+
+/* 深色模式下的底色 */
+html[data-theme="dark"] .topbar::before {
+  background: linear-gradient(to bottom, rgba(13, 19, 32, 0.85) 0%, rgba(13, 19, 32, 0) 100%);
+}
+
+/* 滚动时触发显示 */
+.topbar.scrolled::before {
+  opacity: 1;
+}
+
+/* ── 车型名字长文本防撑破兜底 ── */
+.hero-name {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 2. 极致液态玻璃底栏容器 */
+.navbar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  position: fixed;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+  left: 16px;
+  right: 16px;
+  border-radius: 999px;
+  padding: 3px 4px;
+  z-index: 80;
+  pointer-events: none;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
+  overflow: visible !important;
+  transition: transform 0.25s cubic-bezier(0.34, 1.2, 0.64, 1), box-shadow 0.2s ease !important;
+  
+  --nav-index: 0;
+  --drag-offset: 0px;
+  --drag-offset-y: 0px;
+}
+
+/* 【全局】只要摸到底栏就整体放大 */
+.navbar.navbar-pressed {
+  transform: scale(1.03) !important;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.15) !important;
+}
+
+/* 3. SVG 液态玻璃滤镜 */
+.navbar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  border-radius: 999px;
+  overflow: hidden;
+  backdrop-filter: blur(8px) saturate(180%);
+  -webkit-backdrop-filter: blur(8px) saturate(180%);
+  filter: url(#glass-distortion);
+  background: rgba(255, 255, 255, 0.15);
+  isolation: isolate;
+}
+html[data-theme="dark"] .navbar::before { background: rgba(20, 25, 35, 0.35); }
+html[data-theme="dark"] .navbar { border: 1px solid rgba(255, 255, 255, 0.2); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4); }
+
+/* 👇 4. 全局滑动选择器（默认态） */
+.navbar::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 4px;
+  width: calc((100% - 8px) / 4); 
+  border-radius: 999px;
+  
+  background: rgba(255, 255, 255, 0.03);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.1);
+  z-index: -1;
+  
+  transform: translateX(calc(var(--nav-index) * 100% + var(--drag-offset, 0px))) translateY(var(--drag-offset-y, 0px)) scale(1);
+  
+  transition: transform 0.4s cubic-bezier(0.34, 1.2, 0.64, 1), box-shadow 0.4s ease !important;
+  will-change: transform;
+}
+
+/* 【局部】按住当前选择器时，背景放大 1.35 倍 */
+.navbar.slider-pressed::after {
+  transform: translateX(calc(var(--nav-index) * 100% + var(--drag-offset, 0px))) translateY(var(--drag-offset-y, 0px)) scale(1.35);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15) !important;
+}
+
+/* 深色模式下的滑块样式（原样保留） */
+html[data-theme="dark"] .navbar::after {
+  background: rgba(0, 0, 0, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.1);
+}
+
+/* ★ 浅色主题：通透玻璃滑块 */
+html[data-theme="light"] .navbar::after {
+  background: rgba(0, 0, 0, 0.03);
+  backdrop-filter: blur(12px) saturate(180%);
+  -webkit-backdrop-filter: blur(12px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.6),
+              0 1px 4px rgba(0, 0, 0, 0.02);
+}
+
+/* 5. 按钮基础样式 */
+.nav-item {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent !important;
+  border: none !important;
+  outline: none !important;
+  color: var(--sub);
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 0;
+  cursor: pointer;
+  font-size: 11.5px;
+  min-height: 52px;
+  justify-content: center;
+  position: relative;
+  pointer-events: auto; 
+  touch-action: none; 
+  border-radius: 999px; 
+  z-index: 1; 
+}
+
+.nav-item.active { color: var(--accent) !important; }
+
+/* 图标和文字层级 */
+.nav-item svg, .nav-item span {
+  position: relative;
+  z-index: 11; 
+  transition: transform 0.4s cubic-bezier(0.34, 1.2, 0.64, 1) !important;
+}
+.nav-item svg { width: 24px; height: 24px; }
+
+/* ★ 选择器被按住时，内部图标文字同步放大到 1.3 倍 */
+.navbar.slider-pressed .nav-item.active svg,
+.navbar.slider-pressed .nav-item.active span {
+  transform: scale(1.3) !important; 
+}
+
+/* ★ 隐藏原版留在按钮顶部的那个小蓝条（因为它和新的液态滑块冲突了） */
+.nav-item.active::before {
+  display: none !important;
+  content: none !important;
+}

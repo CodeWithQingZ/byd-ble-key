@@ -129,6 +129,53 @@ class MainActivity : AppCompatActivity() {
         }
         // ⚠ file:// 页面之间跳转必须自己拦，否则点任何链接都会拉起系统浏览器
         web.webViewClient = object : WebViewClient() {
+            /**
+             * ★★★ 3.21.02（用户 2026-11-04，用户反馈「有问题，会死机」「软件卡死」「点不动」）：
+             *   WebView 的**渲染进程**被系统回收 / 崩溃时，页面还留在屏幕上、JS 却全停了 ——
+             *   表现就是「界面在、点什么都没反应」。原来没接这个回调：
+             *     · 不处理 ⇒ 系统可能直接杀掉整个 App（闪退）；
+             *     · 或 WebView 变成一具尸体，用户只能强杀重开。
+             *   现在：移除并销毁这具 WebView，然后重建 Activity（localStorage 里的主题/采样都还在）。
+             *   1 分钟内连续崩 3 次就不再重建（防止无限重开），改为明确提示用户。
+             *   返回 true = 已自行处理，告诉系统别再插手。
+             */
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: android.webkit.RenderProcessGoneDetail?,
+            ): Boolean {
+                val crashed = try { detail?.didCrash() ?: false } catch (_: Throwable) { false }
+                AppLog.add("WebView 渲染进程${if (crashed) "崩溃" else "被系统回收"} → 准备重建界面")
+                try { (view?.parent as? android.view.ViewGroup)?.removeView(view) } catch (_: Throwable) {}
+                try { view?.destroy() } catch (_: Throwable) {}
+
+                var rebuild = true
+                try {
+                    val sp = getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
+                    val now = System.currentTimeMillis()
+                    val last = sp.getLong("webview_crash_at", 0L)
+                    val within = last > 0 && now - last < 60_000L
+                    val n = if (within) sp.getInt("webview_crash_n", 0) + 1 else 1
+                    sp.edit().putInt("webview_crash_n", n).putLong("webview_crash_at", now).apply()
+                    if (within && n >= 3) {
+                        rebuild = false
+                        AppLog.add("WebView 一分钟内第 $n 次崩溃 → 停止自动重建，提示用户手动重开")
+                    }
+                } catch (_: Throwable) {}
+
+                if (rebuild) {
+                    try { recreate() } catch (_: Throwable) {}
+                } else {
+                    try {
+                        android.widget.Toast.makeText(
+                            this@MainActivity,
+                            "界面渲染连续出错，请退出后台重新打开本 App",
+                            android.widget.Toast.LENGTH_LONG,
+                        ).show()
+                    } catch (_: Throwable) {}
+                }
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean {
                 val u = url ?: return false
                 if (u.startsWith("file://")) return false   // 包内页面之间跳转，交给 WebView 自己走
@@ -192,6 +239,10 @@ class MainActivity : AppCompatActivity() {
 
         // ★★★ 2026-10-03：启动自动同步蓝牙钥匙已删除（登录直下发整条链路移除）。
         //   蓝牙钥匙唯一来源 = 扫码授权，不再在启动时用账号态去直查主域。
+
+        // ★ 3.20.83：启动即按「隐藏最近任务卡片」开关落一遍（云备份恢复的开关系开机就生效，
+        //   不必等首次切后台；避免「开关开着却还能在最近任务看到卡片」的窗口）。
+        if (com.qinl.car.pub.IconSwitcher.isHideRecents(this)) setRecentsHidden(true)
     }
 
     private fun toastShort(s: String) {
@@ -378,6 +429,14 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED
             ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            /* ★★★ 3.20.94（用户：「为什么不是申请 WiFi 权限？获取 WiFi 名称和信号值？
+               为什么非要申请个定位？」）：Android 13+ 用 NEARBY_WIFI_DEVICES 读 SSID/RSSI，
+               不再依赖定位。定位权限仍然要（BLE 扫描在 Android 12+ 需要），但它不再是
+               读 WiFi 名的前提。 */
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, "android.permission.NEARBY_WIFI_DEVICES")
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add("android.permission.NEARBY_WIFI_DEVICES")
             // ★★★ 3.16.86（用户 2026-10-22「计步唤醒进程」）：运动识别权限。
             //   只有它能让「计步器」在后台被系统投递（Android 10 / API 29 起是运行时权限）。
             //   不给也没关系 —— MotionGate 会自动退回「显著运动」传感器，功能不缺失、只是灵敏度低一档；
@@ -494,6 +553,19 @@ class MainActivity : AppCompatActivity() {
         //     权限齐 + 服务没在跑 → 拉一次；start() 本身幂等，重复调无害。
         //     权限缺 → 只记一条（按缺失清单节流），方便用户上传日志后一眼定位。
         try {
+            // ★★★ 3.21.21（用户 2026-11-04「拔掉充电后很久都没连上」）：
+            //   **回到前台先重判一次停采条件**，再去补拉服务。
+            //
+            //   现场（diag-20261104-203510）：20:13:03 手机插着电 → 「充电时停采」把服务真停了。
+            //   用户拔线后 `ACTION_POWER_DISCONNECTED` **没送到**（小米 Android 16，日志里
+            //   一条 ChargeReceiver 记录都没有），于是只剩 15 分钟一次的兜底复核；
+            //   20:28:03 那次复核时还在充电 ⇒ 又推后 10 分钟。
+            //   20:34:22 用户手动打开 App 回到前台 —— 这里补拉服务时被 bg_paused 直接挡回去，
+            //   **前台这个最可靠的"用户就在手机边"信号完全没被用来重判停采**。
+            //
+            //   AutoPause.sync 是实时重算（chargePauseActive = 开关 && 当前在充电），
+            //   条件真解除了它会把服务拉起来；仍该停就什么都不做。幂等、无副作用。
+            try { com.qinl.car.pub.AutoPause.sync(this, "回到前台") } catch (_: Throwable) {}
             val missing = com.qinl.car.pub.BleScanService.missingPermissions(this)
             if (missing.isEmpty()) {
                 lastMissingPermsKey = ""
@@ -581,20 +653,28 @@ class MainActivity : AppCompatActivity() {
      *   ② 部分 ROM 切到隐藏入口后报告 launcherCount=0 → [IconSwitcher.sync] 回退把开关重置成关
      *      → 于是「切后台依旧有卡片」。
      *
-     * 这里只在用户**真正离开**时动作：只移除多任务卡片，**进程与前台保活服务都不受影响**（服务独立
-     * 运行，finishAndRemoveTask 只结束 Activity 与其任务栈）。配置变更（旋转 / 多窗）不触发本回调，
-     * 仍加一道 isChangingConfigurations 兜底，避免误杀。
+     * ★ 3.20.83（用户「隐藏最近任务卡片开启后划到主界面黑屏」）：用 AppTask.setExcludeFromRecents 隐藏，
+     *   不再 finishAndRemoveTask（那个会在上滑回桌面的过场里抽走任务快照 → MIUI/HyperOS/ColorOS 黑屏）。
+     *   本方法只改任务在「最近任务」里的可见性，**不结束 Activity、不杀进程、不动前台保活服务**，
+     *   因此既隐藏了卡片、又不会黑屏；hide=false 时恢复可见（支持开关双向即时生效）。
      */
+    private fun setRecentsHidden(hide: Boolean) {
+        try {
+            val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            for (t in am.appTasks) t.setExcludeFromRecents(hide)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (isChangingConfigurations) return
         try {
             // ★ 3.20.82：系统选择器（选音效/选图/选图标）是独立 activity，拉起时会触发本回调；
-            //   此时 finishAndRemoveTask 会把本 App 任务在选文件途中直接干掉（选自定义音效闪退 + 重开黑屏）。
-            //   选择器打开期间 bridge?.isPicking()==true，跳过移除。
-            if (com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true) {
-                finishAndRemoveTask()
-            }
+            //   选择器打开期间 bridge?.isPicking()==true，跳过（避免把选文件途中打断）。
+            // ★ 3.20.83：隐藏=写入 excludeFromRecents=true（不结束任务）；未隐藏=写入 false（恢复可见，开关可双向即时生效）。
+            val hide = com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true
+            setRecentsHidden(hide)
         } catch (_: Throwable) {
         }
     }
@@ -618,16 +698,19 @@ class MainActivity : AppCompatActivity() {
                 "if(a&&a.dataset.page!=='home'){document.querySelector('.nav-item[data-page=\"home\"]').click();return '1';}" +
                 "var s=document.getElementById('sheetQr');if(s&&!s.hidden){s.hidden=true;return '1';}return '0';})();"
         ) { r ->
-            if (r == null || !r.contains("1")) {
+                if (r == null || !r.contains("1")) {
                 // ★ 3.20.81：开启「隐藏最近任务卡片」时，退回后台同样要把任务从多任务列表移除，
                 //   否则按返回键退到后台仍会留在最近任务里、与「隐藏」开关矛盾。
                 //   onUserLeaveHint 只在用户手势离开时触发，按返回键走的是这里，所以要单独处理。
                 // ★ 3.20.82：选择器打开时（bridge?.isPicking()）不在此移除任务，避免把选文件途中打断。
+                // ★ 3.20.83：隐藏=写入 excludeFromRecents=true（不结束任务，避免黑屏）；未隐藏=写入 false（恢复可见）。
+                //   无论哪种都 moveTaskToBack 退到后台、保留进程与保活服务。
                 if (com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true) {
-                    finishAndRemoveTask()
+                    setRecentsHidden(true)
                 } else {
-                    moveTaskToBack(true)
+                    setRecentsHidden(false)
                 }
+                moveTaskToBack(true)
             }
         }
     }

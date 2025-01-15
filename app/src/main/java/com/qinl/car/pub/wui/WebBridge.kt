@@ -73,6 +73,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /** 上一次写本地文件的时刻。 */
     @Volatile private var localLastAt = 0L
 
+    /** ★ 3.20.94：口袋补偿不可用时的重探节流（用户去系统里打开传感器后不用重启 App）。 */
+    @Volatile private var pocketReprobeAt = 0L
+
     /**
      * ★★★ 3.20.82：界面链路三态（已直连 / 待命 / 未连接）的状态机。
      *
@@ -204,7 +207,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /** 界面可见时才挂监听（避免不可见时白推 JS） */
     fun attachBleLog() {
-        try { com.qinl.car.pub.BleScanService.addLogListener(bleLogListener) } catch (_: Throwable) {}
+        /* ★★★ 3.21.03（用户 2026-11-04「界面没有刷新也点不了」）：
+           界面的日志面板 `#bleLog` 在 3.14.6 就从 index.html 删掉了，JS 侧
+           `appendBleLog` 拿到消息第一句就是 `if (!el) return;` —— 也就是**每条 BLE 日志
+           都白发一次跨桥调用**（诊断模式下每秒十几条，每条都要主线程 JSON 转义 +
+           evaluateJavascript）。界面没有日志面板就不挂这条监听。
+           ⚠ 将来恢复日志面板：把下面这行 addLogListener 放开即可，其余不用动。 */
+        // try { com.qinl.car.pub.BleScanService.addLogListener(bleLogListener) } catch (_: Throwable) {}
         try { com.qinl.car.pub.BleScanService.addStateListener(bleStateListener) } catch (_: Throwable) {}
     }
 
@@ -333,8 +342,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /** ★ 3.20.82：是否正有系统选择器（选图/选音效/选图标）在前台。
      *   选这些时系统会拉起一个**独立的** chooser activity → 触发 MainActivity.onUserLeaveHint；
-     *   若「隐藏最近任务卡片」开着，onUserLeaveHint 会 finishAndRemoveTask()，
-     *   把本 App 的任务在选文件途中直接干掉（表现为「选自定义音效闪退」+ 重开黑屏）。
+     *   若「隐藏最近任务卡片」开着，onUserLeaveHint 会触发 setRecentsHidden(true)，
+     *   选择器打开期间本标志挡住该动作，避免把选文件途中打断。
      *   ⇒ 选择器打开期间用本标志挡住 hide-recents 的移除动作（见 MainActivity.onUserLeaveHint / onBackPressed）。 */
     @Volatile var pickerActive: Boolean = false
     fun isPicking(): Boolean = pickerActive
@@ -672,6 +681,15 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      */
     @JavascriptInterface
     fun pocketState(): String = try {
+        /* ★ 3.20.94：不可用时每 15 秒重探一次 —— 用户去系统里把「传感器已关闭」打开、
+           或插上耳机/换机之后，不用重启 App 就能自己恢复。可用时不重探（不白注册）。 */
+        if (!com.qinl.car.pub.PocketSense.isAvailable()) {
+            val now = System.currentTimeMillis()
+            if (now - pocketReprobeAt > 15_000L) {
+                pocketReprobeAt = now
+                try { com.qinl.car.pub.PocketSense.refresh(act) } catch (_: Throwable) {}
+            }
+        }
         JSONObject()
             .put("ok", true)
             .put("avail", if (com.qinl.car.pub.PocketSense.isAvailable()) 1 else 0)
@@ -679,6 +697,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             .put("offset", com.qinl.car.pub.PocketSense.offsetDb())
             .put("learn", com.qinl.car.pub.PocketSense.learnDb())
             .put("state", com.qinl.car.pub.PocketSense.stateLabel())
+            // ★ 3.20.94：把传感器探测的原始事实一起给前端，界面不再只会说"没有传感器"
+            .put("probe", com.qinl.car.pub.PocketSense.probeJson())
             .put(
                 "flipAgo",
                 if (com.qinl.car.pub.PocketSense.lastFlipAt <= 0L) -1L
@@ -687,6 +707,36 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             .toString()
     } catch (t: Throwable) {
         JSONObject().put("ok", false).put("why", t.message ?: t.javaClass.simpleName).toString()
+    }
+
+    /**
+     * ★★★ 3.20.94（用户 2026-11-04「我查询不到之前的里程数据」）：
+     *
+     * 行程 / 每日里程原来只存在 WebView 的 localStorage 里。清了 WebView 数据、
+     * 换了 WebView 内核、或者系统回收存储配额，历史就**整批消失且无法追回**。
+     * 这里给一份原生 SharedPreferences 备份：前端每次写盘后推一份过来，启动时读回。
+     *
+     * 为什么不用 CredentialManager（加密存储）：行程不是凭据，用不着 Keystore；
+     * 加密存储每次读写都要过 KeyStore，频繁写会有明显延迟。
+     */
+    private fun tripPrefs() =
+        act.applicationContext.getSharedPreferences("qinl_trip_store", android.content.Context.MODE_PRIVATE)
+
+    @JavascriptInterface
+    fun tripStore(): String = try {
+        tripPrefs().getString("blob", "{}") ?: "{}"
+    } catch (_: Throwable) {
+        "{}"
+    }
+
+    @JavascriptInterface
+    fun tripStorePut(blob: String?) {
+        try {
+            if (blob != null && blob.length in 2..512_000) {
+                tripPrefs().edit().putString("blob", blob).apply()
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     /**
@@ -766,8 +816,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         out.put("list", arr)
         if (n == 0) {
             out.put("why", if (curUnknown)
-                "已连 WiFi，但系统不给 WiFi 名 —— 去系统设置给本 App 开「精确定位」并打开定位服务"
-            else "系统没给出 WiFi 名单（要定位权限 + 定位开着；或当前没连 WiFi）")
+                "已连 WiFi，但系统不给 WiFi 名 —— " + BleRuntime.wifiNameHint()
+            else "系统没给出 WiFi 名单（" + BleRuntime.wifiNameHint() + "；或当前没连 WiFi）")
         }
         if (curUnknown) out.put("curUnknown", 1)
         AppLog.add("WiFi 名单：当前=${cur.ifEmpty { "-" }} 保存=$savedN 扫描=$scanN → 共 $n 条")
@@ -814,6 +864,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         out.put("exit", thr - BleRuntime.BG_WIFI_RSSI_HYST)
         out.put("on", if (wifiOn) 1 else 0)
         out.put("sched", if (BleRuntime.schedPauseActive(act)) 1 else 0)
+        // ★ 3.21.15：第三条停采条件（充电）—— 前端「现在」那行据此显示"手机充电中"
+        out.put("charge", if (BleRuntime.chargePauseActive(act)) 1 else 0)
+        out.put("chargeOn", if (BleRuntime.chargePauseOn(act)) 1 else 0)
+        out.put("charging", if (BleRuntime.isCharging(act)) 1 else 0)
         out.put("paused", if (BleRuntime.bgPaused(act)) 1 else 0)
         out.put("verdict", BleRuntime.wifiVerdict)
         out.put("cfg", BleRuntime.bgWifiSsids(act))
@@ -1996,6 +2050,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /** 蓝牙动作态字段 —— 只有这几类允许覆盖云端（云端那份是"上一次上报"，比直连旧）。 */
+    //  ★ 3.20.87：**故意不含 `air_on`** —— BLE 0x3D 的 airConditionerStatus 只是 AC 档（压缩机），
+    //  空调总开关（是否在吹风）BLE 帧没有，只能由云端风量判定。放进白名单会把 AC 档当总开关覆盖掉云端真值。
     private val BLE_ACTION_KEYS = arrayOf(
         "locked", "engine_on", "power_gear", "air_con_on", "trunk_open",
         "windows", "windows_open_n", "windows_known"
@@ -2264,6 +2320,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try {
             com.qinl.car.pub.widget.CarWidgetProvider.updateAll(act.applicationContext)
         } catch (_: Throwable) {}
+        // ★ 3.20.83：网页取数线取到车况（三个调用点都在 !shell 真数据分支内）→
+        //   显式同步总线直推巴法云（250ms 合并 + 1.2s 限流，UID 未配置时总线自短路）
+        try { com.qinl.car.pub.cloud.BemfaState.notifyBriefJson(act.applicationContext, json) } catch (_: Throwable) {}
     }
 
     private fun loadBrief(): String {
@@ -2422,6 +2481,18 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *   只有用户在设置页点「上传日志」时才发出去一次（见 [logUploadNow]）。
      * ★ 后端能力预留：界面入口已删（app.js 有说明），勿删。
      */
+    /**
+     * ★★★ 3.21.03（用户 2026-11-04「界面没有刷新也点不了」）：
+     *   给界面脚本一个写运行日志的入口。JS 侧有个 1 秒心跳，发现某次回调被推迟超过 2.5 秒
+     *   就调这里落一条「[卡顿·界面] 脚本阻塞约 N ms（页面=…）」——
+     *   WebView 的 JS 卡死发生在 Chromium 渲染线程，原生主线程看门狗抓不到，必须由 JS 自己报。
+     *   写入的是同一个 AppLog，用户「诊断导出」时一并带出。
+     */
+    @JavascriptInterface
+    fun jsLog(msg: String) {
+        try { AppLog.add("[界面] " + msg.take(400)) } catch (_: Throwable) {}
+    }
+
     @JavascriptInterface
     fun logs(maxLines: String): String = try {
         com.qinl.car.pub.LogUploader.flushAsync()      // 先把内存缓冲里的写下去，保证读到最新
@@ -2497,7 +2568,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         val tStart = System.currentTimeMillis()
         scope.launch {
             // ★★★ 3.15.29（用户 2026-10-10）——**控车前车况门控**（三条判据，见 CarStateGate）：
-            //   ① 车辆**行驶中**（speed>0；3.15.42 起上电不算）→ 一律拒绝任何远程控制；
+            //   ① 车辆**行驶中**（speed>2 km/h，见 CarStateGate.SPEED_BLOCK_KMH；3.15.42 起上电不算）→ 一律拒绝任何远程控制；
             //      ②/③ 解锁/锁车目标状态已达成 → 跳过；
             //   判不出（缓存过期/没有）→ 默认执行。**放在最前面** ⇒ 蓝牙与云端两条链路**都**受它管。
             val gateRes = try { com.qinl.car.pub.CarStateGate.gate(action) } catch (_: Throwable) { null }
@@ -2522,32 +2593,45 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 //   · 拉不到（无网/无扫码会话）/ 拉回来仍说开着 ⇒ 维持拦截
                 //   · 只有在「明确读到 trunk_open == false」时才放行，绝不靠猜
                 val bw = gateBlockWhy ?: ""
-                if (action == "lock" && bw.contains("后备箱")) {
-                    nativeLog("控车 lock → 门控说后备箱开着 → 现拉一次车况确认…")
-                    val fresh = try {
-                        withTimeoutOrNull(8_000L) { com.qinl.car.pub.cloud.WatchCloud.brief() }
-                    } catch (_: Throwable) { null }
-                    if (fresh != null && fresh.isNotEmpty() && fresh["stale"] != true) {
-                        val at = System.currentTimeMillis()
-                        try {
-                            val jo = JSONObject()
-                            for ((k, v) in fresh) runCatching { jo.put(k, v) }
-                            lastBriefJson = jo.toString()
-                            lastBriefAt = at
-                            com.qinl.car.pub.CarStateGate.record(lastBriefJson, at)
-                        } catch (_: Throwable) {}
-                        val stillOpen = when {
-                            fresh["trunk_open"] != null -> fresh["trunk_open"] == true
-                            else -> try { com.qinl.car.pub.CarStateGate.trunkOpenKnown() } catch (_: Throwable) { null } == true
-                        }
-                        if (!stillOpen) {
-                            nativeLog("控车 lock → 现拉车况显示后备箱**已关** → 解除拦截，继续锁车")
-                            gateBlockWhy = null
-                        } else {
-                            gateBlockWhy = "后备箱开启中 → 不执行锁车（刚现拉车况确认仍开着，请先关好后备箱）"
-                        }
+                if (action == "lock" && (bw.contains("后备箱") || bw.contains("车门未关好"))) {
+                    /* ★★★ 3.21.16（用户 2026-11-04）：手动锁车也**不再一看到旧值就拦**，
+                       改成 10 秒验证窗（5 次 × 2 秒），期间每次现拉一份车况看门关没关。
+                       手动场景没有「信号回上即取消」这条（人就在手机前点按钮，不存在走回来），
+                       所以只传 refresh，不传 shouldAbort。
+                       ⚠ 10 秒到期仍未确认关好 ⇒ 取消，同样**不发云端兜底锁车**。 */
+                    nativeLog("控车 lock → 门控说${if (bw.contains("后备箱")) "后备箱开着" else "有车门没关好"}" +
+                        " → 每 2 秒看一次，最多等 30 秒")
+                    val res = try {
+                        com.qinl.car.pub.CarStateGate.awaitDoorsClosed(
+                            stepMs = 2_000L,
+                            maxMs = 30_000L,   // 手动场景有界面反馈，不必像自动锁车那样一直等
+                            refresh = {
+                                try {
+                                    withTimeoutOrNull(1_600L) {
+                                        com.qinl.car.pub.cloud.WatchCloud.brief(
+                                            System.currentTimeMillis() - 120_000L, 1)
+                                    }
+                                } catch (_: Throwable) { null }?.let { f ->
+                                    if (f.isNotEmpty() && f["stale"] != true) {
+                                        val at = System.currentTimeMillis()
+                                        try {
+                                            val jo = JSONObject()
+                                            for ((k, v) in f) runCatching { jo.put(k, v) }
+                                            lastBriefJson = jo.toString()
+                                            lastBriefAt = at
+                                            com.qinl.car.pub.CarStateGate.record(lastBriefJson, at)
+                                        } catch (_: Throwable) {}
+                                    }
+                                }
+                            }
+                        )
+                    } catch (_: Throwable) { com.qinl.car.pub.CarStateGate.DoorWait.TIMEOUT }
+                    if (res == com.qinl.car.pub.CarStateGate.DoorWait.CLOSED) {
+                        nativeLog("控车 lock → 验证窗内确认四门与后备箱已关 → 解除拦截，继续锁车")
+                        gateBlockWhy = null
                     } else {
-                        nativeLog("控车 lock → 现拉车况失败（无网/无授权）→ 维持拦截")
+                        gateBlockWhy = "车门/后备箱一直没确认关好 → 锁车已取消（不回落云端）"
+                        nativeLog("控车 lock → 验证窗跑满 30 秒仍未确认关好 → 取消")
                     }
                 }
             }
@@ -3275,6 +3359,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             val _dsConnected = _ds.isConnected()
             val _dsClient = _ds.hasClient()
             val _dsYield = _ds.isYielding()
+            // ★★★ 3.21.06：给「待命」加寿命 —— 距最后一次活证据多久。
+            //   原来 hasClient()（gatt != null）一旦为真就永远为真，人走出几公里界面还写「待命」。
+            val _dsQuiet = try { _ds.quietForMs() } catch (_: Throwable) { Long.MAX_VALUE }
             val _link = linkTruth.evaluate(
                 _nowLink,
                 _adapterOn,
@@ -3283,7 +3370,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 _dsConnected,
                 _dsClient,
                 _dsYield,
-                _svcOn && _connHold
+                _svcOn && _connHold,
+                _dsQuiet
             )
             put("connected", LinkTruth.isConnected(_link))
             put("link", LinkTruth.key(_link))
@@ -3440,6 +3528,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   所以回显必须走这里，和 media_style / low_scan 同一个口子。
             put("lockAlarmSound", if (AdvancedConfig.bool("notify.lockAlarmSoundEnable")) "1" else "0")
             put("lockAlarmSoundName", AdvancedConfig.text("notify.lockAlarmSoundName"))
+            put("lockAlarmVibrate", if (AdvancedConfig.bool("notify.lockAlarmVibrate")) "1" else "0")
         }.toString()
     } catch (_: Throwable) {
         // ★ JavaBridge 线程抛异常 = 进程崩溃（JS 启动必调本方法），失败给安全空状态
@@ -3859,7 +3948,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      * 3.20.80 旧实现把桌面入口切到 excludeFromRecents=true 的隐藏 alias —— 会导致「点开关 App 直接关闭」
      * 且部分 ROM 回退把开关重置成关（切后台卡片还在）。
      * 现改为运行时生效：本函数只落盘开关；真正的「切后台移除卡片」由 MainActivity 在用户离开前台时
-     * 调用 finishAndRemoveTask() 完成（进程 / 保活服务不受影响）。
+     * 调用 setRecentsHidden(true)（AppTask.setExcludeFromRecents）完成（进程 / 保活服务不受影响）。
      */
     @JavascriptInterface
     fun setHideRecents(v: String) {
@@ -4010,6 +4099,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
            原生这里再判一道 —— 两边同步才能保证「关了就真的一声都没有」；
            返回 "muted" 而不是 "miss" —— miss 会让前端回落合成音，那就又响了。 */
         if (!com.qinl.car.pub.ActionFeedback.soundEnabled(act)) return "muted"
+        /* ★★★ 3.20.83（用户：「自定义音效点了『默认』不恢复」）：该按钮在原生偏好里明确选了
+           「默认」（qinl_btnsnd id.<act> 存在且 ≠ custom）⇒ 即使自定义文件还在
+           （旧版本残留 / 删除失败），也不播自定义 —— 点「默认」必须真回落。 */
+        val aNow = sndSafeAct(actKey)
+        if (aNow.isNotEmpty()) {
+            val pid = try { btnSndPrefs()?.getString("id.$aNow", "") ?: "" } catch (_: Throwable) { "" }
+            if (pid.isNotEmpty() && pid != "custom") return "miss"
+        }
         val f = customSoundFile(actKey)
         if (!f.isFile || f.length() <= 0L) return "miss"
         val v = (vol.toFloatOrNull() ?: 70f).coerceIn(0f, 100f) / 100f
@@ -4025,7 +4122,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     mp.setDataSource(f.absolutePath)
                     mp.setAudioAttributes(
                         android.media.AudioAttributes.Builder()
-                            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                             .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build()
                     )
@@ -4042,6 +4139,27 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         } catch (_: Throwable) {
             return "miss"
         }
+    }
+
+    /**
+     * ★★★ 3.20.8x（「选回默认音效后，自动控车/锁屏卡/通知栏还在播旧的自定义音」）：
+     *   根因 = 前端点「默认音效」只改了 localStorage 的 id，原生那份
+     *   `filesDir/btn_custom_sound__<act>` 没人删 —— 而 [com.qinl.car.pub.ActionFeedback]
+     *   的自动控车/桌面卡片/通知栏播不播自定义音**只看文件存在与否**（前端不在场），
+     *   文件在就继续播旧音。前端选回任何内置音时调用本方法把文件删掉。
+     *   act 传空（旧全局入口）时删 3.20.0 及以前那份全局文件 `btn_custom_sound`。
+     * 返回恒为 "ok"（文件本就不存在也按 ok，前端无需区分）。
+     */
+    @JavascriptInterface
+    fun clearCustomSound(actKey: String): String {
+        val f = customSoundWriteFile(actKey)
+        try {
+            if (f.isFile && f.delete()) {
+                nativeLog("已清除自定义音效文件 act=" + sndSafeAct(actKey))
+            }
+        } catch (_: Throwable) {
+        }
+        return "ok"
     }
 
     /**
@@ -4093,6 +4211,52 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }.apply()
             "1"
         } catch (_: Throwable) { "0" }
+    }
+
+    /**
+     * ★ 3.20.83：删除该按钮的自定义音效 —— JS「恢复默认音」入口。
+     *   · 删掉专属音文件（[customSoundFile] ⇒ filesDir/btn_custom_sound__&lt;act&gt;，
+     *     act 非法时 sndSafeAct 返回空串 ⇒ 直接拒绝，不会误删 3.20.0 那份全局旧文件）；
+     *   · 清掉 BTNSND 持久化的 `id.&lt;act&gt;` / `name.&lt;act&gt;`（文件都没了，记录留着会「复活」）；
+     *   · **`vol.&lt;act&gt;` 保留** —— 音量是用户的面板偏好，与用哪个音无关，重设自定义音时沿用。
+     *   返回："1" = 删除成功（文件本来就不存在也算成功，幂等）；"0" = 失败（文件删不掉 / 存储异常）。
+     */
+    @JavascriptInterface
+    fun delBtnSound(actKey: String): String {
+        val a = sndSafeAct(actKey)
+        if (a.isEmpty()) return "0"
+        var ok = true
+        try {
+            val f = customSoundFile(a)
+            if (f.isFile && !f.delete()) ok = false
+        } catch (_: Throwable) { ok = false }
+        try {
+            btnSndPrefs()?.edit()?.apply {
+                remove("id.$a")
+                remove("name.$a")
+                // vol.$a 有意保留（见方法注释）
+            }?.apply() ?: run { ok = false }
+        } catch (_: Throwable) { ok = false }
+        nativeLog("删除自定义音效 act=$a ok=$ok")
+        return if (ok) "1" else "0"
+    }
+
+    /**
+     * ★ 3.20.83（用户「默认/自定义音效统一走铃声」）：手动点「默认音效」试听 —— 走**原生铃声流**
+     *   播官方默认音（不再用 WebView WebAudio 媒体流），与自定义音、自动控车/锁屏卡/通知栏官方音统一。
+     *   返回："muted" = 全局静音（不响）；"ok" = 已播；"miss" = 原生无音（前端回落 WebAudio 兜底）。
+     */
+    @JavascriptInterface
+    fun playDefaultSound(actKey: String, vol: String): String {
+        if (!com.qinl.car.pub.ActionFeedback.soundEnabled(act)) return "muted"
+        val v = (vol.toFloatOrNull() ?: 70f).coerceIn(0f, 100f)
+        if (v <= 0f) return "ok"
+        val a = sndSafeAct(actKey)
+        val action = if (a.isEmpty()) "unlock" else a
+        return try {
+            com.qinl.car.pub.ActionFeedback.playOfficial(act, action, true)
+            "ok"
+        } catch (_: Throwable) { "miss" }
     }
 
 
@@ -4522,6 +4686,34 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         "0"
     }
 
+    /* ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
+       `openMicro3d()` 桥方法已随 Micro3dActivity 一起删除（前端按钮也没了，无调用点）。
+       0x3D 判定链路（MicroSwitchGate / Micro3dMonitor）原样保留。 */
+
+    // ── ★★★ 3.21.15：「充电时停止采集」开关（默认关）────────────────────────
+    /** 返回 `"1"` = 已开启（充电就停采）；`"0"` = 关闭（充电照常采集）。 */
+    @JavascriptInterface
+    fun chargePause(): String = jbool(try {
+        BleRuntime.chargePauseOn(act)
+    } catch (_: Throwable) { false })
+
+    /** @param on `"1"` 开 / `"0"` 关。落盘后**立刻**按新配置校准一次（插着电开开关 ⇒ 当场停）。 */
+    @JavascriptInterface
+    fun setChargePause(on: String): String = try {
+        val v = on == "1" || on == "true"
+        BleRuntime.setChargePauseOn(act, v)
+        try { com.qinl.car.pub.AutoPause.sync(act.applicationContext, "界面切换充电停采：${if (v) "开" else "关"}") } catch (_: Throwable) {}
+        "1"
+    } catch (_: Throwable) {
+        "0"
+    }
+
+    /** 手机此刻是否在充电（界面用来解释"为什么现在停着"）。 */
+    @JavascriptInterface
+    fun phoneCharging(): String = jbool(try {
+        BleRuntime.isCharging(act)
+    } catch (_: Throwable) { false })
+
     /**
      * ★★★ 3.14.174：**保活体检**（一次拿全，界面直接摊开）。
      *
@@ -4546,6 +4738,16 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         b.put("bootCount", com.qinl.car.pub.BleScanService.bootCount)
         b.put("lastStartAt", com.qinl.car.pub.BleScanService.lastStartAt)
         b.put("lastStartReason", com.qinl.car.pub.BleScanService.lastStartReason)
+        /* ★★★ 3.21.24（用户 2026-11-04）：「耗电分析里面的文字描述有问题，改一下」。
+           光有"启动过几次"说不清现在到底在不在耗电。这里补三个真实状态位：
+             · alive  = 守护服务在不在
+             · idle   = 在不在"休眠态"（服务活着、但采集全停）
+             · idleReason = 为什么停（WiFi / 定时 / 充电 / 用户关……）
+           前端据此显示出「正在采集 / 已暂停采集（原因） / 服务未运行」三态，
+           而不是让用户对着一句静态文案猜。 */
+        b.put("alive", if (com.qinl.car.pub.BleScanService.isAliveNow()) 1 else 0)
+        b.put("idle", if (com.qinl.car.pub.BleScanService.isIdleNow()) 1 else 0)
+        b.put("idleReason", com.qinl.car.pub.BleScanService.idleReason())
         b.toString()
     } catch (_: Throwable) {
         "{}"
@@ -4553,6 +4755,72 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ★★★ 3.14.125（方案二瘦身）：删除 guardAlive() 与 accAlive()/openAccessibility() ——
     //   双进程守护（GuardService）与无障碍保活锚点（KeepAliveAccessibilityService）已整体移除。
+
+    /* ★★★ 3.21.24（用户 2026-11-04「卸载重装没恢复配置」）：配置备份的「所有文件访问」通道。
+       ------------------------------------------------
+       为什么需要它：走 MediaStore 写的备份，`owner_package_name` 是本包，
+       **卸载时系统会连文件一起清掉** —— 这就是"重装后配置没了、又生成一个新文件"的真根因，
+       代码层面绕不过去。只有用 File API 直写公共目录（需要这个权限），文件才不属于本包，
+       卸载后仍然留在 /sdcard/Download 里，重装开机即可读到。
+       ⚠ 只在设置页给一个入口，不主动弹窗骚扰。 */
+
+    /** `1` = 已授予；`0` = 未授予（未授予时自动回落 MediaStore，清数据能恢复、卸载不能）。 */
+    @JavascriptInterface
+    fun confAllFiles(): String = try {
+        if (com.qinl.car.pub.cloud.ConfFile.hasAllFiles()) "1" else "0"
+    } catch (_: Throwable) {
+        "0"
+    }
+
+    /**
+     * 立刻按**当前通道**重写一次备份（开通「所有文件访问」后调用）。
+     *
+     * 为什么需要：权限刚开的那一瞬间，磁盘上那份还是旧的 MediaStore 条目（owner = 本包），
+     * 用户如果这时候直接卸载去重装，仍然会丢。这里补写一次，把它变成普通文件，
+     * 用户不用"先去改个设置"才能让备份生效。
+     */
+    @JavascriptInterface
+    fun confBackupNow(): String = try {
+        val app = act.applicationContext
+        Thread({
+            try {
+                com.qinl.car.pub.cloud.ConfFile.save(app, BemfaSync.snapshotJson(app))
+                AppLog.add("配置备份：已按新通道重写一份（所有文件访问）")
+            } catch (_: Throwable) {}
+        }, "conf-resave").start()
+        "1"
+    } catch (_: Throwable) {
+        "0"
+    }
+
+    /** 跳到系统的「所有文件访问」授权页（本 App 的详情页）。 */    @JavascriptInterface
+    fun openConfAllFiles(): String = try {
+        val i = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            android.content.Intent(
+                android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                android.net.Uri.parse("package:" + act.packageName)
+            )
+        } else {
+            android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:" + act.packageName))
+        }
+        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        act.startActivity(i)
+        "1"
+    } catch (_: Throwable) {
+        // 部分 ROM 没有这个 action → 退回应用详情页
+        try {
+            act.startActivity(
+                android.content.Intent(
+                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + act.packageName)
+                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            "1"
+        } catch (_: Throwable) {
+            "0"
+        }
+    }
 
     @JavascriptInterface
     fun requestBattery() {
@@ -4831,7 +5099,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun takeLocalRestore(): String = try {
         com.qinl.car.pub.cloud.ConfFile.takePending(act)
     } catch (_: Throwable) {
-        "{\"report\":\"\",\"ls\":\"\"}"
+        "{\"report\":\"\",\"ls\":\"\",\"ok\":0,\"pending\":0}"
     }
 
     /* ★★★ 3.20.67（用户 2026-10-30）：「**手动备份的这个按钮删除。修改完自动保存备份**」。

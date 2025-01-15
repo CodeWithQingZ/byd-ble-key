@@ -283,14 +283,19 @@
         <item name="android:layout_marginBottom">8dp</item>
     </style>
 
+    <!-- ★★★ 3.21.26（用户 2026-11-04「桌面卡片设置里也采用…圆角、去除边框」）：
+         原生卡片统一成"无描边 + 大圆角"，与桌面小组件、与前端「青简」美化层保持同一套观感。
+         · strokeWidth 1dp → 0dp：去掉那圈细边，卡片靠底色与页面背景的层次区分；
+         · cardCornerRadius 16dp → 22dp：与小组件的 26dp 同族（原生卡片更小，取略小一档）。
+         全局生效（设置页 / 关于页 / 小组件设置页都用这个样式），视觉一次对齐。 -->
     <style name="QinLCardSection" parent="Widget.MaterialComponents.CardView">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="cardBackgroundColor">?attr/q_surface</item>
         <item name="cardElevation">0dp</item>
-        <item name="strokeColor">?attr/q_stroke</item>
-        <item name="strokeWidth">1dp</item>
-        <item name="cardCornerRadius">16dp</item>
+        <item name="strokeColor">@android:color/transparent</item>
+        <item name="strokeWidth">0dp</item>
+        <item name="cardCornerRadius">22dp</item>
     </style>
 
     <style name="QinLCardBody">

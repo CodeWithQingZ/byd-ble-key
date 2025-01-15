@@ -53,8 +53,16 @@ object WidgetCfg {
      */
     const val BG_MAX_W = 1080
 
-    /** 落盘图裁的圆角半径（dp），与 widget_bg.xml / 遮罩档的 20dp 一致，四角严丝合缝 */
-    const val BG_CORNER_DP = 20f
+    /**
+     * 卡片圆角半径（dp）—— **单一数据源**。
+     *
+     * ★★★ 3.21.26（用户 2026-11-04「把桌面卡片设计圆角 去除边框」）：20 → 26。
+     *   三处必须一致，否则自定义背景图会露出直角：
+     *     ① res/drawable 与 res/drawable-night 下的 widget_bg 系列 XML 的 corners 半径；
+     *     ② 渲染时按卡片实际尺寸裁圆角的半径（CarWidgetProvider.carBgBitmap，已改为读本常量）；
+     *     ③ 设置页缩略图。
+     */
+    const val BG_CORNER_DP = 26f
 
     const val ALPHA_DEF = 100
 
@@ -109,6 +117,9 @@ object WidgetCfg {
         BtnDef("flash", "闪灯", R.drawable.ic_w_flash, Kind.FIXED, "flash"),
         BtnDef("windows", "关闭车窗", R.drawable.ic_w_windows, Kind.FIXED, "windows"),
         BtnDef("trunk", "开后备箱", R.drawable.ic_w_trunk, Kind.FIXED, "trunk_open"),
+        // ★ 3.20.99（用户 2026-11-04「关后备箱也加入到桌面卡片自定义控制项里面」）：
+        //   执行器早就支持 trunk_close（0x18 真机标定），只是目录里一直没这一项。
+        BtnDef("trunk_close", "关后备箱", R.drawable.ic_w_trunk_close, Kind.FIXED, "trunk_close"),
         BtnDef("start", "远程启动", R.drawable.ic_w_start, Kind.FIXED, "start"),
         BtnDef("off", "一键熄火", R.drawable.ic_w_off, Kind.FIXED, "off"),
         // ★ 3.20.31：两项**本机开关**（不是控车命令）—— 与车辆页「走近解锁」「临时下车」两个开关同源
@@ -272,6 +283,39 @@ object WidgetCfg {
 
     /** 数据项显示名（设置页行右侧 / 弹窗条目） */
     fun labelOfData(id: String): String = DATA_CATALOG.firstOrNull { it.id == id }?.label ?: id
+
+    // ── 卡片版式（★★★ 3.21.08 用户 2026-11-04）─────────────────────────
+    //
+    // 原话：「再做一版简约版，就是左侧的这个信息和右侧的那个信息没有，中间的四个车况放大，
+    //        上下保持不变；在桌面卡片设置里面做一个选择按钮 简约版/详情版；其他配置需要同步，
+    //        不另外单独设置。」
+    //
+    // ⇒ 版式是一个**独立的开关**，其余配置（4 个数据格 / 4 个按钮 / 背景 / 主题 / 不透明度）
+    //   两版**共用同一份** —— 切版式不会把用户已经配好的东西重置掉，也不新增一套设置项。
+    //   渲染侧只在 buildViews / previewView 里按 mode 选 layout、跳过左右两栏那几段控件操作
+    //   （简约版布局里根本没这两个 id，不跳过就会抛）。
+
+    /** 详情版（默认）：左 5 枚状态 + 中 2×2 数据格 + 右胎压 —— 与 3.20.67 起的观感一致 */
+    const val MODE_DETAIL = 0
+
+    /** 简约版：去掉左右两栏，4 个数据格改成 1×4 横排并放大（见 res/layout/car_widget_simple.xml） */
+    const val MODE_SIMPLE = 1
+
+    private const val KEY_MODE = "layout_mode"
+
+    fun mode(ctx: Context): Int = try {
+        if (prefs(ctx).getInt(KEY_MODE, MODE_DETAIL) == MODE_SIMPLE) MODE_SIMPLE else MODE_DETAIL
+    } catch (_: Throwable) { MODE_DETAIL }
+
+    fun setMode(ctx: Context, m: Int) {
+        try {
+            prefs(ctx).edit()
+                .putInt(KEY_MODE, if (m == MODE_SIMPLE) MODE_SIMPLE else MODE_DETAIL)
+                .apply()
+        } catch (_: Throwable) {}
+    }
+
+    fun isSimple(ctx: Context): Boolean = mode(ctx) == MODE_SIMPLE
 
     // ── 自定义背景图 ─────────────────────────────────────────────────────
 

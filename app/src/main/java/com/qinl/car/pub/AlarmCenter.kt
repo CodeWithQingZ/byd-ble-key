@@ -39,8 +39,10 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object AlarmCenter {
 
-    /** 独立渠道：HIGH + ALARM + 默认提示音 + 长震动。**不要**跟动作反馈渠道混用。 */
-    const val CHANNEL_ID = "qinl_alarm_v1"
+    /** 独立渠道：HIGH + 默认铃声提示音 + 长震动。**不要**跟动作反馈渠道混用。
+     *  ★ 3.20.83：报警通知声音改走「铃声」通道（RingtoneManager.TYPE_RINGTONE / USAGE_NOTIFICATION_RINGTONE）。
+     *    渠道声音创建时定死、不可改，故升版渠道 ID（v1→v2）强制重建；旧 v1 在 ensureChannel 里顺手删掉。 */
+    const val CHANNEL_ID = "qinl_alarm_v2"
 
     /**
      * ★ 3.20.51（用户：「报警提示跟全局静音走」）：静音渠道。
@@ -135,7 +137,7 @@ object AlarmCenter {
             lockAlarmMp = mp
             mp.setAudioAttributes(
                 android.media.AudioAttributes.Builder()
-                    .setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                    .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )
@@ -264,23 +266,35 @@ object AlarmCenter {
 
     private fun ensureChannel(ctx: Context, nm: NotificationManager, chId: String = CHANNEL_ID) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        if (nm.getNotificationChannel(chId) != null) return
+        // ★ 3.20.83：升版渠道后清掉旧版「车辆报警」渠道，避免系统设置里出现两条同名渠道。
+        if (chId == CHANNEL_ID) {
+            try { nm.deleteNotificationChannel("qinl_alarm_v1") } catch (_: Throwable) {}
+        }
+        // ★ 3.20.86（用户「锁车警告加入震动选择按钮」）：震动由 notify.lockAlarmVibrate 控制。
+        //   渠道 enableVibration 一旦创建不可改 —— 现状与开关不符就删了重建
+        //   （同一帧内 ensureChannel → delete/create → notify，用户无感）。
+        val wantVib = try { com.qinl.car.pub.AdvancedConfig.bool("notify.lockAlarmVibrate") } catch (_: Throwable) { true }
+        val existing = try { nm.getNotificationChannel(chId) } catch (_: Throwable) { null }
+        if (existing != null) {
+            if (existing.shouldVibrate() == wantVib) return
+            try { nm.deleteNotificationChannel(chId) } catch (_: Throwable) {}
+        }
         val ch = NotificationChannel(chId, if (chId == CHANNEL_ID) "车辆报警" else "车辆报警（静音）", NotificationManager.IMPORTANCE_HIGH).apply {
             description = "车没锁上、车门/后备箱没关好这类需要你看一眼的情况"
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            enableVibration(true)
-            vibrationPattern = longArrayOf(0, 300, 160, 300)
+            enableVibration(wantVib)
+            if (wantVib) vibrationPattern = longArrayOf(0, 300, 160, 300)
             enableLights(true)
             setShowBadge(true)
-            // 声音走系统通知音（用户能在系统设置里单独调这条渠道）；
-            // 静音渠道（3.20.51）不给声音 —— 它存在的意义就是不响。
+            // ★ 3.20.83：报警通知声音走「铃声」通道（TYPE_RINGTONE + USAGE_NOTIFICATION_RINGTONE），
+            //   与控车动作反馈统一走铃声；静音渠道（3.20.51）不给声音 —— 它存在的意义就是不响。
             if (chId != CHANNEL_MUTE_ID) {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 if (uri != null) {
                     setSound(
                         uri,
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                             .build()
                     )

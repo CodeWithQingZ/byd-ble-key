@@ -25,7 +25,7 @@ import android.util.Log
  * ★ 为什么不能只靠 START_STICKY：START_STICKY 只在「系统因内存回收进程」时有效，
  *   而且系统可以拖很久才重启；厂商的后台清理更是完全不理它。定时闹钟可靠得多。
  *
- * ── 3.14.149 实测证据（用户车机 02:00:00:00:00:20，3.14.148，划掉后台后）──
+ * ── 3.14.149 实测证据（用户车机 02:00:00:00:00:0A，3.14.148，划掉后台后）──
  *   · 20:11:04 → 20:11:56 静默 52 秒（连每秒一条的「靠近诊断」都停）；
  *   · 20:12:11 → 20:13:15 静默 64 秒（进程活着但服务没起）；
  *   · 全程 0 条 `[CDM探针]`、0 条「App 已从后台划掉」⇒ onTaskRemoved 与 CDM（已于 3.16.71 移除）都没被调用。
@@ -74,10 +74,12 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          *   对「看门狗」这个用途完全够用，我们本来就不要求毫秒级准时。
          */
         fun schedule(ctx: Context, delayMs: Long) {
-            // ★★★ 2026-10-29：后台采集已关 ⇒ **一条闹钟都不排**。
-            //   关了就该彻底安静，不能靠"排了闹钟→拉起来→服务发现已关→再退出"这种空转收敛，
-            //   那每轮都要唤醒一次进程。
-            if (com.qinl.car.pub.wui.BleRuntime.bgPaused(ctx)) return
+            // ★★★ 3.21.22：**只看用户总开关**，不再用 bgPaused。
+            //   bgPaused 包含 WiFi / 定时 / 充电三种「自动停采」——那三种现在是
+            //   「服务常驻 + 采集休眠」，服务仍可能被系统杀掉，杀掉后正需要这条闹钟把它请回来
+            //   （请回来后再进休眠）。跟着 bgPaused 一起掐掉，等于自动停采期间丢了保活链。
+            //   只有用户亲手关掉总开关（明确要求彻底安静）才一条都不排。
+            if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val pi = pendingIntent(ctx, REQUEST_CODE, ACTION_HEARTBEAT) ?: return
@@ -112,8 +114,8 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          * 服务本身是幂等的（已在跑只会多走一次 onStartCommand 自检），多起几次无害。
          */
         fun scheduleLadder(ctx: Context) {
-            // ★ 2026-10-29：后台采集已关 ⇒ 三级阶梯也一条不排（同 [schedule]）
-            if (com.qinl.car.pub.wui.BleRuntime.bgPaused(ctx)) return
+            // ★ 3.21.22：同 [schedule] —— 只认用户总开关（自动停采期间仍要保住服务）
+            if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val now = System.currentTimeMillis()
@@ -137,7 +139,7 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          *   优先 setAlarmClock（最抗清理），低版本回退 setExactAndAllowWhileIdle。
          */
         fun scheduleRespawnNow(ctx: Context, delayMs: Long = 1500L) {
-            if (com.qinl.car.pub.wui.BleRuntime.bgPaused(ctx)) return
+            if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val pi = pendingIntent(ctx, RESPAWN_REQUEST_CODE, ACTION_HEARTBEAT) ?: return

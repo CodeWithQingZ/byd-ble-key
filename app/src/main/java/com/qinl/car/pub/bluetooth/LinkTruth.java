@@ -43,6 +43,21 @@ public final class LinkTruth {
     /** 下落去抖样本数：连续这么多拍都没有证据，才允许翻 DOWN。 */
     public static final int FALL_SAMPLES = 2;
 
+    /**
+     * ★★★ 3.21.06（用户 2026-11-04「已经很远离车了，为什么还是显示待命」）：
+     * <b>STANDBY 的寿命上限</b> —— 距最后一次「活证据」超过这么久，登记在白名单里也不再算待命。
+     *
+     * <p>原来的写法把 {@code hasClient()}（{@code gatt != null}）直接当 STANDBY 的充分条件，
+     * 而 {@code gatt} 只在「让路 / 服务停止 / 客户端失效重建」时才置空。于是：手机带着走出
+     * 几百米、几公里，autoConnect 客户端对象照样挂在内存里 ⇒ 界面**永远**「待命」。
+     * 现场截图：信号 {@code --}、判定「远离」、波形数据停在 10 分钟前，连接状态仍写「待命」。</p>
+     *
+     * <p>取值依据：车在范围内时，重连退避最长 30 秒一轮，且 {@code readRemoteRssi} 每 500ms
+     * 回一次、收帧回写 {@code lastAttAt}，活证据总是比这个窗更密。取 2 分钟 = 4 个退避周期，
+     * 既不误伤「车在附近但一直连不上」的待命，也能在人真的走远后如实翻「未连接」。</p>
+     */
+    public static final long STANDBY_IDLE_MAX_MS = 120_000L;
+
     public enum State {
         /** 已直连（ATT 已认证）。 */
         LIVE,
@@ -74,6 +89,10 @@ public final class LinkTruth {
      * @param clientRegistered  {@code hasClient()}：autoConnect 客户端是否已向控制器登记
      * @param yielding          {@code isYielding()}：是否在给外部签名链路让路
      * @param fallbackConnected 旧口径（广播 / 近场 + 1s 保持）的 connected
+     * @param quietMs           ★ 3.21.06：{@code BleDirectSession.quietForMs()} —— 距最后一次
+     *                          <b>活证据</b>（RSSI 成功回调 / notify 收帧 / ATT 应答 / 连接建立）
+     *                          过去了多久。{@code Long.MAX_VALUE} = 从来没有过证据。
+     *                          用它给 STANDBY 定寿命：人走远、车机连不上时不能一直显示「待命」。
      */
     public synchronized State evaluate(long now,
                                        boolean adapterOn,
@@ -82,7 +101,8 @@ public final class LinkTruth {
                                        boolean connected,
                                        boolean clientRegistered,
                                        boolean yielding,
-                                       boolean fallbackConnected) {
+                                       boolean fallbackConnected,
+                                       long quietMs) {
         if (!adapterOn) {
             // 蓝牙被关：物理上不可能连着 —— 不走去抖，当拍灰。留着旧绿只会骗人。
             state = State.DOWN;
@@ -100,8 +120,12 @@ public final class LinkTruth {
             target = State.STANDBY;
         } else if (live) {
             target = State.LIVE;
-        } else if (connected || clientRegistered) {
-            // 已连未认证（DISCOVERING / AUTHING）或 autoConnect 白名单里等车。
+        } else if ((connected || clientRegistered) && quietMs <= STANDBY_IDLE_MAX_MS) {
+            // ★ 3.21.06：**有对象 ≠ 在待命**。
+            //   已连未认证（DISCOVERING / AUTHING）或 autoConnect 白名单里等车 —— 这两种
+            //   都只在「最近还有活证据」时成立。手机带着走远 / 车机彻底不可达之后，
+            //   gatt 对象仍在、phase 也可能卡在 DISCOVERING，但 quietMs 会一路涨穿上限
+            //   ⇒ 如实翻「未连接」，不再用一个永远不消失的「待命」骗人。
             target = State.STANDBY;
         } else {
             target = State.DOWN;
@@ -165,7 +189,9 @@ public final class LinkTruth {
                 if (registered) return "白名单已登记，等车出现";
                 return "连接准备中";
             default:
-                return "无活动客户端";
+                // ★ 3.21.06：这里既可能是「压根没有客户端」，也可能是「客户端还在但早就没活了」
+                //   （人带着手机离开、车机不可达）。后者才是用户最常见的场景，文案要说得通。
+                return "车不在附近或连接已断开";
         }
     }
 

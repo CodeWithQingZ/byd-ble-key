@@ -11,7 +11,7 @@ import org.json.JSONObject
  *          超时默认执行。车辆运行中一律不执行任何远程控制命令。」
  *
  * 落地成四条判据（按优先级，命中即返回）：
- *   ① **车辆运行中**（= 有时速，speed > 0）→ **一律拒绝**任何远程控制命令（`Block`）；
+ *   ① **车辆运行中**（= 车速 > [SPEED_BLOCK_KMH]=2 km/h）→ **一律拒绝**任何远程控制命令（`Block`）；
  *      ⚠ 上电（power_gear==3 / engine_on==true）**不算**运行中 —— 见下方字段口径与 3.15.42 说明。
  *   ② `unlock` 且已知「当前已解锁」→ 目标已达成，跳过（`Done`）；
  *   ③ `lock`   且已知「当前已锁车」→ 目标已达成，跳过（`Done`）；
@@ -41,7 +41,8 @@ import org.json.JSONObject
  *   换账号 / 换车时由 [WebBridge.resetVehicleCache] 调 [clear] 一并清掉。
  *
  * ═══ 字段口径（都来自 BydLocal.toAppBrief 的归一化 brief）═══════════════════════
- *   · `speed`      > 0     ⇔ **正在行驶 —— 3.15.42 起这是"运行中"的唯一判据**
+ *   · `speed`      > 2     ⇔ **正在行驶 —— "运行中"的唯一判据；阈值见 [SPEED_BLOCK_KMH]**
+ *                            （3.15.42 起判速度不看上电；3.21.09 把 > 0 放宽到 > 2，滤掉 1 km/h 抖动）
  *   · `engine_on`  = true  ⇔ powerGear == 3（PowerGear.ON，已上电）—— 仅用于日志诊断，不再参与判定
  *   · `power_gear` = 3     ⇔ 已上电（**不代表运行中**；停车通电/开空调时会 = 3）
  *   · `locked`     = true  ⇔ 四门门锁全部 == 2（已锁车）；false = 至少一门未锁（未锁/解锁中）
@@ -65,6 +66,15 @@ object CarStateGate {
      * 取 20 秒 = 与界面 `STATUS_CACHE_MS` 同口径（界面认为"这段缓存还算新鲜"的标准）。
      */
     private val FRESH_MS: Long get() = AdvancedConfig.long("carstate.freshMs")
+
+    /**
+     * ★ 3.21.09（用户 2026-11-04 指令）：「运行中」的车速门槛，单位 km/h，**严格大于**才拦。
+     *
+     * 由 3.15.42 的 `> 0` 放宽到 `> 2`：云端 speed 有 0.5~1.5 km/h 的静态抖动，
+     * 停车怠速/通电时常被读成 1 km/h，导致「车停着也把所有远程控制全拒」。
+     * ⇒ 阈值只在这里定义一处，调用方一律读它，别再写死数字。
+     */
+    const val SPEED_BLOCK_KMH = 2.0
 
     /**
      * ★ 3.15.50：后备箱状态**记忆窗口** —— 比车况新鲜窗口（[FRESH_MS]=20s）长得多。
@@ -127,8 +137,55 @@ object CarStateGate {
     @Volatile
     private var engineOffAt: Long = 0L
 
+    /** ★ 3.21.18：旧快照日志去重（同一批只打一行，别刷满诊断包）。 */
+    private var lastStaleDropLogAt = 0L
+
+    /**
+     * ★ 3.21.18：从云端 brief 里取「车机推上云的时刻」（ms）。取不到返回 0。
+     *   兼容两种键名：`ts`（`BydLocal.toAppBrief` 写的那份）/ `time`（`WatchCloud.brief` 原样返回的那份）。
+     *   秒 / 毫秒自适应：小于 1e11 按秒处理。
+     */
+    private fun cloudSnapMs(json: String): Long = try {
+        val o = JSONObject(json)
+        val raw = when {
+            !o.isNull("ts") -> o.optLong("ts", 0L)
+            !o.isNull("time") -> o.optLong("time", 0L)
+            else -> 0L
+        }
+        when {
+            raw <= 0L -> 0L
+            raw < 100_000_000_000L -> raw * 1000L
+            else -> raw
+        }
+    } catch (_: Throwable) { 0L }
+
     /** 车况刷新**成功**时登记（只登记真刷新的；冷启动读盘的旧数据不登记）。 */
     fun record(json: String, atMs: Long) {
+        /* ★★★ 3.21.18（用户 2026-11-04）：「云端不是能判断最后更新时间吗？在所有需要判定的工作中
+         *   调取的云端信息如果最后更新时间跟我们刷新的时间差 5 秒以上视为缓存信息，不作为判据」。
+         *
+         *   快照里的 `time`（BydLocal 那边叫 `ts`）是**车机推上云的时刻**。它比"我们收到"的时刻
+         *   早 5 秒以上，说明车机根本没在这次刷新里推新数据 —— 拿它判锁位/门/熄火就是拿历史当现在。
+         *   这种整份丢：不更新 briefJson、不更新门/箱/熄火记忆，任何判据都不吃它。
+         *
+         *   ⚠ 只有真带了 time 才判；没这个字段的老线路（老钥匙 brief）保持原样放行（snapMs=0）。
+         *   ⚠ 时钟偏差：车机比手机慢 5 秒以上的车型会被一直判过期 —— 用
+         *     `carstate.cloudStaleMs` 调大或填 0 关闸（AdvancedConfig 里有说明）。
+         */
+        val snapMs = cloudSnapMs(json)
+        if (snapMs > 0L) {
+            val lag = atMs - snapMs
+            val maxLag = try { AdvancedConfig.long("carstate.cloudStaleMs") } catch (_: Throwable) { 5000L }
+            if (maxLag > 0L && lag > maxLag) {
+                val now = System.currentTimeMillis()
+                if (now - lastStaleDropLogAt > 10_000L) {     // 去重：同一批旧快照只记一行
+                    lastStaleDropLogAt = now
+                    AppLog.add("[车况] ✗ 丢弃缓存快照：车机上报时间比本次刷新早 ${lag / 1000}s" +
+                        "（闸门 ${maxLag / 1000}s）→ 锁位/门/箱/熄火 一律不采信")
+                }
+                return
+            }
+        }
         briefJson = json
         briefAt = atMs
         // ★ 3.15.50 / 3.16.8：顺带更新**独立记忆** —— 只在车况**真带了这个字段**时更新（不编）。
@@ -299,6 +356,79 @@ object CarStateGate {
     fun anyDoorOpenKnown(): Boolean? {
         val n = doorOpenFreshN() ?: return null
         return n > 0
+    }
+
+    /** [awaitDoorsClosed] 的结果。 */
+    enum class DoorWait {
+        /** 四门与后备箱都已确认关闭 → 可以继续锁车。 */
+        CLOSED,
+        /** 判定信号回到上锁阈值以上 —— 人回到车边，本趟锁车作废（不报警）。 */
+        ABORTED,
+        /** 信号丢失超过窗口（[awaitDoorsClosed] 的 forceLock 命中）→ **直接锁车**。 */
+        FORCE_LOCK,
+        /** 跑到安全上限仍未确认关好 → 取消锁车，调用方按"门没关好"报警/记账。 */
+        TIMEOUT,
+    }
+
+    /**
+     * ★★★ 3.21.16（用户 2026-11-04 定案）——**锁车门验证等待窗**。
+     * ★★★ 3.21.18（用户 2026-11-04 追加定案）**取消 10 秒上限，改成"一直判"**：
+     *   「取消10秒 没有锁车就一直判定 每2秒一次 上穿就取消 信号丢失2秒后直接上锁」
+     *
+     *   为什么不能立刻拦截：门控读的是**记忆**，「刚关好门、车况还没刷新」是常态 ——
+     *   一看到旧值就取消，用户体感就是「门明明关了却锁不上」。
+     *
+     *   现在的循环（每 [stepMs]=2 秒一轮，直到出结果）：
+     *     · [shouldAbort] 命中（信号回到上锁阈值以上，人回来了）→ [DoorWait.ABORTED]；
+     *     · [forceLock] 命中（信号已丢失 ≥2 秒，人走远了/蓝牙断了）→ [DoorWait.FORCE_LOCK]
+     *       —— **直接锁，不再等门状态**；
+     *     · 四门 + 后备箱都确认关闭 → [DoorWait.CLOSED]；
+     *     · 跑到 [maxMs] 安全上限（默认 10 分钟，防协程永挂）→ [DoorWait.TIMEOUT]。
+     *
+     *   ⚠ 只认**明确读到关闭**：`null`（从没上报 / 记忆过期 / 现拉失败）不算关，继续下一轮。
+     *
+     * @param stepMs      采样间隔，默认 2000ms
+     * @param maxMs       安全上限，默认 10 分钟（不是业务窗口，只是防"永远不结束"）
+     * @param shouldAbort 每轮询问：信号是否已回到上锁阈值以上
+     * @param forceLock   每轮询问：信号是否已丢失 ≥2 秒（丢了就直接锁）
+     * @param refresh     每轮刷新车况（调用方传现拉云端）
+     */
+    suspend fun awaitDoorsClosed(
+        stepMs: Long = 2_000L,
+        maxMs: Long = 600_000L,
+        shouldAbort: () -> Boolean = { false },
+        forceLock: () -> Boolean = { false },
+        refresh: suspend () -> Unit = {},
+    ): DoorWait {
+        val step = stepMs.coerceAtLeast(200L)
+        var elapsed = 0L
+        var round = 0
+        while (elapsed < maxMs) {
+            kotlinx.coroutines.delay(step)
+            elapsed += step
+            round++
+            if (shouldAbort()) {
+                AppLog.add("[车门验证] ✗ 第 ${round} 轮（${elapsed / 1000}s）前中止：判定信号已回到上锁阈值以上（人在车边）")
+                return DoorWait.ABORTED
+            }
+            if (forceLock()) {
+                AppLog.add("[车门验证] ⚡ 第 ${round} 轮（${elapsed / 1000}s）：信号已丢失 ≥2 秒 → 不再等门状态，直接上锁")
+                return DoorWait.FORCE_LOCK
+            }
+            try { refresh() } catch (_: Throwable) {}
+            val doorOpen = anyDoorOpenKnown()          // true=开 / false=关 / null=判不出
+            val trunkOpen = trunkOpenKnown()
+            if (doorOpen == false && trunkOpen == false) {
+                AppLog.add("[车门验证] ✓ 第 ${round} 轮（${elapsed / 1000}s）：四门与后备箱均已确认关闭 → 继续锁车")
+                return DoorWait.CLOSED
+            }
+            AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s）：" +
+                "车门=${when (doorOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}" +
+                " 后备箱=${when (trunkOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}" +
+                " → 2 秒后再看")
+        }
+        AppLog.add("[车门验证] ✗ 已跑满安全上限 ${maxMs / 1000}s 仍未确认关好 → 取消本次锁车")
+        return DoorWait.TIMEOUT
     }
 
     /**
@@ -494,13 +624,20 @@ object CarStateGate {
             return Decision.Pass
         }
 
-        // ① 车辆运行中 → 一律拒绝（最高优先级，对任何 action 都生效）
-        //   ★ 3.15.42（用户 2026-10-10 指令）：**"运行中"唯一判据 = 有时速（speed > 0）**。
+        // ① 车辆运行中 → 拒绝（★ 3.21.17：**锁车不再看车速**）
+        //   ★ 3.15.42（用户 2026-10-10 指令）：**"运行中"唯一判据 = 有时速**。
         //     「上电不能判定为运行中」—— power_gear==3 / engine_on==true 只代表"已上电"，
         //     停车通电/车里开空调时这两个都会命中；旧版据此把用户上车通电当成"运行中"→
         //     所有远程控制被全拒，是错的。现在只看车速。
+        //   ★ 3.21.09（用户 2026-11-04 指令）：阈值由 `> 0` 放宽到 `> 2` km/h ——
+        //     车速传感器/云端上报有 0.5~1.5 km/h 的静态抖动，停车怠速时常被读成 1 km/h，
+        //     结果「车明明停着」也把解锁拦掉。2 km/h 以内一律视为静止。
+        //   ★★★ 3.21.17（用户 2026-11-04 指令「取消锁车前的车速判定」）：
+        //     **锁车方向彻底不看车速** —— 自动离开锁车那一刻人已经走远，云端那份 speed
+        //     本来就常常是旧快照/取不到，用它拦锁车的实际效果是「车停着也锁不上」。
+        //     车速判据只对其它动作（解锁/空调/闪灯…）保留。
         val speed = if (o.isNull("speed")) 0.0 else o.optDouble("speed", 0.0)
-        if (speed > 0.0) {
+        if (action != "lock" && speed > SPEED_BLOCK_KMH) {
             val engineOn = if (o.isNull("engine_on")) null else o.optBoolean("engine_on")
             val powerGear = if (o.isNull("power_gear")) -1 else o.optInt("power_gear", -1)
             val why = "车辆运行中（有时速 $speed km/h）→ 一律不执行远程控制"

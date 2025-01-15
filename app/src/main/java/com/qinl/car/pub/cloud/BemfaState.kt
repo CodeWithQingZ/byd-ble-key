@@ -2,7 +2,6 @@ package com.qinl.car.pub.cloud
 
 import android.content.Context
 import com.qinl.car.pub.AppLog
-import com.qinl.car.pub.wui.BleRuntime
 
 /**
  * ★★★ 客户需求（2026-10-29）：「巴法云要双向」。
@@ -46,13 +45,18 @@ object BemfaState {
      * ★★★ 3.20.61（用户 2026-10-29 23:1x）：「**八法云状态回传这个按钮没用 删掉**」。
      *   设置页那颗开关（`swBemfaSync`）已删，前端也不再调 `setBemfaSync` ⇒
      *   [com.qinl.car.pub.wui.BleRuntime.bemfaSync] 恒为默认 false，本函数**实际不会发出任何一条**。
-     *   逻辑一行没改：留着这条路是因为它本来就是"开关打开才工作"的附加功能，
-     *   将来要重新开只需把开关加回去，不用重写推送/限频/建 topic。
-     *   本次**没有**顺手改成"总是推" —— 那会在他不知情的情况下开始往巴法云发车况。
+     *
+     * ★★★ 3.20.83（用户）：「获取完车况卡片**不自动同步**」—— 病根就是上面那道死门
+     *   （三条取数线里只有后台扫码线调过 push，还被恒 false 挡死；网页取数 / 卡片刷新
+     *   两条线连调用点都没有）。本次把门改成「配了巴法云 UID 就推」，并新增
+     *   [notifyBriefChanged] 显式同步总线，三条取数线都改为直推总线。
+     *   推送 / 限频 / 建 topic 逻辑原样保留，作为总线的第二道闸（5s 变化窗 / 300s 保活窗）。
      */
     fun push(ctx: Context, b: Map<String, Any?>) {
         try {
-            if (!BleRuntime.bemfaSync(ctx)) return
+            // ★ 3.20.83：门由 `BleRuntime.bemfaSync`（开关已删、恒 false 的死路）
+            //   改为「巴法云 UID 非空」—— 没配 UID 推了也没意义，配了就自动同步。
+            if (BemfaCards.uid().isEmpty()) return
             if (b["stale"] == true) return          // 陈旧壳（114 字段全 0）不上报，免得把"全 0"当真
             val text = build(b)
             if (text.isEmpty()) return
@@ -115,5 +119,93 @@ object BemfaState {
     fun reset() {
         lastText = ""
         lastAt = 0L
+        pendingBrief = null      // ★ 3.20.83：待发的旧车况一并作废（换 UID 后不该把旧车发上去）
+    }
+
+    // ── 3.20.83 显式同步总线 ─────────────────────────────────────────────
+    //
+    //   病根：三条「取车况」线 —— 网页取数（WebBridge.doStatus → saveBrief）、
+    //   后台扫码（BleScanService.rememberTempParkBrief）、卡片刷新
+    //   （CarWidgetProvider.refreshBrief）—— 拿到车况后都只写
+    //   `qinl_runtime/last_brief`，谁也不碰巴法云；全仓唯一的 push 调用点
+    //   （后台扫码线）又被恒 false 的 bemfaSync 门挡成死路。
+    //   ⇒ 改为显式总线：三条线在取到车况那一刻各自调 [notifyBriefChanged] 直推，
+    //   总线内做两层收敛：
+    //     · [BUS_MERGE_MS]（250ms）合并窗 —— 窗口内连来的多份车况只派发最新一份
+    //       （RSSI / 连环刷新不放大成连环上报）；
+    //     · [BUS_MIN_GAP_MS]（1.2s）限流窗 —— 距上次实际派发不足 1.2s 就顺延到窗尾。
+    //   派发最终仍走 [push]（5s 变化窗 / 300s 保活窗 / stale 过滤原样保留，作第二道闸），
+    //   实际网络写在独立单线程上（[busExec]），主线程 Handler 只做计时。
+
+    /** 合并窗：窗口内的多次取数合并成一次派发（只发最新一份）。 */
+    private const val BUS_MERGE_MS = 250L
+
+    /** 限流窗：两次实际派发之间的最小间隔。 */
+    private const val BUS_MIN_GAP_MS = 1_200L
+
+    @Volatile
+    private var pendingBrief: Map<String, Any?>? = null
+
+    @Volatile
+    private var busScheduled = false
+
+    @Volatile
+    private var lastBusAt = 0L
+
+    private val busHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val busExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "bemfa-state-bus").apply { isDaemon = true }
+    }
+
+    /**
+     * 显式同步总线的唯一入口：网页取数 / 后台扫码 / 卡片刷新三条线拿到车况后各调一次。
+     * 幂等 —— 同一时刻只挂一个待发任务，新事件只替换待发内容；250ms 后由
+     * [dispatchBus] 派发（限流窗内自动顺延到窗尾，仍发最新一份）。
+     */
+    fun notifyBriefChanged(ctx: Context, b: Map<String, Any?>) {
+        try {
+            // 没配巴法云 UID 就整个短路（连待发任务都不挂，零开销）
+            if (BemfaCards.uid().isEmpty()) return
+            pendingBrief = b
+            if (busScheduled) return
+            busScheduled = true
+            busHandler.postDelayed({ dispatchBus(ctx.applicationContext) }, BUS_MERGE_MS)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 便于只有 JSON 串的调用方（网页取数线落盘的就是 JSON）走同一总线。 */
+    fun notifyBriefJson(ctx: Context, json: String) {
+        try {
+            if (json.isBlank()) return
+            val o = org.json.JSONObject(json)
+            val m = LinkedHashMap<String, Any?>()
+            val ks = o.keys()
+            while (ks.hasNext()) {
+                val k = ks.next()
+                m[k] = o.opt(k)
+            }
+            notifyBriefChanged(ctx, m)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 到点派发：限流窗内则带着最新 pending 顺延到窗尾；否则交 [push]（后台线程）。 */
+    private fun dispatchBus(ctx: Context) {
+        busScheduled = false
+        val b = pendingBrief ?: return
+        val now = System.currentTimeMillis()
+        val gap = now - lastBusAt
+        if (gap in 0 until BUS_MIN_GAP_MS) {
+            // 限流窗内：pendingBrief 保留（期间来的新事件会覆盖它），排到窗尾发最新一份
+            if (!busScheduled) {
+                busScheduled = true
+                busHandler.postDelayed({ dispatchBus(ctx) }, BUS_MIN_GAP_MS - gap)
+            }
+            return
+        }
+        pendingBrief = null
+        lastBusAt = now
+        busExec.execute { push(ctx, b) }
     }
 }

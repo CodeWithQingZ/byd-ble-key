@@ -60,9 +60,14 @@ object AutoPause {
     /** WiFi 停扫期间的信号复核周期。 */
     const val WIFI_RECHECK_MS = 5 * 60_000L
 
+    /**
+     * ★ 3.21.15：新增第三条 —— **充电时停采**（开关默认关，开了才生效）。
+     *   与 WiFi / 定时完全并列：任一命中就停，条件解除就恢复。
+     */
     fun active(ctx: Context): Boolean =
         com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) ||
-            com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx)
+            com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) ||
+            com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx)
 
     private fun hadActive(ctx: Context): Boolean = try {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO, false)
@@ -82,51 +87,105 @@ object AutoPause {
      * 状态校准：把「自动停扫」的实际生效情况跟配置对齐。
      * 幂等、无变化时零开销（只读一次 prefs + 两个判定），随便调。
      */
+    /**
+     * ★★★ 3.21.21：**防重入**。
+     *
+     * 解除停采时 [sync] 会自己调 [BleScanService.start]；而 start() 在"采集被关"时
+     * 又会回调 [sync] 做一次重判（3.21.21 新增）。没有这道闸就是无限递归。
+     */
+    @Volatile
+    private var syncing = false
+
     fun sync(ctx: Context, why: String) {
+        if (syncing) return
+        syncing = true
         try {
             val app = ctx.applicationContext
             val want = active(app)
-            if (want == hadActive(app)) return
+            val had = hadActive(app)
+            val userOff = try { com.qinl.car.pub.wui.BleRuntime.userPauseOn(app) } catch (_: Throwable) { false }
+
+            /* ★★★ 3.21.22：**意图没变时只做"状态修复"，绝不重发指令**。
+             *
+             * 旧写法 `if (want == had) return` 有两个洞：
+             *   ① 服务被系统杀掉后，配置意图仍是"该停"，但服务已经不在 ⇒ 没人再去把它请回来；
+             *   ② 反向也会翻车：如果拿"服务实际状态"当判据，exitIdle 是**异步**的
+             *      （startService 排队，要等下一轮 onStartCommand 才生效），
+             *      sync 紧接着再跑一次会看到"还是 idle"，于是又发一次唤醒 —— 无限循环。
+             * ⇒ 判据取**配置意图**（had），只补一种情况：该休眠但服务没在休眠（被杀 / 刚被拉起）。
+             */
+            if (want == had) {
+                if (want && !userOff && !com.qinl.car.pub.BleScanService.isIdleNow()) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastRepairAt >= REPAIR_GAP_MS) {
+                        lastRepairAt = now
+                        AppLog.add("停采状态修复（$why）：应休眠但服务不在休眠 → 重新请入休眠态")
+                        try { com.qinl.car.pub.BleScanService.enterIdle(app, why) } catch (_: Throwable) {}
+                    }
+                }
+                return
+            }
             putActive(app, want)
             if (want) {
-                // ── 进入自动停扫 ──
-                // stop()：onDestroy 里 bgPaused()=true ⇒ 不排复活闹钟，不会自己爬回来。
-                try { BleScanService.stop(app) } catch (_: Throwable) {}
+                // ── 进入自动停采 ──
+                if (userOff) {
+                    // 用户总开关也关着 ⇒ 服务真的停掉（用户 2026-10-28 定案「关直接停后台所有动作」）
+                    try { BleScanService.stop(app) } catch (_: Throwable) {}
+                    AppLog.add("后台停采生效（$why）：总开关也是关的 → 服务已停")
+                } else {
+                    // ★ 3.21.22：只休眠、不停服务。这是"秒级恢复"的全部前提。
+                    try { com.qinl.car.pub.BleScanService.enterIdle(app, why) } catch (_: Throwable) {}
+                    AppLog.add("后台自动停采生效（$why）：服务常驻、采集休眠（条件解除后 1~3 秒恢复）")
+                }
                 scheduleResume(app, why)
                 scheduleWifiRecheck(app)
-                AppLog.add("后台自动停扫生效（$why）：服务已停，条件解除后自动恢复")
+                // ★ 3.21.15：充电停采没有"到点"，插拔会发广播；但 ROM 可能吞掉广播 ⇒ 兜底复核
+                scheduleChargeRecheck(app)
+                try {
+                    if (com.qinl.car.pub.wui.BleRuntime.chargePauseActive(app)) {
+                        AppLog.add("停采原因：手机正在充电（已开「充电时停止采集」）")
+                    }
+                } catch (_: Throwable) {}
                 // ★ 3.20.63：把"为什么停"写清楚（SSID / 信号值 / 门槛）。
-                //   加了信号判定之后，"停了"有两种原因（SSID 命中 + 信号合格 / 读不到信号值），
-                //   不写清楚下次看日志只能猜。
                 try {
                     if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(app)) {
                         val v = com.qinl.car.pub.wui.BleRuntime.wifiVerdict
                         if (v.isNotEmpty()) AppLog.add("停扫判定：$v")
                     }
                 } catch (_: Throwable) {}
-                // ★★★ 3.20.68（用户「把运动检测给放出来」）：服务这会儿已经被 stop 了，
-                //   MotionGate 的监听随之失效 ⇒ 停扫期间**单独**武装显著运动，
-                //   人一动就立刻重判一次（否则最坏要等 20 分钟的复核闹钟）。
+                // ★★★ 3.20.68：停采期间**单独**武装显著运动（人一动就立刻重判一次）。
                 try { MotionWake.arm(app) } catch (_: Throwable) {}
             } else {
                 // ── 解除 ──
                 cancelWifiRecheck(app)
-                // ★ 3.20.68：停扫结束，交回服务内 MotionGate（同一个传感器不挂两份监听）
+                cancelChargeRecheck(app)
+                // ★ 3.20.68：停采结束，交回服务内 MotionGate（同一个传感器不挂两份监听）
                 try { MotionWake.disarm(app) } catch (_: Throwable) {}
-                if (!com.qinl.car.pub.wui.BleRuntime.bgPaused(app)) {
-                    try { BleScanService.start(app) } catch (t: Throwable) {
-                        AppLog.add("自动停扫解除（$why）但服务拉起失败：" + (t.message ?: ""))
+                if (!userOff) {
+                    // ★ 3.21.22：原地唤醒（服务不在则等价一次正常启动）
+                    try {
+                        com.qinl.car.pub.BleScanService.exitIdle(app, why)
+                    } catch (t: Throwable) {
+                        AppLog.add("自动停采解除（$why）但服务拉起失败：" + (t.message ?: ""))
                         return
                     }
-                    AppLog.add("自动停扫条件解除（$why）→ 蓝牙服务已恢复")
+                    AppLog.add("自动停采条件解除（$why）→ 蓝牙服务已恢复采集（原地唤醒）")
                 } else {
-                    AppLog.add("自动停扫条件解除（$why），但后台采集总开关是关的，保持停")
+                    AppLog.add("自动停采条件解除（$why），但后台采集总开关是关的，保持停")
                 }
             }
         } catch (t: Throwable) {
             AppLog.add("自动停扫校准失败：" + (t.message ?: t.javaClass.simpleName))
+        } finally {
+            syncing = false
         }
     }
+
+    /** ★ 3.21.22：状态修复的最小间隔 —— 防止高频 sync（每分钟心跳 / 每次广播）反复尝试拉起。 */
+    private const val REPAIR_GAP_MS = 20_000L
+
+    @Volatile
+    private var lastRepairAt: Long = 0L
 
     /**
      * 定时停扫 → 按「时段结束时刻」排恢复闹钟。
@@ -283,6 +342,13 @@ object AutoPause {
      */
     fun recheckIntervalMs(ctx: Context): Long {
         return try {
+            // ★★★ 3.21.21：**充电停采不吃 WiFi 的退避阶梯**。
+            //   WiFi 的 5→10→20 分钟退避是按"人在家里、信号就在那儿"设计的；
+            //   充电场景是"拔线"这个离散动作，退避到 20 分钟等于让人站在车边干等。
+            val chargeOnly = com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) &&
+                !com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) &&
+                !com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx)
+            if (chargeOnly) return CHARGE_RECHECK_MS
             if (com.qinl.car.pub.wui.BleRuntime.wifiNearEdge) return WIFI_RECHECK_MS
             when (streakOf(ctx)) {
                 in 0..1 -> WIFI_RECHECK_MS
@@ -303,6 +369,64 @@ object AutoPause {
             wifiRecheckPi(ctx)?.let { am.cancel(it) }
         } catch (_: Throwable) {
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.21.15：充电停采的兜底复核
+    //
+    // 正常路径是系统广播 ACTION_POWER_CONNECTED / DISCONNECTED（ChargeReceiver）
+    // —— 这两个是 Android 8+ **隐式广播豁免名单**里的，静态注册也能收到。
+    // 但国产 ROM 仍有吞广播的情况，所以在停采期间每 15 分钟轻量复核一次
+    // （与 WiFi 那条同一个 receiver，只拉进程、不起服务）。
+    // ══════════════════════════════════════════════════════════════════
+    private const val CHARGE_RECHECK_REQ = 4522
+
+    /**
+     * 充电停采期间的兜底复核周期。
+     * ★★★ 3.21.21：15 分钟 → **2 分钟**。
+     *   插拔本该由系统广播即时通知，但现场（diag-20261104-203510）小米 Android 16
+     *   把 `ACTION_POWER_DISCONNECTED` 吞了：20:13 插电停采 → 20:34 拔线后仍不恢复，
+     *   中间唯一的一颗兜底闹钟还是 15 分钟。拔线是**秒级事件**，让人等 15 分钟没有道理。
+     *   2 分钟一次的 onReceive 只读一个 prefs + BatteryManager，开销可忽略。
+     */
+    const val CHARGE_RECHECK_MS = 2 * 60_000L
+
+    fun scheduleChargeRecheck(ctx: Context) {
+        try {
+            if (!com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx)) return
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = chargeRecheckPi(ctx) ?: return
+            val at = System.currentTimeMillis() + CHARGE_RECHECK_MS
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                } else {
+                    am.set(AlarmManager.RTC_WAKEUP, at, pi)
+                }
+            } catch (_: SecurityException) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun cancelChargeRecheck(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            chargeRecheckPi(ctx)?.let { am.cancel(it) }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun chargeRecheckPi(ctx: Context): PendingIntent? = try {
+        val i = Intent(ctx, com.qinl.car.pub.BgRecheckReceiver::class.java)
+            .setAction(com.qinl.car.pub.BgRecheckReceiver.ACTION_RECHECK)
+        PendingIntent.getBroadcast(
+            ctx, CHARGE_RECHECK_REQ, i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    } catch (_: Throwable) {
+        null
     }
 
     /** ★ 3.20.68：轻量复核的 PendingIntent（广播，拉起进程但**不起服务**）。 */

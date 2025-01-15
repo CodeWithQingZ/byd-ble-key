@@ -125,8 +125,8 @@ object IconSwitcher {
      * 触发 [sync] 回退、把开关重置成关，于是「切后台依旧有卡片」。**两个根因都在 alias 方案本身。**
      *
      * 现改为**只在运行时生效**：本函数只落盘开关，绝不再碰组件 / 不动图标 / 不重启进程。真正的
-     * 「切后台移除卡片」由 MainActivity.onUserLeaveHint / onBackPressed 调用 finishAndRemoveTask()
-     * 完成 —— 只把任务从多任务列表移除，进程与前台保活服务都不受影响。
+     * 「切后台移除卡片」由 MainActivity.onUserLeaveHint / onBackPressed 调用 setRecentsHidden(true)
+     * （AppTask.setExcludeFromRecents）完成 —— 只把任务从多任务列表移除，进程与前台保活服务都不受影响。
      */
     fun setHideRecents(ctx: Context, hide: Boolean) {
         val old = isHideRecents(ctx)

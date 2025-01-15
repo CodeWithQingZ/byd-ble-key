@@ -93,6 +93,9 @@ class CarWidgetProvider : AppWidgetProvider() {
         private const val REFRESH_AFTER_CMD_MS = 3_000L
         private const val REFRESH_AFTER_CMD_ROUNDS = 2
 
+        /** updateAll 合并窗口：窗口内的重复请求只渲染一次（尾随补一次） */
+        private const val UPDATE_ALL_MIN_GAP_MS = 800L
+
         /** 一轮主动刷新的硬上限（BydLocal.brief 正常 5~10s、最坏 20s+；到点报超时，不干等） */
         private const val REFRESH_TIMEOUT_MS = 45_000L
 
@@ -106,7 +109,7 @@ class CarWidgetProvider : AppWidgetProvider() {
          *   把「闪灯 / 关窗 / 熄火 / 空调」之类交给它，在蓝牙链路活着时会被当成**开后备箱**发出去，
          *   是实打实的误动作。所以其余动作在本类内直接走云端队列（见 [doCommand]）。
          */
-        private val BLE_ROUTE = setOf("unlock", "lock", "trunk_open")
+        private val BLE_ROUTE = setOf("unlock", "lock", "trunk_open", "trunk_close")
 
         /**
          * ★★★ 3.20.31（用户：「把靠近解锁开关 和 临时下车加入桌面卡片自定义功能选项里面」）：
@@ -128,7 +131,7 @@ class CarWidgetProvider : AppWidgetProvider() {
 
         /** 允许的动作白名单（与车辆页全集一致，云端支持性见 BydCar 命令表） */
         private val CMD_WHITELIST = setOf(
-            "unlock", "lock", "trunk_open", "windows", "flash", "find", "start", "off", "ac_on", "ac_off",
+            "unlock", "lock", "trunk_open", "trunk_close", "windows", "flash", "find", "start", "off", "ac_on", "ac_off",
         )
 
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -151,7 +154,40 @@ class CarWidgetProvider : AppWidgetProvider() {
          * 刷新所有 widget 实例。设置页（改配置后）与 widget 自身（刷新 / 控车后）都调它。
          * 只做轻量重渲染（读 prefs + RemoteViews），不碰网络，随时可调。
          */
+        /**
+         * ★★★ 3.21.03（用户 2026-11-04「界面没有刷新也点不了」）：
+         *   `updateAll` 原来**没有任何节流**，而它被两处同时调用：
+         *     ① WebBridge.saveBrief（每刷到一次车况）
+         *     ② QinlApp 里 last_brief 的 SharedPreferences 监听器（同一次刷新又触发一次）
+         *   ⇒ 一次车况刷新 = 全套 RemoteViews 重建两遍。车况 5 秒一刷、蓝牙 0x3D 帧更密，
+         *   主线程被这些重建反复占住 ⇒ WebView 画面不刷新、点击也排不上队。
+         *
+         *   现在：**同一次刷新只渲染一次** —— 800ms 内的重复请求合并，尾随补一次（保证最后一次
+         *   的状态一定画上去，不会因为合并丢掉终态）。调用线程不变，仍按原路径渲染。
+         */
+        private val lastUpdateAllAt = java.util.concurrent.atomic.AtomicLong(0L)
+        @Volatile private var updateAllPending = false
+
         fun updateAll(ctx: Context) {
+            val app = ctx.applicationContext ?: ctx
+            val now = android.os.SystemClock.elapsedRealtime()
+            val prev = lastUpdateAllAt.get()
+            if (now - prev < UPDATE_ALL_MIN_GAP_MS) {
+                if (updateAllPending) return                 // 已经排了一次尾随，不重复排
+                updateAllPending = true
+                val wait = (UPDATE_ALL_MIN_GAP_MS - (now - prev)).coerceAtLeast(50L)
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    updateAllPending = false
+                    lastUpdateAllAt.set(android.os.SystemClock.elapsedRealtime())
+                    updateAllNow(app)
+                }, wait)
+                return
+            }
+            lastUpdateAllAt.set(now)
+            updateAllNow(app)
+        }
+
+        private fun updateAllNow(ctx: Context) {
             try {
                 val mgr = AppWidgetManager.getInstance(ctx) ?: return
                 val ids = mgr.getAppWidgetIds(ComponentName(ctx, CarWidgetProvider::class.java))
@@ -245,7 +281,11 @@ class CarWidgetProvider : AppWidgetProvider() {
          */
         fun previewView(ctx: Context, wDip: Int = 320, hDip: Int = 180): android.view.View? = try {
             val s = snap(ctx, wDip, hDip)
-            val root = android.view.LayoutInflater.from(ctx).inflate(R.layout.car_widget, null)
+            // ★ 3.21.08：简约版用另一份布局（左右两栏没有，中间 4 格横排放大）——
+            //   预览必须与桌面同一份 layout，否则"设置里看着是详情版、桌面上是简约版"。
+            val simple = WidgetCfg.isSimple(ctx)
+            val lay = if (simple) R.layout.car_widget_simple else R.layout.car_widget
+            val root = android.view.LayoutInflater.from(ctx).inflate(lay, null)
             root.findViewById<android.widget.TextView>(R.id.w_title)?.run {
                 text = s.title; setTextColor(s.valColor)
             }
@@ -258,6 +298,8 @@ class CarWidgetProvider : AppWidgetProvider() {
             }
             // ★ 3.20.56：左列 5 枚徽章（每枚带 10dp 小图标）—— 预览与桌面同一份快照
             val capResP = if (s.dark) R.drawable.widget_capsule_n else R.drawable.widget_capsule
+            // ★ 3.20.83 三档配色：与桌面 buildViews 同一套（预览不许和桌面各说各话）
+            val okResP = if (s.dark) R.drawable.widget_capsule_ok_n else R.drawable.widget_capsule_ok
             val stRowIdsP = intArrayOf(
                 R.id.w_st_row1, R.id.w_st_row2, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
             )
@@ -271,14 +313,26 @@ class CarWidgetProvider : AppWidgetProvider() {
                 val rowV = root.findViewById<android.view.View>(stRowIdsP[i])
                 if (i < s.states.size) {
                     val item = s.states[i]
-                    rowV?.setBackgroundResource(if (item.alert) R.drawable.widget_capsule_alert else capResP)
+                    rowV?.setBackgroundResource(
+                        when {
+                            item.alert -> R.drawable.widget_capsule_alert
+                            item.good -> okResP
+                            else -> capResP
+                        }
+                    )
                     rowV?.visibility = android.view.View.VISIBLE
                     root.findViewById<android.widget.TextView>(stTxtIdsP[i])?.run {
                         text = item.text
-                        setTextColor(if (item.alert) 0xFFFFFFFF.toInt() else s.labColor)
+                        setTextColor(if (item.alert || item.good) 0xFFFFFFFF.toInt() else s.labColor)
                     }
                     root.findViewById<android.widget.ImageView>(stIcoIdsP[i])?.run {
-                        setImageResource(if (item.alert && item.iconAlert != 0) item.iconAlert else item.icon)
+                        setImageResource(
+                            when {
+                                item.alert && item.iconAlert != 0 -> item.iconAlert
+                                item.good && item.iconGood != 0 -> item.iconGood
+                                else -> item.icon
+                            }
+                        )
                     }
                 } else rowV?.visibility = android.view.View.INVISIBLE
                 // ★ 3.20.67：这里必须是 **INVISIBLE 不是 GONE** —— 5 行是 weight=1 等分的，
@@ -373,8 +427,9 @@ class CarWidgetProvider : AppWidgetProvider() {
             /**
              * ★ 3.20.54（用户「布局不好看」）：状态行改**胶囊徽章**。
              * ★ 3.20.56（用户「左边显示5个车况带小图标」）：每枚再挂一枚 10dp 小图标。
-             * 空列表 = 一项都取不到 ⇒ 整列隐藏。
-             * 异常枚（未上锁 / 门开 / 窗开）红底白字白图标，正常枚按昼夜用半透明胶囊底。
+             * ★ 3.20.83 三档配色：异常枚（未上锁/门未关/窗未关）红底白字；良好枚
+             *   （已上锁/已关门/已关窗/已上电/充电中/已插枪）绿底白字（昼夜各一枚）；
+             *   过渡枚（已熄火/未充电）维持按昼夜的半透明中性胶囊底。
              */
             val states: List<State> = emptyList(),
             /** 卡片当前是否深色主题（选昼/夜胶囊底用）。 */
@@ -412,6 +467,15 @@ class CarWidgetProvider : AppWidgetProvider() {
          */
         data class State(
             val text: String, val alert: Boolean, val icon: Int, val iconAlert: Int = 0,
+            /**
+             * ★ 3.20.83 三档配色（用户：「状态变了颜色没变化、不明显」）：
+             * 良好档（绿底白字）= 已上锁/已关门/已关窗/已上电/充电中/已插枪；
+             * 异常档（红底白字）= 未上锁/门未关/窗未关（alert）；
+             * 过渡档（原中性胶囊）= 已熄火/未充电 —— alert 与 good 都为 false。
+             */
+            val good: Boolean = false,
+            /** 良好档（绿底）专用的白色版图标，同 [iconAlert] 的道理；0 = 无（退回 [icon]）。 */
+            val iconGood: Int = 0,
         )
 
         private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180): Snap {
@@ -520,19 +584,24 @@ class CarWidgetProvider : AppWidgetProvider() {
             //      图标与文本必须同一个字段决定，否则会出现"文字说已关门、图标画着开门"。
             val st = ArrayList<State>()
             if (b != null && !b.isNull("locked")) {
-                if (b.optBoolean("locked")) st.add(State("已上锁", false, R.drawable.ic_w_lock))
-                else st.add(State("未上锁", true, R.drawable.ic_w_unlock, R.drawable.ic_w_unlock_w))
+                if (b.optBoolean("locked")) st.add(State(
+                    "已上锁", false, R.drawable.ic_w_lock, good = true, iconGood = R.drawable.ic_w_lock_w,
+                )) else st.add(State("未上锁", true, R.drawable.ic_w_unlock, R.drawable.ic_w_unlock_w))
             }
             val doorKnown = b?.optInt("door_open_known", 0) ?: 0
             if (doorKnown > 0) {
                 val openN = b?.optInt("door_open_n", 0) ?: 0
                 if (openN > 0) st.add(
                     State("$openN 门未关", true, R.drawable.ic_w_st_door, R.drawable.ic_w_st_door_w)
-                ) else st.add(State("已关门", false, R.drawable.ic_w_st_door))
+                ) else st.add(State(
+                    "已关门", false, R.drawable.ic_w_st_door, good = true, iconGood = R.drawable.ic_w_st_door_w,
+                ))
             }
             val winClosed = if (b == null || b.isNull("windows_closed")) null else b.optBoolean("windows_closed")
             when (winClosed) {
-                true -> st.add(State("已关窗", false, R.drawable.ic_w_windows))
+                true -> st.add(State(
+                    "已关窗", false, R.drawable.ic_w_windows, good = true, iconGood = R.drawable.ic_w_windows_w,
+                ))
                 false -> {
                     val openWin = b?.optInt("windows_open_n", 0) ?: 0
                     st.add(
@@ -546,16 +615,22 @@ class CarWidgetProvider : AppWidgetProvider() {
             }
             val engineOn = if (b == null || b.isNull("engine_on")) null else b.optBoolean("engine_on")
             when (engineOn) {
-                false -> st.add(State("已熄火", false, R.drawable.ic_w_st_engine))
-                true -> st.add(State("已上电", false, R.drawable.ic_w_st_engine))
+                // ★ 3.20.86（用户）：正常态浅绿、异常态红 —— 已熄火 = 正常（浅绿）；
+                //   已上电 / 启动 = 异常醒目（红），对应「没熄火」「启动状态」要红色。
+                false -> st.add(State(
+                    "已熄火", false, R.drawable.ic_w_st_engine, good = true, iconGood = R.drawable.ic_w_st_engine_w,
+                ))
+                true -> st.add(State(
+                    "已上电", true, R.drawable.ic_w_st_engine, R.drawable.ic_w_st_engine_w,
+                ))
                 null -> {}
             }
-            val phase = b?.optString("charge_phase", "").orEmpty()
-            when (phase) {
-                "charging" -> st.add(State("充电中", false, R.drawable.ic_w_st_charge))
-                "gun" -> st.add(State("已插枪", false, R.drawable.ic_w_st_charge))
-                "off" -> st.add(State("未充电", false, R.drawable.ic_w_st_charge))
-                else -> {}
+            // ★ 3.20.87（用户「空调开要显示红色，空调关是绿色」）：
+            //   空调开 = 红底（alert），空调关 = 绿底（good）。
+            when (airOn) {
+                true -> st.add(State("空调开", true, R.drawable.ic_w_ac, R.drawable.ic_w_ac_w))
+                false -> st.add(State("空调关", false, R.drawable.ic_w_ac_off, good = true, iconGood = R.drawable.ic_w_ac_off_w))
+                null -> {}
             }
 
             // ④.7 ★ 3.20.56 右侧胎压块：状态 + 四个值（用户「第一行显示胎压正常/异常，下面4个胎压值」）
@@ -701,7 +776,16 @@ class CarWidgetProvider : AppWidgetProvider() {
             ctx: Context, preview: Boolean,
             size: Pair<Int, Int> = 320 to 180,
         ): RemoteViews {
-            val v = RemoteViews(ctx.packageName, R.layout.car_widget)
+            // ★★★ 3.21.08：两套版式，**同一份快照、同一份配置** ——
+            //   简约版（car_widget_simple.xml）只是没有左右两栏、4 个数据格横排放大；
+            //   下面所有 setTextViewText / setInt 都按 id 打，简约版布局里缺的 id
+            //   RemoteViews 会自己跳过（ReflectionAction 对 findViewById==null 直接 return），
+            //   所以不需要给每一处再套 if。
+            val simple = WidgetCfg.isSimple(ctx)
+            val v = RemoteViews(
+                ctx.packageName,
+                if (simple) R.layout.car_widget_simple else R.layout.car_widget,
+            )
             val s = snap(ctx, size.first, size.second)
             /* ★ 3.16.90 修订（用户）：「启用开关 + 显示项自定义」撤销 —— 卡片是用户自己添加的，
                开关无意义；显示布局固定，不自定义。恒按完整布局渲染。 */
@@ -757,6 +841,8 @@ class CarWidgetProvider : AppWidgetProvider() {
                 R.id.w_st_ico1, R.id.w_st_ico2, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
             )
             val capRes = if (s.dark) R.drawable.widget_capsule_n else R.drawable.widget_capsule
+            // ★ 3.20.83 三档配色：红=异常 / 绿=良好（昼夜各一枚实底绿）/ 中性灰=过渡态
+            val okRes = if (s.dark) R.drawable.widget_capsule_ok_n else R.drawable.widget_capsule_ok
             for (i in stRowIds.indices) {
                 if (i < s.states.size) {
                     val item = s.states[i]
@@ -764,19 +850,29 @@ class CarWidgetProvider : AppWidgetProvider() {
                     try {
                         v.setInt(
                             stRowIds[i], "setBackgroundResource",
-                            if (item.alert) R.drawable.widget_capsule_alert else capRes,
+                            when {
+                                item.alert -> R.drawable.widget_capsule_alert
+                                item.good -> okRes
+                                else -> capRes
+                            },
                         )
                     } catch (_: Throwable) {}
                     v.setTextViewText(stTxtIds[i], item.text)
                     try {
+                        // 红底/绿底都用白字（与 alert 同口径），中性胶囊维持主题标签色
                         v.setTextColor(
-                            stTxtIds[i], if (item.alert) 0xFFFFFFFF.toInt() else s.labColor,
+                            stTxtIds[i],
+                            if (item.alert || item.good) 0xFFFFFFFF.toInt() else s.labColor,
                         )
                     } catch (_: Throwable) {}
                     try {
                         v.setImageViewResource(
                             stIcoIds[i],
-                            if (item.alert && item.iconAlert != 0) item.iconAlert else item.icon,
+                            when {
+                                item.alert && item.iconAlert != 0 -> item.iconAlert
+                                item.good && item.iconGood != 0 -> item.iconGood
+                                else -> item.icon
+                            },
                         )
                     } catch (_: Throwable) {}
                 } else {
@@ -946,7 +1042,11 @@ class CarWidgetProvider : AppWidgetProvider() {
                 val th = (ch.toLong() * tw / cw).toInt().coerceAtLeast(1)
                 val scaled = if (tw != cw) Bitmap.createScaledBitmap(cropped, tw, th, true) else cropped
                 if (scaled !== cropped) cropped.recycle()
-                val radiusPx = 20f * den * tw.toFloat() / dispWpx
+                /* ★★★ 3.21.26：圆角统一读 WidgetCfg.BG_CORNER_DP（原来是写死的 20f）。
+                   这张图盖在底色 shape 之上，圆角必须与 drawable 完全一致，
+                   否则自定义背景图模式下四个角会露出直角。
+                   ⚠ 常量本身已和各 drawable 目录下 widget_bg 系列的 26dp 对齐，此处不再单独写数字。 */
+                val radiusPx = com.qinl.car.pub.widget.WidgetCfg.BG_CORNER_DP * den * tw.toFloat() / dispWpx
                 val out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
                 val c = android.graphics.Canvas(out)
                 val pt = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or
@@ -1052,7 +1152,13 @@ class CarWidgetProvider : AppWidgetProvider() {
                         if (frame != null && ids != null) {
                             for (id in ids) {
                                 try {
-                                    val pv = RemoteViews(ctx.packageName, R.layout.car_widget)
+                                    // ★ 3.21.08：局部刷新也要用**当前版式**的 layoutId ——
+                                    //   否则简约版卡片上转圈动画会被 launcher 当成另一套视图丢弃。
+                                    val pv = RemoteViews(
+                                        ctx.packageName,
+                                        if (WidgetCfg.isSimple(ctx)) R.layout.car_widget_simple
+                                        else R.layout.car_widget,
+                                    )
                                     pv.setImageViewBitmap(R.id.w_refresh, frame)
                                     mgr.partiallyUpdateAppWidget(id, pv)
                                 } catch (_: Throwable) {}
@@ -1145,6 +1251,9 @@ class CarWidgetProvider : AppWidgetProvider() {
                         } catch (_: Throwable) {}
                         // 与 App 刷新同寿：登记给控车前门控用（CarStateGate）
                         try { CarStateGate.record(json, at) } catch (_: Throwable) {}
+                        // ★ 3.20.83：卡片刷新线取到车况 → 显式同步总线直推巴法云
+                        //   （250ms 合并 + 1.2s 限流；map 为非空壳真数据，stale 过滤在 push 内还有一道）
+                        try { com.qinl.car.pub.cloud.BemfaState.notifyBriefChanged(ctx, map) } catch (_: Throwable) {}
                         clearErr(ctx)
                         try { AppLog.add("桌面小组件：刷新成功（电量 ${brief.optDouble("battery", -1.0).toInt()}% / 里程 ${brief.optDouble("mileage", -1.0).toInt()}km）") } catch (_: Throwable) {}
                     } else {

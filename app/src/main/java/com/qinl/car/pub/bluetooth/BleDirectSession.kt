@@ -49,21 +49,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 本类就是把这个模型搬过来，同时补上官方**没有**的那块：连接态信号检测。
  *
- * ## 连接参数：为什么必须是 autoConnect = true（与官方的唯一差异，且不可改）
- *   官方 `connectGatt(ctx, false, cb, 2)`（`BydBle`）用的是 autoConnect=false ——
- *   因为官方**根本不需要感知车在不在附近**，它是用户点开 App 才连。
+ * ## 连接参数：autoConnect = false（3.21.20 起与官方一致）
  *
- *   而我们靠信号值判「人靠近车」。autoConnect=false 在车不在范围时的行为是：
- *   连接请求挂 30 秒 → 超时失败 → 我们自己再发一次 → 再挂 30 秒……
- *   ⇒ **车不在范围 = 一直拿不到 RSSI = 永远不知道车什么时候靠近**，走近解锁直接失效，
- *     而且反复重试白烧电。
+ *   官方 `connectGatt(ctx, false, cb, 2)`（`BydBle`）用的是 autoConnect=false。
  *
- *   autoConnect=true 把"等车出现"这件事交给蓝牙控制器硬件做：车一进范围系统自动连上，
- *   连上我们立刻有 RSSI 可读 —— **这是"靠信号判靠近"唯一成立的实现方式**。
- *   GattProbe 从 3.15.83 起用的就是它，实测（diag2224）连续 45 秒不掉、4 次断开全 status=0。
+ *   ★★★ 3.21.20（用户 2026-11-04「官方能连我们连不上」）—— **这里曾经是 true，是全局性错误**。
+ *   旧论据是「autoConnect=false 时车不在范围会挂 30 秒超时，拿不到 RSSI，走近解锁失效」，
+ *   但那条论据在本工程里根本不成立：靠近判定吃的是**广播扫描的 RSSI**（`源=广播`），
+ *   不是 `readRemoteRssi`。为了一个用不到的能力，付出了致命的代价 ——
  *
- *   ⚠ 连上之后的 UUID / 服务发现 / CCCD / 帧时序 / 判据 **与官方逐字一致**（官方也不请求 MTU），
- *     autoConnect 只影响"怎么建立连接"，不影响协议本身。
+ *   现场三份诊断（2026-11-04 19:25 / 19:33 / 19:37）：
+ *   · 车机用 **RPA 隐私地址**，10~20 秒换一次脸，`diag-192541` 63 分钟里换了 **164 次**；
+ *   · autoConnect=true 把地址交进控制器白名单，靠"这个地址再次出现"触发连接
+ *     ⇒ 白名单里那条**永远过期**，164 次变更、**0 次连接**；
+ *   · 广播扫描不需要地址匹配 ⇒ 日志永远是「采样一直有、连接永远建不起来」。
+ *
+ *   autoConnect=false = 用**此刻的地址**发 LE_Create_Connection，1~2 秒必有结果
+ *   （status=0 或 133）⇒ 速度快、可观测、可重试。踩过的三个坑与现在的对策：
+ *     ① 车不在范围时反复连 → 由「扫描命中才连」+ [CAR_SEEN_FRESH_MS] 判定控住；
+ *     ② RPA 换脸 → 每次都按最新地址重建，不再依赖白名单；
+ *     ③ 死对象永不清理（3.20.80 铁律的代价）→ [closeGatt] 连 hangTask 一起撤，
+ *        [rebuildClient] 是唯一重建出口，每次重建都干净。
+ *
+ *   ⚠ 连上之后的 UUID / 服务发现 / CCCD / 帧时序 / 判据 **与官方逐字一致**（官方也不请求 MTU）。
  *
  * ## 信号检测怎么做
  *   `BluetoothGatt.readRemoteRssi()` → `onReadRemoteRssi(gatt, rssi, status)`，
@@ -158,16 +166,58 @@ object BleDirectSession {
     private const val LIVENESS_TICK_MS = 2_000L
 
     /**
-     * 断线后快速重连（车机刚断，链路还在，通常 1~2s 就回来）。
-     * ★★★ 3.16.72：同 [RSSI_POLL_MS]，改回硬编码 300ms（原值），参数 `gatt.reconnectFastMs` 已删。
+     * 断线后快速重连。
+     * ★★★ 3.21.20：**300ms → 1200ms**。autoConnect=false 是主动连接，一次往返
+     * （发请求 → 车机在下一个 advertising event 应答）实测 1~2 秒；300ms 一轮等于
+     * 上一次还没出结果就又拆一次，正是 3.16.89 那个"自己把自己踢死"的节拍。
      */
-    private const val RECONNECT_FAST_MS = 300L
+    private const val RECONNECT_FAST_MS = 1_200L
 
     /** 连续失败后的慢速重连（车真的不在范围，别疯刷）。 */
     private const val RECONNECT_SLOW_MS = 3_000L
 
     /** 连续失败多少次后转慢速。 */
     private const val RECONNECT_SLOW_AFTER = 3
+
+    /**
+     * ★★★ 3.20.84：**服务发现连续失败多少轮（跨连接计数）后判客户端失效 → 销毁重建**。
+     *
+     * 3.20.80 的铁律是「连不上不销毁」，但那条铁律防的是"车不在范围时重建 ⇒ 白名单被删"。
+     * 服务发现失败不是"车不在"——车明明连上了（STATE_CONNECTED 都进了），是**这个客户端
+     * 对象本身的 ATT 通道废了**（服务缓存过期 / clientIf 状态脏，133 同族）。这种对象
+     * 交给托管自愈只会无限循环：连上 → 发现失败 ×3 → 断开 → 300ms → 又连上 → 又失败…
+     * reconnectFail 每轮被 STATE_CONNECTED 清零、断开又是 selfClosed 不计数 ⇒
+     * 退避永远起不来，LIVE 永远进不去，isLive() 恒 false —— 偶发一次失败被锁死成永久。
+     *
+     * 阈值 2：第 1 轮按偶发处理（[detachKeepAlive] 交给托管，成本低）；连续第 2 轮还失败
+     * 就说明不是偶发，是对象废了 —— 走 [detachKeepAlive] 的 KDoc 里早就承诺、却一直没人
+     * 实现的那条路：[closeGatt] + [openGatt] 重建干净客户端。重建只删"这个已废的客户端"，
+     * 不碰"车不在范围要保登记"的场景（那种场景根本进不了 STATE_CONNECTED）。
+     */
+    private const val DISCO_FAIL_REBUILD_AFTER = 2
+
+    /**
+     * ★★★ 3.20.85（③）：**已连上后多久还没进 LIVE 就强制重建**（看门狗）。
+     *
+     * 3.20.84 治的是「服务发现**有回调**且报失败」这一族 —— 那条路有 [onDiscoveryDeadEnd] 出口。
+     * 但现场（2026-11-01 夜，21:59 前后 5 秒连上 14 次）还有另一半死法：**连上之后回调根本不来**
+     * —— discoverServices 发出去石沉大海、或服务表拉到了认证帧写不动 —— phase 冻在
+     * DISCOVERING/AUTHING，没有任何失败回调，3.20.84 的出口一个都触发不了；
+     * 12s 的 [CONNECT_HANG_MS] 又只管 CONNECTING（连上后它自己就退位了）⇒
+     * 「已连接却永远进不了 LIVE → isLive() 恒 false → 发送门拒发」的锁死原样存在。
+     *
+     * 取值 5s（用户定的 4~6s 中值）：正常链路 = 服务发现（HIGH 优先级下 ~0.3s）+ 认证握手
+     * （实测 0.9~1.5s）≈ 1.5~3s 收口，5s 有近一倍余量；到点还不在 LIVE，说明这条链路已经卡死，
+     * 等下去也不会变好 —— [closeGatt] + [scheduleReconnect] 重建干净客户端
+     * （与 [onDiscoveryDeadEnd] 第 2 轮起同一条出口）。误杀代价有限：重建最坏多花一轮建连；
+     * 不建狗的代价是整夜锁死。退避由 [preLiveStreak] 并入 [scheduleReconnect] 同一条阶梯。
+     *
+     * ⚠ 只在「**车机连上了**」的前提下动手（phase ∈ DISCOVERING/AUTHING 且 gatt != null）——
+     *   3.20.80「连不上不销毁」的铁律原样保留：CONNECTING 挂死仍归 [CONNECT_HANG_MS] 管
+     *   （那条管的是 autoConnect 白名单等车，销毁反而丢登记）。
+     */
+    private const val LIVE_WATCHDOG_MS = 5_000L
+
     /**
      * ★ 3.16.89：**连接活动期**（已发出 connectGatt / 发现服务 / 认证中）的复查间隔。
      *   这段时间内只轮询状态，**不发任何连接请求** —— 让 autoConnect 托管的连接有机会走完。
@@ -206,8 +256,26 @@ object BleDirectSession {
      */
     private const val REAUTH_MAX_STREAK = 5
 
-    /** 建连挂死判定：发出 connectGatt 后这么久没有任何状态回调 ⇒ 客户端已废，重建。 */
-    private const val CONNECT_HANG_MS = 12_000L
+    /**
+     * 建连挂死判定：发出 connectGatt 后这么久没有任何状态回调 ⇒ 客户端已废，重建。
+     *
+     * ★★★ 3.21.20：**12s → 5s**。autoConnect=false 的主动连接必有结果：车在范围
+     * 1~2 秒就 status=0，不在范围/被拒 1~3 秒就 133。5 秒已经给了近两倍余量；
+     * 再长就等于让"到车边按了门把手"多等 7 秒。
+     */
+    private const val CONNECT_HANG_MS = 5_000L
+
+    /**
+     * ★★★ 3.21.20：**「车还在射频范围」的有效期**。
+     *
+     * 主动连接（autoConnect=false）失败后要不要立刻重建，取决于车到底在不在：
+     *   · 最近 [CAR_SEEN_FRESH_MS] 内扫到过本车 ⇒ 车就在手边，重建（大概率是死对象/133）；
+     *   · 没扫到 ⇒ 车不在范围，安静等下一帧广播，不烧电。
+     *
+     * 取 60s：现场实测车机 RPA 换脸间隔 10~20 秒，广播帧率 1~2Hz，
+     * 一分钟内没有任何一帧 = 人车确实不在一处（或扫描被系统限制）。
+     */
+    private const val CAR_SEEN_FRESH_MS = 60_000L
 
     /**
      * ★★★ **托管自愈窗口**：断开后保留 GATT 对象，最多等这么久让 autoConnect 自己连回来。
@@ -236,6 +304,22 @@ object BleDirectSession {
      * 白名单，clientIf 不变、对象不变）。满 [REARM_BACKSTOP_MS] 才补一次，纯兜底。
      */
     private const val REARM_BACKSTOP_MS = 20 * 60_000L
+
+    /**
+     * ★★★ 3.21.04（用户 2026-11-04「大量人在车边却显示待命」）：
+     *   **扫描命中本车 → 主动把连接推起来**。
+     *
+     * 为什么需要这条入口：已绑定车机后广播扫描是停的（3.16.70），连接只剩 autoConnect
+     * 托管一条路；而扫到本车时，改造前**只更新 RSSI，不触发任何连接动作**。
+     * 于是「车就在射频范围里」这个最硬的在场证据，完全没被用来推动连接。
+     *
+     * [DISCOVER_NUDGE_GAP_MS]：两次「扫描命中驱动建连」的最小间隔（广播 1~2Hz，必须节流）。
+     *
+     * ★★★ 3.21.20：15s → **2s**。旧值是按"只掐退避、不建连"定的；现在每次命中都是一次
+     *   真实的主动连接尝试（1~2 秒出结果），2 秒节流刚好让上一轮 CONNECTING 结束即可再来。
+     *   inFlight() 仍然是一道硬闸：正在连接时命中多少次都不会插一脚。
+     */
+    private const val DISCOVER_NUDGE_GAP_MS = 2_000L
 
     /**
      * ★★★ 3.20.68（用户 2026-10-30）：**系统蓝牙关闭期间的慢轮询间隔**。
@@ -361,6 +445,45 @@ object BleDirectSession {
      * 上限 2 次：再失败说明 ATT 层已废（与 CCCD 133 同一条路），那时重连才是对的。
      */
     @Volatile private var discoverRetry = 0
+
+    /**
+     * ★★★ 3.20.84：**跨连接的「服务发现连续失败轮数」**（本连接内的重发次数是 [discoverRetry]）。
+     *
+     * 清零点只有三类：成功拉到服务表（[onServicesDiscovered] 里 pickService 非空之后）、
+     * 会话级重启（[start] / [onSystemBluetoothOn] 重建客户端）。
+     * **刻意不在 STATE_CONNECTED 里清零** —— 恰恰要跨连接累计：每轮都"连上→发现失败→断开"
+     * 时若每轮清零，[scheduleReconnect] 的退避永远起不来，300ms 热循环就永远停不下来。
+     */
+    @Volatile private var discoFailStreak = 0
+
+    /**
+     * ★★★ 3.20.85（③）：**连上后未进 LIVE 被看门狗强制重建的连续轮数**（跨连接计数）。
+     *
+     * 与 [discoFailStreak] 同一条哲学：**刻意不在 STATE_CONNECTED 里清零** ——
+     * 每轮都「连上→5s 卡死→重建→又连上→又卡死」时若每轮清零，退避永远起不来。
+     * 清零点只有两类：进 LIVE（[setPhase]，本连接走通了）、会话级重启
+     * （[start] / [onSystemBluetoothOn]）。并入 [scheduleReconnect] 的 failLevel 阶梯
+     * ⇒ 重建循环最密 300ms 一轮（第 1 轮，按偶发）、其后 3s/10s/30s 抬升，不会热刷。
+     */
+    @Volatile private var preLiveStreak = 0
+
+    /** ★★★ 3.20.85（③）：连上后未进 LIVE 的强制重建看门狗任务（同一时刻至多一个）。 */
+    private var liveWatchdogTask: Runnable? = null
+
+    /**
+     * ★★★ 3.20.85：**开关 —— ③ 看门狗是否启用**（AdvancedConfig `ble.liveWatchdog`，默认开）。
+     * 先落开关再谈行为：现场要回退旧行为时把它置 0 即可，不用换包。
+     */
+    private val liveWatchdogOn: Boolean
+        get() = try { com.qinl.car.pub.AdvancedConfig.bool("ble.liveWatchdog") } catch (_: Throwable) { true }
+
+    /**
+     * ★★★ 3.20.85：**日志开关**（AdvancedConfig `ble.recoveryVerbose`，默认开）——
+     * 本轮新增恢复路径的诊断日志（看门狗布防/触发、退避抬升提示）全部挂在它下面；
+     * 排查期开着，确认稳定后可关，不影响任何行为。
+     */
+    private val recoveryVerbose: Boolean
+        get() = try { com.qinl.car.pub.AdvancedConfig.bool("ble.recoveryVerbose") } catch (_: Throwable) { true }
 
     @Volatile var phase: Phase = Phase.IDLE
         private set
@@ -503,6 +626,16 @@ object BleDirectSession {
     @Volatile private var lastNullAt: Long = 0L
 
     /**
+     * ★★★ 3.21.20：**最近一次在广播里看到本车是什么时候 / 多强**。
+     *
+     * autoConnect=false 之后，连接必须由「车确实在射频范围」来驱动：
+     * 车不在范围时反复重建只会白烧电、白刷日志。这两个值由 [onCarDiscovered] 写入，
+     * [openGatt] 的挂死分支用它决定「重建」还是「安静等下一帧广播」。
+     */
+    @Volatile private var lastCarSeenAt: Long = 0L
+    @Volatile private var lastCarSeenRssi: Int = INVALID_RSSI
+
+    /**
      * ★ 3.20.81：**空窗重试时刻**（0 = 不在空窗）。由 [openGatt] 的 null 分支写入，
      * [reconnectFire] 尾部看到它还没到点就**不再叠一个 1.5s tick 上去** —— 否则那 5s 节奏
      * 会被自己的尾巴按 1.5s 覆盖掉（Handler 对同一 Runnable 不去重，remove 只清已排的）。
@@ -521,6 +654,12 @@ object BleDirectSession {
     @Volatile private var nudgeCount: Int = 0
 
     @Volatile private var lastNudgeAt: Long = 0L
+
+    /**
+     * ★★★ 3.21.04：上一次「扫描命中本车 → 催连」的时刻（节流用）。
+     * 广播一秒可以来好几帧，不节流等于每帧都去 openGatt/rebuild，把适配器戳烂。
+     */
+    @Volatile private var lastDiscoverNudgeAt: Long = 0L
 
     /**
      * ★★★ 3.20.80：**真正销毁客户端（close + 新建）的次数** —— 只该由系统级事件驱动
@@ -564,6 +703,34 @@ object BleDirectSession {
      * 留着它是为了万一帧解析口径变了，不至于把"未认证连接"误判成可发控车帧。
      */
     @Volatile private var authOkInConn = false
+
+    /**
+     * ★★★ 3.20.88：**老钥匙 uid11 候选轮换下标**。
+     *
+     *   现场（diag-20261103-214836 / 测试车016）：车机 92 次认证**全部** `isUserInfoAuthPass=40`，
+     *   uid11 从头到尾都是同一个 `13800138000`（= 候选表第一个），链路永远停在 STANDBY ⇒
+     *   示波器「连接」一栏恒显示「待命」。
+     *
+     *   根因：`LegacyBleFrames.uidCandidates()` 本来就给出**一串**候选（号码 / 号码候选 / 登录账号），
+     *   但本类当初只写 `login.first.firstOrNull()` 取第一个 —— 第一个不对就永远用错号重连，
+     *   车机当然每次都回 40。另一条链路 `BydBleSignClient` 早就有换候选重试，这里漏了。
+     *
+     *   ⇒ 认证失败且 detail 含 `40` 时切到下一个候选；认证成功**记住这一档**（不再归零）。
+     *     车机只认**车主手机号**，superId 切片那一类注定 40，靠轮换才能绕过。
+     *
+     *   ★★★ 3.21.06：记住的那一档**落盘**（[CredentialManager.BLE_UID_GOOD_IDX]）。
+     *   原写法「认证成功就归零」隐含一个错误假设：候选 0 恒为正确。
+     *   实测不是 —— 授权账号 / 冷启动瞬间云端还没同步回 shared_bt_phone 时，候选 0 会 40，
+     *   轮换到第 k 个才通过；成功后归零 ⇒ **下一次又从错的开始**，每轮重认证都白撞一次 40。
+     *   现在的口径：成功后停在这一档，并持久化，冷启动直接用它。
+     */
+    @Volatile private var legacyUidIdx: Int = 0
+
+    /** 是否已从磁盘读过 [legacyUidIdx]（只读一次，之后以内存值 + 成功落盘为准）。 */
+    @Volatile private var legacyUidIdxLoaded: Boolean = false
+
+    /** 本次认证是否走 DK 新钥匙（老钥匙才需要 uid11，落盘同位只在老钥匙路径做）。 */
+    @Volatile private var authUsesNewKey: Boolean = false
 
     @Volatile var authOkCount: Int = 0
         private set
@@ -646,7 +813,7 @@ object BleDirectSession {
     /**
      * ★★★ 3.20.33：**车机会话被作废的最近时刻**（0 或很久以前 = 会话健康）。
      *
-     * diag-20261027-121629（PLATE_0004，DK 新钥匙）实证：
+     * diag-20261027-121629（测试车093，DK 新钥匙）实证：
      *   12:08:08 握手通过 → 12:08:09 我方发原厂 so 的车况查询帧（密钥域不对）
      *   → 车机回 `2B D8 60`（拒绝）→ 12:08:16 **车机主动重发 `2A D6 …` 换 carRnd**
      *   （= 把这条会话作废）→ 12:08:56 用**已作废的密钥**发 0x05 解锁 → 车机解不开
@@ -733,6 +900,88 @@ object BleDirectSession {
     fun hasClient(): Boolean = gatt != null
 
     /**
+     * ★★★ 3.21.04：**距离最后一次「活证据」已经过去多久**（ms）。
+     *
+     * 活证据 = RSSI 读数 / notify 收帧 / ATT 应答 / 连接建立，取最新那个。
+     * 从没有过任何证据（刚启动、车一直不在）返回 [Long.MAX_VALUE]。
+     *
+     * 给 BleScanService 的主循环判「要不要为这台车保留一路低频扫描」：
+     * 连着的时候车机不广播、扫了也白扫；断开久了恰恰需要靠广播把「人车是否在场」
+     * 这件事找回来 —— 否则 App 对车完全失明（现场 96% 的判定帧都是 `源=无`）。
+     */
+    fun quietForMs(): Long {
+        val last = maxOf(lastAliveAt, lastAttAt, lastConnectedAt)
+        if (last <= 0L) return Long.MAX_VALUE
+        return (System.currentTimeMillis() - last).coerceAtLeast(0L)
+    }
+
+    /**
+     * ★★★ 3.21.04（用户 2026-11-04「大量人在车边却显示待命」）：**扫描命中本车 ⇒ 立刻推连接**。
+     *
+     * ## 为什么必须有这个入口
+     *   已绑定车机后广播扫描被整条停掉（3.16.70），连接这件事只剩 autoConnect 托管一条路。
+     *   托管在息屏/Doze/国产 ROM 后台限权下**不落地**（3.20.46 注释里的实测：亮屏立刻 status=0，
+     *   息屏 12s 零回调），于是：人在车边 → 没有人发现车 → 没有任何连接动作 →
+     *   phase 永远 WAIT_RETRY → 界面因为 `hasClient()` 为真而永远显示「待命」。
+     *
+     *   本方法把「广播里出现了这台车」当成**最硬的在场证据**（真身 MAC 已在上游校验过），
+     *   用它去驱动连接。语义上等价于运动唤醒，但精确得多：运动只说明人在动，
+     *   广播命中说明**车就在射频范围内**。
+     *
+     * ## 动作（都不打扰正在进行的连接，也不重建客户端）
+     *   · `gatt == null` → [openGatt] 干净建连；
+     *   · 已有客户端     → 掐掉退避，立刻 [reconnectFire]。
+     *
+     * ⚠ **不做 close+open 重建**：微动解锁要求 `isLive()`，重建窗口会把正在按把手的
+     *   用户挡在门外（用户 2026-11-04 明确要求「不能影响微动」）。
+     *
+     * @param rssi 命中那一帧的 RSSI（只用于日志，判定不在这里做）
+     */
+    fun onCarDiscovered(rssi: Int) {
+        if (!enabled || btOff) return
+        // ★★★ 3.21.20：**先记"车在射频范围"这条硬证据**（不受 inFlight 影响）。
+        //   reconnectFire / openGatt 的挂死分支都靠它决定"重建还是安静等"。
+        lastCarSeenAt = System.currentTimeMillis()
+        lastCarSeenRssi = rssi
+        try {
+            handler.post {
+                if (!enabled || btOff) return@post
+                lastCarSeenAt = System.currentTimeMillis()
+                lastCarSeenRssi = rssi
+                val p = phase
+                // 正在连接/认证 ⇒ 绝不插一脚（车机只接受一条 BLE 连接，踢自己等于从头再来）
+                if (p == Phase.LIVE || inFlight()) return@post
+                val now = System.currentTimeMillis()
+                if (now - lastDiscoverNudgeAt < DISCOVER_NUDGE_GAP_MS) return@post
+                lastDiscoverNudgeAt = now
+                reconnectFail = 0
+                val g = gatt
+                if (g == null) {
+                    AppLog.add("[直连] 📡 扫描命中本车（${rssi}dBm）→ 当前无客户端，直接建连")
+                    openGatt()
+                    return@post
+                }
+                // ★★★ 3.21.20（用户 2026-11-04「广播采样都有，为什么连不上」）——
+                //   **扫描命中 = 车此刻就在射频范围，这是最硬的在场证据，必须立刻用它建连。**
+                //
+                //   3.21.04~3.21.19 这里只做「掐掉退避 → post reconnectFire」，而 reconnectFire
+                //   在 WAIT_RETRY + 有对象时走的是"保留客户端纯等托管自愈" ⇒ 实际一个连接请求
+                //   都没发出去。现场 59 次「扫描命中本车」、0 次连接，就是这么来的。
+                //
+                //   主动连接模式下，命中即重建（旧对象无论如何都已失败）。节流 2 秒防风暴；
+                //   rebuildClient 立刻把 phase 置 CONNECTING，下一次命中会被 inFlight() 挡掉。
+                val stuck = if (waitSinceAt > 0L) now - waitSinceAt else 0L
+                AppLog.add(
+                    "[直连] 📡 扫描命中本车（${rssi}dBm）→ 车就在附近，销毁重建并发起主动连接" +
+                        "（原状态 $p｜已 ${stuck / 1000}s 连不上）"
+                )
+                rebuildClient("扫描命中本车 ${rssi}dBm")
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
      * ★★★ 3.20.82：是否正处在**给外部签名链路让路**的窗口内（[pausedUntil]）。
      *
      * 让路期 `closeGatt()` 真把客户端销毁了，[isLive] / [isConnected] 都会是 false；
@@ -769,18 +1018,46 @@ object BleDirectSession {
         btOff = true
         val old = phase
         reconnectFail = 0
+        // ★★★ 3.21.14（用户 2026-11-04「关闭蓝牙再打开后会一直待命，信号稀稀拉拉，需要断联一次才好」）：
+        //   蓝牙一关，这条链路的**一切证据全部作废** —— RSSI、ATT、连接建立时间统统清 0。
+        //   不清的后果：重开后 quietForMs() 还是按"几分钟前"算（< 120s），
+        //   界面据此判定 STANDBY ⇒ 显示「待命」；可链路其实早就没了。
+        //   这与"待命 = 已登记白名单、安静等车"的语义也矛盾：蓝牙都关了，控制器白名单也没了。
+        resetLinkEvidence()
         if (!enabled) {
             AppLog.add("[直连] ⌁ 系统蓝牙被用户关闭（会话未启动，无需处理）")
             return
         }
         setPhase(Phase.WAIT_RETRY)
         handler.removeCallbacks(reconnectFire)
+        handler.removeCallbacks(btOnSelfCheck)
         // 慢轮询保活：广播万一被系统吞了，这里还能自己发现"蓝牙已经回来了"
         handler.postDelayed(reconnectFire, BT_OFF_POLL_MS)
         AppLog.add(
             "[直连] ⌁ 系统蓝牙被用户关闭（原状态 $old → WAIT_RETRY）" +
                 "→ 停止一切连接请求，等蓝牙重新打开后自动重建"
         )
+    }
+
+    /**
+     * ★★★ 3.21.14：**把「这条链路还活着」的所有证据清零**。
+     *
+     * 只在"外部确定性事件"上调用（系统蓝牙关/开、会话停止）。
+     * 清掉之后 [quietForMs] 返回 `Long.MAX_VALUE` ⇒ 界面如实显示「未连接」，
+     * 而不是拿几分钟前的旧时间戳硬撑一个「待命」。
+     *
+     * ⚠ 顺带重置微动判定的跨会话状态：蓝牙断过一轮，两帧之间的"成对"关系不再成立。
+     */
+    private fun resetLinkEvidence() {
+        rssi = INVALID_RSSI
+        lastAliveAt = 0L
+        lastAttAt = 0L
+        attPendingAt = 0L
+        lastConnectedAt = 0L
+        lastDropAt = 0L
+        waitSinceAt = 0L
+        hangLogged = false
+        try { com.qinl.car.pub.MicroSwitchGate.reset() } catch (_: Throwable) {}
     }
 
     /**
@@ -813,12 +1090,72 @@ object BleDirectSession {
             "[直连] ⌁ 系统蓝牙已打开" + (if (wasOff) "" else "（未收到关闭广播，按失效处理）") +
                 "→ 重建客户端（旧 client 随蓝牙关闭被系统销毁，白名单登记已失效）"
         )
+        // ★ 3.21.14：重开 = 从零开始。旧证据一律作废，否则界面拿旧时间戳显示「待命」。
+        resetLinkEvidence()
         reconnectFail = 0
         authFailStreak = 0
+        discoFailStreak = 0   // ★ 3.20.84：蓝牙重开 = 客户端重建，跨连接失败计数一并归零
         nudgeCount = 0
         lastNudgeAt = 0L
         handler.removeCallbacks(reconnectFire)
         rebuildClient("系统蓝牙重新打开")
+        // ★★★ 3.21.14（用户「需要断联一次才好」）：**把"手动断联一次"自动化。**
+        //   现场：重开蓝牙后界面一直「待命」、信号稀稀拉拉，用户手动断开再连一次就正常。
+        //   根因是蓝牙刚就绪时那次 `connectGatt` 常常不落地（Android 在广播 STATE_ON 之后
+        //   仍可能返回一个永远不回调的 client；本轮日志里 218 次 connectGatt / 0 回调就是这个）。
+        //   ⇒ 8 秒后自检：还没 LIVE 就再 close+open 一次 —— 与用户手动断联做的动作完全一致，
+        //     最多两次（8s / 18s 后），之后交回常规重连，不再插手。
+        btOnCheckCount = 0
+        scheduleBtOnSelfCheck(BT_ON_CHECK_MS)
+    }
+
+    /** 蓝牙重开后自检计数（0 = 没在自检）。 */
+    private var btOnCheckCount = 0
+    private const val BT_ON_CHECK_MS = 8_000L
+
+    private fun scheduleBtOnSelfCheck(delayMs: Long) {
+        handler.removeCallbacks(btOnSelfCheck)
+        handler.postDelayed(btOnSelfCheck, delayMs)
+    }
+
+    /**
+     * ★ 3.21.14：蓝牙重开后的自检 —— 「断开再连一次」的自动化。
+     * 只有在**既不是 LIVE、也没有任何活证据**时才重建；一旦连上就收手。
+     */
+    private val btOnSelfCheck = object : Runnable {
+        override fun run() {
+            if (!enabled) return
+            // 广播顺序在个别 ROM 上会抢跑（STATE_ON 到了、adapter.isEnabled 还是 false）⇒ 自己再确认一次
+            val ad = try {
+                (appCtx?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            } catch (_: Throwable) { null }
+            if (ad == null || !ad.isEnabled) {
+                if (btOnCheckCount < 2) scheduleBtOnSelfCheck(4_000L)
+                return
+            }
+            btOff = false
+            if (phase == Phase.LIVE && !liveEvidenceStale()) {
+                AppLog.add("[直连] ⌁ 蓝牙重开后自检：已恢复 LIVE" +
+                    if (btOnCheckCount > 0) "（第 ${btOnCheckCount} 次重建后成功）" else "")
+                btOnCheckCount = 0
+                return
+            }
+            if (btOnCheckCount >= 2) {
+                AppLog.add("[直连] ⌁ 蓝牙重开后自检：重建 2 次仍未恢复（phase=$phase）→ 交回常规重连")
+                btOnCheckCount = 0
+                return
+            }
+            btOnCheckCount++
+            AppLog.add(
+                "[直连] ⌁ 蓝牙重开后 ${BT_ON_CHECK_MS / 1000}s 仍未恢复（phase=$phase，quiet=" +
+                    "${quietForMs().let { if (it == Long.MAX_VALUE) "从未" else "${it / 1000}s" }}）" +
+                    " → 再重建一次客户端（等价于用户手动断联一次，第 $btOnCheckCount/2 次）"
+            )
+            reconnectFail = 0
+            handler.removeCallbacks(reconnectFire)
+            rebuildClient("蓝牙重开后自检未恢复 #$btOnCheckCount")
+            scheduleBtOnSelfCheck(if (btOnCheckCount == 1) 10_000L else 20_000L)
+        }
     }
 
     /**
@@ -856,41 +1193,36 @@ object BleDirectSession {
         val stuckMs = now - since
         if (stuckMs < STUCK_REBUILD_MS) return
         // 退避：走路时运动唤醒会连着来，没有这道闸就等于"跟着步频反复戳客户端"。
+        // ★ 3.21.20：阶梯 30s/2min/5min/15min → **5s/20s/60s/5min**。
+        //   主动连接一次只要 1~2 秒，失败也立刻有 133；旧阶梯是给"托管等车"定的，
+        //   现在它会让"人已经站在车边"白等 2 分钟。
         val cooldown = when {
-            nudgeCount <= 0 -> STUCK_REBUILD_MS      // 30s
-            nudgeCount == 1 -> 120_000L              // 2min
-            nudgeCount == 2 -> 300_000L              // 5min
-            else -> 900_000L                         // 15min
+            nudgeCount <= 0 -> 5_000L
+            nudgeCount == 1 -> 20_000L
+            nudgeCount == 2 -> 60_000L
+            else -> 300_000L
         }
         if (now - lastNudgeAt < cooldown) return
-        rearmRegistration("外部信号「$why」｜已 ${stuckMs / 1000}s 连不上")
+        nudgeCount++
+        rebuildClient("外部信号「$why」｜已 ${stuckMs / 1000}s 连不上")
     }
 
     /**
-     * ★★★ 3.20.80：**重挂登记 —— 整个类里唯一"催连接"的动作，且不销毁任何东西。**
+     * ★★★ 3.21.20：**"重挂登记"在主动连接模式下已无意义** —— 保留入口只为兼容调用点。
      *
-     * `BluetoothGatt.connect()` 在 autoConnect=true 的对象上走 AOSP 的 background 分支
-     * （isDirect = !mAutoConnect = false），效果是把这台车重新挂进控制器 accept list；
-     * 对象、clientIf、回调全部沿用。**不产生任何 close()，所以不存在"登记被删"这个窗口。**
+     * 旧语义（autoConnect=true）：在同一个 BluetoothGatt 上再 `connect()` 一次 = 重新挂进
+     * 控制器 accept list，对象/clientIf 不变，所以"不销毁"是优点。
      *
-     * 只在空闲态调用（LIVE / CONNECTING / DISCOVERING / AUTHING 一律不打扰 —— 插一脚
-     * 等于自己踢自己，车机只接受一条 BLE 连接）。
+     * 新语义（autoConnect=false）：`connect()` 就是一次主动连接请求，而走到这里的对象
+     * 已经被判过失败（WAIT_RETRY）。对一个可能已死的 clientIf 反复 connect() 正是
+     * 3.16.89 那个"自己踢自己"的死循环。所以这里直接交给 [rebuildClient]：销毁 → 新建 → 连。
      */
     private fun rearmRegistration(why: String) {
-        val g = gatt ?: return
+        if (gatt == null) return
         if (phase == Phase.LIVE || inFlight()) return
         lastNudgeAt = System.currentTimeMillis()
         nudgeCount++
-        rearmCount++
-        try {
-            g.connect()
-        } catch (t: Throwable) {
-            AppLog.add("[直连] ♻ 重挂失败：${t.javaClass.simpleName}: ${t.message}（客户端保留，下一轮再试）")
-            return
-        }
-        AppLog.add(
-            "[直连] ♻ 重挂登记（$why）→ 第 $rearmCount 次｜**未销毁客户端**：clientIf/白名单条目原样保留"
-        )
+        rebuildClient("重挂登记（$why）")
     }
 
     /**
@@ -908,8 +1240,8 @@ object BleDirectSession {
         closeGatt()
         openGatt()
         AppLog.add(
-            "[直连] ↻ 销毁并新建客户端（$why）→ 累计第 $clientDestroyCount 次｜" +
-                "**这是唯一会丢白名单登记的路径**"
+            "[直连] ↻ 销毁并新建客户端（$why）→ 累计第 $clientDestroyCount 次" +
+                "｜autoConnect=false：每次都按当前地址主动连，不依赖控制器白名单"
         )
     }
 
@@ -969,7 +1301,18 @@ object BleDirectSession {
                 }
                 AppLog.add("[直连] 🏃 运动唤醒（$reason）→ 掐掉退避，立即重连（原状态 $p）")
                 reconnectFail = 0
-                // 「人已经走到车边」是目前最可信的人车在场信号 ⇒ 长时间连不上就重挂一次登记
+                // ★★★ 3.21.20：**外部信号 = 人可能就在车边 ⇒ 立刻发一次主动连接**。
+                //   旧写法只是 rearmIfStuck（30s 门槛 + 2 分钟冷却）+ post(reconnectFire)，
+                //   而 reconnectFire 在 WAIT_RETRY 走"纯等托管"⇒ 一个请求都不发。
+                //   现在主动连接失败立刻有 133，所以这里直接重建，3 秒节流防走路抖动。
+                val nowN = System.currentTimeMillis()
+                val seenAgo = if (lastCarSeenAt > 0L) nowN - lastCarSeenAt else Long.MAX_VALUE
+                if (seenAgo <= CAR_SEEN_FRESH_MS && nowN - lastNudgeAt >= 3_000L) {
+                    lastNudgeAt = nowN
+                    nudgeCount++
+                    rebuildClient("外部信号「$reason」｜${seenAgo / 1000}s 前扫到 ${lastCarSeenRssi}dBm")
+                    return@post
+                }
                 rearmIfStuck("运动唤醒:$reason")
                 handler.removeCallbacks(reconnectFire)
                 handler.post(reconnectFire)
@@ -1069,6 +1412,18 @@ object BleDirectSession {
         }.getOrDefault("")
         if (enabled) {
             if (cur.isNotEmpty() && !cur.equals(mac, ignoreCase = true)) {
+                // ★★★ 3.21.20：**LIVE 时地址变了不重启会话**。
+                //   车机用 RPA，10~20 秒换一次脸（diag-20261104-192541 实测 164 次/63 分钟）。
+                //   老写法每次都 stop()+start()：把刚建好的连接连根拔掉，再从头连一次 ——
+                //   164 次变更 = 164 次自毁，一次也连不上就是这个原因。
+                //   活着的那条链路不关心广播地址；只把字段更新好，等它自然断开时按新地址重连。
+                if (phase == Phase.LIVE) {
+                    if (!cur.equals(mac, ignoreCase = true)) {
+                        AppLog.add("[直连] 车机 MAC 变更 $mac → $cur（当前 LIVE → 只更新地址，不打断活链路）")
+                        mac = cur
+                    }
+                    return
+                }
                 AppLog.add("[直连] 车机 MAC 变更 $mac → $cur ⇒ 重启会话")
                 stop()
             } else {
@@ -1105,6 +1460,8 @@ object BleDirectSession {
         pausedUntil = 0L          // ★ 3.16.77：重启会话时清掉上一轮的让路标记
         reconnectFail = 0
         authFailStreak = 0
+        discoFailStreak = 0   // ★ 3.20.84：重启会话 = 从零开始，跨连接失败计数一并归零
+        preLiveStreak = 0     // ★ 3.20.85（③）：同上，看门狗强建计数一并归零
         authOkCount = 0
         cmdOkCount = 0
         cmdFailCount = 0
@@ -1125,7 +1482,7 @@ object BleDirectSession {
         nudgeCount = 0
         lastNudgeAt = 0L
         setPhase(Phase.CONNECTING)
-        AppLog.add("[直连] ▶ 启动（纯直连）｜车机=$m｜autoConnect=true｜信号走 readRemoteRssi")
+        AppLog.add("[直连] ▶ 启动（纯直连）｜车机=$m｜autoConnect=false（主动连接）｜信号走 readRemoteRssi")
         openGatt()
     }
 
@@ -1148,10 +1505,10 @@ object BleDirectSession {
         phase == Phase.AUTHING -> "认证中…"
         phase == Phase.DISCOVERING -> "服务发现…"
         phase == Phase.CONNECTING -> "连接中…"
-        // ★ 3.20.46：保留着客户端等车出现时，界面上不能说"断线重连中（失败 N 次）"——
-        //   那是旧逻辑（每 12s 销毁重建）的口径，会把"在白名单里等车"说成"一直在失败"。
+        // ★ 3.21.20：主动连接模式下这个状态的含义变了 —— 不再是"在白名单里等车"，
+        //   而是"上一次主动连接失败了，等下一次扫描命中/外部信号再连"。如实说，别再骗人。
         phase == Phase.WAIT_RETRY && gatt != null ->
-            "等待车机出现（客户端已在白名单，连上即自动认证）"
+            "未连上（上次尝试失败 $reconnectFail 次，车靠近会自动重连）"
         phase == Phase.WAIT_RETRY -> "断线重连中（失败 $reconnectFail 次）"
         else -> "空闲"
     }
@@ -1442,9 +1799,18 @@ object BleDirectSession {
         //   否则上一轮的 true 会让 dropPriorityToBalanced 在一条从没提过级的连接上乱发命令。
         connPriorityHigh = false
         setPhase(Phase.CONNECTING)
-        // ★★ autoConnect=true 是"靠信号判靠近"的唯一可行实现（理由见类注释）
+        // ★★★ 3.21.20（用户 2026-11-04「官方能连我们连不上」）——**改回官方的主动连接**。
+        //
+        //   autoConnect=true 把地址交给控制器白名单，靠"这个地址再次出现"触发连接。
+        //   现场（diag-20261104-192541）：车机用 RPA 隐私地址，10~20 秒换一次脸，
+        //   63 分钟里换了 164 次 —— 白名单里那条永远过期，**一次都连不上**。
+        //   而广播扫描不需要地址匹配，所以"采样一直有、连接永远建不起来"。
+        //
+        //   autoConnect=false = 用**此刻的地址**发 LE_Create_Connection，1~2 秒必有结果
+        //   （成功 status=0，或失败 133/超时）—— 与官方 BydBle 完全一致。
+        //   代价是车不在范围时会白等一次超时；由"扫描命中才连 + 阶梯退避"控住。
         gatt = try {
-            dev.connectGatt(c, true, cb, BluetoothDevice.TRANSPORT_LE)
+            dev.connectGatt(c, false, cb, BluetoothDevice.TRANSPORT_LE)
         } catch (t: Throwable) {
             AppLog.add("[直连] connectGatt 异常：${t.message ?: t.javaClass.simpleName}")
             null
@@ -1481,30 +1847,38 @@ object BleDirectSession {
         hangLogged = false
         val h = Runnable {
             if (enabled && phase == Phase.CONNECTING) {
-                // ★★★ 3.20.46（用户 2026-10-29「我要做的是解决到车旁边后台连接不到问题」）——
-                //   **这里绝对不能再 closeGatt()+openGatt()。**
+                // ★★★ 3.21.20：语义彻底反转 —— **挂死就必须重建**。
                 //
-                //   旧写法（3.16.89 起）是"12s 没回调 ⇒ 判挂死 ⇒ 销毁客户端重建"。但那套判据是给
-                //   autoConnect=false 的连接写的：主动连接请求发出去，12s 内必然有个结果（成功/133）。
-                //   autoConnect=**true** 完全不一样 —— 车不在范围时控制器**本来就不回调**，
-                //   它只是把我们挂进白名单安静地等。所以这 12s 到点 100% 会触发，
-                //   触发后 close() 就把客户端注销、把车机从控制器白名单里删掉。
+                //   3.20.46~3.21.19 这里是"不重建/不销毁"，前提是 autoConnect=true 把连接
+                //   托管给了控制器（车不在范围本来就不回调）。那条前提现在不成立了：
+                //   autoConnect=false 是**主动连接**，发出去 12 秒零回调只有一个含义 ——
+                //   这个客户端/这条请求已经是死对象，继续留着只会让 WAIT_RETRY 永远挂着
+                //   （diag-20261104-175055：17:31:42 挂死 → 之后 1154 秒 0 回调、0 连接）。
                 //
-                //   后果正是用户说的那个现象：**人走到车旁边，白名单里已经没这台车了**，
-                //   控制器永远不会自己连；Doze 下新建的客户端注册又不落地（diag 实证：
-                //   218 次 connectGatt、12s 零回调、0 次 onConnectionStateChange，连 133 都没有；
-                //   亮屏交互后立刻 status=0）⇒ 后台永远连不上，一亮屏就通。
-                //
-                //   正确做法：什么都不动，让它继续挂在白名单里。车一出现控制器自己连。
-                //   3.20.80 起连"兜底"也不销毁了：真需要动一动的两个场合见 [rearmIfStuck]
-                //   与 [REARM_BACKSTOP_MS]，两者都只是 `connect()` 重挂。
-                setPhase(Phase.WAIT_RETRY)
-                if (!hangLogged) {
+                //   唯一的克制：车不在范围时不要每 12 秒白重建一次。
+                //   [lastCarSeenAt] 是扫描写进来的硬证据；没证据就安静等下一帧广播。
+                val seenAgo = if (lastCarSeenAt > 0L) {
+                    System.currentTimeMillis() - lastCarSeenAt
+                } else {
+                    Long.MAX_VALUE
+                }
+                if (seenAgo <= CAR_SEEN_FRESH_MS) {
                     hangLogged = true
                     AppLog.add(
-                        "[直连] ⏳ 建连 ${CONNECT_HANG_MS}ms 无回调 → **不重建/不销毁**（autoConnect 是回车白名单等车，" +
-                            "销毁客户端反而丢掉登记）｜外部信号或每 ${REARM_BACKSTOP_MS / 60_000} 分钟只重挂一次"
+                        "[直连] ⏳ 建连 ${CONNECT_HANG_MS}ms 零回调 → 车就在附近（${seenAgo / 1000}s 前扫到 " +
+                            "${lastCarSeenRssi}dBm）⇒ 判客户端已废，销毁重建"
                     )
+                    rebuildClient("建连 ${CONNECT_HANG_MS}ms 零回调（车在附近）")
+                } else {
+                    setPhase(Phase.WAIT_RETRY)
+                    if (!hangLogged) {
+                        hangLogged = true
+                        AppLog.add(
+                            "[直连] ⏳ 建连 ${CONNECT_HANG_MS}ms 零回调 → 车不在射频范围（${CAR_SEEN_FRESH_MS / 1000}s " +
+                                "内无广播）⇒ 保留客户端，等下一帧广播再连"
+                        )
+                    }
+                    scheduleReconnect()
                 }
             }
         }
@@ -1538,7 +1912,7 @@ object BleDirectSession {
     /**
      * ★★★ 断开链路但**保留 GATT 对象** —— 让 autoConnect=true 的托管连接自己回来。
      *
-     * 3.16.29 实测（服务器日志 `pub-logs/EEF69C61EF12-测试车/20261017.log`）：
+     * 3.16.29 实测（服务器日志 `pub-logs/EEF69C61EF12-甘0000000/20261017.log`）：
      *   车机每 23~24s 主动踢一次（`✗ 断开 status=8｜保持 24s`），紧接着 `✓ 已连接（耗时 0s）`，
      *   屏灭状态下连续 60 分钟在线（心跳累计 605 次）。
      *   **那次 0 秒秒回，靠的就是断开后没有销毁客户端 —— 系统侧托管登记还在，控制器自己连回来。**
@@ -1562,6 +1936,78 @@ object BleDirectSession {
         try { g.disconnect() } catch (_: Throwable) {}
     }
 
+    /**
+     * ★★★ 3.20.84：**服务发现一族的死路出口**（status 失败重发耗尽 / 表里没车控服务 /
+     * 无可写特征 / discoverServices 抛异常）。
+     *
+     * 旧写法一律 `detachKeepAlive(); scheduleReconnect()` —— 只断不断。锁死链有三环：
+     *   · 断开是我们自己发的（selfClosed）⇒ STATE_DISCONNECTED 不计 reconnectFail；
+     *   · 下一轮 STATE_CONNECTED 又把 reconnectFail 清零；
+     *   · 于是 [scheduleReconnect] 永远拿到 RECONNECT_FAST_MS=300ms，退避永远起不来；
+     *   · 且客户端对象永远不换 —— 如果废的是对象本身（服务缓存过期 / 133 族），就
+     *     「连上→发现失败→断开→300ms→又连上」无限循环，LIVE 永远进不去，isLive() 恒 false。
+     *
+     * 现在：第 1 轮按偶发处理（原路径不变）；连续第 [DISCO_FAIL_REBUILD_AFTER] 轮起判
+     * **客户端失效**，[closeGatt] + [openGatt] 重建干净客户端 —— [detachKeepAlive] 的
+     * KDoc 里承诺的"判客户端已失效必须重建"从此有真实实现。退避由 [scheduleReconnect]
+     * 按 [discoFailStreak] 阶梯抬升（重建循环最密 3s 一轮、最疏 30s 一轮），不会热刷；
+     * 任何一轮成功拉到服务表，计数立刻归零、回到正常节奏。
+     */
+    private fun onDiscoveryDeadEnd(why: String) {
+        discoFailStreak++
+        if (discoFailStreak < DISCO_FAIL_REBUILD_AFTER) {
+            AppLog.add("[直连] ⚠ $why｜连续失败第 $discoFailStreak 轮（阈值 $DISCO_FAIL_REBUILD_AFTER）→ 按偶发处理：只断不断，交给托管自愈")
+            detachKeepAlive()
+            scheduleReconnect()
+            return
+        }
+        AppLog.add("[直连] ✗ $why｜服务发现已连续 $discoFailStreak 轮失败 → 判客户端失效（车明明连得上，是对象废了）→ 销毁重建干净客户端")
+        closeGatt()          // gatt=null；断开回调 selfClosed=true，不计失败、不抢记账
+        scheduleReconnect()  // reconnectFire 看到 g==null → openGatt() 建新客户端，退避按 streak 阶梯
+    }
+
+    /**
+     * ★★★ 3.20.85（③）：**连上后未进 LIVE 的强制重建看门狗**。
+     *
+     * 布防点 = [onConnectionStateChange] STATE_CONNECTED（那时 phase 刚进 DISCOVERING）；
+     * 拆除点 = 进 LIVE（[setPhase]）、断开（STATE_DISCONNECTED）、会话级重启、[stop]。
+     * 到点检查：还连着（gatt != null）且 phase 仍卡在 DISCOVERING/AUTHING ⇒
+     * 这条链路 5 秒干不出结果，按已废处理：[closeGatt] + [scheduleReconnect] 重建。
+     * 计数进 [preLiveStreak] 并入退避阶梯 —— 连续卡死时第 1 轮 300ms 快试、其后 3s/10s/30s 抬升。
+     */
+    private fun armLiveWatchdog() {
+        cancelLiveWatchdog()
+        if (!liveWatchdogOn) return
+        val job = Runnable {
+            liveWatchdogTask = null
+            if (!enabled) return@Runnable
+            if (gatt == null) return@Runnable                       // 对象已没了：重连调度自己会管，不越权
+            if (phase == Phase.LIVE) return@Runnable                 // 走通了，收工
+            if (phase != Phase.DISCOVERING && phase != Phase.AUTHING) return@Runnable
+            // ↑ CONNECTING 挂死归 [CONNECT_HANG_MS] 管（autoConnect 白名单等车，不能销毁）。
+            preLiveStreak++
+            if (recoveryVerbose) {
+                AppLog.add(
+                    "[直连] ⏱ 已连接 ${LIVE_WATCHDOG_MS}ms 仍未进 LIVE（phase=$phase）→ " +
+                        "判这条链路卡死（回调不来 ≠ 没事）→ 强制销毁重建干净客户端" +
+                        "（连续第 $preLiveStreak 轮，退避按阶梯抬升）"
+                )
+            }
+            closeGatt()          // gatt=null；断开回调 selfClosed=true，不计失败
+            scheduleReconnect()  // 退避按 max(reconnectFail, discoFailStreak, preLiveStreak) 阶梯
+        }
+        liveWatchdogTask = job
+        handler.postDelayed(job, LIVE_WATCHDOG_MS)
+        if (recoveryVerbose) {
+            AppLog.add("[直连] ⏱ 看门狗布防：${LIVE_WATCHDOG_MS / 1000}s 内未进 LIVE → 强制重建（ble.liveWatchdog=1）")
+        }
+    }
+
+    private fun cancelLiveWatchdog() {
+        liveWatchdogTask?.let { handler.removeCallbacks(it) }
+        liveWatchdogTask = null
+    }
+
     private fun closeGatt() {
         val g = gatt
         gatt = null
@@ -1576,6 +2022,12 @@ object BleDirectSession {
             clientDestroyCount++
         }
         resetLinkState()
+        // ★★★ 3.21.20：**销毁客户端必须同时撤掉它的挂死计时器**。
+        //   rebuildClient = close + open，open 会挂一个新的 hangTask。旧的那个若不撤，
+        //   它到点时会看到 phase 又是 CONNECTING（新连接），把刚发出去 3 秒的请求判成挂死
+        //   → 再重建 → 无限自掐。这是主动连接模式下最容易踩的一颗雷。
+        hangTask?.let { handler.removeCallbacks(it) }
+        hangTask = null
         try { g?.disconnect() } catch (_: Throwable) {}
         try { g?.close() } catch (_: Throwable) {}
     }
@@ -1598,6 +2050,10 @@ object BleDirectSession {
         phase = p
         if (p == Phase.LIVE) {
             handler.removeCallbacks(reconnectFire)
+            // ★ 3.20.85（③）：走通了 ⇒ 看门狗拆除、跨连接「连上未认证」计数归零
+            //（这条连接用事实证明链路是好的，重建循环到此为止，退避回正常节奏）。
+            cancelLiveWatchdog()
+            preLiveStreak = 0
             // ★★★ 3.20.44：认证已过 ⇒ 立刻把连接优先级降回 BALANCED。
             //   认证期提 HIGH 只是为了抢那 10 秒窗口（服务发现 + 认证往返）；
             //   进 LIVE 之后连接要长期挂着，HIGH 会让 ATT 流量变密、readRemoteRssi 更容易被拒
@@ -1712,10 +2168,18 @@ object BleDirectSession {
         // ★★★ 3.16.83：认证连续失败要**退避**（详见 [authFailStreak] 的说明）。
         //   改造前这里是死板的 300ms —— 凭据缺失时就是 1~3 秒一轮的无限空转，
         //   既是用户看到的「示波器一直在连/断之间跳」，也是耗电和日志被刷爆的来源。
+        //   ★ 3.20.84：服务发现连续失败轮数（[discoFailStreak]）并入同一条阶梯 ——
+        //     重建循环最密 3s 一轮，不再 300ms 热刷；成功拉到服务表即归零回正常节奏。
+        //   ★ 3.20.85（③）：看门狗强建轮数（[preLiveStreak]）并入同一条阶梯 ——
+        //     「连上→5s 卡死→重建」的连续循环同样按 3s/10s/30s 抬升，不热刷。
+        val failLevel = maxOf(reconnectFail, discoFailStreak, preLiveStreak)
         val delay = when {
             authFailStreak >= 6 -> 30_000L
             authFailStreak >= 4 -> 10_000L
             authFailStreak >= 2 -> RECONNECT_SLOW_MS
+            failLevel >= 6 -> 30_000L
+            failLevel >= 4 -> 10_000L
+            failLevel >= DISCO_FAIL_REBUILD_AFTER -> RECONNECT_SLOW_MS
             reconnectFail >= RECONNECT_SLOW_AFTER -> RECONNECT_SLOW_MS
             else -> RECONNECT_FAST_MS
         }
@@ -1779,57 +2243,32 @@ object BleDirectSession {
                 // 没有对象：干净地建一次（openGatt 内部自带 CONNECT_HANG_MS 挂死兜底）
                 openGatt()
             } else {
-                // ★★★ 3.20.46：**复用窗口内不重建、不催连** —— 让 autoConnect 托管的连接自己回来。
+                // ★★★ 3.21.20：**有对象还停在 WAIT_RETRY = 上一次尝试已经失败**。
                 //
-                // 3.16.29 那 605 次心跳、每轮 0~1 秒秒回的日志里，**没有任何一条"重建/催连"记录**，
-                // 全是断开紧跟着已连接 —— 证明"重建"这一步本身才是当年把自己弄死的东西。
-                // 窗口内唯一允许的动作是**第一轮补一次** `connect()`（见下），之后纯等：
-                // 每轮都 connect 会取消并重置正在进行的尝试，那就是 3.16.89 那个死循环。
+                //   3.20.46~3.21.19 这里走的是"保留客户端、纯等托管自愈"：等 20 秒、每 20 分钟
+                //   补一次 connect()。那套的前提是 autoConnect=true 把车挂进了控制器白名单，
+                //   等的是"车开进范围"。现场证伪（diag-20261104-192541）：车机用 RPA，
+                //   10~20 秒换一次地址，白名单永远不命中 ⇒ 等的是一辆"永远不会以旧地址出现"的车。
+                //
+                //   现在主动连接，失败（133/超时）就该重来一次。唯一克制：
+                //   **车不在射频范围就不重建**（没广播 = 人车不在一处，重建纯烧电）。
                 val nowMs = System.currentTimeMillis()
-                val inReuseWindow = reuseSinceAt > 0L && nowMs - reuseSinceAt < REUSE_WINDOW_MS
-                if (inReuseWindow) {
+                val seenAgo = if (lastCarSeenAt > 0L) nowMs - lastCarSeenAt else Long.MAX_VALUE
+                if (seenAgo <= CAR_SEEN_FRESH_MS) {
+                    AppLog.add(
+                        "[直连] ↻ 车在附近（${seenAgo / 1000}s 前扫到 ${lastCarSeenRssi}dBm）→ " +
+                            "销毁重建，立刻重发主动连接（第 $reconnectFail 次失败后）"
+                    )
+                    rebuildClient("车在场，重建主动连接")
+                } else {
+                    setPhase(Phase.WAIT_RETRY)
                     if (!reuseWaitLogged) {
                         reuseWaitLogged = true
                         AppLog.add(
-                            "[直连] ♻ 断开后交给托管自愈（保留客户端，不重建）｜窗口 ${REUSE_WINDOW_MS / 1000}s" +
-                                "｜车机空闲墙 24s，正常 1~2s 就该回来"
+                            "[直连] ⏳ 车不在射频范围（${CAR_SEEN_FRESH_MS / 1000}s 内无广播）→ 不重建，" +
+                                "等下一帧广播驱动连接｜已等 ${if (waitSinceAt > 0L) (nowMs - waitSinceAt) / 1000 else 0}s"
                         )
-                        // ★ 只在这一轮补一次 `connect()`：autoConnect=true 的 gatt 调 connect() 走的是
-                        //   **background 连接**（isDirect = !mAutoConnect = false），等于把车机重新放进
-                        //   控制器的白名单 —— 因为这次断开是**我们自己发的 disconnect()**，不能指望
-                        //   系统侧登记一定还留着。补完就纯等，不再碰它（每轮都 connect 会重置尝试，
-                        //   那就是 3.16.89 那个死循环）。
-                        try {
-                            g.connect()
-                        } catch (t: Throwable) {
-                            AppLog.add("[直连] ♻ 托管登记失败：${t.javaClass.simpleName}（仍等自愈，超窗再重建）")
-                        }
                     }
-                    setPhase(Phase.WAIT_RETRY)
-                } else {
-                    // ★★★ 3.20.46：**托管自愈窗口过了也不重建**（这是"到车旁边连不上"的最后一道关）。
-                    //
-                    //   旧写法是"20s 没回来 ⇒ 客户端已失效 ⇒ 销毁重建"，于是车一旦开走就是
-                    //   openGatt → 12s 挂死 → 重建 → 再挂死 …… 无限循环，白名单每轮被删一次，
-                    //   人回到车里反而连不上。真实原因不是客户端失效，是**车不在范围**。
-                    //
-                    //   现在（3.20.80）判据只有两条，且两条都**不销毁客户端**：
-                    //     · 外部信号（人走到车边 / 要控车）见 [rearmIfStuck]；
-                    //     · 谁都没管、一直连不上满 [REARM_BACKSTOP_MS] ⇒ 补一次 `connect()` 重挂登记。
-                    //   其余时间：**持有客户端，什么都不做**。
-                    val stuckMs = if (waitSinceAt > 0L) nowMs - waitSinceAt else 0L
-                    if (stuckMs >= REARM_BACKSTOP_MS && nowMs - lastNudgeAt >= REARM_BACKSTOP_MS) {
-                        rearmRegistration("已 ${stuckMs / 1000}s 连不上，期间无任何人车在场信号（兜底）")
-                    } else {
-                        if (!reuseWaitLogged) {
-                            reuseWaitLogged = true
-                            AppLog.add(
-                                "[直连] ⏳ 继续持有客户端等车出现（**不重建/不销毁**：登记就是白名单本身）" +
-                                    "｜已等 ${stuckMs / 1000}s｜兜底每 ${REARM_BACKSTOP_MS / 60_000} 分钟重挂一次"
-                            )
-                        }
-                    }
-                    setPhase(Phase.WAIT_RETRY)
                 }
             }
             // ★ 3.20.81：openGatt 的 null 分支已经按 [NULL_RETRY_MS] 排好了下一跳，
@@ -1862,6 +2301,9 @@ object BleDirectSession {
                     lastConnectedAt = System.currentTimeMillis()
                     hangTask?.let { handler.removeCallbacks(it) }
                     setPhase(Phase.DISCOVERING)
+                    // ★ 3.20.85（③）：连上了 ⇒ 开始计时「多久进 LIVE」。到点没进就强制重建，
+                    //   治「已连接但服务发现/认证回调永远不来 → 整夜发不出帧」的死锁。
+                    armLiveWatchdog()
                     authStarted.set(false)
                     discoverRetry = 0
                     frameAssembler = BleFrameAssembler()
@@ -1908,6 +2350,7 @@ object BleDirectSession {
                     //   1.5 秒窗口足够覆盖"同一轮 close 的回调"，又不会把之后的真断误吞。
                     val selfClosed = localCloseAt > 0L && now0 - localCloseAt <= 1_500L
                     stopPoll(); stopAlive(); stopCcrPoll(); stopLiveness()
+                    cancelLiveWatchdog()   // ★ 3.20.85（③）：连接已经断了，看门狗使命结束，交给重连调度
                     attPendingAt = 0L
                     nameChar = null
                     lastDropAt = now0
@@ -1986,21 +2429,22 @@ object BleDirectSession {
                     try {
                         g.discoverServices()
                     } catch (t: Throwable) {
-                        AppLog.add("[直连] ✗ 重发 discoverServices 异常：${t.message} → 重连")
-                        detachKeepAlive(); scheduleReconnect()
+                        AppLog.add("[直连] ✗ 重发 discoverServices 异常：${t.message}")
+                        onDiscoveryDeadEnd("重发 discoverServices 抛异常")
                     }
                 } else {
-                    AppLog.add("[直连] ✗ 服务发现连续失败（已重发 ${discoverRetry} 次）→ 重连重建")
-                    detachKeepAlive(); scheduleReconnect()
+                    AppLog.add("[直连] ✗ 服务发现连续失败（已重发 ${discoverRetry} 次，status=$status）")
+                    onDiscoveryDeadEnd("服务发现 status=$status 重发耗尽")
                 }
                 return
             }
             val svc = pickService(g)
             if (svc == null) {
-                AppLog.add("[直连] ✗ 未找到车控服务 → 重连重试")
-                detachKeepAlive(); scheduleReconnect()
+                onDiscoveryDeadEnd("服务表里没有车控服务（status=$status）")
                 return
             }
+            // ★ 3.20.84：成功拉到服务表 ⇒ 跨连接失败计数清零（业务侧唯一清零点）
+            discoFailStreak = 0
             sendChar = pickChar(g, UUID_SEND, BluetoothGattCharacteristic.PROPERTY_WRITE)
             recvChar = pickChar(g, UUID_RECV, BluetoothGattCharacteristic.PROPERTY_NOTIFY)
             nameChar = runCatching {
@@ -2025,8 +2469,7 @@ object BleDirectSession {
 
             val s = sendChar
             if (s == null) {
-                AppLog.add("[直连] ✗ 无可写特征 → 重连重试")
-                detachKeepAlive(); scheduleReconnect()
+                onDiscoveryDeadEnd("车控服务下无可写特征")
                 return
             }
             val r = recvChar
@@ -2287,6 +2730,16 @@ object BleDirectSession {
                     authFailStreak = 0
                     reauthStreak = 0   // ★ 3.20.33：重认证成功了，连败计数清零
                     lastAuthOkAt = System.currentTimeMillis()
+                    // ★★★ 3.21.06：**停在这一档并落盘**（原来是 `legacyUidIdx = 0`）。
+                    //   归零的前提是"候选 0 恒正确"，实测不成立：授权账号 / 冷启动时云端还没同步回
+                    //   shared_bt_phone，候选 0 会 40，轮换到第 k 个才通过；归零 ⇒ 下次又从错的开始，
+                    //   每轮重认证都白撞一次 40（断连重连 1.5~3s + 车机 24s 清理墙配额）。
+                    if (!authUsesNewKey) {
+                        try {
+                            CredentialManager.put(CredentialManager.BLE_UID_GOOD_IDX, legacyUidIdx.toString())
+                        } catch (_: Throwable) {}
+                        AppLog.add("[直连] ✓ 记住这个 uid 档位 → 下次直接用它（第 ${legacyUidIdx + 1} 个候选）")
+                    }
                     // ★★★ 3.20.64（用户 2026-10-30）：**这里不再归 1**。
                     //   counter 走进程级单调递增（见 ctrlCounter 的说明）—— 重认证后沿用旧值继续往上，
                     //   避免"车端还没换会话、我方已把号退回 1"导致被判重放吞帧。
@@ -2299,7 +2752,7 @@ object BleDirectSession {
                     // ★ 官方在认证前一律关掉「已存在连接就重建」的分支；我们这里连接已建立，
                     //   认证通过后不再动链路 —— 后续控车直接写（这就是"连接后直接认证"）。
                     // ★★★ 3.20.33（用户 2026-10-27「为什么有车况查询？」）：**认证通过后首查删了**。
-                    //   技证（diag-20261027-121629 / PLATE_0004，DK 新钥匙）：
+                    //   技证（diag-20261027-121629 / 测试车093，DK 新钥匙）：
                     //     12:08:08 手表域握手通过 → 12:08:09（500ms 后）发 op=0x01 查询
                     //     → 车机回 `2B D8 60`（拒绝）→ 12:08:16 **车机重发 AppRnd 挑战作废本会话**
                     //     → 12:08:56 用已作废的密钥发 0x05 解锁 → 车机解密失败回 `2B D8 60` → 车没开。
@@ -2312,6 +2765,18 @@ object BleDirectSession {
                     if (authFailStreak < 12) authFailStreak++
                     setPhase(Phase.WAIT_RETRY)
                     AppLog.add("[直连] ✗ 认证失败（$detail）→ 断开重连重试（连续第 $authFailStreak 次，失败会逐步退避）")
+                    // ★★★ 3.20.88：code=40 = 车机不认这个 uid11（车主号不对），换个候选再试。
+                    //   只在还有别的候选时才轮换；换到最后一个仍 40，说明凭据里压根没有车主号，
+                    //   那是「扫码授权拿到的号不对」，得重新扫码，不是靠重连能好的。
+                    if (detail.contains("isUserInfoAuthPass=40")) {
+                        val n = runCatching { LegacyBleFrames.uidCandidates().size }.getOrDefault(1)
+                        if (n > 1) {
+                            legacyUidIdx = (legacyUidIdx + 1) % n
+                            AppLog.add("[直连] ↻ 车机 code=40（不认这个 uid11）→ 换第 ${legacyUidIdx + 1}/$n 个候选重试")
+                        } else {
+                            AppLog.add("[直连] ⚠ 车机 code=40 且只有 1 个 uid 候选 —— 凭据里没有车主号，需重新扫码授权")
+                        }
+                    }
                     // ★ 3.20.80：认证失败 ≠ 客户端失效 —— 只断开，登记留着
                     detachKeepAlive()
                     scheduleReconnect()
@@ -2345,11 +2810,32 @@ object BleDirectSession {
         //     唤醒①② → 版本帧 → KA（G_dh）→ 用户ID帧(uid11) → 口令帧(pwd14) → CRC32 控制帧。
         //   这里照抄：uid11 + pwd14 在认证入口一并传入，认证通过后直接用同一条连接发控制帧。
         val isNewKey = proto == 1 && protoState == 1 && dk.isNotEmpty()
+        authUsesNewKey = isNewKey
         var legacyUid = ""
         var legacyPwdHex = ""
         if (!isNewKey) {
+            // ★★★ 3.21.06：本进程第一次走老钥匙时，先把上次**认证成功**的那一档读回来 ——
+            //   冷启动直接命中对的号，不再先撞一轮 code=40。
+            if (!legacyUidIdxLoaded) {
+                legacyUidIdxLoaded = true
+                val saved = try {
+                    CredentialManager.get(CredentialManager.BLE_UID_GOOD_IDX).trim().toIntOrNull()
+                } catch (_: Throwable) { null }
+                if (saved != null && saved >= 0) {
+                    legacyUidIdx = saved
+                    AppLog.add("[直连] · 沿用上次认证成功的 uid 档位：第 ${saved + 1} 个候选")
+                }
+            }
             val login = try { LegacyBleFrames.resolveLoginCandidates() } catch (_: Throwable) { null }
-            legacyUid = login?.first?.firstOrNull().orEmpty()
+            val cands = login?.first ?: emptyList()
+            if (cands.isNotEmpty()) {
+                val pick = legacyUidIdx % cands.size
+                legacyUid = cands[pick]
+                // 轮换留痕：看得出这一轮用的是第几个候选（号本身脱敏，只留后 4 位）
+                if (cands.size > 1) {
+                    AppLog.add("[直连] · uid 候选 ${pick + 1}/${cands.size}：…${legacyUid.takeLast(4)}")
+                }
+            }
             legacyPwdHex = login?.second?.let { LegacyBleFrames.hexOf(it) }.orEmpty()
         }
         AppLog.add(
@@ -2447,7 +2933,7 @@ object BleDirectSession {
             val type = try { BtJniUtils.parseRespTypeCodeResult(pl).toInt() and 0xFF } catch (_: Throwable) { -1 }
             when (type) {
                 CODE_CTRL -> onCtrlReply(pl)
-                CODE_CAR_CONDITION -> onCarCondition(pl)
+                CODE_CAR_CONDITION -> onCarCondition(pl, fromNotify = true)
                 // ★ 3.20.13 微动开关排查：只观测、不动作。看到了就是"车机会上报"，再谈怎么用。
                 CODE_MICRO_SWITCH ->
                     AppLog.add("[抓包] ★★ 微动开关帧 type=0x25 (${pl.size}B) ${hex(pl)}")
@@ -2506,7 +2992,7 @@ object BleDirectSession {
      * ## 为什么它就是"会话作废"的信号
      *   `2A` 是同一条明文帧族里「随机数交换应答」的类型码（`getBtResponseCodeExchangeRandom`）。
      *   正常流程里它只出现在**我方刚发过 AppRnd 之后**（认证握手期间）。
-     *   diag-20261027-121629（PLATE_0004，12:08:16）里我方**根本没发 AppRnd**，车机自己发了一条
+     *   diag-20261027-121629（测试车093，12:08:16）里我方**根本没发 AppRnd**，车机自己发了一条
      *   `2A D6 01 85 60 9B 1D 57 68 D6 ED`（carRnd 从 `D063F9F3…` 换成了 `85609B1D…`）——
      *   这是车机判「当前会话不可信」后**单方面重开协商**，等价于把旧会话的派生密钥全部作废。
      *   而旧逻辑把它当成无关帧丢掉（`else -> 忽略`），于是后面每一帧都拿废密钥加密
@@ -2636,9 +3122,18 @@ object BleDirectSession {
      *   （判据见 `BleScanService.bleRecheckBrief` 的 `at <= cmdAt`）。
      *   `BydBleSignClient` 用 `ctrlSentAt` 卡这一道。
      */
-    fun ingestCarCondition(pl: ByteArray) = onCarCondition(pl)
+    fun ingestCarCondition(pl: ByteArray) = onCarCondition(pl, fromNotify = false)
 
-    private fun onCarCondition(pl: ByteArray) {
+    /** 3.20.91 核对用：上一帧 0x3D 的原始 payload（做帧间差异，判「微动按下」有没有专属位）。 */
+    @Volatile private var lastPlHex: String? = null
+    @Volatile private var lastPlBytes: ByteArray? = null
+    @Volatile private var lastPlAt: Long = 0L
+
+    /**
+     * @param fromNotify true = GATT Notify 回调被动收到（**事件**，可参与微动判定）；
+     *                   false = 我方主动查询后车机回的应答（**应答**，绝不能当微动事件，见文档坑 5.3）。
+     */
+    private fun onCarCondition(pl: ByteArray, fromNotify: Boolean) {
         val st = CarConditionStatus()
         val ok = try { BtJniUtils.parseCarConditionStatus(st, pl) } catch (_: Throwable) { false }
         if (!ok) {
@@ -2646,6 +3141,75 @@ object BleDirectSession {
             return
         }
         val now = System.currentTimeMillis()
+        // ★★★ 3.20.92：只有 **Notify 事件包** 才参与微动判定；查询应答直接跳过（文档坑 5.3）。
+        if (fromNotify) {
+            try { com.qinl.car.pub.MicroSwitchGate.onNotify3d(st, now) } catch (_: Throwable) {}
+        } else {
+            // ★ 3.21.09：查询应答是车机对"现在什么状态"的直接回答 ⇒ 拿去校准「按压前是否已锁」。
+            //   没有它，冷启动后还没推过任何事件帧时的第一次按压会因判不出"已上锁"而失败。
+            try { com.qinl.car.pub.MicroSwitchGate.seed(st, now) } catch (_: Throwable) {}
+        }
+        // ★★★ 3.20.91（用户 2026-11-03「在车边按一下微动，车机就发一帧 0x3D，车本身不动」）：
+        //   弄清「微动/后备箱按钮」到底有没有专属位，只能看**原始 payload 的帧间差异**：
+        //     · 与上帧**逐字节完全一致** ⇒ 车机只是被触发重发，帧里没有按钮身份 ⇒ 只能靠
+        //       「重复帧 + RSSI 贴近」当弱信号，且分不清是微动还是后备箱按钮；
+        //     · 有某位变化       ⇒ 那就是专属位，能 100% 识别按下的是哪个按钮。
+        //   ⚠ 纯核对：只写日志，不参与任何判定。
+        run {
+            val hex = pl.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+            val prevHex = lastPlHex
+            val prevBytes = lastPlBytes
+            val gap = if (lastPlAt == 0L) -1L else now - lastPlAt
+            when {
+                prevHex == null -> AppLog.add("[直连] 0x3D 首帧 len=${pl.size} hex=$hex")
+                prevHex == hex -> AppLog.add("[直连] 0x3D ·重复帧（与上帧逐字节一致，间隔 ${gap}ms）len=${pl.size}")
+                else -> {
+                    val sb = StringBuilder()
+                    if (prevBytes != null && prevBytes.size == pl.size) {
+                        for (i in pl.indices) {
+                            val a = prevBytes[i].toInt() and 0xFF
+                            val b = pl[i].toInt() and 0xFF
+                            if (a != b) sb.append(" [").append(i).append("]").append("%02X".format(a)).append("→").append("%02X".format(b))
+                        }
+                    }
+                    AppLog.add(
+                        "[直连] 0x3D ·变化帧（间隔 ${gap}ms）" +
+                            (if (sb.isEmpty()) "（长度/内容差异，逐字节未能对齐）" else sb.toString())
+                    )
+                }
+            }
+            lastPlHex = hex
+            lastPlBytes = pl.copyOf()
+            lastPlAt = now
+            // ★★★ 3.21.11：喂给「0x3D 实时」面板（内存环形表，不写盘）。
+            //   每一帧都记（Notify 事件与查询应答都记，用 fromNotify 区分）——
+            //   用户按门把手时能当场看到车有没有推帧、推了什么锁位。
+            try {
+                com.qinl.car.pub.Micro3dMonitor.push(
+                    at = now,
+                    fromNotify = fromNotify,
+                    hex = hex,
+                    locks = intArrayOf(
+                        st.doorLockLeftFront.toInt() and 0xFF,
+                        st.doorLockLeftRear.toInt() and 0xFF,
+                        st.doorLockRightFront.toInt() and 0xFF,
+                        st.doorLockRightRear.toInt() and 0xFF,
+                    ),
+                    doors = intArrayOf(
+                        st.doorLeftFront.toInt() and 0xFF,
+                        st.doorLeftRear.toInt() and 0xFF,
+                        st.doorRightFront.toInt() and 0xFF,
+                        st.doorRightRear.toInt() and 0xFF,
+                    ),
+                    windows = intArrayOf(
+                        st.doorWindowPercentLeftFront.toInt() and 0xFF,
+                        st.doorWindowPercentLeftRear.toInt() and 0xFF,
+                        st.doorWindowPercentRightFront.toInt() and 0xFF,
+                        st.doorWindowPercentRightRear.toInt() and 0xFF,
+                    ),
+                )
+            } catch (_: Throwable) {}
+        }
         // ★★★ 3.16.89（用户 2026-10-23「70 几它连接是稳定的，为什么也是失败」）——
         //   **收到车况帧 = 链路此刻确实活着**，phase 必须据此纠正，不能让状态机停在 WAIT_RETRY。
         //
@@ -2692,7 +3256,8 @@ object BleDirectSession {
      *   · `engine_on`  ← `!isCarStalled()`
      *   · `power_gear` ← 原值（3 = ON，云端口径一致）
      *   · `windows[]` / `windows_open_n` / `windows_known` ← 四窗百分比（>0 视为开）
-     *   · `air_con_on` ← `isACStateOn()`
+     *   · `ac_on` ← `airConditionerStatus` 原值直判（1=开/2=关；0=残缺帧不写键）
+     *     这是 **A/C 压缩机（AC 档）**，不是空调总开关 —— 3.20.87 起不再写 `air_on`
      *   · `trunk_open` ← `doorRearDoor`（**3.16.82 起**，见下）
      *
      *     ★★★ 3.16.82（用户 2026-10-22「A：蓝牙也要能取后备箱」）：
@@ -2715,13 +3280,31 @@ object BleDirectSession {
             val o = org.json.JSONObject()
             val locked = runCatching { BtJniUtils.isDoorLockLocked(s) }.getOrNull()
             val stalled = runCatching { BtJniUtils.isCarStalled(s) }.getOrNull()
-            val acOn = runCatching { BtJniUtils.isACStateOn(s) }.getOrNull()
+
+            // ★★★ 3.20.85 空调三态 + 键名补齐（diag-122412「空调问题」）：
+            //   ① 编码：0x3D `airConditionerStatus` **1=开 / 2=关**。三条独立证据同向：
+            //      静态分析 payload[13]=0x20 ⇒ 空调关（byd-qinl-protocol/SKILL.md:91）、
+            //      同帧交叉标定（测试车055 蓝牙空调=1 与云端 air_on=true 同拍）、
+            //      云端面板 `status` 2=关/1=开（SKILL.md:888）。原 native `isACStateOn` 不区分
+            //      残缺值，改为按原值直判。
+            //   ② 上电后头几分钟 0x3D 是**残缺帧**，实测空调字段=0（测试车021 18:36 三拍）
+            //      —— 0/其它值不是「已关闭」，不写键（= 读不出），交回云端口径，绝不硬猜。
+            //   ③ UI 空调卡片只读 `air_on`（app.js syncAcUI），以前只写 `air_con_on` ⇒
+            //      蓝牙读到的空调真值永远到不了界面（BLE overlay 键名没对上），补写 `air_on` 双键。
+            val acRaw = runCatching { s.airConditionerStatus.toInt() and 0xFF }.getOrNull()
+            if (acRaw == 1 || acRaw == 2) {
+                // ★★★ 3.20.87：`airConditionerStatus` 是 **A/C 压缩机（AC 档）**，不是空调总开关。
+                //   只写 ac_on（AC 档）+ 兼容旧键 air_con_on，**不再写 air_on** ——
+                //   air_on 交给云端按「风量是否在吹」判，避免蓝牙用 AC 档覆盖云端正确值
+                //   （关 AC 档 ≠ 空调关，吹风还在）。
+                o.put("ac_on", acRaw == 1)
+                o.put("air_con_on", acRaw == 1)
+            }
 
             if (locked != null) o.put("locked", locked)
             if (stalled != null) o.put("engine_on", !stalled)
             val gear = s.powerGear.toInt() and 0xFF
             if (gear in 1..9) o.put("power_gear", gear)
-            if (acOn != null) o.put("air_con_on", acOn)
 
             // ★★★ 3.16.82（A）：尾门（后备箱）—— 官方 so 的 `doorRearDoor`，1=关 / 2=开。
             //   只认 1/2，其它值不写这个键（判不出就交给云端记忆窗，绝不硬猜）。

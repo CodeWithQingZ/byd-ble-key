@@ -177,6 +177,19 @@ object MediaBtProbe {
      */
     fun inCar(): Boolean = enabled() && carMac().isNotEmpty() && a2dpConnected()
 
+    /**
+     * ★★★ 3.21.16（用户 2026-11-04）：**媒体蓝牙连着 ⇒ 车辆不可能熄火**。
+     *
+     *   用途：「临时下车」判熄火时当**第一道判据**（零网络、零等待）。
+     *   车机熄火/下电后 A2DP/HFP 会断开 —— 反过来，手机此刻还挂在车机媒体上，
+     *   说明车机还通电着车，人临时下车这个场景必然成立。
+     *
+     *   ⚠ 与 [inCar] 的区别：**不看抑制开关**。抑制开关管的是"别自动解锁"，
+     *     判熄火是另一件事，开关关着也必须能判。唯一的硬条件是"绑定过车机媒体 MAC"
+     *     （没绑就无从知道连着的是不是这台车，这时返回 false，退回原来的车况判据）。
+     */
+    fun mediaLinked(): Boolean = carMac().isNotEmpty() && a2dpConnected()
+
     /** 供日志/界面读的「抑制原因」一句话（不抑制时返回空串）。 */
     fun inCarWhy(): String {
         if (!enabled()) return ""

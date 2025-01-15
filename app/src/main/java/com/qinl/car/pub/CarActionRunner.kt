@@ -260,7 +260,10 @@ object CarActionRunner {
              * 而车机只有一条 BLE 连接（用户定案），残留的连接会让后面重新拉起时连不上。
              *
              * ⚠ 不清凭据（BLE_TARGET_MAC / 钥匙），重新打开要能立刻恢复，不用重新认车。 */
-            val pause = !BleRuntime.bgPaused(app)
+            // ★ 3.21.22：判据改用**用户总开关**。原来读 bgPaused，而 bgPaused 还包含
+            //   WiFi / 定时 / 充电三种自动停采 —— 那三种开着时，用户点「开采集」会被算成
+            //   「关」的反面（pause=false），总开关状态纹丝不动，点了等于没点。
+            val pause = !BleRuntime.userPauseOn(app)
             BleRuntime.setBgPaused(app, pause)
             if (pause) {
                 try { BleDirectSession.stop() } catch (_: Throwable) {}
@@ -310,45 +313,46 @@ object CarActionRunner {
                 // ★★★ 3.16.82（用户 2026-10-22「B」）：后备箱被拦时现拉一次车况 ——
                 //   记忆窗里那个「开」可能是旧的，刚关好箱就该立刻能锁。逻辑与 WebBridge 同口径。
                 if (action == "lock" && (g.why.contains("后备箱") || g.why.contains("车门未关好"))) {
-                    AppLog.add("$trigger$name → 门控说${if (g.why.contains("后备箱")) "后备箱开着" else "有车门没关好"} → 现拉一次车况确认…")
-                    val fresh = try {
-                        withTimeoutOrNull(8_000L) { com.qinl.car.pub.cloud.WatchCloud.brief() }
-                    } catch (_: Throwable) { null }
-                    if (fresh != null && fresh.isNotEmpty() && fresh["stale"] != true) {
-                        val at = System.currentTimeMillis()
-                        try {
-                            val jo = org.json.JSONObject()
-                            for ((k, v) in fresh) runCatching { jo.put(k, v) }
-                            CarStateGate.record(jo.toString(), at)
-                        } catch (_: Throwable) {}
-                        // ★ 2026-10-29「5 门验证」：后备箱与四门都要判 —— 谁开着都维持拦截
-                        val trunkStillOpen = when {
-                            fresh["trunk_open"] != null -> fresh["trunk_open"] == true
-                            else -> try { CarStateGate.trunkOpenKnown() } catch (_: Throwable) { null } == true
-                        }
-                        val doorStillOpen = try { CarStateGate.anyDoorOpenKnown() } catch (_: Throwable) { null } == true
-                        if (!trunkStillOpen && !doorStillOpen) {
-                            AppLog.add("$trigger$name → 现拉车况显示门/箱**已关** → 解除拦截，继续控车")
-                        } else {
-                            val what = if (trunkStillOpen) "后备箱开启中" else "车门未关好"
-                            val why = "$what → 不执行锁车（刚现拉车况确认仍未关，请先关好）"
-                            AppLog.add("$trigger$name → 已阻止：$why")
-                            CmdLogStore.add(app, CmdLogStore.Item(
-                                ts = System.currentTimeMillis(), action = action, cn = name,
-                                via = "已阻止·车况门控", ok = false, detail = why,
-                                costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
-                            ActionFeedback.report(app, action, false, "车况门控", why)
-                            return
-                        }
-                    } else {
-                        AppLog.add("$trigger$name → 已阻止：${g.why}（现拉车况失败，维持拦截）")
+                    /* ★★★ 3.21.16（用户 2026-11-04）：与 App 首页、自动锁车同一口径 ——
+                       不立即拦截，10 秒验证窗（5 次 × 2 秒），期间每次现拉车况看门关没关；
+                       到期仍未确认关好 ⇒ 取消，不发云端兜底锁车。
+                       （锁屏卡 / 通知动作没有人盯着界面，这一句会多等 10 秒，是预期代价。） */
+                    AppLog.add("$trigger$name → 门控说${if (g.why.contains("后备箱")) "后备箱开着" else "有车门没关好"}" +
+                        " → 每 2 秒看一次，最多等 30 秒")
+                    val res = try {
+                        CarStateGate.awaitDoorsClosed(
+                            stepMs = 2_000L,
+                            maxMs = 30_000L,   // 手动场景有界面反馈，不必像自动锁车那样一直等
+                            refresh = {
+                                try {
+                                    withTimeoutOrNull(1_600L) {
+                                        com.qinl.car.pub.cloud.WatchCloud.brief(
+                                            System.currentTimeMillis() - 120_000L, 1)
+                                    }
+                                } catch (_: Throwable) { null }?.let { f ->
+                                    if (f.isNotEmpty() && f["stale"] != true) {
+                                        val at = System.currentTimeMillis()
+                                        try {
+                                            val jo = org.json.JSONObject()
+                                            for ((k, v) in f) runCatching { jo.put(k, v) }
+                                            CarStateGate.record(jo.toString(), at)
+                                        } catch (_: Throwable) {}
+                                    }
+                                }
+                            }
+                        )
+                    } catch (_: Throwable) { CarStateGate.DoorWait.TIMEOUT }
+                    if (res != CarStateGate.DoorWait.CLOSED) {
+                        val why = "车门/后备箱一直没确认关好 → 锁车已取消（不回落云端）"
+                        AppLog.add("$trigger$name → 已阻止：$why")
                         CmdLogStore.add(app, CmdLogStore.Item(
                             ts = System.currentTimeMillis(), action = action, cn = name,
-                            via = "已阻止·车况门控", ok = false, detail = g.why,
+                            via = "已阻止·车况门控", ok = false, detail = why,
                             costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
-                        ActionFeedback.report(app, action, false, "车况门控", g.why)
+                        ActionFeedback.report(app, action, false, "车况门控", why)
                         return
                     }
+                    AppLog.add("$trigger$name → 验证窗内确认四门与后备箱已关 → 解除拦截，继续控车")
                 } else {
                     AppLog.add("$trigger$name → 已阻止：${g.why}")
                     CmdLogStore.add(app, CmdLogStore.Item(

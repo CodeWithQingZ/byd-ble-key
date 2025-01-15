@@ -264,8 +264,59 @@
                     android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
-        <!-- ④ 车控功能（八改：4 个固定键位 —— 「车控功能1..4」四行，点行弹窗单选；
-             行与分隔线由 WidgetSettingsActivity.buildSlotRows 按 WidgetCfg.SLOT_N 动态生成） -->
+
+        <!-- ②d 卡片版式（★★★ 3.21.08 用户 2026-11-04：「做一个选择按钮 简约版/详情版」）
+             版式是独立开关，**其余配置两版共用** —— 切版式不会重置已配好的数据格 / 按钮 / 背景。 -->
+        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+
+            <LinearLayout
+                style="@style/QinLCardBody"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="卡片版式"
+                    android:textColor="?attr/q_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsModeSimple"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="简约版"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsModeDetail"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="详情版"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="简约版：去掉左边 5 个状态和右边胎压，中间四个车况放大横排。\n详情版：左边状态 + 中间四格 + 右边胎压（原来的样子）。\n上面配好的数据格、车控按钮、背景、主题两版通用，切换不会丢。"
+                    android:textColor="?attr/q_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <TextView style="@style/SectionHeader"
             android:text="车控功能" />
 

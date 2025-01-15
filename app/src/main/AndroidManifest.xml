@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.qinl.car.pub">
 
     <!-- ★★★ 2026-09-22 修复（用户小米15 点扫描无反应）：
@@ -23,10 +24,35 @@
          「到家自动停后台」永远判不出 SSID（等于功能没生效过），列表也是空的。 -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- ★★★ 3.20.94（用户 2026-11-04「为什么不是申请 WiFi 权限？获取 WiFi 名称和信号值？
+         为什么非要申请个定位？」）：
+         Android 13(API 33) 起，读 **当前连接的 WiFi 名 + 信号值** 可以用
+         NEARBY_WIFI_DEVICES 替代 ACCESS_FINE_LOCATION —— 条件是声明 neverForLocation
+         （= 声明"我不拿 WiFi 推导你的地理位置"）。
+         加了它之后：Android 13+ 只弹「附近的设备 → WiFi」一项就能读 SSID/RSSI，
+         定位权限只剩"蓝牙扫描"这一处用途（见下方 BLUETOOTH_SCAN 的注释）。
+         ⚠ Android 12 及以下没有这个权限，系统层面只认定位，绕不过去 —— 那是平台限制。
+         ⚠ 周边 WiFi 名单（getScanResults）在 Android 13+ 仍可能被系统按位置判定过滤，
+           本 App 只依赖"当前连接"这一条，所以不受影响。 -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="33" />
     <!-- ★ 3.20.66：配置备份写 /sdcard/Download。
          Android 10（API 29）起走 MediaStore.Downloads，**完全不需要权限**；
          这里只为 API 28 及以下留一条，maxSdkVersion 卡住，新系统上不会申请。 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <!-- ★★★ 3.21.24（用户 2026-11-04「卸载重装没恢复配置，又生成了一个新文件」的真根因）：
+         走 MediaStore.Downloads 写的文件，`owner_package_name` 就是本包 ——
+         **卸载时系统会把它连同文件一起清掉**（MediaProvider 的 orphaned 清理），
+         所以"卸载重装后从 Download 自动恢复"这条路在 Android 10+ 上根本不可能成立。
+         唯一能让文件在卸载后活下来的办法：**不用 MediaStore 写**，直接用 File API 写公共目录。
+         那需要「所有文件访问」权限（MANAGE_EXTERNAL_STORAGE）。
+         · 已授权 ⇒ 直写 /sdcard/Download/qinl-car-conf.json，owner 不是本包，卸载不删，
+           重装后开机就能读到 → 真正实现"卸载重装也能恢复"；
+         · 未授权 ⇒ 自动退回 MediaStore（清数据能恢复，卸载不能），行为与 3.21.23 一致。
+         ⚠ 这是敏感权限，只在设置页给一个按钮引导用户自己去开，不在启动时骚扰。
+         ⚠ 本 App 是自用 sideload，不走应用商店，不涉及上架审核问题。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
     <!-- ★★★ 3.14.43（用户报「切后台/熄屏扫描压根不动作」根因②）：
          去掉 neverForLocation 后，BLE 扫描吃定位权限；而定位权限在**后台**必须
          「始终允许」（ACCESS_BACKGROUND_LOCATION）才生效 —— 只有「仅使用期间」时，
@@ -298,6 +324,20 @@
             android:name=".BgRecheckReceiver"
             android:exported="false" />
 
+        <!-- ★★★ 3.21.15（用户 2026-11-04）：**插拔充电器** —— 「充电时停止采集」的即时开关。
+
+             POWER_CONNECTED / DISCONNECTED 在 Android 8+ 隐式广播豁免名单里，静态注册能收到。
+             停采期间服务已被 stop，服务里的动态接收器都不在，所以必须静态注册。
+             只做一次 AutoPause.sync（幂等），不建服务、不联网。 -->
+        <receiver
+            android:name=".ChargeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+                <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
+
         <!-- ★★★ 3.14.174：**开机自启接收器**（工程里此前从未有过）。
 
              exported 必须为 true —— 投递方是系统（system_server），不是本应用。
@@ -376,6 +416,10 @@
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:label="小组件设置" />
+
+        <!-- ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
+             Micro3dActivity 已删除（前端按钮与 openMicro3d 桥一并移除）。
+             0x3D 判定链路 MicroSwitchGate / Micro3dMonitor 保留不动。 -->
 
         <!-- ══════════════════════════════════════════════════════════════════
              ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮…用户可以直接

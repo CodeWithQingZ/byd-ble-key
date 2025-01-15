@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.20.86 白色版「空调关」图标（雪花+斜杠）—— 良好徽章（浅绿底白字）专用。
+     原 ic_w_ac_off 用 @color/w_ico_ac_off(#7A8B99 灰)，压浅绿底发糊；此处统一改白描边。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="12dp" android:height="12dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path
+        android:pathData="M12,2.6 L12,21.4"
+        android:strokeColor="#FFFFFFFF" android:strokeWidth="1.5"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path
+        android:pathData="M4,7.3 L20,16.7"
+        android:strokeColor="#FFFFFFFF" android:strokeWidth="1.5"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path
+        android:pathData="M20,7.3 L4,16.7"
+        android:strokeColor="#FFFFFFFF" android:strokeWidth="1.5"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <!-- 斜杠：区分「开/关」的一笔，压在雪花上 -->
+    <path
+        android:pathData="M3.4,3.4 L20.6,20.6"
+        android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+</vector>
