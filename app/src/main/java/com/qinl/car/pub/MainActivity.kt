@@ -38,6 +38,15 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var web: WebView
     private var bridge: WebBridge? = null
+    // ★★★ 3.14.157（用户 2026-10-07：「有的用户他的手机一直卡在这个位置。导致特别卡。
+    //   有些机型他可能不会反馈数据。咱们能不能设置成这个权限最多获取5次 不要一直获取了」）：
+    //   「后台定位（始终允许）」**自动申请的硬上限 = 5 次**，用完彻底不再自动问。
+    //   治的正是两类机型：① 根本不弹这个框、也没有回调的机型（旧代码会无休止申请 + 刷日志 + 卡界面）；
+    //   ② 用户在「仅使用期间允许」上反复拒绝的机型。计数**落盘**，跨重启累计，不会"重启一下又来 5 次"。
+    private val BG_LOCATION_MAX_ASK = 5
+    private val PREFS_RUNTIME = "qinl_runtime"          // 与 ActionFeedback / UpdateChecker 同一份
+    private val K_BG_ASK = "bg_loc_ask_count"
+
     private var launcher: androidx.activity.result.ActivityResultLauncher<Array<String>>? = null
 
     /**
@@ -58,12 +67,23 @@ class MainActivity : AppCompatActivity() {
         // ★ 3.14.43：授权批次结束后，若前台定位已给、后台定位还没给，
         //   **单独**再发起 ACCESS_BACKGROUND_LOCATION（Android 10+ 规定它不能与其他权限同批，
         //   同批会被系统静默忽略 —— 见 maybeRequestBgLocation 注释）。
-        launcher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        launcher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
             // ★★★ 3.14.153（152 的修正）：**权限结果回来后才拉蓝牙服务**。
             //   152 写成"缺权限直接不拉"，而全新装第一次打开**必然**缺权限
             //   ⇒ 服务一直起不来 ⇒ 用户看到的就是"打开什么都不能用 / 打不开"。
             //   正确顺序：先申请 → 用户允许 → 再拉服务；这里就是那个"再拉"的落点。
-            maybeRequestBgLocation()
+            //
+            // ★★★ 3.14.157（用户：「手机一直卡在这个位置。导致特别卡…这个权限最多获取5次」）：
+            //   **只有本轮权限"全部被允许"时才继续追问「后台定位（始终允许）」。**
+            //   旧写法在这里**无条件**再调 `maybeRequestBgLocation()` —— 而用户一旦拒绝后台定位，
+            //   这个回调会立刻再弹一次框 ⇒「拒绝 → 弹 → 拒绝 → 弹」**无限循环**：
+            //   系统权限框被反复顶到前台（观感 = 卡在这个界面动不了），
+            //   运行日志也被同一条「后台定位权限：申请「始终允许」」刷爆
+            //   （用户截图为证：同一屏里连刷 6 行同一句，后面的普通日志全被挤掉了）。
+            //   现在：本轮只要有任意一项没被允许 → **不再追问**（想开有手动入口，见设置页）。
+            val allGranted = results.isNotEmpty() && results.values.all { it }
+            if (allGranted) maybeRequestBgLocation()
+            else AppLog.add("权限回调：本轮有权限未允许 → 不再追问「后台定位」（避免反复弹框把界面卡死）")
             try {
                 if (com.qinl.car.pub.BleScanService.hasPermissions(this)) {
                     com.qinl.car.pub.BleScanService.start(this)
@@ -298,7 +318,8 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
             != PackageManager.PERMISSION_GRANTED
         ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        if (need.isEmpty()) maybeRequestBgLocation() else launcher?.launch(need.toTypedArray())
+        // ★ 3.14.157：用户**主动**点「申请蓝牙权限」→ 后台定位重置计数、重新给 5 次机会
+        if (need.isEmpty()) maybeRequestBgLocation(manual = true) else launcher?.launch(need.toTypedArray())
     }
 
     /**
@@ -310,17 +331,56 @@ class MainActivity : AppCompatActivity() {
      * ⚠ Android 10+ 规定这个权限**必须单独一批**请求（与其他权限同批会被系统静默忽略），
      *   所以它不能进上面的批量列表，只能等批量授权回调之后（或全部就绪时）单独再弹。
      */
-    private fun maybeRequestBgLocation() {
+    private fun maybeRequestBgLocation(manual: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val bg = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (fine && !bg) {
-            AppLog.add("后台定位权限：申请「始终允许」（后台/熄屏扫描的硬前提，Android 10+ 必须单独弹）")
-            try {
-                launcher?.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
-            } catch (t: Throwable) {
-                AppLog.add("后台定位权限：发起申请失败：" + (t.message ?: t.javaClass.simpleName))
+        if (!fine || bg) return
+
+        // ★★★ 3.14.157（用户 2026-10-07）：「**这个权限最多获取5次 不要一直获取了**」。
+        //   自动申请最多 BG_LOCATION_MAX_ASK 次，用完彻底不再问。治两类机型：
+        //     · 有的机型**根本不弹**这个框、也没有回调 ⇒ 旧代码会无休止地申请 + 刷日志 + 卡界面；
+        //     · 用户在「仅使用期间允许」上反复拒绝 ⇒ 也不该被无限追问。
+        //   计数**落盘**（跨重启累计），不会"重启一次又来 5 次"。
+        //   ⚠ 用户**主动**去设置页点「申请蓝牙权限」时（manual = true）→ **重置计数**、重新给 5 次机会
+        //     —— 缺前置条件时必须留一条找回的路，别把人堵死。
+        if (manual) setBgAskCount(0)
+        val count = bgAskCount()
+        if (count >= BG_LOCATION_MAX_ASK) {
+            // 只在"刚好用满"那一次记一条，之后**完全静默**（否则这条说明自己也会变成刷屏源）
+            if (count == BG_LOCATION_MAX_ASK) {
+                setBgAskCount(count + 1)
+                AppLog.add(
+                    "后台定位权限：已自动申请 $BG_LOCATION_MAX_ASK 次仍未获得「始终允许」→ 停止自动申请。" +
+                        "（不影响前台使用；要后台/熄屏自动解锁，请到 系统设置 → 应用 → BYD 控车 → " +
+                        "权限 → 位置，选「始终允许」）"
+                )
             }
+            return
+        }
+        setBgAskCount(count + 1)
+        AppLog.add(
+            "后台定位权限：申请「始终允许」第 ${count + 1}/$BG_LOCATION_MAX_ASK 次" +
+                "（后台/熄屏扫描的硬前提，Android 10+ 必须单独弹）"
+        )
+        try {
+            launcher?.launch(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION))
+        } catch (t: Throwable) {
+            AppLog.add("后台定位权限：发起申请失败：" + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** ★ 3.14.157：「后台定位」已自动申请次数（落盘，跨重启累计；上限 = BG_LOCATION_MAX_ASK） */
+    private fun bgAskCount(): Int = try {
+        getSharedPreferences(PREFS_RUNTIME, MODE_PRIVATE).getInt(K_BG_ASK, 0)
+    } catch (_: Throwable) {
+        0
+    }
+
+    private fun setBgAskCount(n: Int) {
+        try {
+            getSharedPreferences(PREFS_RUNTIME, MODE_PRIVATE).edit().putInt(K_BG_ASK, n).apply()
+        } catch (_: Throwable) {
         }
     }
 
