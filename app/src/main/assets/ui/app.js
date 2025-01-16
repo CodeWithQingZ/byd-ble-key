@@ -1,6 +1,6 @@
 /* ══════════════════════════════════════════════════════════════
    BYD 控车 · 界面逻辑
-   数据全部来自自有服务器（8788 云桥 / 8787 比亚迪云），
+   车况数据由本机直连比亚迪云取回（无自有服务器）；蓝牙控车走车机链路。
    不依赖任何第三方 App 的接口、回调或 SDK。
    ══════════════════════════════════════════════════════════════ */
 (function () {
@@ -18,10 +18,27 @@
   function json(s, fb) { try { return JSON.parse(s || ''); } catch (e) { return fb; } }
 
   /* ─────────── 小工具 ─────────── */
+  /* ★★★ 3.14.158（用户：「车牌号双击界面所有关于车牌号隐藏」）：
+     双击主界面那颗「车牌」小标签 = 显示 / 隐藏**界面上所有车牌号**（隐私遮挡，
+     给别人看手机或截图时用）。状态存 localStorage（与主题同一套持久化方式），
+     重启 App 仍生效；再双击一次就恢复。
+     ⚠ 隐的是**显示层**，不是数据层 —— 车况照常刷新，只是车牌位置打成掩码。 */
+  var PLATE_HIDE_KEY = 'qinl_plate_hidden';
+  var PLATE_MASK = '••••••';
+  var plateHidden = false;
+  try { plateHidden = (localStorage.getItem(PLATE_HIDE_KEY) === '1'); } catch (e) {}
+  /* 最近一次读到的车牌原文 —— 原生回执里拼好的字符串靠它再做一次替换 */
+  var knownPlate = '';
+  /* 把一段文本里出现的车牌换成掩码（仅隐藏态、且车牌已知时才换） */
+  function maskPlate(text) {
+    if (!plateHidden || !text || !knownPlate) return text;
+    return String(text).split(knownPlate).join(PLATE_MASK);
+  }
+
   var toastTimer = null;
   function toast(msg, kind) {
     var t = $('toast');
-    t.textContent = msg;
+    t.textContent = maskPlate(msg);
     t.className = 'toast show' + (kind ? ' ' + kind : '');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.className = 'toast'; }, 2600);
@@ -236,6 +253,23 @@
   /* ═══════════ 车况 ═══════════ */
   var lastBrief = null;
 
+  /* ★ 3.14.158：车牌文本统一出口 —— 主界面大牌 + 顶栏副标题一起写，隐藏态下两处都打掩码。
+     为什么抽成函数：双击切换隐藏时要**立刻重绘这两处**，但又不能重跑整个 renderStatus
+     —— 那会重复 recordSample()，把同一份数据再采一次样、污染采样曲线。 */
+  function setPlateTexts(b) {
+    var plate = (b && b.plate) ? String(b.plate) : '';
+    if (plate) knownPlate = plate;
+    var el = $('carPlate');
+    if (el) el.textContent = plateHidden ? PLATE_MASK : (plate || '——');
+    var sub = $('tbSub');
+    if (!sub) return;
+    var onTxt = (!b || b.online == null) ? '' : ((b.online === true ? '在线' : '离线') + ' · ');
+    var stamp = b ? (b.fetch_ts || b.ts) : 0;
+    sub.textContent = ((plateHidden || !plate) ? '' : plate + ' · ') + onTxt +
+      '刷新于 ' + fmtTimeSec(stamp) +
+      (b && b.empty ? '（云端暂未上报）' : (b && b.stale ? '（缓存）' : ''));
+  }
+
   function renderStatus(b) {
     // ★★★ 2026-10-02（用户：「界面刷新的时候车辆所有状态都会变成未知，刷新出来才回填」）：
     //   根因就在这一段 —— 云端没上报时回的是 114 字段全 0 的**空壳**（brief.empty=true），
@@ -273,7 +307,8 @@
     //   2026-09-30：**空壳不算好数据**，不能用来覆盖 lastGoodBrief。
     if (!b.empty) lastGoodBrief = b;
     $('carName').textContent = b.model || 'BYD 控车';
-    $('carPlate').textContent = b.plate || '——';
+    // ★ 3.14.158：车牌（大牌）与顶栏副标题统一由 setPlateTexts 写 —— 隐藏态打掩码
+    setPlateTexts(b);
 
     $('hmBattery').textContent = fmtNum(b.battery);
     $('hmEvRange').textContent = fmtNum(b.ev_range);
@@ -402,11 +437,8 @@
     // ★★★ 3.14.66（用户：「上面只显示最后一次成功的时间」）：
     //   顶栏 = 车牌 +（在线/离线，只有**知道**时才写）+「刷新于 HH:MM:SS」。
     //   状态未知时不再写"状态未知"占位 —— 只留时间。
-    var stamp = b.fetch_ts || b.ts;
-    var onTxt = (b.online == null) ? '' : ((online ? '在线' : '离线') + ' · ');
-    $('tbSub').textContent = (b.plate ? b.plate + ' · ' : '') + onTxt +
-      '刷新于 ' + fmtTimeSec(stamp) +
-      (b.empty ? '（云端暂未上报）' : (b.stale ? '（缓存）' : ''));
+    // ★ 3.14.158：顶栏副标题已由 setPlateTexts() 在上面统一写（含「车牌隐藏」处理），
+    //   这里**不再重复赋值** —— 否则会把隐藏态覆盖回明文车牌。
 
     // 空壳不进采样曲线（否则电量历史会被 0 拉出一个假坑）
     if (!b.empty) recordSample(b);
@@ -1550,6 +1582,14 @@
     toast('已提交上传，结果看上面那行');
     setTimeout(loadConfig, 1500);   // 回读上传结果
   });
+  /* ★ 3.14.158（用户：「运行日志加清空按钮」）：清掉本机运行日志 ——
+     内存列表 + 落盘文件 + 待上传队列一起清（原生 LogUploader.clearLocal 里做）。
+     ⚠ 只清**本机**；已经上传到作者端的历史日志不受影响。 */
+  if ($('btnLogClear')) $('btnLogClear').addEventListener('click', function () {
+    try { call('clearLogs'); } catch (e) {}
+    $('logBox').value = '（已清空）';
+    toast('本机运行日志已清空');
+  });
 
   function loadKeepAlive() {
     var bat = call('batteryIgnored') === '1';
@@ -1760,11 +1800,12 @@
       busy($('btnSaveCfg'), false);
       if (r.ok) {
         hint.className = 'hint ok';
-        hint.textContent = '✓ ' + (r.msg || '凭据可用，已直连比亚迪云');
+        // ★ 3.14.158：原生那份回执里拼了车牌（"…已直连比亚迪云（粤A…）"）—— 隐藏态下一起脱敏
+        hint.textContent = '✓ ' + maskPlate(r.msg || '凭据可用，已直连比亚迪云');
         refreshStatus(false, true);
       } else {
         hint.className = 'hint err';
-        hint.textContent = '⚠ ' + (r.msg || '上传失败');
+        hint.textContent = '⚠ ' + maskPlate(r.msg || '上传失败');
       }
       loadKeepAlive();
     },
@@ -1982,6 +2023,22 @@
     /* ★ 3.14.22 续：双击 = 还原**当前主题**的内置背景图（长按负责换、双击负责还原）。
        双击的两次点击都在 500ms 长按阈值内抬起，touchend 会把长按计时器清掉，不会误触发。 */
     carImgEl.addEventListener('dblclick', function(e) { e.preventDefault(); resetCarImage(); });
+  }
+
+  /* ★ 3.14.158：双击车牌 = 切换「隐藏界面上所有车牌号」。
+     ⚠ 必须 stopPropagation —— heroCard 整卡也绑了 dblclick（还原背景图），
+       不拦住的话双击车牌会顺带把用户的背景图还原掉（这两件事完全无关）。 */
+  var plateEl = $('carPlate');
+  if (plateEl) {
+    plateEl.addEventListener('dblclick', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      plateHidden = !plateHidden;
+      try { localStorage.setItem(PLATE_HIDE_KEY, plateHidden ? '1' : '0'); } catch (e2) {}
+      setPlateTexts(lastBrief);
+      toast(plateHidden ? '车牌号已隐藏（双击车牌可恢复）' : '车牌号已恢复显示');
+      haptic('light');
+    });
   }
 
   function pickCarImage() {

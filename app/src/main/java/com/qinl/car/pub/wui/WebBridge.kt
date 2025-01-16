@@ -1114,6 +1114,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
+     * ★ 3.14.158（用户：「运行日志加清空按钮」）：清空本机运行日志。
+     *   内存 + 落盘文件 + 待上传队列一起清 —— 见 [com.qinl.car.pub.LogUploader.clearLocal]。
+     *   ⚠ 只清**本机**；已经上传到作者端的历史日志不受影响。
+     */
+    @JavascriptInterface
+    fun clearLogs() {
+        try { com.qinl.car.pub.LogUploader.clearLocal() } catch (_: Throwable) {}
+        // 清完再记一条：用户再点「读取」能看到"确实清过"的痕迹，
+        // 否则一片空白时分不清是"清成功了"还是"根本没产生过日志"。
+        nativeLog("运行日志：已清空本机日志（内存 + 落盘文件 + 待上传队列）")
+    }
+
+    /**
      * ★ 公版：设置页「上传日志」按钮 —— **用户手动**触发一次上传（全 App 唯一的网络出口）。
      *   上传结果会在设置页那行小字里显示（成功 / 失败原因 / 未填地址）。
      */

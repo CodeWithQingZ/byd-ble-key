@@ -340,4 +340,25 @@ object LogUploader {
             else out.joinToString("\n")
         } catch (_: Throwable) { "" }
     }
+
+    /**
+     * ★ 3.14.158（用户：「运行日志加清空按钮」）：清空**本机**运行日志。
+     *
+     * 三份必须一起清，少清一个都会「清了又回来」：
+     *   ① [AppLog] 内存列表 —— 界面「读取」前会 flushAsync 把内存刷盘，不清它下一秒原样落回去；
+     *   ② `filesDir/logs/app-*.txt` —— 落盘文件，`readRecent()` 读的就是它；
+     *   ③ `upBuf` 待上传队列 —— 不清的话下次点「上传日志」会把刚"清掉"的行原样发上去。
+     *
+     * ⚠ 只清本机。已经 POST 到作者端的历史日志**撤不回来**（界面文案也是这么写的）。
+     */
+    fun clearLocal() {
+        try { AppLog.clear() } catch (_: Throwable) {}
+        synchronized(buf) { buf.clear() }
+        synchronized(upBuf) { upBuf.clear() }
+        try {
+            dir()?.listFiles()?.forEach {
+                if (it.isFile && it.name.startsWith("app-")) it.delete()
+            }
+        } catch (_: Throwable) {}
+    }
 }
