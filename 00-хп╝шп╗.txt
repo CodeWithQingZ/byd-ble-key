@@ -1,4 +1,4 @@
-qinl-car 源码分享包（公开版 3.21.26，versionCode 645）
+qinl-car 源码分享包（公开版 3.21.27，versionCode 646）
 ===============================================
 
 Android 工程（Gradle），包名 com.qinl.car.pub。

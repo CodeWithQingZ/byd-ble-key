@@ -3416,10 +3416,35 @@ class BleScanService : Service() {
      *     所以同时加了 evaluateProximity 里的「靠近诊断」日志，用真机数据区分
      *     「收不到广播」和「RSSI 没到 -70」—— 这两项此前**完全没有可观测性**。
      */
-    private val scanSettingsContinuous = ScanSettings.Builder()
-        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-        .setReportDelay(0)
-        .build()
+    /**
+     * ★★★ 3.21.27（BLE5 适配）：扫描设置统一走这里。
+     *
+     * `ble5.extScan` 打开时追加：
+     *   · `setLegacy(false)` —— 同时接收 **BLE5 扩展广播**（extended advertising）。
+     *     ⚠ 这是**超集**：传统广播照样上报，不会因为开了它而少收设备；
+     *   · `setPhy(PHY_LE_ALL_SUPPORTED)` —— 1M / 2M / Coded 全 PHY 都听。
+     *     车机若用 Coded PHY（远距离模式）广播，旧设置下**根本收不到**，走近判定会明显变晚。
+     *
+     * 两个 API 都是 26+，低版本自动跳过（保持原行为，零变化）。
+     */
+    private fun buildScanSettings(scanMode: Int): ScanSettings {
+        val b = ScanSettings.Builder()
+            .setScanMode(scanMode)
+            .setReportDelay(0)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val extOn = try { AdvancedConfig.bool("ble5.extScan") } catch (_: Throwable) { true }
+            if (extOn) {
+                try {
+                    b.setLegacy(false)
+                    b.setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                } catch (_: Throwable) {}
+            }
+        }
+        return b.build()
+    }
+
+    private val scanSettingsContinuous: ScanSettings
+        get() = buildScanSettings(ScanSettings.SCAN_MODE_LOW_LATENCY)
 
     /**
      * ★★★ 3.16.x：**未认车时的常驻省电档**（替代已删除的「扫 2s / 停 3s」窗口扫）。
@@ -3430,10 +3455,8 @@ class BleScanService : Service() {
      *   且命中率远高于原来那个 2 秒短窗口（原窗口因占空比太低几乎扫不到设备）。
      *   认车后走 filterEpoch 变更路径重挂成 LOW_LATENCY 快档。
      */
-    private val scanSettingsIdle = ScanSettings.Builder()
-        .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-        .setReportDelay(0)
-        .build()
+    private val scanSettingsIdle: ScanSettings
+        get() = buildScanSettings(ScanSettings.SCAN_MODE_BALANCED)
 
     /** 当前持续扫描是否挂着省电档（档位变化要重挂，标记必须跟着走）。 */
     private var continuousIdle = false
@@ -3856,6 +3879,8 @@ class BleScanService : Service() {
     @Volatile private var fnlRejMac = 0L    // 地址/真身不符（别的比亚迪车）被拒
     @Volatile private var fnlRejOther = 0L  // 不像 BYD 被拒
     @Volatile private var lastFunnelLogAt = 0L
+    /** ★★★ 3.21.27：环境源表日志节流（30 秒一行）。 */
+    @Volatile private var lastMultiSrcLogAt = 0L
 
     // ★★★ 3.14.36：改成**可重建**的回调实例。
     //
@@ -4021,6 +4046,15 @@ class BleScanService : Service() {
                 //   ⚠ targetMac 为空（还没认车）时走下面的 looksLikeBydCar + 发现表，不受影响。
                 if (!macMatch) {
                     fnlRejMac++   // ★★★ 3.20.76：漏斗「地址/真身不符被拒」
+                    // ★★★ 3.21.27（BLE5 多发射器）：**不再静默丢弃** —— 先收进环境源表。
+                    //   为什么以前收不到：这里按 MAC 排他直接 return，附近所有别的比亚迪广播
+                    //   （可能就是本车的第二个发射器）在这一行就被扔掉了，上层永远看不到。
+                    //   现在只登记、不参与认车、不影响任何现有判定；是否融合由 ble5.multiSrc 决定。
+                    if (looksBydForList) {
+                        try {
+                            MultiSourceRssi.onEnv(mac, advId, rssi, System.currentTimeMillis())
+                        } catch (_: Throwable) {}
+                    }
                     val n = System.currentTimeMillis()
                     if (n - lastMacMismatchLogAt >= 60_000L) {
                         lastMacMismatchLogAt = n
@@ -4049,6 +4083,9 @@ class BleScanService : Service() {
                 }
                 noteCandidate(mac, name, rssi)
             }
+
+            // ★★★ 3.21.27：主源登记 —— 多发射器相关性以本车这一路为基准。
+            try { MultiSourceRssi.onPrimary(mac, rssi, System.currentTimeMillis()) } catch (_: Throwable) {}
 
             // ★★★ 3.20.76：漏斗「命中本车」计数 + 每 60s 汇总（区分车不在 vs 帧被吞）
             fnlHit++
@@ -4275,7 +4312,14 @@ class BleScanService : Service() {
 
         val bleValid = probeFresh || advFresh
         val sampleValid = bleValid
-        val rawSample = if (probeFresh) probeRssi else lastAdvRssi
+        /* ★★★ 3.21.27（BLE5 多发射器融合）：**只在广播源上融合**。
+           直连 RSSI 是最可靠的一路（500ms 一个点、真实连接态），不能被别的广播源覆盖 ——
+           所以 probeFresh 为真时原样用直连值，与旧版逐位等价。
+           只有走广播判定时（未绑定 / 认车阶段 / 保活低频扫描），才把「同车第二个发射器」
+           的最强值并进来：任一发射器变强 = 人靠近车。走远方向不受影响（见 MultiSourceRssi 说明）。 */
+        val fusedSample = if (probeFresh) probeRssi
+        else try { MultiSourceRssi.blend(lastAdvRssi, now) } catch (_: Throwable) { lastAdvRssi }
+        val rawSample = fusedSample
         val srcTag = when {
             probeFresh -> "连接"
             advFresh -> "广播"
@@ -4286,6 +4330,24 @@ class BleScanService : Service() {
         //   （lastSeenAt 的语义从此是「最近一次确认车在附近」，不再只由广播刷新；
         //     WebBridge 判断"锁车值不值得先试蓝牙"就是读它。）
         if (sampleValid) markSeen()
+
+        /* ★★★ 3.21.27（BLE5 多发射器）：环境源表每 30 秒落一行日志 ——
+           「车上到底有几个发射器」靠这一行判断，不用再靠猜。
+           格式：环境源 N｜同车 M｜<MAC尾5位> <rssi> r=<相关系数> …
+           ★ 表示该源已被判为同车（会参与靠近方向的 max 融合）。 */
+        run {
+            val t = System.currentTimeMillis()
+            if (t - lastMultiSrcLogAt >= 30_000L) {
+                lastMultiSrcLogAt = t
+                try {
+                    if (MultiSourceRssi.isEnabled(t)) {
+                        val n = MultiSourceRssi.envCount(t)
+                        if (n > 0) log("📡 " + MultiSourceRssi.summary(t) +
+                            "｜判定=$rawSample 源=$srcTag")
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
 
         // ★★★ 3.15.103 修（关键）：**只在真收到新广播帧时**才喂净化链。
         //

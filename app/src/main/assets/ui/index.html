@@ -780,6 +780,10 @@
 
         <div class="fold-body">
 
+          <!-- ★★★ 3.21.27（BLE5 多发射器）：环境源表 —— 现场判断「车上到底有几个发射器」就看这一行。 -->
+          <div class="kv"><span class="kv-k">多发射器信号</span><span class="kv-v" id="ble5SrcV">—</span></div>
+          <div class="hint" id="ble5SrcHint">扫描不再把「附近别的比亚迪广播」直接丢掉 —— 用信号相关性认出<b>同一台车的第二个发射器</b>：靠近方向取最强值（任一发射器变强 = 人靠近车），<b>走远方向只用本车这一路</b>（不拖慢锁车）。判不出来时与旧版完全一致。参数在「高级设置 → BLE5 / 多发射器」。</div>
+
           <div class="kv switch-row"><span class="kv-k">息屏取样本</span>
 
             <span class="switch" id="swDiagKeep"><i></i></span></div>

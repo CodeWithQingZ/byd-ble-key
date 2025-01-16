@@ -4773,6 +4773,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
+     * ★★★ 3.21.27：BLE5 多发射器 —— 环境源表快照（JSON）。
+     *
+     * 返回 `{"enabled":1,"n":3,"same":1,"srcs":[{mac,rssi,hits,corr,diff,same,ago},…]}`。
+     * 界面只做展示：这一行能让用户直接看到「附近扫到几条比亚迪广播、
+     * 哪一条被判成了同车的第二个发射器」，不用再导出日志才能确认车上到底有几个发射器。
+     */
+    @JavascriptInterface
+    fun ble5Src(): String = try {
+        com.qinl.car.pub.MultiSourceRssi.json(System.currentTimeMillis())
+    } catch (_: Throwable) {
+        "{\"enabled\":0,\"n\":0,\"same\":0,\"srcs\":[]}"
+    }
+
+    /**
      * 立刻按**当前通道**重写一次备份（开通「所有文件访问」后调用）。
      *
      * 为什么需要：权限刚开的那一瞬间，磁盘上那份还是旧的 MediaStore 条目（owner = 本包），
