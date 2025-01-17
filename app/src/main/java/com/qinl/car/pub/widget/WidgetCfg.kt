@@ -317,6 +317,34 @@ object WidgetCfg {
 
     fun isSimple(ctx: Context): Boolean = mode(ctx) == MODE_SIMPLE
 
+    // ── ★ 3.21.45 桌面卡片防误触（用户 2026-11-06：「桌面卡片 能不能也设置一个防误触功能…
+    //    这个不能和APP首页的那个防误触按钮通用 要分开」+「第四颗按钮…所以也得加」）──
+    //
+    // 语义：**二次点击确认**。开着时，卡片下排 4 颗按钮（含第 4 颗自定义的）点一下只进
+    // 「待确认」态（按钮底变强调色 + 出现「再点一次」小字），3 秒内再点**同一颗**才真执行；
+    // 超时或点了别颗 ⇒ 取消，不执行任何命令。
+    //
+    // ⚠ 与 App 首页的 `qinl_confirm_cmd`（app.js 的 CFM_KEY，弹 JS 确认框）**完全独立**：
+    //   两处各存各的 prefs、各走各的交互，开一边不会影响另一边。
+    //
+    // 默认 **关**：老用户升级后按钮突然要点两次会以为"点了没反应"，得他自己在卡片设置里打开。
+    private const val KEY_CONFIRM = "confirm_cmd"
+
+    /** 桌面按钮是否要二次确认 */
+    fun confirmCmd(ctx: Context): Boolean = try {
+        prefs(ctx).getBoolean(KEY_CONFIRM, false)
+    } catch (_: Throwable) { false }
+
+    fun setConfirmCmd(ctx: Context, on: Boolean) {
+        try { prefs(ctx).edit().putBoolean(KEY_CONFIRM, on).apply() } catch (_: Throwable) {}
+    }
+
+    /**
+     * 待确认窗口（毫秒）—— 卡片（[CarWidgetProvider]）与设置页说明文案共用这一个数，
+     * 改时长只改这里，别让「设置页写 3 秒、实际 5 秒」这种漂移发生。
+     */
+    const val CONFIRM_WINDOW_MS = 3_000L
+
     // ── 自定义背景图 ─────────────────────────────────────────────────────
 
     /** 背景图文件（App 私有目录；不存在 = 未设置） */

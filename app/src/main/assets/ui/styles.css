@@ -60,7 +60,25 @@ b{font-weight:600}
   background:linear-gradient(180deg,var(--bg2) 60%,transparent 100%);
   border-bottom:1px solid var(--line);flex:none;
 }
-.tb-title{font-size:17px;font-weight:600;letter-spacing:.2px;color:var(--txt)}
+.tb-title{display:flex;align-items:center;gap:6px;font-size:17px;font-weight:600;letter-spacing:.2px;color:var(--txt)}
+/* ★★★ 3.21.38（用户 2026-11-06）：「首页最上面的 BYD 控车 后面加个版本号的角标，字体放小一点」。
+   角标是 #tbTitle 的**兄弟节点**，不能放进去 —— showPage() 是用 textContent 覆写
+   标题的，塞在里面的任何子节点都会被一起清掉。 */
+/* ★★★ 3.21.46（用户 2026-11-06）：「那个角标 很乱 没有对齐 一个按钮和一个按钮的没有对齐…
+   现在每个按钮的那个角标不在同一条竖线上 界面看起来很杂乱」。
+   病根：标题和版本角标是并排的两个 span，标题是「账户」时角标在 58px、是「行程与里程」时在
+   110px —— 四个标签页来回跳 61px。修法 = 给标题留一个**固定槽宽**（5.7em ≈ 97px，
+   最长标题「WiFi 与定时」实测 95.5px 也放得下），角标就永远落在同一个 x 上。
+   用 em 不用 px：系统字号放大时标题与槽一起放大，仍然对得齐。 */
+.tb-title > span:first-child{
+  min-width:5.7em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.ver-badge{
+  flex:none;font-size:9.5px;font-weight:500;line-height:1;letter-spacing:0;
+  padding:2.5px 5px;border-radius:6px;
+  color:var(--sub);background:var(--card2);border:1px solid var(--line);
+  transform:translateY(1px);
+}
 .tb-sub{font-size:11.5px;color:var(--sub);margin-top:2px}
 .tb-right{display:flex;gap:8px}
 .icon-btn{
@@ -90,7 +108,18 @@ b{font-weight:600}
 .card{
   background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   padding:16px;margin-bottom:12px;
-  backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
+  /* ★★★ 3.21.33：**删掉 backdrop-filter**（原来是 `var(--glass)` = blur(12px)）。
+   *
+   *   原因：这张卡片的背景是 `var(--card)` —— 浅色主题 `#FFFFFF`（**完全不透明**）、
+   *   深色主题 `rgba(18,28,47,.85)`（85% 不透明）。背景既然挡住了背后的一切，
+   *   模糊就**没有任何视觉效果**，纯粹是让 WebView 为每一张卡片单独建一个合成层、
+   *   滚动时每帧尝试重算一次高斯模糊。
+   *
+   *   现场反馈「滑动不如以前跟手」正是 3.21.25 美化之后出现的，而首页一次能滚出
+   *   十几张卡片 —— 十几层实时模糊叠在一起，中端机直接掉帧。
+   *
+   *   ⚠ 想恢复毛玻璃观感：把卡片背景改成半透明（`rgba(...,.6)`）**同时**再加回
+   *     backdrop-filter，两者必须成对，否则就是白烧 GPU。 */
   box-shadow:var(--shadow);
   transition:border-color .2s;
 }
@@ -207,8 +236,11 @@ b{font-weight:600}
 .pill{
   display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:18px;
   font-size:9.2px;font-weight:600;
-  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-  background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);color:var(--txt);
+  /* ★★★ 3.21.34：**删掉 blur(8px)，背景从 10% 提到 16%。**
+     4 枚胶囊常驻在顶栏，而模糊要求它们各自成一个合成层、
+     滚动时跟着背景重算（每帧 4 次）。背景从 10% 提到 16% 后，
+     “半透明小皮肤”的观感基本没变，但不再占 GPU 合成。 */
+  background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.16);color:var(--txt);
   white-space:nowrap;min-height:22px;
 }
 .pill i{width:6.4px;height:6.4px;border-radius:50%;background:var(--sub);display:block;transition:.2s}
@@ -744,7 +776,11 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
   position:relative;overflow:hidden;
   width:168px;height:168px;border-radius:50%;background:var(--card);
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;
-  backdrop-filter:var(--glass);
+  /* ★★★ 3.21.34：**删掉 backdrop-filter**。
+     圈内的液体层（.ble-liquid，两层巨形色块反向旋转永不停）每一帧都在变，
+     带着模糊就等于让浏览器每帧重算一次 168px 圆形区域的背景滤波。
+     背景 var(--card) 本身已是 85% 不透明（浅色主题直接是实白）——
+     去掉后视觉差异几乎看不出，但首页待机帧率会稳定很多。 */
 }
 /* ══════ 内圈液体（水位 = 信号强度，液面持续涌动）══════
    原理：两层**不是正圆**的巨形色块（336×336，border-radius 38% / 42%），
@@ -888,6 +924,49 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   transition:all .12s;min-height:32px;
 }
 .chg-dl:active{transform:scale(.95)}
+/* ★★★ 3.21.37：更新日志改成服务器下发后，多出四种状态要能一眼分清：
+   加载中 / 正常 / 有旧内容但这次没拉到（warn）/ 服务器故障。 */
+.chg-note{
+  font-size:12px;line-height:1.75;color:var(--muted);
+  padding:10px 2px;text-align:center;
+}
+.chg-note.warn{color:var(--warn);text-align:left;padding:8px 10px;
+  background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:10px;margin-bottom:8px}
+.chg-fail{padding:20px 10px;text-align:center}
+.chg-fail b{display:block;font-size:14px;color:var(--txt);margin-bottom:6px}
+.chg-fail-sub{font-size:12px;line-height:1.7;color:var(--muted);margin-bottom:14px}
+.chg-retry{padding:8px 22px;font-size:13px}
+
+/* ★★★ 3.21.37：常见问题（设置页入口 + 弹层里的折叠列表） */
+.qa-group{margin-top:16px}
+.qa-group-t{
+  font-size:12px;font-weight:700;color:var(--accent);
+  letter-spacing:.02em;padding:4px 2px 6px;
+  border-bottom:1px solid var(--line);margin-bottom:2px;
+}
+.qa-item{border-bottom:1px solid var(--line)}
+.qa-item:last-child{border-bottom:0}
+.qa-q{
+  position:relative;padding:11px 26px 11px 2px;
+  font-size:13px;font-weight:600;line-height:1.6;color:var(--txt);
+  cursor:pointer;user-select:none;
+}
+.qa-q::after{
+  content:"\25be";position:absolute;right:4px;top:11px;
+  font-size:11px;color:var(--sub);transition:transform .15s;
+}
+.qa-item.open .qa-q::after{transform:rotate(180deg)}
+.qa-a{
+  display:none;padding:0 2px 13px;
+  font-size:12.5px;line-height:1.9;color:var(--muted);
+  white-space:pre-wrap;word-break:break-word;
+}
+.qa-item.open .qa-a{display:block}
+.qa-intro{
+  font-size:12.5px;line-height:1.85;color:var(--muted);
+  background:var(--card2);border:1px solid var(--line);border-radius:12px;
+  padding:10px 12px;margin-bottom:4px;
+}
 .mini-btn{
   background:var(--card2);border:1px solid var(--line);color:var(--muted);
   border-radius:8px;padding:5px 12px;font-size:12px;font-family:inherit;cursor:pointer;
@@ -979,7 +1058,12 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   display:grid;grid-template-columns:repeat(4,1fr);flex:none;
   background:var(--bg2);border-top:1px solid var(--line);
   padding:8px 8px calc(env(safe-area-inset-bottom,0px) + 8px);
-  backdrop-filter:var(--glass);-webkit-backdrop-filter:var(--glass);
+  /* ★★★ 3.21.34：**删掉 backdrop-filter**。
+     `.navbar` 的 background 是 var(--bg2)（深色 #0D1320 / 浅色 #E4E9F2）——
+     **两个主题都是完全不透明的**，模糊在它下面根本看不见，
+     却要为此把导航栏升成独立合成层、滚动时逐帧重算。
+     与 3.21.33 删 `.card` 那处完全同类（背景不透明 + 模糊 = 白烧 GPU）。
+     底部导航栏是**毋论滚到哪都在**的元素，这是滑动掉帧最直接的一个来源。 */
   position:relative;z-index:10;
 }
 .nav-item{
@@ -1558,8 +1642,17 @@ html[data-theme="light"] .tune-input:focus{background:rgba(25,118,210,.07)}
 #nearTrendWinRow .tune-input{flex:0 0 96px;width:96px}
 
 /* ── ③ 控车设置：锁车动作多选做成可点的「选项片」── */
-.locksteps{gap:5px;margin:9px 0 4px}
+/* ★★★ 3.21.47（用户 2026-11-06）：「锁车联动 这四个选项超出卡片范围了 并且每个选项文字信息
+   超出他的背景卡片布局了」。
+   病根：`.lstep` 是 `flex:1 1 0` + **`white-space:nowrap`** + `min-width:0` ——
+   允许收缩到 0，但文字不许换行 ⇒ 缩到内容宽度以下就直接**画到胶囊外面**；
+   四项（锁车（必选）7 个全角字 ≈ 90px + 另外三项）合起来 ≈ 290px 起，
+   卡片内宽只有 ~300px，再带 padding/gap 必然溢出 ⇒ 最右「关车窗」被卡片裁掉。
+   修法：2×2 两行两列（每项 flex-basis 50% - 半个 gap）。一行两个，宽度翻倍，
+   文字完整、胶囊包得住，也不用改文案语义（「必选」两个字得留着）。 */
+.locksteps{gap:6px;margin:9px 0 4px;flex-wrap:wrap}
 .lstep{
+  flex:1 1 calc(50% - 3px);
   padding:6px 8px;gap:6px;
   border:1px solid var(--line);border-radius:999px;
   background:var(--card2);
@@ -1853,6 +1946,8 @@ html[data-theme="light"] .sw-mini.on i{background:var(--ok)}
   -webkit-tap-highlight-color:transparent;
 }
 .btn-mini:active{border-color:var(--accent);color:var(--accent)}
+/* ★ 3.21.38：配置备份卡里的「从手机备份恢复一次」 */
+.conf-bak-act{padding:0 0 10px 2px}
 
 /* ── WiFi 多选列表 ── */
 .wlist{
@@ -2093,8 +2188,20 @@ body.ble-standby .ble-badge{opacity:.45;transform:scale(.92)}
 .qmark.on{background:rgba(59,158,255,.22);border-color:rgba(59,158,255,.55);color:var(--accent)}
 /* 紧跟标题文字时把间距收一点，别把标题和开关之间撑开 */
 .kv-k+ .qmark,.sec-inline> .qmark,.tune-k+ .qmark{margin-left:4px}
-/* 参数行行尾（重置按钮之后）的角标：吃掉一半 gap，别把输入框挤窄 */
-.tune-line> .qmark{margin-left:-6px}
+
+/* ══ ★★★ 3.21.46（用户 2026-11-06）：「那个角标问号 很乱 没有对齐 一个按钮和一个按钮的
+   没有对齐…现在每个按钮的那个角标不在同一条竖线上 界面看起来很杂乱」══
+   病根：这几类行都是 `justify-content:space-between`，问号一进去就变成 flex item，
+   被 space-between 均分到中间（开关行尤其明显：标签—问号—开关 三段平分），
+   而标签长短各不相同 ⇒ 每行的问号落在完全不同的 x 上。
+   修法：给被改造过的行打 .qrow，改成「标签吃满余量、其余贴右」，
+   问号由 JS 插在开关左边 / 行尾 ⇒ 全页问号落在同一条竖线上，开关也不挪位。
+   只作用于 .qrow，其它 .kv 一行都不动。 */
+.kv.qrow,.switch-row.qrow,.tune-line.qrow,.opt-row.qrow{justify-content:flex-start}
+.kv.qrow> .kv-k{margin-right:auto;min-width:0}
+.tune-line.qrow> :first-child,.opt-row.qrow> :first-child{margin-right:auto;min-width:0}
+.kv.qrow> .qmark,.switch-row.qrow> .qmark,
+.tune-line.qrow> .qmark,.opt-row.qrow> .qmark{margin-left:0}
 
 /* 浮层：点角标才出现，显示在该角标正下方（下面放不下就翻到上方） */
 .qtip{
@@ -2134,25 +2241,29 @@ body.ble-standby .ble-badge{opacity:.45;transform:scale(.92)}
   z-index: 100 !important;
   background: transparent !important;
   border-bottom: none !important;
-  /* ★ 修复：加大顶部安全区兜底，防止与状态栏重叠 */
-  padding: max(52px, calc(env(safe-area-inset-top, 0px) + 44px)) 18px 12px !important; 
+  /* ★★★ 3.21.29：顶部留白从 max(52, safe+44) 收到 safe+10 —— 原文案自己写的
+     「加大顶部安全区兜底」在状态栏 40px 的机器上算出来是 84px，比状态栏本身还高出一倍多。 */
+  padding: calc(env(safe-area-inset-top, 0px) + 10px) 18px 8px !important; 
   pointer-events: none; 
 }
 .topbar > * {
   pointer-events: auto;
 }
 
-/* ── 内容区增加顶部留白，防止初始加载时被顶栏盖住，并拉开间距 ── */
+/* ── 内容区增加顶部留白，防止初始加载时被顶栏盖住 ──
+   ★★★ 3.21.29：原来写的是 `calc(max(52, safe+44) + 70)`，在状态栏 40px 的机器上 = 154px，
+   顶栏底下空出一大块。现在顶栏收成 safe+10，内容只要「顶栏实际高度（safe+10+46+8）
+   + 8px 呼吸」即可 ⇒ safe + 72。比原来少了 80px 左右。 */
 .content { 
-  /* 顶栏真实高度约为 max(...) + 44px，这里再加 70px 留出充足呼吸空间 */
-  padding-top: calc(max(52px, calc(env(safe-area-inset-top, 0px) + 44px)) + 70px) !important; 
-  padding-bottom: 120px !important; 
+  padding-top: calc(env(safe-area-inset-top, 0px) + 72px) !important; 
+  padding-bottom: 96px !important; 
   touch-action: pan-y !important; 
 }
 
 /* ── 兼容报警条：若有报警提示，推至顶栏下方，避免被遮挡 ── */
 .alarm-bar:not([hidden]) {
-  margin-top: calc(max(52px, calc(env(safe-area-inset-top, 0px) + 44px)) + 10px) !important;
+  /* ★★★ 3.21.29：跟随顶栏收紧（原 max(52, safe+44)+10 同样偏高）。 */
+  margin-top: calc(env(safe-area-inset-top, 0px) + 62px) !important;
   position: relative;
   z-index: 90;
 }

@@ -324,6 +324,13 @@
             android:name=".BgRecheckReceiver"
             android:exported="false" />
 
+        <!-- ★★★ 3.21.37（用户 2026-11-06）：「每天早上 6 点、晚上 7 点，定时检查一次服务器更新」。
+             到点只做三件事：拉更新清单 / 拉更新日志 / 拉常见问题；不建服务、不进通知栏。
+             闹钟由本应用自己的 PendingIntent 投递 ⇒ exported=false 足够。 -->
+        <receiver
+            android:name=".DailyCheckReceiver"
+            android:exported="false" />
+
         <!-- ★★★ 3.21.15（用户 2026-11-04）：**插拔充电器** —— 「充电时停止采集」的即时开关。
 
              POWER_CONNECTED / DISCONNECTED 在 Android 8+ 隐式广播豁免名单里，静态注册能收到。

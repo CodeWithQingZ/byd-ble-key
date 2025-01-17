@@ -161,13 +161,18 @@ object UpdateChecker {
      *               false = 自动检查：受节流与"已忽略"约束，**条件不满足时直接不回调**。
      * @param cb 结果 JSON（见下方注释）
      */
-    fun check(ctx: Context, manual: Boolean, cb: (JSONObject) -> Unit) {
+    /**
+     * ★ 3.21.37：加 [force] —— 「每天 6:00 / 19:00 定时检查」必须能绕过 24 小时节流，
+     *   否则晚上 7 点那次永远被早上 6 点那次挡掉（两次间隔只有 13 小时）。
+     *   force 只影响节流判断，其余按「自动检查」处理（同版本不会重复打扰）。
+     */
+    fun check(ctx: Context, manual: Boolean, force: Boolean = false, cb: (JSONObject) -> Unit) {
         val app = ctx.applicationContext
         val curVc = currentVersionCode(app)
         val curVn = currentVersionName(app)
 
         val now = System.currentTimeMillis()
-        if (!manual) {
+        if (!manual && !force) {
             // 自动检查的节流：24 小时内查过就不再查（失败也计时 —— 网络差时别每开一次 App 都打）
             val last = try { prefs(app).getLong(K_LAST_CHECK, 0L) } catch (_: Throwable) { 0L }
             if (now - last < AUTO_INTERVAL_MS) return

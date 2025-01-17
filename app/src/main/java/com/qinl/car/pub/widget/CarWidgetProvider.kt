@@ -74,6 +74,13 @@ class CarWidgetProvider : AppWidgetProvider() {
         const val ACTION_TOGGLE_TITLE = "com.qinl.car.pub.widget.TOGGLE_TITLE"
         const val EXTRA_CMD = "cmd"
 
+        /**
+         * ★ 3.21.45 防误触：槽位下标（0..3）。PendingIntent 发出去以后拿不到 requestCode，
+         * 「第二次点的是不是同一颗」只能靠这个 extra 判 —— 同一动作可能配在两个槽上
+         * （比如 1 号锁车、4 号也锁车），只比对动作名会串。
+         */
+        const val EXTRA_SLOT = "slot"
+
         /** 台账/通知里的来源标记（与锁屏卡「锁屏卡」同性质） */
         private const val TRIGGER = "桌面小组件"
 
@@ -145,6 +152,41 @@ class CarWidgetProvider : AppWidgetProvider() {
         /** 当前控车中的动作（用于按钮显示「…」淡态）；null = 无 */
         @Volatile private var busyCmd: String? = null
         @Volatile private var busyCmdAt: Long = 0L
+
+        // ── ★ 3.21.45 防误触：待确认的那一颗 ─────────────────────────────
+        //
+        // 用户 2026-11-06：「桌面卡片 能不能也设置一个防误触功能…这个不能和APP首页的那个
+        // 防误触按钮通用 要分开」+「第四颗按钮不是可以自定义吗？所以也得加」。
+        //
+        // 交互 = **二次点击**：开着时点第一下只把这一颗变成"待确认"（强调色底 + 「再点一次」），
+        // 3 秒内再点同一颗才真执行；超时 / 点了别颗 = 取消，一个命令都不发。
+        // 下排 4 颗全纳入，含「走近解锁 / 临时下车 / 拉门上电 / 后台采集」这些本机开关。
+        @Volatile private var pendCmd: String? = null
+        @Volatile private var pendSlot: Int = -1
+        @Volatile private var pendAt: Long = 0L
+
+        /** 只用来做主线程的定时重绘（真正判定靠 [pendAt] 时间戳，Handler 丢了也能自愈） */
+        private val pendHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+        private fun clearPending() {
+            pendCmd = null
+            pendSlot = -1
+            pendAt = 0L
+        }
+
+        /**
+         * 该动作 / 该槽是否正处于待确认态。**超时即失效** —— 不依赖定时器清状态：
+         * 广播拉起进程、Handler 还没跑就又被点一下这类时序，也能得到正确答案。
+         */
+        private fun pendingSlotOf(action: String): Int {
+            val c = pendCmd ?: return -1
+            if (c != action) return -1
+            if (System.currentTimeMillis() - pendAt > WidgetCfg.CONFIRM_WINDOW_MS) {
+                clearPending()
+                return -1
+            }
+            return pendSlot
+        }
 
         /** 车况缓存 prefs —— 与 WebBridge.briefPrefs 同文件同键（qinl_runtime/last_brief） */
         private fun prefs(ctx: Context) =
@@ -454,6 +496,12 @@ class CarWidgetProvider : AppWidgetProvider() {
             val tireBad: Boolean = false,
             /** 「左前 --」×4 —— ★ 3.20.67 起拆成 4 个独立值（右栏一行一个轮子，与左栏 5 枚胶囊同高）。 */
             val tire4: Array<String> = arrayOf("左前 --", "右前 --", "左后 --", "右后 --"),
+            /**
+             * ★ 3.21.45 防误触：正处于「待确认」的槽位（点过一下、还没到 3 秒）。
+             * 渲染时换成强调色底 + 露出「再点一次」小字；长度恒为 [WidgetCfg.SLOT_N]。
+             * 放在**末尾**：工厂用位置参数构造，插中间会顶掉后面所有实参。
+             */
+            val ask: BooleanArray = BooleanArray(WidgetCfg.SLOT_N),
         )
 
         /**
@@ -637,6 +685,17 @@ class CarWidgetProvider : AppWidgetProvider() {
             val tire4 = tireFour(b)
             val (tireSt, tireBad) = tireStatus(b)
 
+            // ④.8 ★ 3.21.45 防误触：哪一颗在等「第二下」。开关关着 ⇒ 恒 false（老观感一字不改）。
+            val askArr = BooleanArray(WidgetCfg.SLOT_N)
+            try {
+                if (WidgetCfg.confirmCmd(ctx)) {
+                    for (i in 0 until WidgetCfg.SLOT_N) {
+                        if (cmd[i].isEmpty()) continue
+                        askArr[i] = pendingSlotOf(cmd[i]) == i
+                    }
+                }
+            } catch (_: Throwable) {}
+
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
                 vals, labs, bgRes, bgBmp,
@@ -645,6 +704,7 @@ class CarWidgetProvider : AppWidgetProvider() {
                 st, dark,
                 plate, linkBle,
                 tireSt, tireBad, tire4,
+                askArr,
             )
         }
 
@@ -926,17 +986,30 @@ class CarWidgetProvider : AppWidgetProvider() {
             val slotIcoIds = intArrayOf(
                 R.id.w_btn_1_ico, R.id.w_btn_2_ico, R.id.w_btn_3_ico, R.id.w_btn_4_ico,
             )
+            // ★ 3.21.45 防误触的「再点一次」小字（布局里 visibility=gone，只在待确认时露出）
+            val slotAskIds = intArrayOf(
+                R.id.w_btn_1_ask, R.id.w_btn_2_ask, R.id.w_btn_3_ask, R.id.w_btn_4_ask,
+            )
             for (i in 0 until WidgetCfg.SLOT_N) {
                 if (s.ico[i] == 0) continue
-                renderBtnIco(v, slotViewIds[i], slotIcoIds[i], s.ico[i], s.busy[i])
+                val ask = s.ask.getOrElse(i) { false }
+                renderBtnIco(v, slotViewIds[i], slotIcoIds[i], s.ico[i], s.busy[i], ask)
                 // ★ 3.20.31：本机开关「关」态 → 图标淡显（覆盖 renderBtnIco 里的 255；
                 //   「开」态保持 255，用户一眼能分辨开关状态，不用进 App 查）。
-                if (s.off.getOrElse(i) { false }) {
+                // ★ 3.21.45：待确认时**不淡显** —— 那一刻要让用户看清是哪一颗在等他点第二下。
+                if (!ask && s.off.getOrElse(i) { false }) {
                     try { v.setInt(slotIcoIds[i], "setImageAlpha", TOGGLE_OFF_ALPHA) } catch (_: Throwable) {}
                 }
+                try {
+                    // 正在执行那颗不上小字：命令都发出去了还催「再点一次」只会让人以为要点第三下
+                    v.setViewVisibility(
+                        slotAskIds[i],
+                        if (ask && !s.busy[i]) android.view.View.VISIBLE else android.view.View.GONE,
+                    )
+                } catch (_: Throwable) {}
                 // reqCode = 100+i（槽 101..104，固定不随配置变 —— 同槽换功能靠 FLAG_UPDATE_CURRENT
                 // 刷新 extra 实现「显示什么发什么」）；预览模式不挂（设置页里点按钮不该真控车）。
-                if (!preview) v.setOnClickPendingIntent(slotViewIds[i], cmdPi(ctx, s.cmd[i], 100 + i))
+                if (!preview) v.setOnClickPendingIntent(slotViewIds[i], cmdPi(ctx, s.cmd[i], 100 + i, i))
             }
 
             try {
@@ -1068,14 +1141,19 @@ class CarWidgetProvider : AppWidgetProvider() {
 
         /**
          * 图标按钮渲染（只有图标，无文字）。
-         * 控车中 = 淡背景 + 图标降透明度（等结果）；其余常态。
+         * 控车中 = 淡背景 + 图标降透明度（等结果）；待确认 = 强调色描边底（等第二下）；其余常态。
          */
         private fun renderBtnIco(
-            v: RemoteViews, btnId: Int, icoId: Int, icoRes: Int, busy: Boolean,
+            v: RemoteViews, btnId: Int, icoId: Int, icoRes: Int, busy: Boolean, ask: Boolean = false,
         ) {
             v.setImageViewResource(icoId, icoRes)
             v.setInt(btnId, "setBackgroundResource",
-                if (busy) R.drawable.widget_btn_busy_bg else R.drawable.widget_btn_bg)
+                when {
+                    // 控车中优先：真在跑的时候绝不能看起来像"还在等你点第二下"
+                    busy -> R.drawable.widget_btn_busy_bg
+                    ask -> R.drawable.widget_btn_confirm_bg
+                    else -> R.drawable.widget_btn_bg
+                })
             // 图标透明度：常态 255 / 控车中 90（≈35%）；setImageAlpha 在 RemoteViews 允许列表内
             try { v.setInt(icoId, "setImageAlpha", if (busy) 90 else 255) } catch (_: Throwable) {}
         }
@@ -1088,8 +1166,20 @@ class CarWidgetProvider : AppWidgetProvider() {
             return PendingIntent.getBroadcast(ctx, req, i, PI_FLAGS)
         }
 
-        private fun cmdPi(ctx: Context, action: String, req: Int): PendingIntent =
-            selfPi(ctx, ACTION_CMD, action, req)
+        /**
+         * 控车钮的 PendingIntent。
+         * ★ 3.21.45：多带一个 [EXTRA_SLOT] —— 防误触要判「第二次点的是不是**同一颗**」，
+         *   而广播收端拿不到 requestCode（系统不传），只能把槽位随 Intent 一起发。
+         *   filterEquals 不看 extras，同 reqCode 会复用同一个 PendingIntent 并由
+         *   FLAG_UPDATE_CURRENT 刷新 extras ⇒ 换功能后发的仍是当前动作，不会串。
+         */
+        private fun cmdPi(ctx: Context, action: String, req: Int, slot: Int = -1): PendingIntent {
+            val i = Intent(ctx, CarWidgetProvider::class.java)
+                .setAction(ACTION_CMD)
+                .putExtra(EXTRA_CMD, action)
+            if (slot >= 0) i.putExtra(EXTRA_SLOT, slot)
+            return PendingIntent.getBroadcast(ctx, req, i, PI_FLAGS)
+        }
 
         private fun openAppPi(ctx: Context): PendingIntent {
             val i = Intent(ctx, MainActivity::class.java)
@@ -1216,7 +1306,7 @@ class CarWidgetProvider : AppWidgetProvider() {
                     val hasAccount = try { BydLocal.isConfigured() } catch (_: Throwable) { false }
                     val hasWatch = try { WatchCloud.hasSession() } catch (_: Throwable) { false }
                     if (!hasAccount && !hasWatch) {
-                        setErr(ctx, "尚未授权：请先扫码授权（账户页→钥匙授权）或填比亚迪账号")
+                        setErr(ctx, "尚未授权：请先在账户页「钥匙授权」扫一次码")
                         return@launch
                     }
                     // ★★★ 2026-10-17：给整轮拉取加**硬超时** —— 超时也报出来，
@@ -1328,6 +1418,46 @@ class CarWidgetProvider : AppWidgetProvider() {
                     skipped = skipped,
                 ))
             } catch (_: Throwable) {}
+        }
+
+        /**
+         * ★★★ 3.21.45（用户 2026-11-06）：「桌面卡片 能不能也设置一个防误触功能…
+         *   这个不能和APP首页的那个防误触按钮通用 要分开」+「第四颗按钮不是可以自定义吗？所以也得加」。
+         *
+         * 卡片按钮点击的**唯一入口** —— 防误触门设在这里、不在 [doCommand] 里：
+         * [doCommand] 还会被别的路径调用（媒体卡片/自动流程共用执行器），拦在那儿会误伤。
+         *
+         * 判定：开着二次确认且能定位到槽位时，
+         *   · 这一颗还没进待确认 ⇒ 只标记 + 重绘（强调色底 +「再点一次」），**一个命令都不发**；
+         *   · 3 秒内又点同一颗 ⇒ 清标记，放行 → [doCommand]。
+         * 换颗点 / 超时 / 进程被杀 ⇒ 标记自然失效，同样不发任何命令（宁可少动，不可误动）。
+         *
+         * slot < 0 = 升级前留下的旧 PendingIntent（没带槽位）⇒ 判不了"同一颗"，直接放行。
+         */
+        private fun handleCmdClick(ctx: Context, action: String, slot: Int) {
+            if (action.isEmpty()) return
+            val app = ctx.applicationContext ?: ctx
+            val confirmOn = try { WidgetCfg.confirmCmd(app) } catch (_: Throwable) { false }
+            if (confirmOn && slot >= 0) {
+                val hit = pendingSlotOf(action) == slot
+                clearPending()                    // 无论命中与否都先清：命中=执行，未命中=换颗重新等
+                if (!hit) {
+                    pendCmd = action
+                    pendSlot = slot
+                    pendAt = System.currentTimeMillis()
+                    updateAll(app)
+                    // 到点自动退回常态。⚠ 真判定靠 [pendingSlotOf] 的时间戳，这里只是"到点补一帧"，
+                    //   Handler 丢了（进程被杀）也不会让按钮永久卡在待确认态。
+                    pendHandler.postDelayed({
+                        if (pendCmd == action && pendSlot == slot) {
+                            clearPending()
+                            updateAll(app)
+                        }
+                    }, WidgetCfg.CONFIRM_WINDOW_MS + 60)
+                    return
+                }
+            }
+            doCommand(ctx, action)
         }
 
         private fun doCommand(ctx: Context, action: String) {
@@ -1476,7 +1606,9 @@ class CarWidgetProvider : AppWidgetProvider() {
                         !p.getBoolean("widget_title_plate", false)).apply()
                     updateAll(context)
                 }
-                ACTION_CMD -> intent.getStringExtra(EXTRA_CMD)?.let { doCommand(context, it) }
+                ACTION_CMD -> intent.getStringExtra(EXTRA_CMD)?.let {
+                    handleCmdClick(context, it, intent.getIntExtra(EXTRA_SLOT, -1))
+                }
             }
         } catch (_: Throwable) {}
     }

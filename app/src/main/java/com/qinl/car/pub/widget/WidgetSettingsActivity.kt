@@ -103,6 +103,9 @@ class WidgetSettingsActivity : AppCompatActivity() {
         // ① —— ⓸ 卡片版式（★ 3.21.08：简约版 / 详情版）
         setupModeSection()
 
+        // ① —— ⓹ 按钮防误触（★ 3.21.45：桌面卡片专属，与首页那个不通用）
+        setupConfirmSection()
+
         // ② 车控功能 1..4
         buildSlotRows()
 
@@ -192,6 +195,55 @@ class WidgetSettingsActivity : AppCompatActivity() {
                     sync()
                     refreshPreview()
                     CarWidgetProvider.updateAll(this)
+                }
+            } catch (_: Throwable) {}
+        }
+        sync()
+    }
+
+    /**
+     * ★★★ 3.21.45（用户 2026-11-06）：「桌面卡片 能不能也设置一个防误触功能…
+     *   这个不能和APP首页的那个防误触按钮通用 要分开」+「第四颗按钮不是可以自定义吗？所以也得加」。
+     *
+     * 只落 prefs 里的 `confirm_cmd` 一个布尔，**与 App 首页的 `qinl_confirm_cmd` 毫无关系**：
+     * 首页那套是网页 localStorage + JS 弹确认框，这套是原生 prefs + 卡片二次点击，改一边不动另一边。
+     * 改完立刻刷预览 + 推桌面 —— 已经摆在桌面上的卡片当场换行为，不用删了重加。
+     */
+    private fun setupConfirmSection() {
+        val defs = listOf(
+            R.id.wsConfirmOff to false,
+            R.id.wsConfirmOn to true,
+        )
+        fun sync() {
+            val cur = try { WidgetCfg.confirmCmd(this) } catch (_: Throwable) { false }
+            defs.forEach { (id, on) ->
+                try {
+                    findViewById<com.google.android.material.button.MaterialButton>(id).apply {
+                        val sel = cur == on
+                        // 与「卡片版式」同款填充块：选中 = 强调色实底白字，未选中 = 卡片底 + 次级字
+                        cornerRadius = dp(18)
+                        strokeWidth = 0
+                        backgroundTintList = android.content.res.ColorStateList.valueOf(
+                            try { colorAttr(if (sel) R.attr.q_accent else R.attr.q_surface) }
+                            catch (_: Throwable) { android.graphics.Color.TRANSPARENT }
+                        )
+                        setTextColor(
+                            if (sel) android.graphics.Color.WHITE
+                            else try { colorAttr(R.attr.q_text_sub) }
+                            catch (_: Throwable) { android.graphics.Color.GRAY }
+                        )
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+        defs.forEach { (id, on) ->
+            try {
+                findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
+                    WidgetCfg.setConfirmCmd(this, on)
+                    sync()
+                    refreshPreview()
+                    CarWidgetProvider.updateAll(this)
+                    toast(if (on) "已开启：卡片按钮要点两下" else "已关闭：卡片按钮点一下直接执行")
                 }
             } catch (_: Throwable) {}
         }

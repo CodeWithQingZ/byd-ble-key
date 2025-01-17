@@ -655,6 +655,16 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_w_unlock" />
+
+                <TextView
+                    android:id="@+id/w_btn_1_ask"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:includeFontPadding="false"
+                    android:text="再点一次"
+                    android:textColor="@color/w_btn_ask"
+                    android:textSize="8sp"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <LinearLayout
@@ -673,6 +683,16 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_w_trunk" />
+
+                <TextView
+                    android:id="@+id/w_btn_2_ask"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:includeFontPadding="false"
+                    android:text="再点一次"
+                    android:textColor="@color/w_btn_ask"
+                    android:textSize="8sp"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <LinearLayout
@@ -691,6 +711,16 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_w_ac" />
+
+                <TextView
+                    android:id="@+id/w_btn_3_ask"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:includeFontPadding="false"
+                    android:text="再点一次"
+                    android:textColor="@color/w_btn_ask"
+                    android:textSize="8sp"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <LinearLayout
@@ -709,6 +739,16 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_w_off" />
+
+                <TextView
+                    android:id="@+id/w_btn_4_ask"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:includeFontPadding="false"
+                    android:text="再点一次"
+                    android:textColor="@color/w_btn_ask"
+                    android:textSize="8sp"
+                    android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

@@ -90,9 +90,23 @@ class BleAuthSession(
         const val WAKE_TO_APPRND_MS = 200L       // 唤醒① → AppRnd（参考 postDelayed 200ms）
         const val SECOND_WAKE_TO_VERSION_MS = 400L // 唤醒② → 版本帧（参考 postDelayed 400ms）
         const val RETRY_APPRND_MS = 200L         // keyState≠1 → 换 keyNo 重发 AppRnd 的间隔
+
+        /* ★★★ 3.21.30：**逐帧应答超时**（对应原厂 CommandDurationManager 的帧级预算）。
+           以前每一步的回包都靠 BleDirectSession 那个**全局 5 秒**看门狗兜底 ——
+           丢一帧就白等满 5 秒，然后销毁重建（再 3~8 秒）。弱信号下车机听不见手机时，
+           一轮失败成本 9~16 秒，元Pro 连 4 轮就是 40 秒。
+           现在每发一帧就起一个短表：正常往返 100~200ms，给 900ms 已经很宽松；
+           车机要做运算的那两步（口令 / 认证结果）给 1600ms。
+           超时立刻判失败交回去 → 同一条 GATT 上重跑整套，不重建客户端。 */
+        const val STEP_FAST_MS = 900L            // 版本 / KA / AppRnd 这类纯应答
+        const val STEP_SLOW_MS = 1_600L          // 口令帧 / DK 认证结果（车机要算）
     }
 
     @Volatile private var cancelled = false
+
+    /** ★ 3.21.30：本条会话是否已交过结论（成功/失败只许一次，防止超时表与正常分支重复回调）。 */
+    @Volatile private var finished = false
+
     private var sessionId = 0
     private var rx: ((ByteArray) -> Unit)? = null
 
@@ -123,11 +137,36 @@ class BleAuthSession(
 
     private fun detach() {
         rxToken++            // ★ 3.20.71：让已 post 进 handler 队列的旧回调立即失效
+        cancelStepTimeout()  // ★ 3.21.30：不再等这一步的回包了，短表一起撤
         rx?.let { io.detachRx() }
         rx = null
     }
 
     private fun alive(sid: Int) = !cancelled && sessionId == sid
+
+    /* ★★★ 3.21.30：逐帧应答超时表。
+       语义：**发出这一帧之后，多久之内必须收到对应 type 的回包**。
+       到点没收到 → 直接判这一步失败（fail），由上层决定同连接重跑还是断开。
+       只做超时检测，**不重发** —— 重发会在弱信号抖动时给车机塞两份帧，
+       3.20.71 已经踩过「每一步发两份 → 车机只认第一份 → 两侧错位 → 永不再回包」的坑。 */
+    private var stepTimer: Runnable? = null
+
+    private fun cancelStepTimeout() {
+        stepTimer?.let { handler.removeCallbacks(it) }
+        stepTimer = null
+    }
+
+    private fun armStepTimeout(sid: Int, label: String, timeoutMs: Long) {
+        cancelStepTimeout()
+        val token = rxToken
+        val r = Runnable {
+            stepTimer = null
+            if (!alive(sid) || rxToken != token || cancelled) return@Runnable
+            fail("$label 超时 ${timeoutMs}ms 无车机应答")
+        }
+        stepTimer = r
+        handler.postDelayed(r, timeoutMs)
+    }
 
     /**
      * 发起认证。
@@ -145,6 +184,7 @@ class BleAuthSession(
     ) {
         cancel()
         cancelled = false
+        finished = false
         val sid = ++sessionId
 
         try { BtJniUtils.clearVerifyCode() } catch (_: Throwable) {}
@@ -191,7 +231,7 @@ class BleAuthSession(
     }
 
     /**
-     * ★★★ 3.16.31（2026-10-17，测试车120 02:00:00:00:00:03 实机日志铁证）：
+     * ★★★ 3.16.31（2026-10-17，测试车14 02:00:00:00:00:03 实机日志铁证）：
      *   **keyNo 脏值自愈** —— 车机回 keyState=0x00 时不再直接判死，换槽位重试。
      *
      *   证据：同一台车、同一把 dk（15DB4A…C443）
@@ -206,7 +246,7 @@ class BleAuthSession(
      */
     private fun expectNewKeyRandomThenAuth(sid: Int, dk: String, cands: List<Int>, idx: Int, appRnd: ByteArray) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeExchangeRandom() }
-        attach(sid) { payload ->
+        attach(sid, "AppRnd 随机数应答", STEP_FAST_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val resp = RandomExchangeCmdResultResp()
@@ -235,7 +275,7 @@ class BleAuthSession(
             val goodAppRnd = appRnd
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
-                // ★★★ 3.16.2（2026-10-15，秦L 甘0000000 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
                 //   同一把 dk（指纹 E58434…），两版走出相反结果：
                 //     · 3.15.103 实发「软件手表算法」帧 → 车机 2bd8 payload=[1,255] 通过 → 控车成功；
                 //     · 3.16.1  实发「原厂 so」帧     → 车机 2bd8=60(96) 拒绝。
@@ -265,7 +305,7 @@ class BleAuthSession(
 
     private fun expectNewKeyAuthResult(sid: Int, dk: String, cands: List<Int>, idx: Int) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeNewBtKeyAuth() }
-        attach(sid) { payload ->
+        attach(sid, "DK 认证结果", STEP_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val r = try { BtJniUtils.parseAuthResultFrame(payload) and 0xFF } catch (_: Throwable) { -1 }
@@ -322,7 +362,7 @@ class BleAuthSession(
         if (f == null || f.isEmpty()) { fail("createVersionFrame null"); return }
         log("版本帧 len=${f.size} hex=${hex(f)}")
         val expect = codeOf { BtJniUtils.getBtResponseCodeVersion() }
-        attach(sid) { payload ->
+        attach(sid, "版本帧应答", STEP_FAST_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val ver = try { BtJniUtils.parseVersion(payload) } catch (_: Throwable) { -1 }
@@ -341,7 +381,7 @@ class BleAuthSession(
         if (f == null || f.isEmpty()) { fail("createKaFrame null"); return }
         log("KA 帧 len=${f.size} hex=${hex(f)}")
         val expect = codeOf { BtJniUtils.getBtResponseCodeKA() }
-        attach(sid) { payload ->
+        attach(sid, "KA 帧应答", STEP_FAST_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val g2 = try { BtJniUtils.parseG2(payload) } catch (_: Throwable) { -1 }
@@ -353,7 +393,7 @@ class BleAuthSession(
                 if (st != 0 && st != 0xFF) { fail("KA 应答 status[9]=0x${st.toString(16)}"); return@attach }
             }
             if (phone.isNullOrEmpty() || pwd.isNullOrEmpty()) { fail("KA 后需用户鉴权：缺 phone/pwd"); return@attach }
-            // ★★★ 3.16.17（2026-10-16 测试车148 实锤）★
+            // ★★★ 3.16.17（2026-10-16 测试车16 实锤）★
             //   老钥匙链路**不做** checkIkeyValid 本地自检拦截 —— 它的 crc 只对内置钥匙物料有效，
             //   真实扫码钥匙恒返回 0（当日日志 12/12 全 0）。在 KA 之后 fail+return 会把随后的
             //   「用户ID帧 / 口令帧」整条掐掉 ⇒ 车机永远收不到认证帧
@@ -395,7 +435,7 @@ class BleAuthSession(
         val expectType = codeOf { BtJniUtils.getBtResponseCodeBtKeyUserInfo() }
         val expectCtrl = codeOf { BtJniUtils.getBtReqCodePwdCheck() }
         log("口令帧已发；等认证应答（type 期望 0x${expectType.toString(16)} / ctrl 期望 0x${expectCtrl.toString(16)}）")
-        attach(sid) { payload ->
+        attach(sid, "口令帧认证应答", STEP_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             // ★ 3.16.17：认证阶段把每一帧都记下来 —— 车机认/拒的唯一证据就在这几行。
             log("认证阶段下行 type=0x${type.toString(16)} len=${payload.size}")
@@ -447,7 +487,17 @@ class BleAuthSession(
         }
     }
 
-    private fun attach(sid: Int, listener: (ByteArray) -> Unit) {
+    /**
+     * ★ 3.21.30：等回包 + 逐帧超时。
+     * @param label 这一步叫什么（日志用，超时行会带上）
+     * @param timeoutMs 多久没等到对应回包就判这一步失败；<=0 表示不设表（老行为）
+     */
+    private fun attach(
+        sid: Int,
+        label: String,
+        timeoutMs: Long,
+        listener: (ByteArray) -> Unit,
+    ) {
         detach()
         rx = listener
         val token = ++rxToken
@@ -456,14 +506,24 @@ class BleAuthSession(
                同一帧重复上报的第二份，是在第一份触发 detach 之前就排进队列的。 */
             handler.post { if (alive(sid) && rxToken == token) listener(payload) }
         }
+        if (timeoutMs > 0) armStepTimeout(sid, label, timeoutMs)
     }
 
     private inline fun codeOf(block: () -> Byte): Int =
         try { block().toInt() and 0xFF } catch (_: Throwable) { -1 }
 
-    private fun ok(detail: String) { onResult(true, detail) }
+    private fun ok(detail: String) {
+        if (finished) return
+        finished = true
+        cancelStepTimeout()
+        onResult(true, detail)
+    }
 
     private fun fail(detail: String) {
+        // ★ 3.21.30：一次会话只允许交一次结论 —— 超时短表和正常失败可能同时到点。
+        if (finished) return
+        finished = true
+        cancelStepTimeout()
         log("认证失败：$detail")
         onResult(false, detail)
     }

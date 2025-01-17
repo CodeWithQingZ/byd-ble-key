@@ -317,6 +317,59 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
+        <!-- ②e 按钮防误触（★★★ 3.21.45 用户 2026-11-06：「桌面卡片 能不能也设置一个防误触功能…
+             这个不能和APP首页的那个防误触按钮通用 要分开」+「第四颗按钮不是可以自定义吗？所以也得加」）
+             只作用于**桌面卡片下排 4 颗按钮**，与 App 首页「执行前确认」各存各的配置，互不影响。 -->
+        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+
+            <LinearLayout
+                style="@style/QinLCardBody"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="按钮防误触"
+                    android:textColor="?attr/q_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsConfirmOff"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="关闭（点一下就执行）"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsConfirmOn"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="开启（要点两下）"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="开启后：点卡片上的按钮，第一下只是让它变亮并冒出「再点一次」，3 秒内再点同一颗才真的执行；超过 3 秒或去点了别的按钮，这一下就作废，什么都不会发。\n下排 4 颗全部生效（包括第 4 颗你自定义的功能，走近解锁、临时下车这些开关也算）。\n和 App 首页那个「执行前确认」是两套，开这边不影响那边。"
+                    android:textColor="?attr/q_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <TextView style="@style/SectionHeader"
             android:text="车控功能" />
 

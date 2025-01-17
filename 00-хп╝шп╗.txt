@@ -1,5 +1,5 @@
-qinl-car 源码分享包（公开版 3.21.27，versionCode 646）
-===============================================
+qinl-car 源码分享包（公开版 3.21.47，versionCode 666）
+================================================
 
 Android 工程（Gradle），包名 com.qinl.car.pub。
 拿到之后按下面顺序看：
@@ -15,14 +15,14 @@ Android 工程（Gradle），包名 com.qinl.car.pub。
        bluetooth/              蓝牙链路：认证、帧、直连会话、联动链
        cloud/                  比亚迪云端接口
        widget/                 桌面小组件（两套版式）
-       wui/WebBridge.kt        原生 ↔ 前端桥（所有 JS 接口在这一处）
+       wui/WebBridge.kt        原生 <-> 前端桥（所有 JS 接口在这一处）
   7) app/src/main/jniLibs/     官方蓝牙库 .so（arm64-v8a / armeabi-v7a）
 
 编译（命令行，不需要 Android Studio）：
   设好 ANDROID_HOME 与 JAVA_HOME(17) 后，在工程根目录执行：
     gradle assembleRelease
   产物：app/build/outputs/apk/release/app-release.apk
-  ★ 正式发布前记得换掉 app/build.gradle 里的签名配置（本包不含任何密钥库）。
+  * 正式发布前记得换掉 app/build.gradle 里的签名配置（本包不含任何密钥库）。
 
 注意：
   · 本包不含任何账号、密码、控车 PIN、密钥库、日志、编译产物。

@@ -671,7 +671,22 @@ class BydBleSignClient private constructor(private val context: Context) {
         }
 
         // ② 等它到 LIVE（覆盖"退避中 / 正在重连"，催一把把退避掐掉）。
-        if (!awaitDirectLive(tag, DIRECT_READY_WAIT_MS)) {
+        //
+        //   ★★★ 3.21.32：这里加**等待耗时埋点**。现场最典型的失败是「判定已经成立、
+        //   链路还没起来」（客户截图：信号 -71dBm、走近判定成功、报"长连接未就绪"）。
+        //   慢就慢在等这一步 —— 但到底是等了 200ms 还是等满 6000ms 才失败，日志里看不出来。
+        //   现在等超过 500ms 就单独记一行，直接用来看「判定到发帧」的真实延迟分布。
+        val waitT0 = System.currentTimeMillis()
+        val liveOk = awaitDirectLive(tag, DIRECT_READY_WAIT_MS)
+        val waitedMs = System.currentTimeMillis() - waitT0
+        if (waitedMs >= 500L) {
+            com.qinl.car.pub.AppLog.add(
+                "$tag ⏱ 等链路 %.1fs → %s".format(
+                    waitedMs / 1000.0, if (liveOk) "LIVE，继续写帧" else "未就绪，本次放弃"
+                )
+            )
+        }
+        if (!liveOk) {
             val why = "蓝牙长连接未就绪（${BleDirectSession.statusText()}）→ 本次未发送，不另开连接"
             com.qinl.car.pub.AppLog.add("$tag $why")
             return Result.failure(Exception(why))

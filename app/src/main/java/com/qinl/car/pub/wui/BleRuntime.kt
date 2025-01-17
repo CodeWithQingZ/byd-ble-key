@@ -105,8 +105,8 @@ object BleRuntime {
     //             最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
     //
     //   背景（2026-10-26 三台车实证）：0x3D 车况帧不是每台车机都推 ——
-    //     测试车021 推（175 帧，拉门上电 6 次命中全成功）；
-    //     测试车039 / 测试车106 **一帧 0x3D 都没有**，35 次 op=0x01 查询连 0x2b 都不回。
+    //     测试车03 推（175 帧，拉门上电 6 次命中全成功）；
+    //     测试车04 / 测试车11 **一帧 0x3D 都没有**，35 次 op=0x01 查询连 0x2b 都不回。
     //     ⇒ 那些车上「蓝牙判据」永远没有输入，功能等于不存在。
     //   云端判据是给这类车留的第二条路：靠云端 `leftFrontDoor` 字段（0=关 / 1=开 / -1=未上报）。
     //
@@ -127,7 +127,7 @@ object BleRuntime {
      * ★★★ 3.20.31（用户 2026-10-27）：「**云端开门上电窗口期 60 秒，延迟 3 秒固定，
      *   不再显示延时自定义输入**」⇒ 延迟**固定 3000ms**，界面上那一行连同输入框一起删掉。
      *
-     *   为什么必须固定：diag-20261027-104653（测试车148）实测 —— 解锁那一刻 RSSI -69、人还在走，
+     *   为什么必须固定：diag-20261027-104653（测试车16）实测 —— 解锁那一刻 RSSI -69、人还在走，
      *   3 秒后开始拉、5 次共 8 秒全落在「还没到车门」的时段，读完就放弃；
      *   而 20dB 之后（10:45:22，人已在车内）窗早关了。让用户自己填「延迟」等于
      *   让他在不知道自己要多久走到车门前瞎猜，猜错的代价是这次上电完全不触发。
@@ -207,6 +207,14 @@ object BleRuntime {
 
     fun setTempPark(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(TEMP_PARK, on).apply()
+        // ★★★ 3.21.35：「临时下车·媒体蓝牙连着」是第四条停采条件，
+        //   开关一翻就得当场重判。不在这里触发的话：勾上后要等下一次心跳（1 分钟）
+        //   才停采、取消勾选要等下一次心跳才恢复 —— 用户体感就是「点了没反应」。
+        //   AutoPause 自己有防重入闸（syncing）与「意图没变就只修状态」，这里直接调安全。
+        try {
+            com.qinl.car.pub.AutoPause.sync(ctx, "临时下车开关" + (if (on) "开" else "关"))
+        } catch (_: Throwable) {
+        }
     }
 
     /** ★ 3.16.22「趋势解锁」是否开启（**默认关** —— 不动存量用户的既有行为）。 */
@@ -549,7 +557,14 @@ object BleRuntime {
      */
     fun bgPaused(ctx: Context): Boolean {
         if (userPauseOn(ctx)) return true
-        return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx)
+        // ★★★ 3.21.35：第四条 —— 「临时下车 + 媒体蓝牙连着」。
+        //   ⚠ **必须跟 [com.qinl.car.pub.AutoPause.active] 同步**。
+        //   这两个判据分工不同：`active` 是「该不该睡眠」的意图，
+        //   `bgPaused` 是服务内部「要不要起采集」的闸（onStartCommand / 看门狗 / 守护循环）。
+        //   只改 active 不改这里：每分钟一次的心跳会把服务拉起来、发现 bgPaused=false 就直接起采集 ——
+        //   睡眠被心跳一分钟打破一次，停采等于没停。
+        return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx) ||
+            com.qinl.car.pub.AutoPause.tempParkMediaActive(ctx)
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -611,9 +626,33 @@ object BleRuntime {
         pluggedAt = if (connected) System.currentTimeMillis() else 0L
     }
 
-    /** 充电停采是否**此刻生效** = 开关开着 且 正在充电。 */
+    /**
+     * ★★★ 3.21.31：**线还插着吗**（AC / USB / 无线，插着就算，不管电池此刻在不在充）。
+     *
+     * 现场（diag-20261105-192605 / 测试车12，19:15:58 插上充电）：
+     *   19:17:58 正好 120 秒复核到点 → 判「条件已解除」→ 退出休眠 → 19:19:08 / 19:19:28 连采两次车况。
+     *   而线一直插着（19:21:33 才拔）。
+     *
+     * 根因：原判据用 `BatteryManager.isCharging` —— 那是「电池此刻有没有电流进去」，
+     *   不是「线插着没有」。77% 电量 + 120W 快充在功率调整/温控/涓流阶段会短暂返回 false，
+     *   一瞬的 false 就足以让复核把休眠推翻。
+     *
+     * 改用 `ACTION_BATTERY_CHANGED` 粘性广播里的 `EXTRA_PLUGGED`：
+     *   0=未插，1=AC，2=USB，4=无线 —— 只要不为 0 就是插着，语义和用户说的「充电时」一致。
+     */
+    fun isPlugged(ctx: Context): Boolean = try {
+        if (pluggedRecently()) true
+        else {
+            val i = ctx.registerReceiver(
+                null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)
+            )
+            (i?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        }
+    } catch (_: Throwable) { false }
+
+    /** 充电停采是否**此刻生效** = 开关开着 且 线插着。 */
     fun chargePauseActive(ctx: Context): Boolean =
-        chargePauseOn(ctx) && isCharging(ctx)
+        chargePauseOn(ctx) && isPlugged(ctx)
 
     /** ★ 3.20.63：**用户总开关**是否关着（与 WiFi/定时那种"自动停"分开读）。
      *  只有总开关关的时候，WiFi 信号复核闹钟没必要排 —— 服务本来就该停，
@@ -694,7 +733,7 @@ object BleRuntime {
      * ⇒ 第 n 次的时刻 = 延迟 + (n-1)×间隔。要让最后一次不越过窗口：
      *   n_max = (窗 − 延迟) ÷ 间隔 = (60000 − 0) ÷ 1000 = **60 次**（最后一次落在 59s）。
      *
-     * ⚠ 3.20.31 之前是硬编码 5 次 ⇒ 8 秒读完就放弃，两起现场（测试车148 / 测试车039）
+     * ⚠ 3.20.31 之前是硬编码 5 次 ⇒ 8 秒读完就放弃，两起现场（测试车16 / 测试车04）
      *   都是「人还没走到车门，窗已经关了」。
      *
      * ★ 3.20.38 注：60 是**查询次数**；真采样次数约 30 次（每采到值要换新串号，见

@@ -1,11 +1,19 @@
 package com.qinl.car.pub
 
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -115,6 +123,9 @@ object MediaBtProbe {
         } catch (_: Throwable) {
             // 没授权 / 不支持 ⇒ 连接态恒为 false ⇒ 抑制自动回落到「不抑制」，安全方向
         }
+        // ★★★ 3.21.35：连接态缓存 + 断开广播。这是「临时下车停采」能醒得过来的唯一通道。
+        registerLinkReceiver(context.applicationContext)
+        refreshLink()
     }
 
     /**
@@ -139,7 +150,16 @@ object MediaBtProbe {
         }
     }
 
-    /** 服务销毁时调用（本版无可清资源，保留入口以免调用方改动）。 */
+    /**
+     * 服务销毁时调用。
+     *
+     * ★★★ 3.21.35：**这里故意不注销断开广播。**
+     * 「临时下车 + 媒体蓝牙连着」会叫 [com.qinl.car.pub.AutoPause] 进睡眠，
+     * 而睡眠路径（BleScanService.enterIdleMode）会调本方法 ——
+     * 若此时把广播注销掉，没有任何人会再发现媒体蓝牙断开，
+     * 采集就永远醒不过来（只能等 10 分钟保底那一次）。
+     * 广播本身一天响几次，常驻成本完全可忽略。
+     */
     fun stopProbe() { }
 
     // ───────────────────────────── 连接态查询 ─────────────────────────────
@@ -164,6 +184,102 @@ object MediaBtProbe {
             }
         }
         return false
+    }
+
+    // ───────────────── 3.21.35：连接态缓存 + 断开事件 ─────────────────
+
+    /**
+     * ★★★ 3.21.35：**连接态缓存**（广播维护）。
+     *
+     * 为什么必须缓存：「临时下车 + 媒体蓝牙连着 ⇒ 停采」要把它当判据，
+     * 而 [com.qinl.car.pub.AutoPause.active] 会被判定循环 / 心跳 / 每次 sync 反复调用。
+     * [a2dpConnected] 每次都是 `connectedDevices` 同步 binder 跨进程查询 ——
+     * 拿它当停采判据等于每秒一次 binder：停采本来是为了省电，判据自己先耗上了。
+     *
+     * 现在：A2DP/HFP 的 `ACTION_CONNECTION_STATE_CHANGED` 到达时用一次
+     * `connectedDevices` 重确（两个 profile 可能不同步，不能单看那一条广播的 state）；
+     * 缓存未初始化时同步查一次。
+     *
+     * ⚠ [onLinkLost] 是「停采期间唤醒采集」的唯一通道 ——
+     *   那时没有任何轮询在跑，只有这个广播会把进程叫醒。
+     *   所以 [stopProbe] **不能**注销它。
+     */
+    @Volatile private var linkCache = false
+    @Volatile private var linkKnown = false
+    @Volatile private var linkAt = 0L
+    @Volatile private var rxRegistered = false
+
+    /**
+     * 缓存最长存活时间。
+     *
+     * ⚠ 必须有这个 TTL，否则是**死锁**：若 ROM 把 A2DP 广播吞了（国产 ROM 常见），
+     *   缓存会永远停在「断开前」的 true ⇒ 永久停采、永不恢复，
+     *   而 10 分钟兜底 [com.qinl.car.pub.AutoPause.TEMPPARK_RECHECK_MS] 读的也是这份缓存，
+     *   救不了。加了 TTL 后，最坏情况退化成「最多多停 60 秒」，不会锁死。
+     */
+    private const val LINK_TTL_MS = 60_000L
+
+    /** 媒体蓝牙从「连着」变「断开」的那一瞬回调。 */
+    @Volatile var onLinkLost: (() -> Unit)? = null
+
+    /** 带缓存的连接态 —— 不查 binder；未初始化时先同步查一次。 */
+    fun mediaLinkedCached(): Boolean {
+        if (carMac().isEmpty()) return false
+        val now = SystemClock.elapsedRealtime()
+        if (!linkKnown || now - linkAt > LINK_TTL_MS) refreshLink()
+        return linkCache
+    }
+
+    /** 用一次同步查询刷新缓存（广播到达 / 绑定变更时调）。 */
+    fun refreshLink() {
+        linkCache = a2dpConnected()
+        linkKnown = true
+        linkAt = SystemClock.elapsedRealtime()
+    }
+
+    /** 广播监听：只关心绑定的那台车机。幂等（重复调用无害）。 */
+    private fun registerLinkReceiver(ctx: Context) {
+        if (rxRegistered) return
+        rxRegistered = true
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) {
+                val a = i?.action ?: return
+                if (a != BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED &&
+                    a != BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED
+                ) return
+                val mac = carMac()
+                if (mac.isEmpty()) return
+                // 不是绑定的那台车机（比如耳机 / 其他车）⇒ 不影响判据。
+                val dev = try {
+                    @Suppress("DEPRECATION")
+                    i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                } catch (_: Throwable) { null }
+                val addr = try { dev?.address?.uppercase() } catch (_: Throwable) { null }
+                if (addr != null && addr != mac) return
+                val before = linkCache
+                // ⚠ 不能直接用这条广播的 EXTRA_STATE：A2DP 断了但 HFP 还连着是常态，
+                //   只有 `connectedDevices` 才是两个 profile 合起来的真相。
+                refreshLink()
+                if (before && !linkCache) {
+                    AppLog.add("媒体蓝牙：断开（" + AppLog.maskId(mac) + "）→ 车辆应已下电，解除「临时下车」停采")
+                    try { onLinkLost?.invoke() } catch (_: Throwable) {}
+                } else if (!before && linkCache) {
+                    AppLog.add("媒体蓝牙：已连接（" + AppLog.maskId(mac) + "）")
+                    try { onLinkLost?.invoke() } catch (_: Throwable) {}
+                }
+            }
+        }
+        val f = IntentFilter().apply {
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+        }
+        try {
+            ContextCompat.registerReceiver(ctx, receiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (_: Throwable) {
+            // Android 12 及以下的兼容写法；两条都失败也不影响主链路 ——
+            // 只是「临时下车停采」会退回定时复核那条保底路径。
+            try { @Suppress("UnspecifiedRegisterReceiverFlag") ctx.registerReceiver(receiver, f) } catch (_: Throwable) {}
+        }
     }
 
     /**
@@ -254,6 +370,7 @@ object MediaBtProbe {
                 CredentialManager.put(CredentialManager.CAR_BT_NAME, name.trim())
             }
         } catch (_: Throwable) {}
+        refreshLink()
         syncState()
     }
 }

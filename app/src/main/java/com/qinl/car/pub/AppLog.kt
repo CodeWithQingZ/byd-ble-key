@@ -88,7 +88,29 @@ object AppLog {
         }
         synchronized(lines) {
             lines.add(line)
-            while (lines.size > MAX_LINES) lines.removeAt(0)
+            // ★★★ 3.21.33：**批量裁剪，不再逐条 removeAt(0)**。
+            //
+            //   旧写法：`while (lines.size > MAX_LINES) lines.removeAt(0)`
+            //   两个问题叠在一起：
+            //     ① `MAX_LINES` 是个 `get()` 属性，**每次 while 判断都要读一次
+            //        AdvancedConfig.int()** —— 而它底层是 `SharedPreferences.getString`
+            //        （HashMap 查找 + 同步 + 字符串 toIntOrNull）。日志刷满窗口后，
+            //        每写一条都要付一次这个开销，还带着全局 `synchronized(lines)` 锁。
+            //     ② `mutableListOf()` 是 ArrayList，`removeAt(0)` 要把后面 **8000 个引用
+            //        整体前移**（默认 log.maxLines=8000）。每写一条日志就搬一次 64KB。
+            //   日志 10 条/秒时这两项都不致命，但它们全发生在**持有全局锁**的情况下，
+            //   而 `AppLog.add` 的调用方大量在主线程 —— 与 WebView 桥调用（同步的
+            //   @JavascriptInterface）抢同一把锁，表现就是"滑动掉帧"。
+            //
+            //   现在：上限只读一次；**超出 10% 才裁一次**，一次裁到上限，
+            //   裁剪次数从「每条一次」降到「每 800 条一次」。
+            val cap = MAX_LINES
+            if (cap > 0 && lines.size > cap + (cap / 10)) {
+                val drop = lines.size - cap
+                val keep = lines.subList(drop, lines.size).toMutableList()
+                lines.clear()
+                lines.addAll(keep)
+            }
         }
         // ★ 3.14.16 恢复日志上云（用户指令「日志直接上云端，分析更快」）：
         //   批量低频 POST 到自己服务器的 /applog，静默失败不影响任何主链路。

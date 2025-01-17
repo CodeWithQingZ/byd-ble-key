@@ -136,7 +136,7 @@ object CloudCmdQueue {
         //   两边都没有 → 如实说明「还没授权」，并指出两条可行路径。
         if (!BydLocal.isConfigured() && !WatchQrService.hasSession()) {
             AppLog.add("控车→未授权（无账户登录、无扫码会话），不发送云端请求：$action")
-            cb.onDone(0, false, "", "尚未授权：请先扫码授权（账户页），或用比亚迪账户登录", false, 0L)
+            cb.onDone(0, false, "", "尚未授权：请先在账户页「钥匙授权」扫一次码", false, 0L)
             return
         }
         val id = ++seq

@@ -315,7 +315,7 @@ object BemfaMqtt {
      *   [CloudCmdQueue] 早就把 `WatchQrService.hasSession()` 当有效通道了（3.15.111），
      *   唯独这一处漏判 ⇒ MQTT 一个线程都不起 ⇒ 巴法云/米家**全部卡片永久离线**。
      *
-     *   实证（甘0000000 · 2026-10-17）：
+     *   实证（测试车 · 2026-10-17）：
      *     18:19:34 / 18:20:11 两行「小爱语音：未登录账户，不启动 MQTT」
      *     19:22:06 「自动锁车：… 但**未配云端账号** —— 仍试蓝牙」
      *     ⇒ 该车根本没账号，只有扫码会话；而 3.16.29 界面显示车况正常（走 WatchCloud）。
@@ -337,7 +337,7 @@ object BemfaMqtt {
         }
         if (!hasAccount && !hasQr) {
             if (running) stop()
-            AppLog.add("小爱语音：未登录账户，不启动 MQTT（已停止任何网络收发）")
+            AppLog.add("小爱语音：还没有授权（没有扫码会话），不启动 MQTT")
             return false
         }
         val u = uid()

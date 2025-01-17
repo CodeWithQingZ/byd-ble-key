@@ -55,6 +55,9 @@ object MediaCardCfg {
      */
     val MEDIA_CATALOG: List<String> = listOf(
         "unlock", "lock", "trunk_open",
+        /* ★ 3.21.36：桌面卡片 3.20.99 就加了「关后备箱」，这份手写目录一直没同步 ——
+           执行器（CarActionRunner）与 WidgetCfg.CATALOG 都支持，只是下拉里选不到。 */
+        "trunk_close",
         "ac_on", "ac_off", "find", "flash", "windows", "start", "off",
         TEMP_PARK, AUTO_TOGGLE, NEAR_TOGGLE, FAR_TOGGLE, DOOR_START_TOGGLE, BG_TOGGLE,
         NONE,

@@ -60,6 +60,9 @@ class BootReceiver : BroadcastReceiver() {
             ServiceWatchdogReceiver.schedule(context, 5_000L)
             // 兜底：三级阶梯（15s / 60s / 180s）—— 一发不成不代表不行
             ServiceWatchdogReceiver.scheduleLadder(context)
+            /* ★★★ 3.21.37：重启后 AlarmManager 里所有闹钟都被系统清空 ⇒
+             *   「每天 6:00 / 19:00 检查服务器更新」必须在这里重新排上，否则重启一次就哑了。 */
+            DailyCheckReceiver.schedule(context)
         } catch (t: Throwable) {
             AppLog.add("开机自启：拉起失败 → " + (t.message ?: t.javaClass.simpleName))
             Log.w(TAG, "onReceive 失败", t)

@@ -74,6 +74,7 @@ object ConfFile {
     private const val KEY_REPORT = "conf_file_restore_report"
     private const val KEY_REPORT_OK = "conf_file_restore_ok"
     private const val KEY_LS_PENDING = "conf_file_restore_ls"
+    private const val KEY_TRIES = "conf_file_restore_tries"
 
     /**
      * ★★★ 3.20.67（用户 2026-10-30）：「**app 首次安装第一次启动自动读取备份**」。
@@ -101,16 +102,121 @@ object ConfFile {
             return null
         }
         return try {
-            /* ★★★ 3.21.24：拿到「所有文件访问」就直接用 File API 写 —— 这是唯一能让备份
-               在**卸载后存活**的写法。MediaStore 那条路写出来的文件 owner 是本包，
-               卸载时会被 MediaProvider 连文件一起清掉（这正是"重装后又生成一个新文件"的成因）。 */
-            if (hasAllFiles()) saveDirect(ctx, json)
-            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveMediaStore(ctx, json)
-            else saveLegacy(ctx, json)
+            /* ★★★ 3.21.38：先写**免权限**那份（Android/media），它是"卸载重装 + 没授权"
+               唯一确定能读回来的副本 —— 详见 [mediaDir] 的说明。Download 那份照旧写，
+               两份互为兜底：media 被 ROM 清掉时靠 Download，Download 读不到时靠 media。 */
+            var path: String? = null
+            try {
+                path = saveMediaSide(ctx, json)
+            } catch (t: Throwable) {
+                AppLog.add("配置备份：写 Android/media 失败 ${t.javaClass.simpleName} ${t.message ?: ""}")
+            }
+            try {
+                /* ★★★ 3.21.24：拿到「所有文件访问」就直接用 File API 写 —— 这是唯一能让备份
+                   在**卸载后存活**的写法。MediaStore 那条路写出来的文件 owner 是本包，
+                   卸载时会被 MediaProvider 连文件一起清掉（这正是"重装后又生成一个新文件"的成因）。 */
+                val dl = if (hasAllFiles()) saveDirect(ctx, json)
+                else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) saveMediaStore(ctx, json)
+                else saveLegacy(ctx, json)
+                if (path == null) path = dl
+            } catch (t: Throwable) {
+                AppLog.add("配置备份：写 Download 失败 ${t.javaClass.simpleName} ${t.message ?: ""}")
+            }
+            path
         } catch (t: Throwable) {
-            AppLog.add("配置备份：写 Download 失败 ${t.javaClass.simpleName} ${t.message ?: ""}")
+            AppLog.add("配置备份：写盘失败 ${t.javaClass.simpleName} ${t.message ?: ""}")
             null
         }
+    }
+
+    // ── 免权限通道：Android/media/<pkg> ──────────────────────────────────
+
+    /**
+     * ★★★ 3.21.38（用户 2026-11-06「授权了文件管理，卸载之后配置还是不可以恢复」）：
+     *
+     * 真根因是**两条断链同时成立**，所以只开权限救不回来：
+     *
+     *   ① 重装后「所有文件访问」**被系统撤销**（特殊权限，卸载即清），[hasAllFiles] = false
+     *      ⇒ 直读 Download 那条路整条跳过。
+     *   ② 3.21.24 为了"让文件在卸载后存活"，[saveDirect] 会调 [detachFromMediaStore] 把
+     *      MediaStore 条目摘掉（`ContentResolver.delete` 连物理文件一起删）。条目没了，
+     *      而我们**没有声明 READ_EXTERNAL_STORAGE**（manifest 里 WRITE 也是 maxSdk=28），
+     *      Android 10+ 按包隔离 ⇒ MediaStore 查询返回 0 行，**不是异常，是空**。
+     *   ③ 空结果走到 [autoRestoreInner] 的"真的没有备份"分支 ⇒ 写死 done + first_boot
+     *      ⇒ [looksLikeFreshInstall] 永远 false，用户**之后再去授权也不会重试**。
+     *
+     * 修法：加一条**不依赖任何授权**的通道 —— `Android/media/<pkg>/`。
+     *   · 免权限：这是 App 自己的 media 目录，File API 直接读写，不需要 MANAGE / READ；
+     *   · 卸载不清：系统只清 `Android/data` 与 `Android/obb`，`Android/media` 保留；
+     *   · 重装首启即可读，不用用户先去点授权。
+     *
+     * ⚠ 不保证所有 ROM 都守规矩（个别定制 ROM 会顺带清 media）⇒ 所以是**双写**，
+     *   Download 那份仍是主备份，这条只是"更快、更稳、免授权"的那条命。
+     */
+    @Suppress("DEPRECATION")
+    private fun mediaDir(ctx: Context): File? = try {
+        ctx.getExternalMediaDirs()?.firstOrNull { it != null }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * ★ 3.21.38：启动时确保 media 副本存在。
+     *
+     * 场景：用户从 3.21.37 及更早升级上来，磁盘上只有 Download 里那份（owner=本包）。
+     * 如果他**升级后没改任何设置**就直接卸载，media 那份从来没被写过 —— 白修。
+     * 所以进程启动补一次。已有就跳过（不重复写盘）。
+     *
+     * @return true = 这次补写了
+     */
+    @Synchronized
+    fun ensureMediaCopy(ctx: Context): Boolean {
+        return try {
+            val d = mediaDir(ctx) ?: return false
+            val f = File(d, NAME)
+            if (f.exists() && f.length() > 0L) return false
+            val j = BemfaSync.snapshotJson(ctx)
+            if (j.isEmpty() || j.length < 8) return false
+            /* ⚠ 只在**真的配置过**的时候才落盘：全新安装的机器也会打出一份"默认配置"，
+               写下去之后重装会读回来并提示"已恢复"，其实一个值都没变 —— 那是骗人。
+               所以要求 cfg 里至少有一项。 */
+            val cfgN = try {
+                val o = org.json.JSONObject(j)
+                var n = 0
+                o.optJSONObject("cfg")?.let { c ->
+                    for (k in c.keys()) n += (c.optJSONObject(k)?.length() ?: 0)
+                }
+                n
+            } catch (_: Throwable) {
+                0
+            }
+            if (cfgN <= 0) return false
+            val p = saveMediaSide(ctx, j)
+            if (p != null) AppLog.add("配置备份：已在 Android/media 补建一份副本（$p）")
+            p != null
+        } catch (t: Throwable) {
+            AppLog.add("配置备份：补建 media 副本失败 ${t.javaClass.simpleName}")
+            false
+        }
+    }
+
+    private fun saveMediaSide(ctx: Context, json: String): String? {
+        val d = mediaDir(ctx) ?: return null
+        if (!d.exists() && !d.mkdirs()) return null
+        val f = File(d, NAME)
+        val tmp = File(d, "$NAME.tmp")
+        tmp.writeText(json, Charsets.UTF_8)
+        if (!tmp.renameTo(f)) {
+            f.writeText(json, Charsets.UTF_8)
+            tmp.delete()
+        }
+        return f.absolutePath
+    }
+
+    private fun loadMediaSide(ctx: Context): String? {
+        val d = mediaDir(ctx) ?: return null
+        val f = File(d, NAME)
+        return if (f.exists() && f.length() > 0L) f.readText(Charsets.UTF_8) else null
     }
 
     // ── 「所有文件访问」直写通道（卸载后仍存活）──────────────────────────
@@ -235,6 +341,17 @@ object ConfFile {
     fun load(ctx: Context): String? {
         lastLoadError = ""
         return try {
+            /* ★★★ 3.21.38：**免权限副本优先**。这是"卸载重装 + 用户还没授权"时唯一能读到的
+               一份（media 目录不需要任何权限）。文件不存在就往下走，不算异常。 */
+            val media = try { loadMediaSide(ctx) } catch (t: Throwable) {
+                lastLoadError = "media:" + t.javaClass.simpleName + " " + (t.message ?: "")
+                AppLog.add("配置备份：读 Android/media 失败 ${t.javaClass.simpleName}")
+                null
+            }
+            if (!media.isNullOrBlank()) {
+                AppLog.add("配置备份：读到 Android/media 副本（${media.length} 字符）")
+                return media
+            }
             /* ★★★ 3.21.24：有「所有文件访问」就**先直读** —— 那份是卸载后活下来的真备份；
                MediaStore 里那份（如果还有）是旧的、可能已被清掉。 */
             if (hasAllFiles()) {
@@ -356,20 +473,95 @@ object ConfFile {
      *
      * @return true = 真恢复了
      */
+    @Synchronized
     fun autoRestore(ctx: Context): Boolean {
         try {
-            return autoRestoreInner(ctx)
+            return autoRestoreInner(ctx, force = false)
         } finally {
             bootRestorePending = false
         }
     }
 
-    private fun autoRestoreInner(ctx: Context): Boolean {
-        if (!looksLikeFreshInstall(ctx)) {
-            AppLog.add("配置备份：本机不是首次启动 → 跳过自动恢复（Download/$NAME 不动）")
+    /**
+     * ★★★ 3.21.38：上次没恢复成功时，允许再来一次。
+     *
+     * 为什么必须有：3.21.24 之前的写法里，只要 [load] 返回 null（哪怕是因为**没权限、
+     * MediaStore 按包隔离查不到**这种"不是异常的空"），就会被当成"真的没有备份"，
+     * 当场写死 done —— 之后用户再去开「所有文件访问」也永远不会重试。
+     * 用户 2026-11-06 报的「授权了文件管理，卸载之后配置还是不可以恢复」就是这条。
+     *
+     * 调用点：进程启动（[QinlApp]）、用户从系统设置授权回来（WebBridge 的 confRestoreNow）。
+     * 上限 5 次，避免用户真的没备份时每次开机都白读一遍。
+     */
+    @Synchronized
+    fun retryIfPending(ctx: Context): Boolean {
+        return try {
+            if (bootRestorePending) return false
+            val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (sp.getLong(KEY_DONE, 0L) > 0L) return false
+            val tries = sp.getInt(KEY_TRIES, 0)
+            if (tries >= 5) {
+                AppLog.add("配置备份：已重试 $tries 次仍未恢复成功 → 不再自动重试")
+                return false
+            }
+            sp.edit().putInt(KEY_TRIES, tries + 1).apply()
+            AppLog.add("配置备份：上次没恢复成功 → 第 ${tries + 1}/5 次重试")
+            /* ★ 恢复期间必须重新关掉写盘闸门，否则前端的 bemfaArchive 会拿"还没恢复的
+               当前配置"把备份覆盖掉 —— 那正是 3.21.24 修掉的那条竞态。 */
+            bootRestorePending = true
+            try {
+                autoRestoreInner(ctx, force = true)
+            } finally {
+                bootRestorePending = false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * ★ 3.21.38：用户主动点「立刻从手机备份恢复一次」。
+     *
+     * 与 [retryIfPending] 的区别：不看次数上限（用户亲手点的，就给他试）；
+     * 但**恢复成功过就不再动** —— 否则会把用户现在改好的配置冲回旧存档。
+     *
+     * @return `{"ok":0/1,"already":0/1,"report":"…"}`
+     */
+    @Synchronized
+    fun restoreNow(ctx: Context): String {
+        val sp = try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        } catch (_: Throwable) {
+            null
+        }
+        val doneBefore = sp?.getLong(KEY_DONE, 0L) ?: 0L
+        val okBefore = sp?.getBoolean(KEY_REPORT_OK, false) ?: false
+        if (doneBefore > 0L && okBefore) {
+            return "{\"ok\":0,\"already\":1,\"report\":\"这台手机已经恢复过一次了\"}"
+        }
+        val ok = try {
+            bootRestorePending = true
+            autoRestoreInner(ctx, force = true)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            bootRestorePending = false      // 手动跑完也要放开写盘闸门
+        }
+        val report = try { sp?.getString(KEY_REPORT, "") ?: "" } catch (_: Throwable) { "" }
+        val err = lastLoadError
+        val j = org.json.JSONObject()
+            .put("ok", if (ok) 1 else 0)
+            .put("already", 0)
+            .put("report", if (report.isNotEmpty()) report else if (err.isNotEmpty()) "读取出错：$err" else "没有找到备份文件")
+        return j.toString()
+    }
+
+    private fun autoRestoreInner(ctx: Context, force: Boolean): Boolean {
+        if (!force && !looksLikeFreshInstall(ctx)) {
+            AppLog.add("配置备份：本机不是首次启动 → 跳过自动恢复（Android/media 与 Download 都不动）")
             return false
         }
-        AppLog.add("配置备份：判定为首次启动 → 开始查 Download/$NAME")
+        AppLog.add("配置备份：开始查备份（Android/media → Download → MediaStore）")
 
         /* 最多 3 次：只在"读取异常"时重试（文件不存在不重试，那是真的没有）。 */
         var raw: String? = null
@@ -384,12 +576,14 @@ object ConfFile {
         }
 
         if (raw == null) {
-            markFirstBoot(ctx)
             if (lastLoadError.isNotEmpty()) {
-                // 真读不出来：**不写 done**，只是这次没恢复成；下次清数据/重装还有机会
-                markFail(ctx, "读 Download 出错：$lastLoadError")
+                /* ★★★ 3.21.38：读**出错**时绝不能写 first_boot —— 那是"以后别再试了"的意思。
+                   只记失败并保留窗口，等下次进程启动 / 用户授权回来再走 [retryIfPending]。 */
+                markFail(ctx, "读备份出错：$lastLoadError")
+                AppLog.add("配置备份：读取出错，保留重试窗口（不写 first_boot）")
             } else {
-                markDone(ctx, "没有本地备份（Download/$NAME 不存在）", ok = false)
+                markFirstBoot(ctx)
+                markDone(ctx, "没有本地备份（Android/media 与 Download 都没有 $NAME）", ok = false)
             }
             return false
         }
@@ -407,7 +601,7 @@ object ConfFile {
 
         markFirstBoot(ctx)
         markDone(ctx, r.msg, ok = true)
-        AppLog.add("配置备份：✅ 已从 Download/$NAME 恢复 → ${r.msg}")
+        AppLog.add("配置备份：✅ 已从本地备份恢复（$NAME）→ ${r.msg}")
         // ★ 3.20.67：自定义图标是**文件**（filesDir/icon_custom.png），重装后没了；
         //   存档里带的是 192px 小样（qinl_runtime/icon_custom_b64）⇒ 恢复完立刻重建文件。
         try { com.qinl.car.pub.IconSwitcher.restoreCustom(ctx) } catch (_: Throwable) {}
@@ -427,6 +621,7 @@ object ConfFile {
                 .putLong(KEY_DONE, System.currentTimeMillis())
                 .putString(KEY_REPORT, report)
                 .putBoolean(KEY_REPORT_OK, ok)
+                .remove(KEY_TRIES)
                 .apply()
         } catch (_: Throwable) {}
     }
@@ -466,6 +661,29 @@ object ConfFile {
                 .toString()
         } catch (_: Throwable) {
             "{\"report\":\"\",\"ls\":\"\",\"ok\":0,\"pending\":0}"
+        }
+    }
+
+    /**
+     * ★ 3.21.38：设置页要能看见「到底恢复没恢复、为什么没恢复」。
+     * 原来只有一个开关状态，用户报"没恢复"时界面上什么都看不到，只能导出日志。
+     *
+     * @return `{"done":0/1,"ok":0/1,"report":"…","tries":n,"allFiles":0/1,"media":"<路径>"}`
+     */
+    fun stateJson(ctx: Context): String {
+        return try {
+            val sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val media = mediaDir(ctx)?.let { File(it, NAME).absolutePath } ?: ""
+            org.json.JSONObject()
+                .put("done", if (sp.getLong(KEY_DONE, 0L) > 0L) 1 else 0)
+                .put("ok", if (sp.getBoolean(KEY_REPORT_OK, false)) 1 else 0)
+                .put("report", sp.getString(KEY_REPORT, "") ?: "")
+                .put("tries", sp.getInt(KEY_TRIES, 0))
+                .put("allFiles", if (hasAllFiles()) 1 else 0)
+                .put("media", media)
+                .toString()
+        } catch (_: Throwable) {
+            "{\"done\":0,\"ok\":0,\"report\":\"\",\"tries\":0,\"allFiles\":0,\"media\":\"\"}"
         }
     }
 

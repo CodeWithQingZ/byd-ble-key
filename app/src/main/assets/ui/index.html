@@ -43,7 +43,7 @@
 
     <div class="tb-left">
 
-      <div class="tb-title" id="tbTitle">BYD 控车</div>
+      <div class="tb-title"><span id="tbTitle">BYD 控车</span><span class="ver-badge" id="tbVer">v--</span></div>
 
       <div class="tb-sub" id="tbSub">尚未获取车况</div>
 
@@ -87,7 +87,7 @@
 
              #page-settings 里。再点一次 ⚙️（或点底部任一标签）即离开设置页。 -->
 
-      <button class="icon-btn" id="btnSettings" title="设置（耗电分析 / 后台保活 / 关于 / 更新日志）">
+      <button class="icon-btn" id="btnSettings" title="设置（耗电分析 / 后台保活 / 常见问题 / 关于 / 更新日志）">
 
         <svg viewBox="0 0 24 24"><path fill-rule="evenodd" d="M10.61 5.75A6.4 6.4 0 0 1 13.39 5.75L13.46 3.73A8.4 8.4 0 0 1 16.82 5.12L15.44 6.6A6.4 6.4 0 0 1 17.4 8.56L18.88 7.18A8.4 8.4 0 0 1 20.27 10.54L18.25 10.61A6.4 6.4 0 0 1 18.25 13.39L20.27 13.46A8.4 8.4 0 0 1 18.88 16.82L17.4 15.44A6.4 6.4 0 0 1 15.44 17.4L16.82 18.88A8.4 8.4 0 0 1 13.46 20.27L13.39 18.25A6.4 6.4 0 0 1 10.61 18.25L10.54 20.27A8.4 8.4 0 0 1 7.18 18.88L8.56 17.4A6.4 6.4 0 0 1 6.6 15.44L5.12 16.82A8.4 8.4 0 0 1 3.73 13.46L5.75 13.39A6.4 6.4 0 0 1 5.75 10.61L3.73 10.54A8.4 8.4 0 0 1 5.12 7.18L6.6 8.56A6.4 6.4 0 0 1 8.56 6.6L7.18 5.12A8.4 8.4 0 0 1 10.54 3.73L10.61 5.75ZM12 8.7A3.3 3.3 0 1 1 12 15.3A3.3 3.3 0 1 1 12 8.7Z"/></svg>
 
@@ -782,7 +782,7 @@
 
           <!-- ★★★ 3.21.27（BLE5 多发射器）：环境源表 —— 现场判断「车上到底有几个发射器」就看这一行。 -->
           <div class="kv"><span class="kv-k">多发射器信号</span><span class="kv-v" id="ble5SrcV">—</span></div>
-          <div class="hint" id="ble5SrcHint">扫描不再把「附近别的比亚迪广播」直接丢掉 —— 用信号相关性认出<b>同一台车的第二个发射器</b>：靠近方向取最强值（任一发射器变强 = 人靠近车），<b>走远方向只用本车这一路</b>（不拖慢锁车）。判不出来时与旧版完全一致。参数在「高级设置 → BLE5 / 多发射器」。</div>
+          <div class="hint" id="ble5SrcHint">扫描不再把「附近别的比亚迪广播」直接丢掉 —— 用信号相关性认出<b>同一台车的第二个发射器</b>：靠近方向取最强值（任一发射器变强 = 人靠近车），<b>走远方向只用本车这一路</b>（不拖慢锁车）。判不出来时与旧版完全一致。<b>这个功能默认就是开着的，不用设</b>；上面那行显示的就是实时结果 —— 认出第二发射器时会标出来。</div>
 
           <div class="kv switch-row"><span class="kv-k">息屏取样本</span>
 
@@ -904,7 +904,7 @@
 
             兜里揣着、被身体挡住时信号会弱 10~15dB，贴到车边也不解锁 —— 那就打开它：<br>
 
-            解锁改用「趋势」判定，不要求信号到阈值线，但位置不能离谱、突变不算数。只放宽解锁，锁车方向不变。<br>
+            解锁改用「趋势」判定：只要窗内信号持续走近，位置到了进入阈值线就开，不再靠某一帧突然跳上来；位置不能离谱、突变不算数。<br>
 
             信号正常、解锁一直好用的机器<b>不用开</b>。
 
@@ -950,7 +950,8 @@
 
           <div class="hint" id="btSupHint">
 
-            媒体蓝牙连着车机时不自动解锁（只看连接状态）。只拦解锁，锁车照旧。
+            媒体蓝牙连着车机时不自动解锁（只看连接状态）。只拦解锁，锁车照旧。<br>
+勾了「临时下车」时，这里绑的车机媒体蓝牙还负责判断车有没有熄火（连着 = 没熄火 = 暂停采集）。
 
           </div>
 
@@ -1185,15 +1186,21 @@
 
                勾着它走近车边也要能开门（旧行为会把人拦在门外罚站）。 -->
 
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">临时下车</span>
+          <!-- ★★★ 3.21.47（用户 2026-11-06）：「临时下车，为啥下面有两条线？」——
+               这一行本身是 .switch-row（带 border-bottom），紧跟的「锁车报警铃声」块
+               .bgstop 又带 border-top，中间只隔 14px ⇒ 两条平行细线。
+               去掉本行那条，交接线交给 .bgstop 的 border-top（它本来就是"分节线"）。 -->
+          <div class="kv switch-row" style="margin-top:10px;border-bottom:0"><span class="kv-k">临时下车</span>
 
             <span class="switch" id="swTempPark"><i></i></span></div>
 
           <div class="hint" id="tempParkHint">
 
-            勾选后：确认车辆<b>未熄火</b>时，人离开不自动锁车，走近仍照常解锁。<br>
+            勾选后要满足下面<b>任意一条</b>，才「不自动锁车」：① 车辆未熄火（车况明确还着着车）；② 手机还连着车机的媒体蓝牙（连着 = 车还通着电）。<br>
 
-            熄火或读不到车况 → 豁免失效（宁可锁上）。手动按钮不受影响。
+            同时手机会<b>暂停采集</b>（不再读信号）——只要它还连着车机的媒体蓝牙，就说明人没走远、车也没熄火，这段时间没有任何判定要做。<br>
+
+            两条都<b>不</b>成立（车已熄火、媒体蓝牙也已断开）＝ 人真的走了，<b>照常自动锁车</b>（宁可锁上，不留安全缺口）。没绑车机媒体蓝牙时只剩①这一条；车况读不到也按已熄火处理。走近解锁不受影响，照样开门；手动按钮也不受影响。
 
           </div>
 
@@ -1281,7 +1288,7 @@
                  ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
 
                为什么要这个选项：0x3D 车况帧**不是每台车机都推**
-               （2026-10-26 三台车实测：测试车021 推；测试车039 / 测试车106 一帧都没有，
+               （2026-10-26 三台车实测：测试车03 推；测试车04 / 测试车11 一帧都没有，
                 op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
                云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
           <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
@@ -1850,7 +1857,7 @@
              原文案是 3.15.57 写的「App 在前台最耗电」，已经不符合现在的实现了：
              3.21.22 起有**休眠态** —— 服务活着但采集全停，那才是真正省电的状态；
              而"前台/后台"跟耗电没有直接因果关系，用户在后台照样在采集。 -->
-        <div class="hint" style="color:var(--danger);font-weight:600">⚡ 最费电 = 持续采集（保持蓝牙连接 + 反复读信号）；最省电 = 停采状态。停止采集的条件在「蓝牙 → WiFi / 定时 / 充电」里配。</div>
+        <div class="hint" style="color:var(--danger);font-weight:600">⚡ 最费电 = 持续采集（保持蓝牙连接 + 反复读信号）；最省电 = 停采状态。停采条件在「蓝牙 → WiFi / 定时 / 充电」，以及勾了「临时下车」且媒体蓝牙连着时。</div>
 
         <div class="kv" id="pwMode"><span class="kv-k">采集状态</span><span class="kv-v">--</span></div>
 
@@ -1883,6 +1890,8 @@
           <button class="btn-mini" id="btnConfAllFiles">去开启</button>
         </div>
         <div class="bgstop-v" id="confAllFilesState">读取中…</div>
+        <div class="bgstop-v" id="confBakState">上次恢复：读取中…</div>
+        <div class="conf-bak-act"><button class="btn-mini" id="btnConfRestore">从手机备份恢复一次</button></div>
         <div class="tune-tip" id="confAllFilesHint">
           开启「所有文件访问」后，备份会写成一个普通的 Download 文件（不再归本 App 所有），
           卸载 App 不会把它一起删掉，重装第一次开机就能自动读回来。<br>
@@ -2178,7 +2187,7 @@
 
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
 
-        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">用户</span></div>
+        <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
 
         <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
         <!-- ★★★ 3.20.68（用户 2026-10-30）：「好多人反馈说你添加那个抖音ID他找不到。点击一下复制」
@@ -2223,6 +2232,21 @@
 
            日志条下面自动露出「⬇ 下载」按钮（当前版本 / 没包的版本不显示）。 -->
 
+      <!-- ★★★ 3.21.37（用户 2026-11-06）：「把 q&a 文件在设置里面做一个常见问题解答按钮，
+           点开之后就是这个文件，把这个文件放到服务器，和日志一样，服务器更新」。
+           内容不内置，来自 <服务器>/qa（见 DocsStore.kt），作者改服务器上的 qa.json 即刻生效。 -->
+      <div class="card">
+
+        <div class="sec-inline">常见问题</div>
+
+        <div class="hint">解锁不灵、蓝牙连不上、后台被杀、小爱没反应…… 常见问题都写在这里。<b>内容从服务器取，随时会更新。</b></div>
+
+        <button class="btn btn-ghost" id="btnQa" type="button" style="width:100%;margin-top:10px">📖 打开常见问题</button>
+
+        <div class="hint" id="qaMeta" data-keep="1"></div>
+
+      </div>
+
       <div class="card">
 
         <div class="sec-inline">更新日志</div>
@@ -2231,7 +2255,7 @@
 
         <div class="log chg" id="chgBody">--</div>
 
-        <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。<b>想装回老版本，点日志条下面的「⬇ 下载」</b>（安卓需先在系统里卸载本 App 再装）。</div>
+        <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。<b>这份日志来自服务器，打开 App 时自动取最新的</b> —— 作者补改文案不用发新版本。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。<b>想装回老版本，点日志条下面的「⬇ 下载」</b>（安卓需先在系统里卸载本 App 再装）。</div>
 
       </div>
 
@@ -2251,11 +2275,11 @@
       </div>
 
       <div class="hint" style="margin-bottom:10px">
-        三条互相独立的「后台停扫」条件，<b>任一命中就停</b>：<br>
+        三种「后台停扫」条件，<b>任一命中就停</b>：<br>
         · <b>WiFi 场景</b>：连上这个 WiFi 且信号不弱于该场景自己的门槛；<br>
         · <b>定时场景</b>：在这个时段内（可跨夜，如 23:00 → 06:30）；<br>
         · <b>充电场景</b>：手机插着充电器（默认关，需在上面打开）。<br>
-        停扫期间不扫蓝牙、不做自动解锁/锁车，<b>后台动作全停</b>，这是最省电的状态。
+        停扫期间不扫蓝牙、不做自动解锁/锁车，<b>后台动作全停</b>，这是最省电的状态。<br>另外还有一条不在这里配：蓝牙页勾了「临时下车」且手机连着车机媒体蓝牙时，同样停采（车一熄火媒体蓝牙断开，立刻恢复）。
       </div>
 
       <div class="card">
@@ -2285,7 +2309,7 @@
           <span class="switch" id="swChargePause"><i></i></span></div>
         <div class="tune-tip" style="margin-top:6px">
           与上面两条（WiFi / 定时）并列，<b>任一命中就停</b>。停采期间插拔充电器即时生效；
-          若系统吞广播，15 分钟内也会自己复核一次。
+          若系统吞广播，2 分钟内也会自己复核一次。
         </div>
       </div>
 
@@ -2692,7 +2716,7 @@
       <button class="cfm-btn ghost" id="cfmCancel" type="button">取消</button>
       <button class="cfm-btn go" id="cfmOk" type="button">确认</button>
     </div>
-    <div class="cfm-tip">可在「设置 → 控车防误触」里关掉这个确认</div>
+    <div class="cfm-tip">可在「车辆控制」标题行右侧的小开关关掉这个确认</div>
   </div>
 </div>
 
@@ -2745,6 +2769,26 @@
       <button class="btn btn-ghost" id="btnSchedCancel" type="button">取消</button>
       <button class="btn btn-ghost" id="btnSchedClear" type="button">不用定时</button>
       <button class="btn btn-primary" id="btnSchedSave" type="button">保存</button>
+    </div>
+
+  </div>
+
+</div>
+
+<!-- ★★★ 3.21.37：常见问题弹层 —— 内容全部来自服务器，本页不留任何兜底文案。 -->
+<div class="sheet" id="sheetQa" hidden>
+
+  <div class="sheet-card" style="max-height:86vh;overflow-y:auto">
+
+    <div class="sheet-title" id="qaTitle">常见问题</div>
+
+    <div id="qaIntro" class="qa-intro" style="display:none"></div>
+
+    <div id="qaBody">--</div>
+
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnQaReload" type="button">重新加载</button>
+      <button class="btn btn-primary" id="btnQaClose" type="button">关闭</button>
     </div>
 
   </div>

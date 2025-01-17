@@ -16,13 +16,68 @@ import android.os.Bundle
  */
 class QinlApp : Application() {
 
+    private val LBL_MEM = "启动⓪·内存：系统回收 onTrimMemory="
+    private val LBL_PROC = "启动⓪·进程：本机第 "
+
+    /** ★★★ 3.21.34：“进程卡顿”核对之二 —— 系统内存回收等级。
+     *
+     *   进程被 lowmemorykiller 杀掉之前，系统几乎一定会先来 onTrimMemory。
+     *   记下等级与时刻，就能分辨“内存压力被杀”与“厂商/用户清理” ——
+     *   3.21.32 现场没有这条信息，只能看到进程反复冷启动。
+     *
+     *   ⚠ 限频 60 秒，且仅记 TRIM_MEMORY_RUNNING_LOW（15）以上的等级 ——
+     *     onTrimMemory 可能连续回调，每条都记会把日志刷没。
+     */
+    @Volatile private var lastTrimLogAt = 0L
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        try {
+            if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return
+            val now = System.currentTimeMillis()
+            if (now - lastTrimLogAt < 60_000L) return
+            lastTrimLogAt = now
+            val note = when (level) {
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "（临界，随时可能被杀）"
+                else -> "（偏低）"
+            }
+            AppLog.add(LBL_MEM + level + note)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         CrashHandler.install(this)
         // ★★★ 3.21.03：主线程卡顿看门狗 —— 卡住超过 2.5 秒就把主线程调用栈写进日志，
         //   下次「界面不刷新、点不动」时不用再猜，导出诊断日志直接看卡在哪个方法。
         try { MainThreadWatchdog.start() } catch (_: Throwable) {}
+
+        /* ★★★ 3.21.35：媒体蓝牙状态变化 → 当场重判停采。
+         *
+         *   「临时下车 + 媒体蓝牙连着」会让采集睡眠（AutoPause）。睡眠期间**没有任何轮询在跑** ——
+         *   能把它叫醒的只有两条路：① 这里的广播回调（即时）；② 10 分钟保底复核（慢）。
+         *   车主实测：**车一熄火媒体蓝牙立马断开** —— 所以这个回调就是「车熄火了，该恢复正常判定了」的信号。
+         *   ⚠ 连上的方向也要重判（本来在开采，这时勾着临时下车就该睡眠），所以两个方向都调。 */
+        try {
+            MediaBtProbe.onLinkLost = {
+                try {
+                    AutoPause.sync(this, "媒体蓝牙状态变化")
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
         // 版本号供日志使用（AppLog 里不能直接用 BuildConfig：AGP 8 默认关闭 buildConfig）
+        /* ★★★ 3.21.37（用户 2026-11-06）：
+         *   「更新日志不内置固定死，每次打开 APP 拉一下」「Q&A 也放服务器」
+         *   「每天早上 6 点、晚上 7 点，定时检查一次服务器更新」。
+         *   · 文档：每次进程起来拉一次（失败不清缓存，前端按状态显示"故障"或"上次的内容"）；
+         *   · 闹钟：这里兜一次（装机后第一次打开就把两颗钟排上），重启后由 BootReceiver 再排。 */
+        try { DocsStore.refreshAll(this, "启动", 10 * 60_000L) } catch (_: Throwable) {}
+        try { DailyCheckReceiver.schedule(this) } catch (_: Throwable) {}
+
         try {
             @Suppress("DEPRECATION")
             AppLog.appVersion = packageManager.getPackageInfo(packageName, 0).versionName ?: "未知"
@@ -73,6 +128,13 @@ class QinlApp : Application() {
             val app = this
             Thread({
                 try { com.qinl.car.pub.cloud.ConfFile.autoRestore(app) } catch (_: Throwable) {}
+                /* ★★★ 3.21.38（用户 2026-11-06「授权了文件管理，卸载之后配置还是不可以恢复」）：
+                   上次没恢复成功（当时没权限 / 文件还没同步过来 / 读取出错）时再来一次。
+                   3.21.24 之前这种情况会被当成"真的没有备份"写死 done，之后再授权也不重试。 */
+                try { com.qinl.car.pub.cloud.ConfFile.retryIfPending(app) } catch (_: Throwable) {}
+                /* ★ 3.21.38：从 3.21.37 及更早升级上来的机器，Android/media 那份还不存在。
+                   这里补建一次，否则"升级后没改任何设置就卸载"仍然会丢。 */
+                try { com.qinl.car.pub.cloud.ConfFile.ensureMediaCopy(app) } catch (_: Throwable) {}
             }, "conf-restore").start()
         } catch (_: Throwable) {
         }
@@ -261,6 +323,31 @@ class QinlApp : Application() {
         }
         // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
         AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
+
+        /* ★★★ 3.21.34：“进程卡顿”核对之一 —— 进程级启动计数 + 上个进程活了多久。
+         *
+         *   现场依据（diag-20261105-220229）：95 分钟里进程冷启动 17 次、服务创建 18 次，
+         *   最短间隔只有 9 秒。但日志里**没有任何一条能说明上一个进程活了多久** ——
+         *   因为进程被杀时内存里的 AppLog 全部丢失，只剩 flush 到磁盘的残片。
+         *   把启动时刻持久化到 prefs，下次冷启动一算差值，就能直接读出存活时长。
+         *   ⚠ 单独一行，不与“Application 就绪 v…”合并 —— 那行是现有分析脚本的版本判据，一个字符都不动。 */
+        try {
+            val sp = getSharedPreferences("qinl_runtime", MODE_PRIVATE)
+            val nowMs = System.currentTimeMillis()
+            val lastAt = sp.getLong("proc_boot_at", 0L)
+            val n = sp.getInt("proc_boot_count", 0) + 1
+            sp.edit().putLong("proc_boot_at", nowMs).putInt("proc_boot_count", n).apply()
+            if (lastAt > 0L && nowMs > lastAt) {
+                val lived = (nowMs - lastAt) / 1000
+                AppLog.add(
+                    LBL_PROC + n + " 次冷启动｜上一个进程活了 ${lived}s" +
+                        if (lived < 120) "（⚠ 存活不足 2 分钟，属反复重建）" else ""
+                )
+            } else {
+                AppLog.add(LBL_PROC + n + " 次冷启动（无历史时刻）")
+            }
+        } catch (_: Throwable) {
+        }
 
         // ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：
         //   **机型 + 保活体检**。单独一行、**不与上面那行合并** —— 上面「Application 就绪 v…」

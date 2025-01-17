@@ -192,15 +192,20 @@ object CarActionRunner {
         if (action == ACTION_TEMP_PARK) {
             val on = !BleRuntime.tempPark(app)
             BleRuntime.setTempPark(app, on)
-            AppLog.add("$trigger：临时下车 → ${if (on) "开" else "关"}（暂停走近解锁 + 离开锁车）")
+            // ★★★ 3.21.35：口径修正 —— 从 3.16.21 起「临时下车」**只拦锁车、不拦解锁**，
+            //   但旧文案一直写「暂停走近解锁 + 离开锁车」，让人以为解锁也被停了。
+            //   现在变成：暂停自动锁车；若媒体蓝牙连着（车未熄火），连采集一起暂停。
+            AppLog.add("$trigger：临时下车 → ${if (on) "开" else "关"}" +
+                if (on) "（暂停自动锁车；媒体蓝牙连着时连采集一起暂停）" else "（恢复自动控制）")
             CmdLogStore.add(app, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = ACTION_TEMP_PARK, cn = "临时下车",
                 via = "开关", ok = true,
-                detail = if (on) "已开启（暂停走近解锁 / 离开锁车）" else "已关闭（恢复自动控制）",
+                detail = if (on) "已开启（暂停自动锁车；媒体蓝牙连着时连采集一起暂停）"
+                else "已关闭（恢复自动控制）",
                 costMs = 0L, trigger = trigger, rssi = 0,
                 phone = CmdLogStore.phoneState(app)))
             ActionFeedback.report(app, ACTION_TEMP_PARK, true, "开关",
-                if (on) "临时下车已开启（暂停走近解锁 / 离开锁车）" else "临时下车已关闭（恢复自动控制）")
+                if (on) "临时下车已开启（暂停自动锁车）" else "临时下车已关闭（恢复自动控制）")
             return
         }
         if (action == ACTION_NEAR) {

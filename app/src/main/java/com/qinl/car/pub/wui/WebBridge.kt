@@ -178,11 +178,17 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     // ───────────────────────── 基础设施 ─────────────────────────
 
     private fun push(fn: String, payload: String) {
+        /* ★★★ 3.21.34：**JSON 转义挪到调用线程，不再占主线程。**
+         *   `onBleState` 是每秒一次的高频路径，`bleState()` 出来的 JSON 有 1~2KB。
+         *   原来整个 `JSONObject.quote()` 都在 `ui.post` 里 —— 等于每秒都在主线程
+         *   把它逐字符转义一遍，与 WebView 的布局/绘制抢同一个消息队列。
+         *   转义是无状态纯函数，放哪个线程都一样；只有 `evaluateJavascript` 必须主线程。
+         *   ⚠ 调用方有 BLE 线程也有主线程，两边都安全。 */
+        val lit = try { JSONObject.quote(payload) } catch (_: Throwable) { return }
         ui.post {
-            val lit = JSONObject.quote(payload)
-            web.evaluateJavascript(
-                "window.Q&&window.Q.$fn&&window.Q.$fn($lit);", null
-            )
+            try {
+                web.evaluateJavascript("window.Q&&window.Q.$fn&&window.Q.$fn($lit);", null)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -825,6 +831,32 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
+     * ★★★ 3.21.37（用户 2026-11-06）：「更新日志做成服务器实时更新的，不内置固定死，
+     * 每次打开 APP 拉一下。如果服务器不可用，就显示服务器故障，暂时不可用。」
+     *
+     * 返回两份文档的**缓存状态 + 正文**（同步读本地文件，不联网、不阻塞）：
+     *   { changelog:{state,at,err,bytes,body}, qa:{...} }
+     *   state = ok     拉到过，且最近一次也成功
+     *         = stale  有内容，但最近一次没拉到（前端显示内容 + 一行「服务器暂时连不上」）
+     *         = fail   什么都没有（首次安装 / 清过数据）→ 前端整块显示「服务器故障，暂时不可用」
+     *         = empty  还没开始拉
+     * 真正的网络请求在 [com.qinl.car.pub.DocsStore.refreshAll]（App 启动 / 6 点 / 19 点 / 用户重试）。
+     */
+    @JavascriptInterface
+    fun docs(): String = try {
+        com.qinl.car.pub.DocsStore.json(act)
+    } catch (t: Throwable) {
+        JSONObject().put("error", t.message ?: "docs failed").toString()
+    }
+
+    /** 前端那颗「重试」：触发一次后台拉取，立刻返回；结果要等下一次 docs() 才看得到。 */
+    @JavascriptInterface
+    fun refreshDocs(): String {
+        try { com.qinl.car.pub.DocsStore.refreshAll(act, "界面重试") } catch (_: Throwable) {}
+        return "ok"
+    }
+
+    /**
      * ★★★ 3.20.63（用户 2026-10-29 23:42「Wifi启停加入信号值判定」）：
      * 后台停扫的**实时状态**，给设置页那行灰字用（3 秒一刷，只在页面可见时调）。
      *
@@ -866,6 +898,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         out.put("sched", if (BleRuntime.schedPauseActive(act)) 1 else 0)
         // ★ 3.21.15：第三条停采条件（充电）—— 前端「现在」那行据此显示"手机充电中"
         out.put("charge", if (BleRuntime.chargePauseActive(act)) 1 else 0)
+        /* ★ 3.21.36：第四条停采条件（临时下车 + 媒体蓝牙连着）。前端「现在」那行要有话可说，
+           否则界面会写着「照常扫描」，而服务其实已经休眠 —— 用户只会以为功能坏了。 */
+        out.put("temp", if (com.qinl.car.pub.AutoPause.tempParkMediaActive(act)) 1 else 0)
         out.put("chargeOn", if (BleRuntime.chargePauseOn(act)) 1 else 0)
         out.put("charging", if (BleRuntime.isCharging(act)) 1 else 0)
         out.put("paused", if (BleRuntime.bgPaused(act)) 1 else 0)
@@ -1371,7 +1406,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             if (bleAlreadyServed(blePushed, "未登录账户 / 无扫码会话")) return
             push("onStatus", JSONObject().apply {
                 put("ok", false)
-                put("err", "尚未授权：请先扫码授权（账户页 → 钥匙授权），或用比亚迪账户登录")
+                put("err", "尚未授权：请先在账户页「钥匙授权」扫一次码")
             }.toString())
             return
         }
@@ -4708,10 +4743,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         "0"
     }
 
-    /** 手机此刻是否在充电（界面用来解释"为什么现在停着"）。 */
+    /** 手机此刻是否插着充电（界面用来解释"为什么现在停着"）。★ 3.21.31：与停采判据同源，都看"线插着没有" */
     @JavascriptInterface
     fun phoneCharging(): String = jbool(try {
-        BleRuntime.isCharging(act)
+        BleRuntime.isPlugged(act)
     } catch (_: Throwable) { false })
 
     /**
@@ -4805,6 +4840,32 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         "1"
     } catch (_: Throwable) {
         "0"
+    }
+
+    /**
+     * ★★★ 3.21.38：让用户自己点一次「从手机备份恢复」。
+     *
+     * 为什么必须给这个口子：卸载重装后「所有文件访问」会被系统撤销，首次开机那一刻读不到
+     * Download 里的备份，旧代码会当场判死（写 done），用户**之后再去授权也永远不重试**。
+     * 现在改成：判定失败时保留窗口，用户授权回来点这个按钮就能当场恢复。
+     *
+     * 同步执行（读一个小 JSON + 写 prefs，几十毫秒），前端拿到结果直接弹 toast。
+     * @return `{"ok":0/1,"already":0/1,"report":"…"}`
+     */
+    @JavascriptInterface
+    fun confRestoreNow(): String = try {
+        com.qinl.car.pub.cloud.ConfFile.restoreNow(act)
+    } catch (t: Throwable) {
+        AppLog.add("配置备份：手动恢复异常 ${t.javaClass.simpleName}")
+        "{\"ok\":0,\"already\":0,\"report\":\"恢复过程出错\"}"
+    }
+
+    /** `{"done","ok","report","tries","allFiles","media"}` —— 设置页用它显示真实状态。 */
+    @JavascriptInterface
+    fun confBakState(): String = try {
+        com.qinl.car.pub.cloud.ConfFile.stateJson(act)
+    } catch (_: Throwable) {
+        "{\"done\":0,\"ok\":0,\"report\":\"\",\"tries\":0,\"allFiles\":0,\"media\":\"\"}"
     }
 
     /** 跳到系统的「所有文件访问」授权页（本 App 的详情页）。 */    @JavascriptInterface

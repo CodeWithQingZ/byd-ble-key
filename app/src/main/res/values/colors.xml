@@ -49,6 +49,10 @@
     <color name="w_label">#7A8AA0</color>           <!-- 车况标签：灰蓝 -->
     <color name="w_btn_bg">#0D102038</color>        <!-- 按钮底：深 5% -->
     <color name="w_btn_bg_busy">#07102038</color>   <!-- 按钮底（控车中）：深 2.7% -->
+    <!-- ★ 3.21.45 防误触「再点一次」小字 + 待确认按钮底/描边（浅色档） -->
+    <color name="w_btn_ask">#00806E</color>
+    <color name="w_btn_confirm_bg">#1A00A08A</color>
+    <color name="w_btn_confirm_stroke">#6600A08A</color>
     <color name="w_btn_txt">#2A3B52</color>         <!-- 按钮文字 -->
     <color name="w_btn_txt_busy">#662A3B52</color>  <!-- 按钮文字（控车中）40% -->
     <color name="w_refresh">#8A9AAE</color>         <!-- 刷新图标 -->

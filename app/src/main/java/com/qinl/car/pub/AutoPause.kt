@@ -67,7 +67,29 @@ object AutoPause {
     fun active(ctx: Context): Boolean =
         com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) ||
             com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) ||
-            com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx)
+            com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) ||
+            tempParkMediaActive(ctx)
+
+    /**
+     * ★★★ 3.21.35：**第四条 —— 「临时下车」且媒体蓝牙还连着 ⇒ 停采。**
+     *
+     * 前提（车主实测确认，2026-11-05）：**车机一熄火，媒体蓝牙立马断开；**
+     * **不熄火则一直保持连接**。于是「媒体蓝牙连接态」就等价于「车辆是否通电」：
+     *
+     *   · 连着  ⇒ 车没熄火 ⇒ 人临时下车但还在车边 ⇒ 判定链这段时间**没有任何决定要做**
+     *            （不用判走近、也不用判走远）⇒ 停了不损失功能，反而避开了
+     *            「人蹲后备箱整理东西，RSSI 拖在阈值上下定」这类误动作；
+     *   · 断开  ⇒ 车已下电 ⇒ 本场景结束 ⇒ 断开广播当场把采集叫醒（见 [MediaBtProbe.onLinkLost]），
+     *            然后走原来的判定链（屋里走远 → 判定锁车；回来 → 正常解锁）。
+     *
+     * ⚠ 这不是「无条件停采」：没绑媒体蓝牙 / 媒体蓝牙没连 ⇒ 判据不成立，
+     *   一切照旧。这也是为什么它只能建立在「熄火即断」这个实测前提上。
+     */
+    fun tempParkMediaActive(ctx: Context): Boolean = try {
+        com.qinl.car.pub.wui.BleRuntime.tempPark(ctx) && MediaBtProbe.mediaLinkedCached()
+    } catch (_: Throwable) {
+        false
+    }
 
     private fun hadActive(ctx: Context): Boolean = try {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO, false)
@@ -146,6 +168,13 @@ object AutoPause {
                         AppLog.add("停采原因：手机正在充电（已开「充电时停止采集」）")
                     }
                 } catch (_: Throwable) {}
+                // ★★★ 3.21.35：第四条停采——临时下车 + 媒体蓝牙连着。
+                try {
+                    if (tempParkMediaActive(app)) {
+                        AppLog.add("临时下车：媒体蓝牙连着 ⇒ 车未熄火，人就在车边 ⇒ 暂停采集（断开即恢复）")
+                    }
+                } catch (_: Throwable) {}
+                try { scheduleTempParkRecheck(app) } catch (_: Throwable) {}
                 // ★ 3.20.63：把"为什么停"写清楚（SSID / 信号值 / 门槛）。
                 try {
                     if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(app)) {
@@ -159,6 +188,7 @@ object AutoPause {
                 // ── 解除 ──
                 cancelWifiRecheck(app)
                 cancelChargeRecheck(app)
+                cancelTempParkRecheck(app)
                 // ★ 3.20.68：停采结束，交回服务内 MotionGate（同一个传感器不挂两份监听）
                 try { MotionWake.disarm(app) } catch (_: Throwable) {}
                 if (!userOff) {
@@ -284,7 +314,12 @@ object AutoPause {
             if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val pi = wifiRecheckBcPi(ctx) ?: return
-            val gap = recheckIntervalMs(ctx)
+            val gap = recheckIntervalMs(
+                ctx,
+                chargeStop = com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx),
+                wifiStop = true,
+                schedStop = com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx)
+            )
             // ★★★ 3.20.72（用户「WiFi 定时停扫 只有 App 开着才有反应，关了 App 就没动静」）：
             //   原 setAndAllowWhileIdle 不要求精确闹钟权限，但 App 被杀 + 设备进 Doze 时，
             //   这个闹钟会被系统批处理、严重延迟（华为等激进省电 ROM 甚至几小时不响）。
@@ -308,6 +343,30 @@ object AutoPause {
     // ── ★ 3.20.68：复核退避（连续"仍该停"越多，间隔越松）──────────────────
 
     private const val KEY_RECHECK_STREAK = "bg_recheck_streak"
+
+    /**
+     * ★★★ 3.21.32：**上次判定"仍该停"的原因**。
+     *
+     * 为什么必须记下来：恢复那一刻三条条件**全都是 false**，当场再算一次只会得到"未知"，
+     * 日志就成了「条件已解除（未知）→ 恢复后台采集」—— 等于没交代。真正想知道的是
+     * 「刚才是什么在挡着采集，现在它怎么了」，那个答案只在"仍该停"的那一次里存在。
+     */
+    private const val KEY_PAUSE_REASON = "bg_pause_reason"
+
+    fun setPauseReason(ctx: Context, why: String) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_PAUSE_REASON, why).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun pauseReason(ctx: Context): String = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PAUSE_REASON, "") ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
 
     private fun streakOf(ctx: Context): Int = try {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_RECHECK_STREAK, 0)
@@ -339,15 +398,24 @@ object AutoPause {
      * 本次复核该隔多久。
      * ⚠ 贴边的（|rssi − 本场景门槛| < 8dB）**永远 5 分钟**：这一段人正在走出去，
      *   退避到 20 分钟等于让自动解锁最多迟滞 20 分钟才恢复。
+     *
+     * ★★★ 3.21.32：**三条停采条件由调用方算好传进来，这里不再自己读一遍**。
+     *   原来这个函数内部重新调 `chargePauseActive / wifiPauseActive / schedPauseActive`，
+     *   而调用方（[BgRecheckReceiver]）几行前刚算过同样的东西 —— 两次读取之间条件一变，
+     *   「该排几分钟」和「日志说的原因」就会互相矛盾（日志写"手机正在充电"、间隔却按 WiFi 退避算）。
+     *   现在只消费一份事实。
      */
-    fun recheckIntervalMs(ctx: Context): Long {
+    fun recheckIntervalMs(
+        ctx: Context,
+        chargeStop: Boolean = false,
+        wifiStop: Boolean = false,
+        schedStop: Boolean = false,
+    ): Long {
         return try {
             // ★★★ 3.21.21：**充电停采不吃 WiFi 的退避阶梯**。
             //   WiFi 的 5→10→20 分钟退避是按"人在家里、信号就在那儿"设计的；
             //   充电场景是"拔线"这个离散动作，退避到 20 分钟等于让人站在车边干等。
-            val chargeOnly = com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) &&
-                !com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) &&
-                !com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx)
+            val chargeOnly = chargeStop && !wifiStop && !schedStop
             if (chargeOnly) return CHARGE_RECHECK_MS
             if (com.qinl.car.pub.wui.BleRuntime.wifiNearEdge) return WIFI_RECHECK_MS
             when (streakOf(ctx)) {
@@ -390,6 +458,57 @@ object AutoPause {
      *   2 分钟一次的 onReceive 只读一个 prefs + BatteryManager，开销可忽略。
      */
     const val CHARGE_RECHECK_MS = 2 * 60_000L
+
+    /**
+     * ★★★ 3.21.35：「临时下车停采」的保底复核周期。
+     *
+     * 正常情况下它永远不会被用到 —— 媒体蓝牙断开的广播会当场把采集叫醒。
+     * 它只管三种异常：
+     *   ① 广播被 ROM 吞掉 / 注册失败 ⇒ 没人叫醒；
+     *   ② 媒体 proxy 被系统回收 ⇒ 状态卡在「连着」；
+     *   ③ 用户忘了取消勾选、而车又没熄火（比如在车里睡觉）。
+     * 10 分钟一次 onReceive 只读两个 prefs + 一次 binder，成本可忽略。
+     */
+    const val TEMPPARK_RECHECK_MS = 10 * 60_000L
+    private const val TEMPPARK_RECHECK_REQ = 4523
+
+    fun scheduleTempParkRecheck(ctx: Context) {
+        try {
+            if (!tempParkMediaActive(ctx)) return
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = tempParkRecheckPi(ctx) ?: return
+            val at = System.currentTimeMillis() + TEMPPARK_RECHECK_MS
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                } else {
+                    am.set(AlarmManager.RTC_WAKEUP, at, pi)
+                }
+            } catch (_: SecurityException) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun cancelTempParkRecheck(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            tempParkRecheckPi(ctx)?.let { am.cancel(it) }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun tempParkRecheckPi(ctx: Context): PendingIntent? = try {
+        val i = Intent(ctx, com.qinl.car.pub.BgRecheckReceiver::class.java)
+            .setAction(com.qinl.car.pub.BgRecheckReceiver.ACTION_RECHECK)
+        PendingIntent.getBroadcast(
+            ctx, TEMPPARK_RECHECK_REQ, i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    } catch (_: Throwable) {
+        null
+    }
 
     fun scheduleChargeRecheck(ctx: Context) {
         try {

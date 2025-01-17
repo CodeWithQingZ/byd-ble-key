@@ -179,13 +179,13 @@ object DoorStartWatcher {
      * ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消，因为 60 秒的窗口期
      *   3 秒的延时已经不重要了」⇒ **延迟 0，解锁即开始，整窗 60 次**。
      *   「最多调用 5 次」作废 —— 那是把 5 次当成了窗口（读完 8 秒就放弃），
-     *   实测（测试车148 / 测试车039）人还没走到车门窗就关了。
+     *   实测（测试车16 / 测试车04）人还没走到车门窗就关了。
      *
      * 流程：解锁 → 立即拉云端车况 [BleRuntime.doorStartCloudMaxPolls] 次、每次间隔
      *   [BleRuntime.DOOR_START_CLOUD_INTERVAL_MS] → 读到 `leftFrontDoor == 1` 立即 [fire]。
      *
      * ## 为什么这里**完全不碰** 0x3D
-     *   选云端的前提就是「这台车机不推 0x3D」（测试车039 / 测试车106 / 甘0000000 实测一帧都没有，
+     *   选云端的前提就是「这台车机不推 0x3D」（测试车04 / 测试车11 / 测试车 实测一帧都没有，
      *   op=0x01 查询 30+ 次连 0x2b 都不回）。两套判据同时开火只会重复点火，
      *   所以 [onCondition] 在云端模式下直接 return。
      *
@@ -203,7 +203,7 @@ object DoorStartWatcher {
         val delayMs = BleRuntime.doorStartCloudDelayMs()
         // ★★★ 3.20.31（用户 2026-10-27）：窗 = **固定 60 秒**（与蓝牙判据同一口径）。
         //   旧版是「延迟 + 5×间隔 + 2s = 9s」，读完 5 次就 armedAt=0 彻底放弃 ——
-        //   测试车148 10:44:17 解锁、10:44:25 放弃，那时人离车还有 20dB（几米），
+        //   测试车16 10:44:17 解锁、10:44:25 放弃，那时人离车还有 20dB（几米），
         //   9 秒后的整个 60 秒里再也没有第二次机会。
         val windowMs = BleRuntime.doorStartCloudWindowMs()
         val maxPolls = BleRuntime.doorStartCloudMaxPolls()
