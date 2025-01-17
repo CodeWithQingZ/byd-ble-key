@@ -320,7 +320,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     //   首次填账号 = 新增，不是"换"，不该动钥匙。
                     if (oldUser.isNotEmpty()) {
                         clearBleKeyMaterial(clearMac = false)
-                        AppLog.add("比亚迪账号变更（$oldUser → $newUser）→ 已重置身份档记忆 + 清空车况缓存 + 作废旧蓝牙钥匙（登录后自动下发新钥匙）")
+                        // ★ 3.14.159：账号是**手机号**，进日志前必须脱敏 —— 此前这里写的是明文
+                        //   `$oldUser → $newUser`，换过账号的用户手机会随「上传日志」明文发到作者端。
+                        //   AppLog.maskId() 就是干这个的（保留首尾、中间打星），别再直接拼。
+                        AppLog.add("比亚迪账号变更（${AppLog.maskId(oldUser)} → ${AppLog.maskId(newUser)}）→ 已重置身份档记忆 + 清空车况缓存 + 作废旧蓝牙钥匙（登录后自动下发新钥匙）")
                     } else {
                         AppLog.add("首次填写比亚迪账号 → 已重置身份档记忆 + 清空车况缓存（本机现有蓝牙钥匙保留）")
                     }
@@ -328,6 +331,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 CredentialManager.put(CredentialManager.BYD_USERNAME, newUser)
             }
             if (o.has("byd_pass")) CredentialManager.put(CredentialManager.BYD_PASSWORD, o.optString("byd_pass").trim())
+            // ★ 3.14.159：改过账号 / 密码 ⇒ 立刻解除登录熔断 —— 他很可能刚去官方 App 解锁或换了密码，
+            //   应该马上给一次机会，不该让他再干等 30 分钟（见 noteLoginFailure 的说明）。
+            if (o.has("byd_user") || o.has("byd_pass")) clearLoginBlock()
             if (o.has("byd_pin")) CredentialManager.put(CredentialManager.BYD_PIN, o.optString("byd_pin").trim())
             if (o.has("byd_vin")) {
                 // ★★★ 2026-10-01（F2 修复）：换 VIN = 换成另一辆车，缓存更必须清。
@@ -422,8 +428,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     (if (plate.isNotEmpty()) "（$plate）" else "") +
                     (if (bat.isNotEmpty()) "，当前电量 $bat" else "") + "，车况已读到")
                 AppLog.add("凭据自检通过（本机直连比亚迪云）")
+                // ★ 3.14.159：登录成功 ⇒ 解除登录熔断（说明锁已解 / 密码已对）
+                if (loginBlockUntil > 0L) { loginBlockUntil = 0L; loginBlockReason = "" }
             } else {
                 val m = bydFriendly(r.exceptionOrNull() ?: IllegalStateException("未知原因"))
+                // ★ 3.14.159：自检失败若是登录类（code=1/14）→ 立刻开熔断，
+                //   拦住后面「保存后自动刷车况 → 失败重试」那一串自动登录。
+                noteLoginFailure((r.exceptionOrNull() as? BydException)?.code, m)
                 out.put("ok", false).put("msg", "登录比亚迪云失败：" + m)
                 AppLog.add("凭据自检失败：" + m)
             }
@@ -515,6 +526,24 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         val nowPre = System.currentTimeMillis()
         // ★ 3.14.80：两道闸合一 —— 224 熔断（statusBackoffUntil）与「拿不到数据」退避（emptyBackoffUntil）。
         val gateUntil = maxOf(statusBackoffUntil, emptyBackoffUntil)
+        // ★★★ 3.14.159：**登录失败熔断**（治「改了好几次密码都登不上」）。
+        //   自动轮询期间一旦落在登录熔断窗口内 → 一个云请求都不发，只回缓存并说清原因。
+        //   为什么必须有它：本地直连每 5 秒（后台 60 秒）就有一次自动车况请求，而每次失败
+        //   还会自动重试一次 ⇒ 用户只点 2 次「保存」，22 秒内就被打了 5 次登录，
+        //   直接把账号锁 3 小时（实证见 noteLoginFailure 的注释）。
+        //   ⚠ force（用户主动刷新 / 回前台）**不受此闸限制** —— 那是用户明确要数据，
+        //     挡住他反而像"App 坏了"；界面会同时告诉他账号被锁、还剩多久。
+        val loginRemain = loginBlockRemainSec()
+        if (!force && loginRemain > 0) {
+            if (pushCached(true)) return
+            push("onStatus", JSONObject().apply {
+                put("ok", false)
+                put("err", "🔒 登录已暂停 ${(loginRemain + 59) / 60} 分钟：$loginBlockReason。" +
+                    "请去【比亚迪官方 App】用「忘记密码」解锁（或用官方 App 正常登录一次）—— " +
+                    "解锁前别反复尝试，每试一次锁定期会重新计时。")
+            }.toString())
+            return
+        }
         if (force) {
             if (gateUntil > nowPre) {
                 val skip = ((gateUntil - nowPre) / 1000).toInt() + 1
@@ -565,7 +594,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         //   3 秒后重发正好撞在同一个限流窗口上，越试越被拒（这就是
                         //   "从来没成功过一次"的成因）。交给外层 catch 做指数退避。
                         val c0 = (first as? BydException)?.code
-                        if (c0 == "224" || c0 == "2") throw first
+                        // ★ 3.14.159：登录类失败（1 = 密码错 / 14 = 账号已被官方锁定）**绝不重试**
+                        //   —— 本地直连每 5 秒就有一次自动车况请求，而"失败再重试一次"会让
+                        //   一次点击变成 2 次登录，正是"22 秒锁号"的放大器（比亚迪只给 3~4 次机会，
+                        //   重试等于替用户多错一次）。224/2（云端繁忙）本来也不在这里重试。
+                        if (c0 == "224" || c0 == "2" || c0 == "1" || c0 == "14") throw first
                         AppLog.add("车况首次失败，3 秒后自动重试一次" +
                             "（" + first.javaClass.simpleName + "：" + (first.message ?: "无 message") + "）")
                         delay(3_000)
@@ -574,6 +607,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 }
                 val brief = JSONObject()
                 for ((k, v) in b) putAny(brief, k, v)
+                // ★ 3.14.159：能拿到车况 ⇒ 登录是通的 ⇒ 解除登录熔断
+                if (loginBlockUntil > 0L) { loginBlockUntil = 0L; loginBlockReason = "" }
                 // ★★ 2026-09-30：全 0 空壳**不能当数据用**。
                 //   云端没上报时回的就是一份 114 字段全 0 的壳（onlineStatus=-1）。
                 //   落盘它 = 下次冷启动界面显示"电量 0、里程 0"，把"没取到"伪装成"车就是这样"。
@@ -617,6 +652,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 // ★★ 3.14.62：云端繁忙 → **指数退避**（30s → 60s → … 最多 5 分钟）。
                 //   这是跳出「失败 → 3 秒重试 → 又被限流 → 再失败」死循环的关键一步。
                 val ecode = (e as? BydException)?.code
+                // ★ 3.14.159：登录类失败（1 = 密码错 / 14 = 账号被官方锁定）→ 开登录熔断，
+                //   之后自动轮询不再打云（否则会把 3 小时锁定期一次次续上，用户永远登不上）。
+                noteLoginFailure(ecode, human)
                 if (ecode == "224" || ecode == "2") {
                     statusBackoffMs =
                         if (statusBackoffMs <= 0L) BACKOFF_STEP_MS
@@ -707,6 +745,69 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @Volatile
     private var emptyBackoffMs = 0L
 
+    /**
+     * ★★★ 3.14.159（2026-10-07）：**登录失败熔断** —— 治「改了好几次密码，官方 App 能登、我们登不上」。
+     *
+     * 实证（公版用户 unbound-anon0002，2026-10-07 11:24，日志原文）：
+     *   11:24:08 用户点 1 次「保存并测试」          → code=1
+     *   11:24:23 / 26 / 28 车况自动轮询 + 失败重试   → code=1（「剩余尝试次数 2 次」→「1 次」）
+     *   11:24:30 用户又点一次保存                   → **code=14 账号被锁 3 小时**
+     *   ⇒ 用户只点了 2 次，App 打了 **5 次**登录。比亚迪只给 3~4 次机会，于是必锁。
+     *   之后 11:26 / 11:27 / 11:28 锁定期间**仍在打云** ⇒ 锁定期被一次次续上；
+     *   而界面那句 code=14 又长又技术，用户只当"密码又错了" ⇒ 继续改继续试 ⇒ 永远出不来。
+     *
+     * 规则（窗口内**一个登录请求都不发**，且只对**自动轮询**生效）：
+     *   · code=14（账号被官方锁定）→ [LOGIN_BLOCK_LOCKED_MS]（30 分钟）
+     *   · code=1（账号或密码错）  → [LOGIN_BLOCK_PWD_MS]（5 分钟）
+     * 立即解除的两种情况：
+     *   ① **登录成功**（锁已解 / 密码已对）；
+     *   ② **用户改了账号或密码**（他很可能刚去官方 App 解锁，不该让他再干等 30 分钟）。
+     * ⚠ force（用户主动刷新 / 回前台）不受限 —— 那是用户明确要数据，挡住他反而像"App 坏了"；
+     *   界面会同时告诉他账号被锁、还剩多久、别再反复试。
+     */
+    @Volatile
+    private var loginBlockUntil = 0L
+
+    @Volatile
+    private var loginBlockReason = ""
+
+    /** code=14：账号已被官方锁定（官方锁 3 小时）*/
+    private val LOGIN_BLOCK_LOCKED_MS = 30 * 60_000L
+
+    /** code=1：账号或密码错 —— 不用锁那么久，但也别让自动轮询马上又打 */
+    private val LOGIN_BLOCK_PWD_MS = 5 * 60_000L
+
+    /** 记一次登录类失败并按码开闸；非登录类码（如 224/2/网络错）直接返回，交给原有退避 */
+    private fun noteLoginFailure(code: String?, msg: String) {
+        val ms = when (code) {
+            "14" -> LOGIN_BLOCK_LOCKED_MS
+            "1" -> LOGIN_BLOCK_PWD_MS
+            else -> return
+        }
+        loginBlockUntil = System.currentTimeMillis() + ms
+        loginBlockReason = if (code == "14")
+            "你的比亚迪账号已被官方锁定（密码连续输错 3 次就会锁 3 小时）"
+        else "账号或密码不正确"
+        AppLog.add("🔒 登录失败熔断：code=$code → ${ms / 60_000} 分钟内不再自动登录（$loginBlockReason）。" +
+            "云端原话：「${msg.take(80)}」" +
+            " 期间只有你主动点刷新才会再试 —— 请先去【比亚迪官方 App】用「忘记密码」解锁，别反复试。")
+    }
+
+    /** 登录熔断剩余秒数（0 = 未熔断） */
+    private fun loginBlockRemainSec(): Int {
+        val d = loginBlockUntil - System.currentTimeMillis()
+        return if (d <= 0) 0 else ((d + 999) / 1000).toInt()
+    }
+
+    /** 解闸（登录成功 / 用户改了账号密码时调） */
+    private fun clearLoginBlock() {
+        if (loginBlockUntil > 0L) {
+            loginBlockUntil = 0L
+            loginBlockReason = ""
+            AppLog.add("已重置登录熔断：下一次请求立即生效（你改了账号 / 密码，或已登录成功）")
+        }
+    }
+
     private val BACKOFF_STEP_MS = 30_000L
     private val BACKOFF_MAX_MS = 300_000L
 
@@ -760,6 +861,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     private fun bydFriendly(e: Throwable): String = when (e) {
         is BydLocal.NotConfigured -> e.message ?: "还没填比亚迪账号 / 车辆 VIN"
         is BydException -> when (e.code) {
+            // ★★★ 3.14.159（2026-10-07）：登录类失败必须给**人话** —— 别只甩 "code=14 message=…"。
+            //   实证（用户 unbound-anon0002）：界面只显示那串技术字，用户当成"账号或密码错误"，
+            //   于是反复改密码反复试，把 3 小时锁定期一次次续上 ⇒ 永远登不上。
+            "14" -> "🔒 你的比亚迪账号已被官方锁定 3 小时（连续输错密码 3 次就会锁）。" +
+                "请打开【比亚迪官方 App】点「忘记密码」重置，或用它正常登录一次来解锁。" +
+                "⚠ 解锁之前请不要再反复尝试 —— 每试一次，锁定期会重新计时。"
+            "1" -> {
+                val cloud1 = cloudMsgOf(e)
+                "账号或密码不对" + (if (cloud1.isNotEmpty()) "（比亚迪原话：「$cloud1」）" else "") +
+                    " —— 请核对你平时登录【比亚迪官方 App】用的手机号和登录密码" +
+                    "（注意：要的是登录密码，不是 6 位车控 PIN）。" +
+                    "⚠ 连续输错会锁定账号 3 小时，确认无误再试。"
+            }
             "3008" -> "比亚迪拒绝了登录：账号或密码不对 —— 到设置页核对你平时登录比亚迪 App 用的手机号 / 密码"
             // ★★★ 3.14.64（用户三连问）：224 / 2 / 226 是比亚迪云的**笼统业务码**，
             //   多来源实测至少覆盖三类原因，云端**不细分**：
