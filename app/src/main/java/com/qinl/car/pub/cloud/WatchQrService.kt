@@ -9,6 +9,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CredentialManager
+import com.qinl.car.pub.GattProbe
 import com.qinl.car.pub.bluetooth.BydBleKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +63,9 @@ object WatchQrService {
 
     @Volatile private var running = false
 
+    /** ★ 3.14.160：applicationContext —— 落盘时用来主动拉起 GATT 探针（见 saveKey 的 MAC 绑定）。 */
+    @Volatile private var appCtx: Context? = null
+
     /** 事件回调（JSON 字符串，由 WebBridge 转发给界面）。 */
     @Volatile var onEvent: ((String) -> Unit)? = null
 
@@ -77,6 +81,7 @@ object WatchQrService {
     /** 启动一次扫码授权。重复调用会被忽略。 */
     fun start(context: Context) {
         if (running) return
+        appCtx = context.applicationContext
         running = true
         job = scope.launch {
             try {
@@ -321,8 +326,26 @@ object WatchQrService {
             return hit.firstOrNull().orEmpty()
         }
 
+        // ★★★ 3.14.162：把响应**全文**里所有 11 位号码抓出来（不猜键名）——
+        //   云端给手机号时键名/层级不固定（实测 deepStr 直取可能未命中），
+        //   正则抓到的号码进 [CredentialManager.BLE_WATCH_PHONE_CANDS]，作为主链路 uid11 的兜底来源。
+        fun phoneCandsOf(o: Any?): List<String> {
+            if (o == null) return emptyList()
+            val rx = Regex("(?<!\\d)1\\d{10}(?!\\d)")
+            val out = LinkedHashSet<String>()
+            rx.findAll(o.toString()).forEach { out.add(it.value) }
+            return out.toList()
+        }
+
         val DK_KEYS = arrayOf("dk", "bluetoothDk", "watchBlueToothKey", "empowerBluetoothKey")
         val PWD_KEYS = arrayOf("blueToothPassword", "bluetoothPassword", "btPassword", "shared_bt_password")
+        // ★ 2026-10-07：老钥匙 uid11 的**首选**来源 —— 官方 `pickUid11(superId, phone)` 的 phone 分支。
+        //   离线实证（官方 golden btsnoop + vc 闭环）：车机认 uid=手机号 13800138000，
+        //   而 identifier(superId)=166973539751190528 前 11 位 ≠ 它 ⇒ 取 superId 会 code=40。
+        val PHONE_KEYS = arrayOf(
+            "shared_bt_phone", "phone", "mobile", "phoneNo", "userPhone", "mobilePhone",
+            "bluetoothPhone", "btPhone", "account", "username"
+        )
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")
@@ -342,6 +365,18 @@ object WatchQrService {
 
         val dk = deepStr(v, DK_KEYS).ifEmpty { deepStr(w, DK_KEYS) }
         val pwd = deepStr(v, PWD_KEYS).ifEmpty { deepStr(w, PWD_KEYS) }
+        val phone = deepStr(v, PHONE_KEYS).ifEmpty { deepStr(w, PHONE_KEYS) }
+        // ★★★ 3.14.162：号码候选（两端点全文正则）+ 核对日志（一次上机看清云端给了什么）。
+        val candSet = LinkedHashSet<String>()
+        candSet.addAll(phoneCandsOf(v))
+        candSet.addAll(phoneCandsOf(w))
+        if (phone.isNotEmpty()) candSet.add(phone)
+        val phoneCands = candSet.filter { it.length == 11 }
+        log(
+            "★ uid 号码候选（两端点全文正则 1\\d{10}，共 ${phoneCands.size} 个）=" +
+                if (phoneCands.isEmpty()) "(无！云端未给任何 11 位号码)"
+                else phoneCands.joinToString(" | ") { fp(it) }
+        )
         val proto = deepStr(v, PROTO_KEYS).ifEmpty { deepStr(w, PROTO_KEYS) }
         val mac = deepStr(v, MAC_KEYS).ifEmpty { deepStr(w, MAC_KEYS) }
         val keyNoS = deepStr(v, NO_KEYS).ifEmpty { deepStr(w, NO_KEYS) }
@@ -370,6 +405,8 @@ object WatchQrService {
         return JSONObject().apply {
             put("dk", dk)
             put("blueToothPassword", pwd)
+            put("phone", phone)
+            put("phoneCands", phoneCands.joinToString(","))
             put("authBluetoothProtocol", proto)
             put("family", family)
             put("bluetoothMacAddress", mac)
@@ -383,6 +420,7 @@ object WatchQrService {
         val mac = bi.optString("bluetoothMacAddress", "")
         val vin = bi.optString("vin", "")
         val pwd = bi.optString("blueToothPassword", "")
+        val phone = bi.optString("phone", "")
         val proto = bi.optString("authBluetoothProtocol", "")
         val fam = bi.optString("family", "")
 
@@ -393,6 +431,20 @@ object WatchQrService {
         // ★ 3.14.2：标记钥匙来源 = 本机扫码授权（界面「来源」一栏据此显示）。
         CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "扫码授权")
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd.trim())
+        // ★★★ 3.14.162：号码候选落盘（uid11 兜底 + 一次上机核对）。
+        val cands = bi.optString("phoneCands", "").trim()
+        val candsList = cands.split(',').map { it.trim() }.filter { it.length == 11 }
+        if (cands.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, cands)
+        // ★ 2026-10-07：老钥匙 uid11 首选 = 云端手机号。**绝不用空值清掉已存值**（否则用户手填会被抹掉）。
+        // ★ 3.14.162：phone 直取未命中时，用「号码候选首个」兜底落盘（自愈，避免单键为空就废链路）。
+        val phoneEff = phone.trim().ifEmpty { candsList.firstOrNull().orEmpty() }
+        if (phoneEff.isNotEmpty()) {
+            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, phoneEff)
+            val src = if (phone.trim().isNotEmpty()) "云端字段直取" else "云端号码候选首个（正则兜底）"
+            AppLog.add("[扫码] ✓ uid11 手机号已落盘 = ${AppLog.maskId(phoneEff)}（来源：$src，老钥匙 uid11 首选）")
+        } else {
+            AppLog.add("[扫码] ⚠ 云端未给手机号字段 —— 老钥匙 uid11 将退化为 identifier(superId) 前 11 位（本车实测=code 40 根因）")
+        }
 
         // ★★★ 3.14.107：**协议族落盘 —— 「扫码后自动选方案」的总开关**。
         //

@@ -71,6 +71,8 @@ object CredentialManager {
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
     const val BLE_WATCH_USER_ID = "ble_watch_user_id"   // 扫码登录后账号 identifier（18 位）
     const val BLE_WATCH_PWD = "ble_watch_pwd"           // 云端 blueToothPassword（控制帧 kaKey，14 字节 hex）
+    const val BLE_WATCH_PHONE = "ble_watch_phone"       // 云端 shared_bt_phone（老钥匙 uid11 首选；官方 pickUid11 的 phone 分支）
+    const val BLE_WATCH_PHONE_CANDS = "ble_watch_phone_cands" // ★ 3.14.162：云端响应里正则抓到的全部 11 位号码（逗号分隔），uid11 兜底来源
     // ★★★ 3.14.0：扫码授权后用**真实 dk** 组装的 spVehiclieBtDKs
     //   = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":...})  ← 对照 ka
     //   它是 createAuthenticationFrame 的**唯一有效入参**；以前写死内置那份是过期的（第 300 字符起 127 字符不同）。

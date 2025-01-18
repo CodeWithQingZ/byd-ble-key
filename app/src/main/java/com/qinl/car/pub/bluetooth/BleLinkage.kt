@@ -47,8 +47,18 @@ object BleLinkage {
 
     private const val TAG = "BleLinkage"
 
-    /** 联动链里的一步。 */
-    data class Step(val action: String, val label: String, val code: Int)
+    /**
+     * 联动链里的一步。
+     *
+     * ★ 3.15.11（合并自测试版线）：`tolerantNoAck` —— 车机**不回执行结果帧**也算「跳过」而非「失败」。
+     *   只给「熄火」这一步打开，理由见 [runLockChain]：车**已熄火**时车机对熄火帧幂等无回执。
+     */
+    data class Step(
+        val action: String,
+        val label: String,
+        val code: Int,
+        val tolerantNoAck: Boolean = false
+    )
 
     /** 一次联动的执行结果。 */
     data class Outcome(
@@ -87,7 +97,10 @@ object BleLinkage {
         if (!CredentialManager.lockChainEnabled()) return listOf(Step("lock", "锁车", 0x07))
         return buildList {
             codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "关空调", it)) }
-            codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
+            // ★ 3.15.11：车**已熄火**时车机对熄火帧(0x09)**零应答**（同会话 0x05/0x0c/0x07 都秒回），
+            //   会误报「熄火失败」。这里把熄火标记为「宽容无回执」——只对"未回执行结果"宽容，
+            //   连接断开/认证不通/码被拒仍照常报失败（真故障不能被吞）。
+            codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it, tolerantNoAck = true)) }
             codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
             add(Step("lock", "锁车", 0x07))
         }
@@ -125,16 +138,27 @@ object BleLinkage {
                 Result.failure(t)
             }
             val good = r.isSuccess && r.getOrNull()?.isNotBlank() == true
-            if (good) {
-                okCount++
-                if (step.action == "lock") lockOk = true
-                notes.add(step.label + "✓")
-                onStep?.invoke("${step.label} 完成")
-            } else {
-                val why = r.getOrNull()?.takeIf { it.isNotBlank() }
-                    ?: r.exceptionOrNull()?.message ?: "未知"
-                notes.add("${step.label}✗")
-                onStep?.invoke("${step.label} 失败：$why")
+            val why = r.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: r.exceptionOrNull()?.message ?: "未知"
+            // ★ 3.15.11（合并自测试版线）：车**已熄火**时车机对熄火帧**幂等无回执**（不是故障）——
+            //   判据**收紧**为：这一步宽容 + 失败原因确为「未回执行结果」（控制帧已发出、车机没回结果帧）。
+            //   ⚠ 连接断开 / 认证不通 / 码被拒（why 是别的）**仍走 else 报失败**，真故障绝不能被吞。
+            val noAckSkipped = !good && step.tolerantNoAck && why.contains("未回执行结果")
+            when {
+                good -> {
+                    okCount++
+                    if (step.action == "lock") lockOk = true
+                    notes.add(step.label + "✓")
+                    onStep?.invoke("${step.label} 完成")
+                }
+                noAckSkipped -> {
+                    notes.add(step.label + "⊘")
+                    onStep?.invoke("${step.label} 跳过：车机未回执（车已熄火时车机不回执，视为已熄火）")
+                }
+                else -> {
+                    notes.add("${step.label}✗")
+                    onStep?.invoke("${step.label} 失败：$why")
+                }
             }
             Log.i(TAG, "锁车联动 ${i + 1}/${chain.size} ${step.label}(0x%02x) -> ${if (good) "OK" else "FAIL"}"
                 .format(step.code))

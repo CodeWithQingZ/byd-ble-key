@@ -1548,14 +1548,21 @@ class BydBleSignClient private constructor(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private suspend fun legacyRunLocked(targetMac: String, cmdCode: Int, sendControl: Boolean): Result<String> = withContext(Dispatchers.IO) {
-        val login = LegacyBleFrames.resolveLogin(context)
+        val loginC = LegacyBleFrames.resolveLoginCandidates()
             ?: return@withContext Result.failure(Exception("本机没有蓝牙钥匙材料（未扫码授权，也没手填账号密码），老钥匙链路不可用"))
-        val uid11 = login.first
-        val pwd14 = login.second
+        // ★★★ 3.14.162：**uid 候选序列** —— 认证失败时逐个自动换，不再死磕同一个 uid。
+        //   真机复盘（2026-10-07 18:38）：BLE_WATCH_PHONE 为空时 uid11 静默退化成 superId 前 11 位
+        //   ⇒ code=40；而「号码候选(BLE_WATCH_PHONE_CANDS)」里就有正确号（13800138000，17:11 实证 code=1）。
+        //   ⇒ 主链路改为遍历候选（含 CANDS 兜底），一次上机就能自动试出正确 uid。
+        val uidCands = loginC.first
+        val pwd14 = loginC.second
+        var uidIdx = 0
+        var uid11 = uidCands[0]
         val pwdHex = LegacyBleFrames.hexOf(pwd14)
 
         writeDiag("═══ 老钥匙链路（3.14.110 · 扫码授权即用）═══")
         writeDiag("   · uid11=$uid11（来源：${LegacyBleFrames.uid11Source()}）")
+        if (uidCands.size > 1) writeDiag("   · uid 候选序列（${uidCands.size} 个，失败自动换）= ${uidCands.joinToString(" | ")}")
         writeDiag("   · pwd14=${pwdHex.take(6)}…（${pwd14.size}B，来源：${LegacyBleFrames.pwdSource()}）")
         val st = LegacyBleFrames.selfTest()
         writeDiag("   · 帧算法自检：" + (st ?: "通过（与官方 so 自检向量逐项一致）"))
@@ -1574,6 +1581,10 @@ class BydBleSignClient private constructor(private val context: Context) {
             var ctrlSends = 0
             var stage = 0          // 0=等版本应答 1=等 KA 应答 2=等认证应答 3=等执行结果
             var retry = 0
+            // ★ 3.14.160：认证被拒时「重发 KA 帧取车机新挑战」的次数（见 onDown 的 0x21 分支）。
+            var kaReask = 0
+            // ★ 3.14.160：:probe 独立进程凭据校验只触发一次（重试时不反复起进程）。
+            var probeLaunched = false
             // ★ 3.14.82：重发节奏收紧 —— 车机对版本帧/KA 帧的应答都是 <100ms 级的，
             //   1.6s×4 纯属干等。改 0.9s×3 ⇒ 认证不通时 ~2.7s 就收工回落云端，
             //   不再出现「点解锁要等 14 秒才转云端」。
@@ -1709,10 +1720,42 @@ class BydBleSignClient private constructor(private val context: Context) {
 
             fun sendCtrl() {
                 if (ctrlSends >= 3) return
-                val fr = LegacyBleFrames.ctrlFrameCrc(cmdCode, ctrlSeq, uid11, pwd14)
+                // ★★★ 3.14.161（决定性修复）：控制帧必须走**原厂库加密**，不能发明文 ctrlFrameCrc。
+                //
+                //   官方 BydBle 扫码(watch)路径的最高优先分支：
+                //     `byNativeKey.buildLegacyControlFrame(cmd, bleWatchUserId, bleWatchPwd)`
+                //       → JNI `createCtrlCmdFrameWithUserInfo((byte)cmd, uid11, pwdHex)`
+                //     （`ctrlFrameCrc` 只是 `ctrlProtocol==1 && !watchKeyMaterialReady()` 的降级分支）
+                //
+                //   实证（官方 btsnoop_hci_261007_110817，同一台车/同一把钥匙）：
+                //     · 真机发的控制帧 = `5BB5 | 16B 密文 | F5FA`，第 3 字节随机（≠0xE5）⇒ 加密。
+                //     · 用本会话密钥（g2 + KA 帧参数派生 mKeys → TEA/encryptBuffer）解密 7 帧，
+                //       全部得到 `E5 cmd seqHi seqLo FF×7 crc32(uid11‖pwd14) crc8` ——
+                //       与我们 ctrlFrameCrc 的 16B 明文块**逐字节一致**，唯一差别 = 没加密。
+                //     · 车机对官方密文帧每次回 `A55A24E5 <cmd回显> 01`（01=执行成功）；
+                //       对我们的明文帧 `5BB5E5070001…` **零字节响应**（2026-10-07 真机日志）。
+                //   ⇒ 这就是「认证 code=1 过了、控车却一直失败」的根因。
+                val fr: ByteArray? = try {
+                    BtJniUtils.createCtrlCmdFrameWithUserInfo(cmdCode.toByte(), uid11, pwdHex)
+                } catch (t: Throwable) {
+                    writeDiag("   ⚠ createCtrlCmdFrameWithUserInfo 异常：${t.javaClass.simpleName}: ${t.message}")
+                    null
+                }
+                val shaped = fr != null && fr.size == 20 &&
+                    fr[0] == 0x5B.toByte() && fr[1] == 0xB5.toByte() &&
+                    fr[18] == 0xF5.toByte() && fr[19] == 0xFA.toByte()
+                val use: ByteArray
+                if (shaped) {
+                    use = fr!!
+                } else {
+                    // 兜底：原厂库不可用（未就绪/会话前置不全）时退回纯软件明文版。
+                    // 注意：明文版车机**不认**（实测零响应），仅保证「不发崩」，并留下日志证据。
+                    writeDiag("   ⚠ 原厂控制帧造不出（${fr?.size ?: -1}B）→ 回落纯软件明文版（车机不会认，仅保底不发崩）")
+                    use = LegacyBleFrames.ctrlFrameCrc(cmdCode, ctrlSeq, uid11, pwd14)
+                }
                 ctrlSends++
                 stage = 3
-                wr(fr, "控制帧(CRC cmd=0x%02x seq=%d)".format(cmdCode, ctrlSeq))
+                wr(use, (if (shaped) "控制帧(原厂库加密 cmd=0x%02x)" else "控制帧(CRC明文·降级 cmd=0x%02x seq=%d)").format(cmdCode, ctrlSeq))
                 ctrlSeq++
             }
 
@@ -1811,8 +1854,30 @@ class BydBleSignClient private constructor(private val context: Context) {
                         if (code == 1) {
                             writeDiag("   ✓✓ 老钥匙认证通过")
                             retry = 0; afterAuth()
+                        } else if (uidIdx + 1 < uidCands.size) {
+                            // ★★★ 3.14.162：**先换 uid 候选** —— 这是「一次上机就过」的关键。
+                            //   每个 uid 都要配一轮**新的 KA 挑战**（车机 vc 随本轮 G 变），
+                            //   所以换 uid 等价于「换个身份重新握手」，而不是重发同一对帧（那样必被拒）。
+                            uidIdx++
+                            uid11 = uidCands[uidIdx]
+                            kaReask = 0
+                            writeDiag("   ✗ 认证码非 1 → 换 uid 候选 #${uidIdx + 1}/${uidCands.size} = $uid11（本机号码候选，重发 KA 帧要新挑战）")
+                            sendKa()
+                        } else if (kaReask < 2) {
+                            // ★★★ 3.14.160：首轮被拒 ≠ 凭据错 —— 改成「重发 KA 帧取车机新挑战」。
+                            //
+                            //   铁证 = 2026-10-04 同一台车、同一把钥匙的**成功**序列：
+                            //     第一轮 g2 出的 uid/pwd 帧被车机拒（code=40）；
+                            //     **重发 KA 帧**后车机回一个新 `A5 5A 20`（新 g2）；
+                            //     用新挑战重新出帧 ⇒ 车机回 code=1 通过。
+                            //   而 3.14.152/153 收到 code≠1 后做的是「重发同一对 UserId/Pwd 帧」——
+                            //   native 对固定会话态是**确定性**的，重发 = 必然再被拒（真机实测 3 次全 40）。
+                            //   ⇒ 先取新挑战；新挑战也不认（kaReask 用尽）才退回重发密文帧。
+                            kaReask++; retry = 0
+                            writeDiag("   ✗ 认证码非 1 → 重发 KA 帧取车机新挑战（第 $kaReask 次）")
+                            sendKa()
                         } else if (retry < maxRetry) {
-                            writeDiag("   ✗ 认证码非 1，重试 UserId/Pwd 帧")
+                            writeDiag("   ✗ 认证码非 1（新挑战也未被认），重试 UserId/Pwd 帧")
                             retry++; sendUidPwd()
                         }
                     }
