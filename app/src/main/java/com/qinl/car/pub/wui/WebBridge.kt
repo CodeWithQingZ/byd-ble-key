@@ -133,6 +133,36 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
 
         /**
+         * ★★★ 3.21.50（用户 2026-11-06）：「3d 实时接收了，为什么不更新 APP 数据？」
+         *
+         * 0x3D 到达时由 [com.qinl.car.pub.BleBriefSink] 调用，把**刚落库的蓝牙快照**推给主界面。
+         *
+         * 以前没有这条路：0x3D 只写内存，界面要等 WebView 里 `setInterval` 触发 `doStatus`
+         * 才更新 —— 而息屏/后台时那个定时器被系统挂起，靠近解锁时界面永远慢一拍。
+         *
+         * 主界面不在（锁屏卡 / 后台 / 进程刚起）时返回 false，**这不是失败**：
+         * 回前台时页面加载会自己拉一次 `status`，`last_brief` 里已有蓝牙最新值。
+         *
+         * ⚠ 这里传的是**已经合并落盘**的完整快照（`BleBriefSink.mergeAndPersist` 的返回值），
+         *   不是裸的蓝牙 brief —— 裸 brief 没有电量/续航/里程，直接推会让界面变 "--"。
+         */
+        fun pushBriefFromBle(mergedJson: String): Boolean {
+            val b = live ?: return false
+            return try {
+                b.push(
+                    "onStatus",
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("brief", JSONObject(mergedJson))
+                    }.toString()
+                )
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
          * ★ 3.14.6 修正：这里就是 watchkit §2.7 的**车控码本体**（控制帧 DATA=e5‖cmd‖…），
          *   直接透传给 BydBleSignClient。旧值 0x01/0x03 是"车机回执的 action 码"，
          *   被底层 `if (cmdCode == 5) 0x05 else 0x07` 一 mapped，解锁实际发的是 0x07（锁车）。
@@ -174,6 +204,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     private val ui = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+
 
     // ───────────────────────── 基础设施 ─────────────────────────
 
@@ -904,6 +935,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         out.put("chargeOn", if (BleRuntime.chargePauseOn(act)) 1 else 0)
         out.put("charging", if (BleRuntime.isCharging(act)) 1 else 0)
         out.put("paused", if (BleRuntime.bgPaused(act)) 1 else 0)
+        /* ★★★ 3.21.52（用户 2026-11-07）：「手动优先级永远最高」—— 把「用户手动关」
+           单独给前端。`paused` 是"采集现在有没有在跑"（含自动休眠），`userOff` 是
+           "用户亲手按了停止"。两者必须分开：定时时段内 paused=1 但 userOff=0，
+           界面要能说清"是被定时停的，不是您关的"，否则用户会以为自己的开关被改了。 */
+        out.put("userOff", if (BleRuntime.userPauseOn(act)) 1 else 0)
         out.put("verdict", BleRuntime.wifiVerdict)
         out.put("cfg", BleRuntime.bgWifiSsids(act))
         // ★ 3.20.68：贴边（复核不退避）也给前端，诊断页/设置页能看到"为什么这次没退避"
@@ -1818,7 +1854,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /**
      * ★★★ 3.14.159（2026-10-07）：**登录失败熔断** —— 治「改了好几次密码，官方 App 能登、我们登不上」。
      *
-     * 实证（公版用户 unbound-anon0002，2026-10-07 11:24，日志原文）：
+     * 实证（公版用户 unbound-anon0008，2026-10-07 11:24，日志原文）：
      *   11:24:08 用户点 1 次「保存并测试」          → code=1
      *   11:24:23 / 26 / 28 车况自动轮询 + 失败重试   → code=1（「剩余尝试次数 2 次」→「1 次」）
      *   11:24:30 用户又点一次保存                   → **code=14 账号被锁 3 小时**
@@ -2229,7 +2265,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             in setOf("22", "1002", "1005", "1010") ->
                 ACCOUNT_INVALID_HINT + "（自动重登已失败，请到账户页重新登录比亚迪账号，或重新扫码授权）"
             // ★★★ 3.14.159（2026-10-07）：登录类失败必须给**人话** —— 别只甩 "code=14 message=…"。
-            //   实证（用户 unbound-anon0002）：界面只显示那串技术字，用户当成"账号或密码错误"，
+            //   实证（用户 unbound-anon0008）：界面只显示那串技术字，用户当成"账号或密码错误"，
             //   于是反复改密码反复试，把 3 小时锁定期一次次续上 ⇒ 永远登不上。
             "14" -> "🔒 你的比亚迪账号已被官方锁定 3 小时（连续输错密码 3 次就会锁）。" +
                 "请打开【比亚迪官方 App】点「忘记密码」重置，或用它正常登录一次来解锁。" +
@@ -2570,16 +2606,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try { com.qinl.car.pub.LogUploader.clearLocal() } catch (_: Throwable) {}
         // 清完再记一条：用户再点「读取」能看到"确实清过"的痕迹，
         // 否则一片空白时分不清是"清成功了"还是"根本没产生过日志"。
-        nativeLog("运行日志：已清空本机日志（内存 + 落盘文件 + 待上传队列）")
+        nativeLog("运行日志：已清空（只清内存；本版日志不落盘、不上传）")
     }
 
     /**
-     * ★ 公版：设置页「上传日志」按钮 —— **用户手动**触发一次上传（全 App 唯一的网络出口）。
-     *   上传结果会在设置页那行小字里显示（成功 / 失败原因 / 未填地址）。
+     * ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动上传…只保留导出诊断日志」。
+     *
+     *   本方法**已停用** —— `LogUploader.uploadNow()` 现在是空实现，网络出口不存在。
+     *   保留空方法只为兼容可能残留的旧前端调用（现在全仓已无调用点）。
+     *   要拿日志请走「导出诊断包」（[exportDiag]）。
      */
     @JavascriptInterface
     fun logUploadNow() {
-        try { com.qinl.car.pub.LogUploader.uploadNow() } catch (_: Throwable) {}
+        nativeLog("日志上传已取消（本版日志只存内存，请用「导出诊断包」）")
     }
 
     // ★ 2026-10-09 废弃清理：原「双闪测试」桥方法 `hazBle()`（3.15.0 临时物）已删除。
@@ -2897,7 +2936,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                                 nativeLog("控车 unlock → 蓝牙解锁指令已发出（只发送，不等不判回执）｜$ackTxt")
                                 // ★ 3.16.54：手动解锁 ⇒ 上一次锁车的防重复冷却作废
                                 //   （用户解锁拿完东西再离开，是全新的锁车意向，不许被"还剩 XXs"挡）
-                                com.qinl.car.pub.BleScanService.clearAutoLockCooldown()
+                                com.qinl.car.pub.BleScanService.clearAutoLockCooldown("手动解锁成功")
                                 // ★ 3.20.22：手动解锁也布防「拉门上电」（点完解锁就上车，同理要上电）
                                 try { com.qinl.car.pub.DoorStartWatcher.arm(act, "手动解锁") } catch (_: Throwable) {}
                                 ActionFeedback.report(act, action, true, "蓝牙直控",
@@ -2961,10 +3000,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         // ★★★ 3.14.191（2026-10-08，用户「蓝牙启动和熄火控制失败」）：
                         //   **「未回执」对「熄火 / 启动」这两个动作就地收口，不再转云端。**
                         //   为什么：车机对这两个动作是**状态相关幂等静默** —— 实测（同一天、同为 legacy）：
-                        //     · 车**已启动**时发熄火 0x09 ⇒ 回 `A55A24E509 01` ✅（EB873FFEEF82 20:10:42）
-                        //     · 车**已熄火**时发熄火 0x09 ⇒ **完全不回**（F6C54D185BC2 09:23:31，连发 4 帧全静默）
-                        //     · **刚锁车**（已熄火）后发启动 0x02 ⇒ 回 `A55A24E502 01` ✅（EB873FFEEF82 20:11:15）
-                        //     · 非锁车态发启动 0x02 ⇒ **完全不回**（ED73C36A071C 12:59:29 三连发静默）
+                        //     · 车**已启动**时发熄火 0x09 ⇒ 回 `A55A24E509 01` ✅（02:00:00:00:00:14 20:10:42）
+                        //     · 车**已熄火**时发熄火 0x09 ⇒ **完全不回**（02:00:00:00:00:19 09:23:31，连发 4 帧全静默）
+                        //     · **刚锁车**（已熄火）后发启动 0x02 ⇒ 回 `A55A24E502 01` ✅（02:00:00:00:00:14 20:11:15）
+                        //     · 非锁车态发启动 0x02 ⇒ **完全不回**（02:00:00:00:00:18 12:59:29 三连发静默）
                         //   ⇒ 「车机沉默」= **这个动作在当前状态下没得可做**，既不是链路故障、也不是码错。
                         //   原来会带着"未回执"继续落到云端兜底，而**没填云端账号**的机器上云端必然回
                         //   「还没填比亚迪账号 / 密码」⇒ 界面报成「启动失败 / 熄火失败」——
@@ -3118,7 +3157,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         if (good) note.ifBlank { detail } else why)
                     // ★ 3.16.54：手动云端解锁成功 ⇒ 上一次锁车的防重复冷却作废（同蓝牙直控）
                     if (good && action == "unlock") {
-                        try { com.qinl.car.pub.BleScanService.clearAutoLockCooldown() } catch (_: Throwable) {}
+                        try { com.qinl.car.pub.BleScanService.clearAutoLockCooldown("手动控车后校准") } catch (_: Throwable) {}
                         // ★ 3.20.22：云端解锁成功同样布防「拉门上电」
                         try { com.qinl.car.pub.DoorStartWatcher.arm(act, "手动解锁（云端）") } catch (_: Throwable) {}
                     }
@@ -3491,15 +3530,29 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             put("pocketLearn", com.qinl.car.pub.PocketSense.learnDb())
             put("pocketState", com.qinl.car.pub.PocketSense.stateLabel())
             // ★★★ 3.16.12（用户「只保留媒体蓝牙抑制开关 / 删除关于媒体蓝牙在示波器界面的所有描述」）：
-            //   媒体侧下发字段**只留开关 + 绑定 + 连接态**三个（供设置页那一行回显）：
-            //   · mediaSuppress = 抑制开关（设置页开关状态）
+            //   媒体侧下发字段（供设置页回显 + 示波器连接状态行显示「抑制中」）：
+            //   · mediaSuppress = 抑制在跑（解锁∨上锁任一选中，3.21.78 三选的合并态）
+            //   · mediaSupUnlock / mediaSupLock = 三选按钮各自选中态
+            //   · mediaSupActive = **此刻正在抑制**（选中 + 已绑定 + 音频连着）——
+            //     示波器「连接状态」格加「· 抑制中」后缀靠它，用户一眼能看出抑制生效没。
             //   · mediaBound    = 绑定的车机媒体蓝牙经典 MAC（空 = 未绑定）
             //   · mediaBoundName= 绑定设备名（展示用）
             //   · mediaLinked   = 手机此刻是否已连着绑定的车机媒体蓝牙（A2DP/HFP）
             //   ★ 已删除：mediaRssi（信号值）/ mediaOn / mediaSeen / mediaInCar / rssiMedia（阈值）——
             //     3.16.12 起不再做任何媒体信号检测，示波器上也没有媒体那条线/阈值线。
             put("mediaSuppress", com.qinl.car.pub.MediaBtProbe.enabled())
-            put("mediaLinked", com.qinl.car.pub.MediaBtProbe.a2dpConnected())
+            put("mediaSupUnlock", com.qinl.car.pub.MediaBtProbe.suppressUnlock())
+            put("mediaSupLock", com.qinl.car.pub.MediaBtProbe.suppressLock())
+            put("mediaSupActive", com.qinl.car.pub.MediaBtProbe.inCar())
+            // ★ 3.21.75：抑制判据是否认通话音频（HFP），由三选里的「通话」决定（默认关）。
+            put("mediaHfpOn", com.qinl.car.pub.MediaBtProbe.hfpEnabled())
+            // 链路事实（不受开关影响）：媒体音频 / 通话音频分别连没连。
+            // ★ 3.21.80：并入适配器级全局态 —— 小米等 ROM 代理 connectedDevices 恒空
+            //   （diag-20261107-194733），纯精确匹配会让界面永远显示「未连接」。
+            put("mediaA2dp", com.qinl.car.pub.MediaBtProbe.a2dpConnected() ||
+                com.qinl.car.pub.MediaBtProbe.a2dpAnyConnected())
+            put("mediaHfp", com.qinl.car.pub.MediaBtProbe.hfpConnected() ||
+                com.qinl.car.pub.MediaBtProbe.hfpAnyConnected())
             put("mediaBound", com.qinl.car.pub.MediaBtProbe.carMac())
             put("mediaBoundName", com.qinl.car.pub.MediaBtProbe.boundName())
             // ★ 3.15.103：`debounceCount` 字段已删除（去抖次数/确认轮数整体移除，前端 #inDeb 输入框同删）。
@@ -3579,10 +3632,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }.toString()
     }
 
-    /** 后台守护开/关（走近解锁依赖它） */
+    /**
+     * 启动采集（示波器 / 桌卡同一语义）。
+     *
+     * ★★★ 3.21.51（用户 2026-11-07）：「**启动必须用户手动**」。
+     *
+     * 旧实现只调 `BleScanService.start()` —— 而 start() 第一道闸就是
+     * `userPauseOn` ⇒ 手动停过之后再点「启动」，会被自己的拦截挡掉，**点了等于没点**。
+     * 所以这里必须先落盘 `setBgPaused(false)`，再 start。顺序不能反：
+     * start() 是同步读 prefs 的，先 start 后落盘会读到旧值。
+     */
     @JavascriptInterface
     fun keeperStart() {
         try {
+            BleRuntime.setBgPaused(act, false)
             com.qinl.car.pub.BleScanService.start(act)
             ui.postDelayed({ push("onBleState", bleState()) }, 900)
         } catch (t: Throwable) {
@@ -3590,9 +3653,17 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
     }
 
+    /**
+     * 停止采集 = 全停（长连接 + 前台服务 + 通知 + 所有自愈闹钟）。
+     *
+     * ★★★ 3.21.51：顺序必须是**先断长连接再停服务** —— 反过来的话 onDestroy 里
+     *   还会去碰 GATT，而车机只接受一条 BLE 连接，残留连接会让下次启动连不上。
+     *   落盘（bg_pause）与撤通知分别在 [BleScanService.stop] / [BleScanService.onDestroy]。
+     */
     @JavascriptInterface
     fun keeperStop() {
         try {
+            try { com.qinl.car.pub.bluetooth.BleDirectSession.stop() } catch (_: Throwable) {}
             com.qinl.car.pub.BleScanService.stop(act)
             ui.postDelayed({ push("onBleState", bleState()) }, 500)
         } catch (_: Throwable) {}
@@ -3775,19 +3846,40 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     // ═══════════════ ★★★ 3.16.12（用户 2026-10-16）：媒体蓝牙抑制 ═══════════════
     //   用户原话：「只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，就不执行自动解锁**，
     //              这样不就好了吗？」
-    //   ⇒ 信号检测 / 抑制阈值（setRssiMediaSuppress）/ 示波器媒体曲线**全部删除**；
-    //     下面只剩两个入口：开关（setCarBtSuppress）、绑定（carBtBind / carBtClear）；
-    //     状态回显走 `bleState()`（见其 mediaSuppress / mediaBound / mediaLinked 三个字段），
-    //     原来那个独立的 `carBtState()` 已于 3.16.72 删除（前端从未调用）。
-    //     抑制判据 = 媒体蓝牙（A2DP/HFP）连接态，落在 autoAction 的**自动解锁**分支。
+    //   ⇒ 信号检测 / 抑制阈值（setRssiMediaSuppress）/ 示波器媒体曲线**全部删除**。
+    //   ★★★ 3.21.78：抑制改成**通话 / 解锁 / 上锁 三颗选择按钮**（多选）：
+    //     · 通话（setCarBtHfp）     —— 判据是否认通话音频（HFP）
+    //     · 解锁（setCarBtSuppress）—— 连着时拦自动解锁（沿用旧 key，存量无缝）
+    //     · 上锁（setCarBtSupLock） —— 连着时拦自动锁车（新增）
+    //   三颗全不选 = 抑制关闭。状态回显走 `bleState()`（mediaSupUnlock / mediaSupLock /
+    //   mediaHfpOn / mediaSupActive / mediaBound / mediaLinked）。
 
-    /** 媒体蓝牙抑制总开关（"1"=开）。开 = 生效（判据 = 媒体蓝牙连接态，不看信号、不新增扫描）。 */
+    /** 三选按钮「解锁」（"1"=选中）。选中 = 连着车机音频时拦自动解锁。 */
     @JavascriptInterface
     fun setCarBtSuppress(v: String) {
         val on = v.trim() == "1"
         CredentialManager.putInt(CredentialManager.CAR_BT_SUPPRESS, if (on) 1 else 0)
-        com.qinl.car.pub.MediaBtProbe.syncState()
-        nativeLog(if (on) "媒体蓝牙抑制：已开启" else "媒体蓝牙抑制：已关闭")
+        // ★ 3.21.80：选完立即重判停采（两颗变全选的那一下要马上生效）
+        com.qinl.car.pub.MediaBtProbe.onSuppressSelectionChanged()
+        nativeLog(if (on) "媒体抑制·解锁：选中（连着车机音频时不自动解锁）" else "媒体抑制·解锁：取消")
+    }
+
+    /** ★★★ 3.21.78：三选按钮「上锁」（"1"=选中）。选中 = 连着车机音频时拦自动锁车。 */
+    @JavascriptInterface
+    fun setCarBtSupLock(v: String) {
+        // setSuppressLock 内部已含 syncState + AutoPause.sync（3.21.80）
+        com.qinl.car.pub.MediaBtProbe.setSuppressLock(v.trim() == "1")
+    }
+
+    /**
+     * ★★★ 3.21.75（用户 2026-11-09）→ 3.21.78 归入三选「通话」按钮（默认关）。
+     *
+     * 作用域 = **两处同时生效**：「临时下车」的停采判据 + 「媒体抑制」的连着判据。
+     * 默认关的原因见 `CredentialManager.CAR_BT_HFP` 的注释（熄火后 HFP 常挂很久）。
+     */
+    @JavascriptInterface
+    fun setCarBtHfp(v: String) {
+        com.qinl.car.pub.MediaBtProbe.setHfpEnabled(v.trim() == "1")
     }
 
     // ★★★ 3.16.72（用户 2026-10-21「看一下还有什么功能是没有用的？也去掉」）：
@@ -4152,6 +4244,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             com.qinl.car.pub.BtnSoundMark.mark(sndSafeAct(actKey))
             sndPlayExecutor.execute {
                 var mp: android.media.MediaPlayer? = null
+                var holdMs = 3_000L
                 try {
                     mp = android.media.MediaPlayer()
                     mp.setDataSource(f.absolutePath)
@@ -4164,9 +4257,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     mp.setVolume(v, v)
                     mp.prepare()
                     mp.start()
+                    // ★ 3.21.48：按用户文件的实际时长播（最长 10 秒）。与自动控车那条共用
+                    //   [com.qinl.car.pub.ActionFeedback.holdMsFor]，两处口径不许漂移。
+                    holdMs = com.qinl.car.pub.ActionFeedback.holdMsFor(mp)
                 } catch (_: Throwable) {
                 } finally {
-                    try { Thread.sleep(3000) } catch (_: Throwable) {}
+                    try { Thread.sleep(holdMs) } catch (_: Throwable) {}
                     try { mp?.release() } catch (_: Throwable) {}
                 }
             }
@@ -4581,6 +4677,42 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun watchQrCancel() {
         try { WatchQrService.cancel() } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.21.79（用户 2026-11-09「扫码授权界面添加移除授权按钮 红色 并添加确认弹窗」）：
+     * 移除本机的扫码授权（蓝牙钥匙材料 + 扫码会话），车机 MAC / 车辆 VIN（账号来源）/ 账号密码不动。
+     * 移除后：蓝牙钥匙需重新扫码（isKeyReady=false）；老钥匙（账号+密码）链路不受影响。
+     */
+    @JavascriptInterface
+    fun removeBtAuth(): String {
+        val cleared = mutableListOf<String>()
+        val keys = arrayOf(
+            // 钥匙本体（saveWatchAuth 写入的）
+            CredentialManager.BLE_DK_KEY, CredentialManager.BLE_KA_KEY, CredentialManager.BLE_KD_KEY,
+            CredentialManager.BLE_DK_SRC, CredentialManager.BLE_KEY_NO, CredentialManager.BLE_KEY_NO_FP,
+            // 会话 / 票据
+            CredentialManager.BLE_ENCRY_TOKEN, CredentialManager.BLE_SIGN_TOKEN,
+            CredentialManager.BLE_WATCH_USER_ID, CredentialManager.BLE_WATCH_IMEI,
+            WatchQrService.SESSION_KEY,
+            // 控制帧材料与 uid 来源
+            CredentialManager.BLE_WATCH_PWD, CredentialManager.BLE_WATCH_PHONE, CredentialManager.BLE_WATCH_PHONE_CANDS,
+            // DK 协议材料与协议态
+            CredentialManager.BLE_DK_KA_KEY, CredentialManager.BLE_DK_CERT,
+            CredentialManager.BLE_AUTH_PROTO, CredentialManager.BLE_AUTH_PROTO_STATE,
+        )
+        for (k in keys) {
+            if (CredentialManager.get(k).trim().isNotEmpty()) {
+                CredentialManager.put(k, "")
+                cleared.add(k)
+            }
+        }
+        // 来源标记归位（无钥匙）
+        try { CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "未授权（已移除）") } catch (_: Throwable) {}
+        AppLog.add("移除授权：本机蓝牙钥匙材料已清（${cleared.size} 项）—— 需重新扫码授权才能恢复蓝牙控车")
+        return try {
+            JSONObject().put("ok", true).put("cleared", cleared.size).toString()
+        } catch (_: Throwable) { "{\"ok\":true}" }
     }
 
 
@@ -5368,5 +5500,35 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     .toString()
             )
         }, "cards-apply").start()
+    }
+
+    // ───────────────────────── 保活：无障碍 ─────────────────────────
+
+    /**
+     * 无障碍保活状态。
+     * `enabled` = 用户有没有在系统设置里勾上（开关状态）；
+     * `running` = 服务此刻是不是真的在跑（[KeepAliveA11yService.connectedAt] > 0）。
+     * **两者不是一回事**：开关开着但服务没连上，通常是系统正在重启它，或用户刚关掉。
+     */
+    @JavascriptInterface
+    fun a11yState(): String = try {
+        val running = com.qinl.car.pub.keepalive.KeepAliveA11yService.connectedAt > 0L
+        JSONObject()
+            .put("enabled", com.qinl.car.pub.keepalive.KeepAliveA11yService.isEnabled(act))
+            .put("running", running)
+            .toString()
+    } catch (_: Throwable) {
+        JSONObject().put("enabled", false).put("running", false).toString()
+    }
+
+    /** 跳系统无障碍设置页。 */
+    @JavascriptInterface
+    fun openA11y() {
+        try {
+            nativeLog("打开系统无障碍设置（保活）")
+            com.qinl.car.pub.keepalive.KeepAliveA11yService.openSettings(act)
+        } catch (t: Throwable) {
+            AppLog.add("打开无障碍设置失败 ${t.message ?: ""}")
+        }
     }
 }

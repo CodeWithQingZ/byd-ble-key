@@ -4,8 +4,13 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 凭据管理器 —— 比亚迪账号/巴法云/硅基流动 API Key 全部用 Android Keystore 加密存储
@@ -146,8 +151,35 @@ object CredentialManager {
     //   防误触发交给 ProximityRssiFilter 的净化 + 曲率 + 单步跳变拦截）。
     //   老用户 prefs 里残留的这两个键**不再被任何代码读取**，无需清理。
 
-    // 媒体蓝牙闭环校验总开关（2026-10-04 定案）。1=开，0=关（默认关 —— 设置页那一行手动开）
+    /**
+     * 媒体抑制三选按钮里的「解锁」（1=选中）。**沿用 2026-10-04 的旧 key** —— 3.21.78 把
+     * 「蓝牙音频抑制」单一开关改成 通话/解锁/上锁 三颗选择按钮，存量开着抑制的用户
+     * 升级后自动落在「解锁」这颗上，行为零变化。
+     */
     const val CAR_BT_SUPPRESS = "car_bt_suppress"
+    /**
+     * ★★★ 3.21.78（用户 2026-11-09）：媒体抑制三选按钮里的「上锁」，**默认 0 = 不选**。
+     * 选中 = 连着车机音频时**拦自动锁车**（与「解锁」那颗对称，见 [MediaBtProbe.suppressLock]）。
+     */
+    const val CAR_BT_SUP_LOCK = "car_bt_sup_lock"
+    /**
+     * ★★★ 3.21.75（用户 2026-11-09）：「通话音频（HFP）也算连着」，**默认 0 = 不算**。
+     *
+     *   作用域 = **两处同时生效**（用户原话：「既然都放在一起了，这个通话肯定这两个都同时生效的呀」）：
+     *     ① 「临时下车」的停采进入判据（tempParkLinked）
+     *     ② 「蓝牙音频抑制」的解锁判据（inCar）
+     *
+     *   为什么需要它：部分手机/车机只建立通话音频、媒体音频压根不连
+     *   （diag-20261107-194733：A2DP 连接=[空]，车机屏幕显示"已连接"），
+     *   只认 A2DP 时这两个功能都永远认不出车。
+     *
+     *   ⚠ 默认关的原因（3.21.54 的现场教训 diag-20261107-122233）：车机熄火后
+     *     A2DP 瞬间断、HFP 却常挂很久。打开这条 ⇒ 熄火后只要 HFP 还挂着就**不会自动解锁**。
+     *     这是用户明确要的行为，代价写在设置页文案里。
+     *
+     *   ★ 3.21.70 曾引入同名键，但当时只作用于停采；当天回退 3.21.64 时一并删除。本次恢复并扩大作用域。
+     */
+    const val CAR_BT_HFP = "car_bt_hfp"
     // ★★★ 2026-10-04（「做成可调的。但是直接不显示界面…连点5次就出现微调界面」）：
     //   闭环校验的三个微调项，藏在设置页的隐藏微调面板里，普通用户看不到。
     const val CAR_BT_RETRY_MAX = "car_bt_retry_max"      // 重试上限（默认 5 次）
@@ -268,23 +300,111 @@ object CredentialManager {
      *     用户明确要求「所有资料必须加密保存，不许存明文」，
      *     所以宁可存不下（并写日志告知），也不明文落盘。
      */
+    @Synchronized
     fun init(context: Context) {
         if (::prefs.isInitialized && initError == null) return   // 幂等
-        try {
+        val firstErr: Throwable = try {
             prefs = create(context)
             initError = null
             return
         } catch (t: Throwable) {
-            AppLog.add("⚠ 加密存储初始化失败，尝试重建：" + (t.message ?: t.javaClass.simpleName))
+            t
         }
+        AppLog.add("⚠ 加密存储初始化失败，尝试重建：" + (firstErr.message ?: firstErr.javaClass.simpleName))
+        /* ★★★ 3.21.62（用户 2026-11-07「为什么重启会掉授权？」）：
+           以前这里只打一行 `t.message`（就是 "BadPaddingException" 五个字），
+           **分不清是密钥被换掉、还是 xml 被外部还原过** —— 现场没有栈，等于没证据。
+           现在把完整栈也落进日志（截 1200 字符，避免把日志冲爆）。
+           BadPaddingException 在此处的唯一含义：xml 里的 keyset 密文，不是当前
+           Keystore 里那把 master key 加密的（`MasterKey.build()` 在 alias 不存在时
+           会**静默新建一把**，所以"key 丢了"的表现就是 BadPadding，而不是"key 不存在"）。 */
+        AppLog.add("⚠ 失败栈：" + Log.getStackTraceString(firstErr).take(1200))
+        /* ★★★ 3.21.62：**先原样重试一次再判死罪**。
+           Keystore 在设备刚开机/刚解锁的瞬间会偶发 "KeyStoreException: 未知错误"，
+           一次抖动就删库的代价是「账号 + 密码 + 控制密码 + VIN + dk/ka + 车机 MAC + 全部开关」
+           一次性归零 —— 这个代价必须用一次重试来换。 */
+        try {
+            prefs = create(context)
+            initError = null
+            AppLog.add(
+                "加密存储二次打开成功（首次失败：" +
+                    (firstErr.message ?: firstErr.javaClass.simpleName) +
+                    "）→ 未删库，数据完好"
+            )
+            return
+        } catch (_: Throwable) {
+        }
+        /* ★★★ 3.21.62：**删库之前必须先留证**。
+           原代码直接 `deleteSharedPreferences(PREFS_NAME)` —— 一次解密失败就把整库物理删除，
+           我们连现场都拿不到（diag-20261107-215715 就是这么丢掉授权的）。
+           现在把损坏的 xml 复制到 filesDir/secure_broken/（只留最近 3 份），
+           并把损坏次数/时间写进**普通** prefs（不受加密库牵连），供下次核对与界面提示。 */
+        val kept = stashBrokenStore(context)
         try {
             context.deleteSharedPreferences(PREFS_NAME)
             prefs = create(context)
             initError = null
-            AppLog.add("加密存储已重建成功（原文件损坏，已清除）")
+            AppLog.add(
+                "加密存储已重建成功（原文件损坏，已清除）" +
+                    (if (kept != null) "；原库已留证 → $kept" else "；原库为空或读不到，无可留证")
+            )
+            markBroken(context, firstErr, kept)
         } catch (t2: Throwable) {
             initError = t2.message ?: t2.javaClass.simpleName
             AppLog.add("✗ 加密存储不可用：填写的资料无法保存（绝不落明文）。原因：" + initError)
+            markBroken(context, t2, kept)
+        }
+    }
+
+    /** 损坏库的留证目录（App 私有目录，随卸载一起消失；不进任何备份）。 */
+    private const val BROKEN_DIR = "secure_broken"
+    /** 最多留几份 —— 只为核对，不做无限堆积。 */
+    private const val BROKEN_KEEP = 3
+
+    /**
+     * ★★★ 3.21.62：把损坏的加密库文件复制一份出来。返回描述串（进日志），失败返回 null。
+     *
+     * 复制的是**密文原文**（xml 里全是 keyset 与密文值），不涉及任何明文泄露 ——
+     * 它的用途只有一个：下次出问题时能直接看出「文件多大、什么时候被改过、是不是半截」。
+     */
+    private fun stashBrokenStore(ctx: Context): String? = try {
+        val src = File(ctx.applicationInfo.dataDir, "shared_prefs/$PREFS_NAME.xml")
+        if (!src.exists() || src.length() <= 0L) {
+            null
+        } else {
+            val dir = File(ctx.filesDir, BROKEN_DIR)
+            if (!dir.exists()) dir.mkdirs()
+            val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            val dst = File(dir, "$PREFS_NAME-$ts.xml")
+            src.copyTo(dst, overwrite = true)
+            // 只留最近 BROKEN_KEEP 份（按修改时间倒序，多出来的删掉）
+            dir.listFiles()?.sortedByDescending { it.lastModified() }
+                ?.drop(BROKEN_KEEP)?.forEach { it.delete() }
+            "$BROKEN_DIR/${dst.name}（${src.length()} 字节，" +
+                "原文件改于 " +
+                SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(src.lastModified())) + "）"
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * ★★★ 3.21.62：把「加密库损坏重建」这件事记到**普通** prefs（`qinl_runtime`）里。
+     *
+     * 为什么不记在自己库里：出事的正是这个库 —— 记进去等于没记（重建后是空库）。
+     * 记到普通 prefs 后，界面/诊断可以读出 `secure_broken_count` 与 `secure_broken_at`，
+     * 至少能回答用户那句「我怎么又要重新登录了」。
+     */
+    private fun markBroken(ctx: Context, err: Throwable?, kept: String?) {
+        try {
+            val sp = ctx.getSharedPreferences("qinl_runtime", Context.MODE_PRIVATE)
+            sp.edit()
+                .putLong("secure_broken_at", System.currentTimeMillis())
+                .putInt("secure_broken_count", sp.getInt("secure_broken_count", 0) + 1)
+                .putString("secure_broken_err", err?.javaClass?.simpleName ?: "")
+                .putString("secure_broken_kept", kept ?: "")
+                .apply()
+        } catch (_: Throwable) {
         }
     }
 

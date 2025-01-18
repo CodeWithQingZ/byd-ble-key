@@ -68,7 +68,74 @@ object AutoPause {
         com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) ||
             com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) ||
             com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) ||
-            tempParkMediaActive(ctx)
+            tempParkMediaActive(ctx) ||
+            mediaSupAllActive(ctx)
+
+    /**
+     * ★★★ 3.21.80（用户 2026-11-09「媒体蓝牙抑制 上锁解锁全选 就停止采集 断开要能立马恢复
+     * 单选不停采集」）：**第五条停采判据** —— 媒体抑制「解锁+上锁」两颗全选时，
+     * 人还在车边听歌/打电话，判定链没有决定要做 ⇒ 直接停采最省电。
+     *
+     *   · **恢复路径（即时）**：A2DP/HFP 连接态广播 → MediaBtProbe 接收器 →
+     *     onLinkLost → [sync] → 本判据重算 → false ⇒ 立刻醒（3.21.80 修好了
+     *     「广播来了 sync 叫不到」的病根）。
+     *   · **单选不停采**：只选一颗时本判据恒 false，保持原语义（只拦那个方向）。
+     *   · **30 分钟安全阀**：HFP 熄火后可能长挂 ⇒ 广播不来 ⇒ 防止永久停采，
+     *     连续停满 30 分钟强制恢复；断开重连会重新计时（与临时下车同款但独立计时）。
+     */
+    fun mediaSupAllActive(ctx: Context): Boolean = try {
+        if (!MediaBtProbe.supAllLinked()) {
+            resetSupAllHold(ctx)
+            false
+        } else {
+            val now = System.currentTimeMillis()
+            val since = supAllHoldSince(ctx)
+            if (since <= 0L) {
+                setSupAllHoldSince(ctx, now)
+                tempParkLog("媒体抑制全选：车机音频连着 → 暂停采集（断开即恢复；本判据最长保持 30 分钟）")
+                true
+            } else if (now - since < TP_HOLD_MAX_MS) {
+                true
+            } else {
+                setSupAllExpired(ctx, true)
+                AppLog.add("媒体抑制全选：蓝牙连着已满 30 分钟 → 强制恢复采集（防通话音频长挂永久停采）")
+                false
+            }
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private const val KEY_SUPALL_SINCE = "auto_pause_supall_since"
+    private const val KEY_SUPALL_EXPIRED = "auto_pause_supall_expired"
+
+    private fun supAllHoldSince(ctx: Context): Long = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_SUPALL_SINCE, 0L)
+    } catch (_: Throwable) { 0L }
+
+    private fun setSupAllHoldSince(ctx: Context, v: Long) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(KEY_SUPALL_SINCE, v).apply()
+        } catch (_: Throwable) {}
+    }
+
+    private fun setSupAllExpired(ctx: Context, v: Boolean) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_SUPALL_EXPIRED, v).apply()
+        } catch (_: Throwable) {}
+    }
+
+    /** 断开 / 取消全选 ⇒ 计时清零、作废标记复位（下次全选重新开始算 30 分钟）。 */
+    fun resetSupAllHold(ctx: Context) {
+        val s = supAllHoldSince(ctx)
+        if (s != 0L) setSupAllHoldSince(ctx, 0L)
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_SUPALL_EXPIRED, false).apply()
+        } catch (_: Throwable) {}
+    }
 
     /**
      * ★★★ 3.21.35：**第四条 —— 「临时下车」且媒体蓝牙还连着 ⇒ 停采。**
@@ -86,9 +153,86 @@ object AutoPause {
      *   一切照旧。这也是为什么它只能建立在「熄火即断」这个实测前提上。
      */
     fun tempParkMediaActive(ctx: Context): Boolean = try {
-        com.qinl.car.pub.wui.BleRuntime.tempPark(ctx) && MediaBtProbe.mediaLinkedCached()
+        if (!com.qinl.car.pub.wui.BleRuntime.tempPark(ctx)) {
+            resetTempParkHold(ctx)
+            false
+        } else if (tpExpired(ctx)) {
+            // 本轮的媒体判据已到期作废 —— 保持采集，直到用户重新勾选（见 setTempPark）。
+            false
+        } else if (!MediaBtProbe.tempParkLinked()) {
+            resetTempParkHold(ctx)
+            false
+        } else {
+            /* ★★★ 3.21.58（用户 2026-11-07「我为什么要触发重判呀？这就是个选项…」+ 第三份诊断）：
+               诊断铁证（小米 24129PN74C · diag-20261107-194733）：
+                 `当前 A2DP 连接=[空]，绑定=80:**:**:**:**:A6` / `A2DP 代理已就绪 → 真值=false`
+               代理和权限都正常，是**系统里真的没有 A2DP**——车机只连了通话音频（HFP）。
+
+               ⇒ 进入条件放宽到「A2DP 或 HFP 任一」（[MediaBtProbe.tempParkLinked]）。
+                 但 HFP 在熄火后可能不断（3.21.54 就是因为这个把停采拖了 816 秒），
+                 所以必须配一个**安全阀**：连续停采满 30 分钟就强制恢复采集，
+                 并把本轮判据作废（重新勾选才再次生效）——宁可多耗电，也不让判定链永久瘫痪。 */
+            val now = System.currentTimeMillis()
+            val since = tpHoldSince(ctx)
+            if (since <= 0L) {
+                setTpHoldSince(ctx, now)
+                tempParkLog("临时下车：媒体/通话蓝牙连着 → 暂停采集（本判据最长保持 30 分钟）")
+                true
+            } else if (now - since < TP_HOLD_MAX_MS) {
+                true
+            } else {
+                setTpExpired(ctx, true)
+                AppLog.add(
+                    "临时下车：蓝牙连着已满 30 分钟 → 强制恢复采集（防止只连通话音频时永久停采）" +
+                        "；重新勾选「临时下车」可再次生效"
+                )
+                false
+            }
+        }
     } catch (_: Throwable) {
         false
+    }
+
+    /** 「临时下车停采」单次最长保持时长 —— HFP 兜底的安全阀。 */
+    private const val TP_HOLD_MAX_MS = 30 * 60_000L
+    private const val KEY_TP_SINCE = "auto_pause_tp_since"
+    private const val KEY_TP_EXPIRED = "auto_pause_tp_expired"
+
+    private fun tpHoldSince(ctx: Context): Long = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_TP_SINCE, 0L)
+    } catch (_: Throwable) { 0L }
+
+    private fun setTpHoldSince(ctx: Context, v: Long) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(KEY_TP_SINCE, v).apply()
+        } catch (_: Throwable) {}
+    }
+
+    private fun tpExpired(ctx: Context): Boolean = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_TP_EXPIRED, false)
+    } catch (_: Throwable) { false }
+
+    private fun setTpExpired(ctx: Context, v: Boolean) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_TP_EXPIRED, v).apply()
+        } catch (_: Throwable) {}
+    }
+
+    /** 条件不再成立 / 用户取消勾选 ⇒ 本轮计时清零（下次重新开始算 30 分钟）。 */
+    fun resetTempParkHold(ctx: Context) {
+        val s = tpHoldSince(ctx)
+        if (s != 0L) setTpHoldSince(ctx, 0L)
+        if (tpExpired(ctx)) setTpExpired(ctx, false)
+    }
+
+    @Volatile private var lastTpLogAt = 0L
+    private fun tempParkLog(msg: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastTpLogAt < 60_000L) return
+        lastTpLogAt = now
+        try { AppLog.add(msg) } catch (_: Throwable) {}
     }
 
     private fun hadActive(ctx: Context): Boolean = try {

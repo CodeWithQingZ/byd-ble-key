@@ -59,6 +59,19 @@ object DoorStartWatcher {
     /** 基线车况帧最多允许多旧（毫秒）。比这更旧的帧不拿来做「布防瞬间门已开」的判断。 */
     private const val BASELINE_FRESH_MS = 15_000L
 
+    /**
+     * ★★★ 3.21.53：「布防时门已经开着」还能算「用户刚拉开」的最大时长。
+     *
+     * 这条兜底本来是为**竞态**写的 —— 蓝牙解锁到布防之间只有几十毫秒，云端解锁可以差几秒，
+     * 用户手快于程序很正常。但「**熄火下车**」这条链上，门是先开的、布防是后到的
+     * （手机随人出车厢，RSSI 上升被判成「走近」→ 自动解锁 → 布防），
+     * 这时若还无条件当「刚拉开」，就会在车已经熄火停好的情况下再发一次 0x02 把车点着。
+     *
+     * 5 秒 = 竞态可能的最大宽度（云端解锁 → 布防 → 下一帧 0x3D 的延迟）。
+     * 超过 5 秒还开着，只能是"本来就开着"——不认，等下一次真正的「关→开」沿。
+     */
+    private const val DOOR_EDGE_GRACE_MS = 5_000L
+
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var deadlineTask: Runnable? = null
 
@@ -70,7 +83,24 @@ object DoorStartWatcher {
     @Volatile private var deadline = 0L
     @Volatile private var why = ""
     @Volatile private var frames = 0
+
+    /* ★★★ 3.21.53（用户 2026-11-07）：「**熄火下车又上一次电**」的根治点。
+     *
+     * ## 现场链条
+     *   车内熄火 → 人下车 → **左前门此时一直是开着的（LF=2）** → 手机随人从车内到车外、
+     *   RSSI 上升 → App 判定「走近」→ 自动解锁 → [arm] 布防 → 基线帧读到 LF=2
+     *   → 命中下面 R3 那条「布防时门已开 ⇒ 立刻开火」的兜底 → **补发 0x02 把车点着了**。
+     *
+     * ## 为什么 [lastLf] 要**常驻**
+     *   原来 `arm()` 里把它重置成 -1，于是"门已经开了多久"这个信息每次布防都被抹掉，
+     *   只剩"门当前是开的"这一个事实 —— 分不清「用户刚拉开」和「本来就开着」。
+     *   现在它跨布防周期连续跟踪，配合 [lastDoorAt] 就能算出这个时长。
+     */
     @Volatile private var lastLf = -1
+    @Volatile private var lastDoorAt = 0L
+    /** 是否已经记录过至少一次有效门值。false = 服务刚起来，[lastDoorAt] 不可信。 */
+    @Volatile private var doorKnown = false
+
     @Volatile private var lastStalled: Boolean? = null
     @Volatile private var lastFrameAt = 0L
     @Volatile private var loggedPowered = false
@@ -90,6 +120,25 @@ object DoorStartWatcher {
     fun arm(ctx: Context, why: String) {
         val app = ctx.applicationContext
         if (!BleRuntime.doorStart(app)) return
+
+        /* ★★★ 3.21.82（用户 2026-11-09 定案）：
+           「如果是媒体蓝牙断开拉起的采集，**10 秒内的解锁和启动不生效**就好了呀」。
+
+           为什么布防也要单独拦一道：自动解锁那边已经拦了，但**手动解锁**同样会走到这里。
+           媒体蓝牙刚断 = 人正在下车，此时开窗等到的「左前门 关→开」一定是**下车开门**，
+           不可能是"上车拉门"。现场（测试车20 15:28）：锁车联动跑完 5 秒后信号从
+           -75 跳到 -63（跨步 12dB）被误判走近 → 自动解锁 → 布防 → 两秒后拉门就把车点着了。
+
+           窗长与自动解锁同一常量，语义一致。 */
+        if (MediaBtProbe.linkLostWithin(BleScanService.MEDIA_LOST_MUTE_MS)) {
+            val ago = MediaBtProbe.linkLostAgoMs()
+            AppLog.add(
+                "拉门上电：媒体蓝牙 ${if (ago >= 0L) "${ago}ms" else "刚刚"} 前刚断开" +
+                    "（人正在下车）→ 不布防（${BleScanService.MEDIA_LOST_MUTE_MS / 1000}s 静默窗，$why）"
+            )
+            return
+        }
+
         val now = System.currentTimeMillis()
 
         cancelDeadline()
@@ -97,7 +146,9 @@ object DoorStartWatcher {
         deadline = now + BleRuntime.DOOR_START_WINDOW_MS
         this.why = why
         frames = 0
-        lastLf = -1
+        // ★★★ 3.21.53：**不再重置 lastLf**。
+        //   门状态必须跨布防周期连续，否则"门开了多久"永远算不出来 —— 这正是
+        //   「熄火下车又上一次电」的根源（旧代码每轮布防都把它抹成 -1，等于永远"刚开"）。
         lastStalled = null
         lastFrameAt = 0L
         loggedPowered = false
@@ -140,15 +191,28 @@ object DoorStartWatcher {
 
         // ★ R3（布防竞态）：布防瞬间门**已经**是开的，且那时车是熄火的
         //   ⇒ 用户拉门发生在布防之前（蓝牙解锁 → 布防之间只有几十毫秒，但云端解锁可以差几秒）。
-        //   这种情况必须当场命中，否则要等用户关一次门再开一次，白等。
+        //
+        // ★★★ 3.21.53：**这条兜底必须带时长约束** —— 只认「5 秒内刚开的门」。
+        //   否则「车内熄火 → 下车（门本来开着）→ 手机出车厢 RSSI 上升 → 判走近 → 自动解锁 → 布防」
+        //   这条链会把一辆已经停好的车重新点着。用户 2026-11-07 报的就是这个。
         if (fresh && lf0 == DOOR_OPEN) {
-            lastLf = lf0
             lastStalled = stalled0
+            val openedAgo = if (doorKnown && lastDoorAt > 0L) now - lastDoorAt else -1L
             if (stalled0 == false) {
                 loggedPowered = true
                 AppLog.add("拉门上电：布防时门已开，但车况显示已上电（熄火=false）→ 不补发")
+            } else if (openedAgo >= 0L && openedAgo > DOOR_EDGE_GRACE_MS) {
+                // 门已经开了很久 ⇒ 不是"刚拉开"，是"本来就开着"（熄火下车 / 人还在车里）
+                AppLog.add(
+                    "拉门上电：布防时门已开 ${openedAgo / 1000}s（>${DOOR_EDGE_GRACE_MS / 1000}s，判为「本来就开着」不是刚拉的）" +
+                        " → 不补发，等下一次「关→开」沿"
+                )
             } else {
-                AppLog.add("拉门上电：布防时门已开（LF=2）且未上电 → 立刻按「$why」命中")
+                AppLog.add(
+                    "拉门上电：布防时门刚开（" +
+                        (if (openedAgo < 0L) "无历史·按基线判" else "${openedAgo}ms") +
+                        "）且未上电 → 按「$why」命中"
+                )
                 fire(app)
                 return
             }
@@ -303,6 +367,22 @@ object DoorStartWatcher {
      * 未布防时**零开销**直接返回。
      */
     fun onCondition(ctx: Context?, st: CarConditionStatus, now: Long) {
+        /* ★★★ 3.21.53：**门状态常驻跟踪，放在"是否布防"之前**。
+         *
+         * 不布防时也要记 —— 否则「熄火下车」那条链上，布防发生在门已经开了之后，
+         * 我们手里没有任何历史，只能看到"门是开的"，分不清「刚拉开」和「本来就开着」。
+         * 0x3D 帧由车机主动推，频率很低，这段开销可以忽略。
+         */
+        val prevLf = lastLf
+        val lfRaw = st.doorLeftFront.toInt() and 0xFF
+        if (lfRaw == DOOR_CLOSED || lfRaw == DOOR_OPEN) {
+            if (lastLf != lfRaw) {
+                lastLf = lfRaw
+                lastDoorAt = now
+            }
+            doorKnown = true
+        }
+
         if (armedAt == 0L || fired) return
         // ★ 3.20.26：本次布防是云端判据 → 0x3D 帧一律不参与（两套判据绝不同时开火）
         if (cloudMode) return
@@ -312,7 +392,7 @@ object DoorStartWatcher {
         }
         val app = ctx?.applicationContext ?: return
 
-        val lf = st.doorLeftFront.toInt() and 0xFF
+        val lf = lfRaw
         val stalled = runCatching { com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.isCarStalled(st) }.getOrNull()
 
         frames++
@@ -324,12 +404,10 @@ object DoorStartWatcher {
             if (frames == 1) {
                 AppLog.add("拉门上电：车况门值不认识 LF=$lf（只认 1=关/2=开）→ 本帧跳过")
             }
-            lastLf = lf
             return
         }
 
-        val prev = lastLf
-        lastLf = lf
+        val prev = prevLf
 
         // ★ 主判据：左前门 关(1) → 开(2) 的**沿**。
         //   布防后第一帧就是 2 也算（用户拉门比布防快；基线不可信时的兜底）。

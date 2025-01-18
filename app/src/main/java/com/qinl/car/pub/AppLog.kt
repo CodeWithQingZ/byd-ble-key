@@ -5,10 +5,18 @@ import java.text.SimpleDateFormat
 import java.util.*
 
 /**
- * 全局运行日志。
+ * 全局运行日志 —— **纯内存、不落盘、不上传**。
  *
- * 原来日志只存在 MainActivity 的私有 List 里，设置页拿不到，
- * 所以「发送日志到邮箱」做不了。这里提成全局单例，主页面和设置页共用一份。
+ * ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动上传，取消日志自动保存功能，
+ *   清理用户手机上历史的日志。我发现占用内存非常高。只保留导出诊断日志。」
+ *
+ *   ⇒ 本对象从此只有两个动作：**在内存里滚一行**；**被诊断导出读一次**。
+ *     · 不再 `LogUploader.enqueue()`（自动上传的入口已删）；
+ *     · 不再有任何文件写入（落盘在 LogUploader，已整体停掉）；
+ *     · 不再写 logcat（`Log.i` 每条一次 IPC，日志密集时是实打实的掉帧源，
+ *       且日志内容会留在系统环形缓冲里 —— 与"只保留导出"的口径不符）。
+ *
+ *   保留的唯一出口 = 设置页「导出诊断包」→ `DiagExport`，由用户主动触发、写到用户自己选的位置。
  *
  * ⚠ 日志策略（用户 2026-09-18）：正常只记「动作 + 状态 + 状态码」，
  *   不要把整个响应体灌进去；只有真报错时才展开完整信息。
@@ -23,9 +31,12 @@ object AppLog {
      *   实测有一次性把 110+ 个字段拼成一行的日志（4000+ 字符）—— 一条这样的行要吃掉
      *   500 行窗口里的 8 行，而它的信息密度远低于"同等行数的 8 条短行"。
      *   截断（而不是整条丢掉）既保住头部信息，又不让它挤占窗口。
-     *   ⚠ 真正要紧的异常/堆栈行通常都在 200 字符内，2000 是很宽的余量。
+     *
+     * ★ 3.21.76：2000 → **1000**。日志不再落盘后，内存是唯一存储，
+     *   而最坏情况的占用 = 行数 × 行宽。2000 行 × 1000 字符 ≈ 4MB（UTF-16），
+     *   比以前 8000 × 2000（32MB 上限）低一个数量级。
      */
-    private const val MAX_LINE_CHARS = 2_000
+    private const val MAX_LINE_CHARS = 1_000
 
     private val lines = Collections.synchronizedList(mutableListOf<String>())
 
@@ -81,6 +92,16 @@ object AppLog {
     fun add(msg: String) {
         val ts = tsFormat.get().format(Date())
         var line = "[$ts] $msg"
+        // ★★★ 3.21.76：**不再写 logcat**（原来这里有一句 `Log.i("QinlApp", line)`）。
+        //   两个理由：
+        //     ① 每条一次 Binder/IPC 写系统日志缓冲，日志密集时（「靠近诊断」每秒 1 条）
+        //        是实打实的主线程掉帧源；
+        //     ② logcat 里的内容会长期留在系统环形缓冲，任何有日志权限的进程都读得到 ——
+        //        与「只保留导出诊断」的口径不符。
+        //   要临时抓现场：把下面这行改成 true 再出调试包。
+        if (LOG_TO_LOGCAT) {
+            try { android.util.Log.i("QinlApp", line) } catch (_: Throwable) {}
+        }
         // ★ 3.14.168：超长行截断（见 [MAX_LINE_CHARS]）。
         if (line.length > MAX_LINE_CHARS) {
             val full = line.length
@@ -112,10 +133,13 @@ object AppLog {
                 lines.addAll(keep)
             }
         }
-        // ★ 3.14.16 恢复日志上云（用户指令「日志直接上云端，分析更快」）：
-        //   批量低频 POST 到自己服务器的 /applog，静默失败不影响任何主链路。
-        try { LogUploader.enqueue(line) } catch (_: Throwable) {}
+        // ★★★ 3.21.76：`LogUploader.enqueue(line)` 调用**已删除** —— 那是自动上传的唯一入口，
+        //   也是自动保存（写 filesDir/logs/app-*.txt）的唯一入口。
+        //   ⚠ 别再加回来：用户明确要求"只保留导出诊断日志"。
     }
+
+    /** ★ 3.21.76：默认关闭。只有出调试包排障时才临时打开（见 [add] 的说明）。 */
+    private const val LOG_TO_LOGCAT = false
 
     fun all(): String = synchronized(lines) { lines.joinToString("\n") }
 

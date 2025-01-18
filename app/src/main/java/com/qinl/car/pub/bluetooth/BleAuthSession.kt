@@ -4,6 +4,7 @@ import android.os.Handler
 import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp
 import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
 import com.qinl.car.pub.CredentialManager
+import com.qinl.car.pub.cloud.WatchChan
 
 /**
  * 与车机做蓝牙认证时用的收发通道（由 BLE 客户端实现）。
@@ -128,6 +129,16 @@ class BleAuthSession(
     @Volatile var carRnd8: ByteArray? = null
     @Volatile var appRnd8: ByteArray? = null
 
+    /* ★★★ 3.21.70：认证帧「原厂优先 + 软件回落」两段式。
+       依据：`BtJniUtils.createAuthenticationFrame(String spVehiclieBtDKs)` 的入参是
+       **428 字符的 spVehiclieBtDKs**（so 内部白盒解密出 32B 密钥材料），
+       而 3.16.1 实发时传的是 32 字符裸 dk ⇒ so 解不出密钥 ⇒ 造出的帧必错 ⇒ 2bd8=60。
+       现在改传 spDks，并让它先上车：只有它才能把会话带进「手机域」——
+       官方 App 那侧 0x23/0x26 的 5Hz 推送就是手机域的产物。
+       为避免重蹈 3.16.1 覆辙，一旦它被拒，立刻在同一连接上用软件手表帧重发。 */
+    @Volatile private var pendingSwAuthFrame: ByteArray? = null
+    @Volatile private var authUsingNativeFrame: Boolean = false
+
     /** 收到新会话就废弃旧会话。 */
     fun cancel() {
         cancelled = true
@@ -197,8 +208,80 @@ class BleAuthSession(
         val setVer = try { BtJniUtils.setBluetoothVersion(proto) } catch (_: Throwable) { -999 }
         log("newKey=$newKey authProto=$authProto state=$authProtoState hasDk=${!dkBlank} bleProto=$proto setVerResult=$setVer dkEmpty=$dkBlank")
 
-        if (newKey) sendFirstWakeNewKey(sid, dk!!, empowerKeyNo ?: 0L)
-        else sendFirstWakeOldKey(sid, phone, pwd)
+        if (newKey) {
+            ensureSpDks(dk!!, empowerKeyNo ?: 0L)
+            sendFirstWakeNewKey(sid, dk, empowerKeyNo ?: 0L)
+        } else sendFirstWakeOldKey(sid, phone, pwd)
+    }
+
+    /**
+     * ★★★ 3.21.70：开跑前补齐 spVehiclieBtDKs。
+     *
+     * `createAuthenticationFrame(spVehiclieBtDKs)` 内部要做白盒解密，入参必须是那份
+     * 「纯 base64、长度 4 的倍数」的加密钥匙串。这份件过去只在**扫码授权**时才重建，
+     * 所以从未扫码过（或 3.14.0 之前的老装机）的本机一直是空 → so 解不出密钥 →
+     * 认证帧必废 → 车机 2bd8=60。这正是「原厂帧被拒」的物理原因，跟钥匙域无关。
+     *
+     * 重建是纯本地白盒加密（wb_enc0 + libwbsk_crypto_tool），不联网。
+     */
+    private fun ensureSpDks(dk: String, keyNo: Long) {
+        try {
+            if (BydBleKeyManager.hasRealSpVehicleBtDks()) {
+                // ★ 3.21.71：把 spDks 里真正参与 Algorithm2 派生的三要素打出来。
+                //   原厂帧被 2bd8=60 拒，只剩「spDks 内容与本机 dk/userId 不匹配」这一个未排除变量。
+                dumpSpDks("已就绪")
+                return
+            }
+            val uid = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID, "").trim()
+                .ifEmpty { CredentialManager.get(CredentialManager.BYD_USERNAME, "").trim() }
+            val vin = CredentialManager.get(CredentialManager.BYD_VIN, "").trim()
+            if (uid.isEmpty() || vin.isEmpty()) {
+                log("⚠ spDks 缺失，且本机缺 userId/vin → 无法重建（仍走软件手表帧）")
+                return
+            }
+            BydBleKeyManager.rebuildSpVehicleBtDks(uid, vin, dk, keyNo)
+            val now = CredentialManager.get(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "").trim()
+            log("✓ spDks 已本地重建：${now.length} 字符（4 的倍数=${now.length % 4 == 0}）")
+            dumpSpDks("重建后")
+        } catch (t: Throwable) {
+            log("⚠ spDks 重建异常：${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    /**
+     * ★ 3.21.71：体检 spDks 的内容 —— 只打指纹，不打明文凭据。
+     *
+     * 目的：原厂帧（Algorithm2）被 2bd8=60 拒之后，剩下的唯一未排除变量就是
+     * 「spDks 里的 userId / keyNumber / dk 是否与本机当前这把钥匙一致」。
+     * so 是拿这份件做白盒解密再派生的，件里写错了，帧就一定对不上车机。
+     */
+    private fun dumpSpDks(tag: String) {
+        try {
+            val enc = CredentialManager.get(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "").trim()
+            val plain = WatchChan.c(enc)
+            val o = org.json.JSONObject(plain)
+            val uid = o.optString("userId")
+            val arr = o.optJSONArray("btDKeyInfoList")
+            val items = StringBuilder()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val e = arr.getJSONObject(i)
+                    val d = e.optString("dk")
+                    val v = e.optString("vin")
+                    items.append("[").append(i).append("] keyNo=")
+                        .append(e.optLong("keyNumber", -1))
+                        .append(" dk指纹=").append(if (d.length >= 6) d.take(6) else d)
+                        .append(" dk长度=").append(d.length)
+                        .append(" vin尾4=").append(if (v.length >= 4) v.takeLast(4) else v)
+                        .append("; ")
+                }
+            }
+            val localDk = CredentialManager.get(CredentialManager.BLE_DK_KEY, "").trim()
+            log("spDks($tag) len=${enc.length} userId=${if (uid.length > 6) uid.take(6) + "…" + uid.takeLast(4) else uid} " +
+                "条目=${arr?.length() ?: 0} ${items}｜本机dk指纹=${localDk.take(6)}")
+        } catch (t: Throwable) {
+            log("⚠ spDks 体检失败：${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
     // ───────────────────────── DK 新钥匙 ─────────────────────────
@@ -275,13 +358,18 @@ class BleAuthSession(
             val goodAppRnd = appRnd
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
-                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
+                // ★★★ 3.16.2（2026-10-15，秦L 测试车 实机日志铁证）：DK 认证帧曾改回「软件手表算法优先」。
                 //   同一把 dk（指纹 E58434…），两版走出相反结果：
                 //     · 3.15.103 实发「软件手表算法」帧 → 车机 2bd8 payload=[1,255] 通过 → 控车成功；
                 //     · 3.16.1  实发「原厂 so」帧     → 车机 2bd8=60(96) 拒绝。
-                //   扫码授权拿到的是**手表域钥匙**，车端只认手表端算法的帧
-                //   （软件手表算法 = WatchBleCrypto，与官方 watchkit 7/7 向量比对过）。
-                //   原厂 so 保留作对照打印 —— 仅当软件帧造不出来时才用它。
+                //
+                // ★★★ 3.21.70 更正（这是 3.16.1 的真因，不是"钥匙属于手表域"）：
+                //   `createAuthenticationFrame(String spVehiclieBtDKs)` 的入参是
+                //   **428 字符的 spVehiclieBtDKs 加密钥匙串**，so 内部要白盒解密出 32B
+                //   密钥材料（前 16B 写 GOT[0xd68]）。3.16.1 传的是 32 字符裸 dk ⇒
+                //   白盒解密必失败 ⇒ 造出的是废帧 ⇒ 2bd8=60 完全合理。
+                //   现在改传 spDks 并让它先上车：只有手机域会话才会让车机开 0x23/0x26
+                //   的 5Hz 推送（b10.log 09:02:27 起的实测形态）。被拒就同连接回落软件帧。
                 val car8 = if (payload.size >= 11) payload.copyOfRange(3, 11) else null
                 val app8 = if (goodAppRnd.size >= 11) goodAppRnd.copyOfRange(3, 11) else null
                 carRnd8 = car8
@@ -289,13 +377,48 @@ class BleAuthSession(
                 val swFr = try {
                     if (car8 != null && app8 != null) WatchBleCrypto.buildAuthFrame(dk, car8, app8) else null
                 } catch (t: Throwable) { log("⚠ 软件手表算法异常：${t.javaClass.simpleName}: ${t.message}"); null }
-                val nativeFr = try { BtJniUtils.createAuthenticationFrame(dk) } catch (_: Throwable) { null }
-                log("认证帧对照（dk指纹=${dk.take(6)}…）：软件手表算法=" +
+                val spDks = runCatching {
+                    CredentialManager.get(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "").trim()
+                }.getOrDefault("")
+                val nativeFr = try {
+                    if (spDks.isNotEmpty()) BtJniUtils.createAuthenticationFrame(spDks)
+                    else BtJniUtils.createAuthenticationFrame(dk)
+                } catch (_: Throwable) { null }
+                // ★★★ 3.21.72：第三种造帧路径 —— `createAuthKaFrame(kaKey, vehicleRnd)`。
+                //   结构上与手表算法最大的区别：**它不接收 appRnd**，只用车机随机数。
+                //   官方帧用手表密钥解不开（实测乱码），说明官方根本不是 SHA256(dk‖car‖app)
+                //   这套派生 —— 那么唯一还站得住的候选就是这条 kaKey 路径（Algorithm2 家族）。
+                //   输入与本机完全一致：kaKey = 扫码拿到的真实 dk，carRnd 取自 2ad6 应答。
+                val kaFr = try {
+                    val kaHex = CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim()
+                    if (kaHex.length == 32 && car8 != null) {
+                        val ka = ByteArray(16) { kaHex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+                        BtJniUtils.createAuthKaFrame(ka, car8)
+                    } else null
+                } catch (_: Throwable) { null }
+                fun shaped(f: ByteArray?): Boolean = f != null && f.size == 20 &&
+                    f[0] == 0x5B.toByte() && f[1] == 0xB5.toByte() &&
+                    f[18] == 0xF5.toByte() && f[19] == 0xFA.toByte()
+                val nativeOk = shaped(nativeFr)
+                val kaOk = shaped(kaFr)
+                log("认证帧对照（dk指纹=${dk.take(6)}… spDks=${spDks.length}字符）：软件手表算法=" +
                     (swFr?.let { "${it.size}B " + hex(it) } ?: "(null)") +
-                    " ｜ 原厂 so=" + (nativeFr?.let { "${it.size}B " + hex(it) } ?: "(null)"))
-                val auth = swFr?.takeIf { it.isNotEmpty() } ?: nativeFr
-                if (auth == null || auth.isEmpty()) { fail("软件与原厂都没造出认证帧"); return@postDelayed }
-                log("本次实发认证帧来源 = " + (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
+                    " ｜ 原厂 so=" + (nativeFr?.let { "${it.size}B " + hex(it) } ?: "(null)") +
+                    " ｜ kaKey=" + (kaFr?.let { "${it.size}B " + hex(it) } ?: "(null)"))
+                pendingSwAuthFrame = swFr?.takeIf { it.isNotEmpty() }
+                // 优先级：kaKey(Algorithm2) → 原厂 so(spDks) → 软件手表帧
+                authUsingNativeFrame = kaOk || nativeOk
+                val auth = when {
+                    kaOk -> kaFr
+                    nativeOk -> nativeFr
+                    else -> pendingSwAuthFrame
+                }
+                if (auth == null || auth.isEmpty()) { fail("三种算法都没造出认证帧"); return@postDelayed }
+                log("本次实发认证帧来源 = " + when {
+                    kaOk -> "createAuthKaFrame(kaKey+carRnd)"
+                    nativeOk -> "原厂 so(spDks)"
+                    else -> "软件手表算法(回落)"
+                })
                 expectNewKeyAuthResult(sid, dk, cands, idx)
                 io.write(auth)
             }, AUTH_INTERVAL_MS)
@@ -310,9 +433,21 @@ class BleAuthSession(
             if (type != expect) return@attach
             val r = try { BtJniUtils.parseAuthResultFrame(payload) and 0xFF } catch (_: Throwable) { -1 }
             if (r != 1) {
+                // ★★★ 3.21.70：原厂帧被拒 → **先在同连接上用软件手表帧重发一次**（不换 keyNo）。
+                //   这一步是「手机域尝试失败能否保底」的安全网：无论结果如何，最差也只是
+                //   多一次往返，最终行为与 3.16.2 以来完全一致。
+                if (authUsingNativeFrame) {
+                    val sw = pendingSwAuthFrame
+                    if (sw != null && sw.isNotEmpty()) {
+                        authUsingNativeFrame = false
+                        log("⚠ 原厂帧(spDks) 认证结果=$r → 回落软件手表算法重发（同连接、同 keyNo）")
+                        io.write(sw)
+                        return@attach
+                    }
+                }
                 // ★ =96 死循环根本修复：认证帧被拒(签名不过) 时也换下一个候选 keyNo 重试，
                 //   不再只在 keyState≠1 时才换槽。槽是活的(keyState=1)但密钥不匹配时，
-                //   必须换 keyNo 让车机用对应槽的密钥验签（C346BEEA7FE2 实测 keyNo=3 死循环、
+                //   必须换 keyNo 让车机用对应槽的密钥验签（02:00:00:00:00:15 实测 keyNo=3 死循环、
                 //   keyNo=2 一次过 —— 候选必须覆盖 2/3）。
                 val bad = cands[idx]
                 if (idx + 1 >= cands.size) {
@@ -455,7 +590,7 @@ class BleAuthSession(
 
     /** keyNo 候选序列：先把存值放最前（零成本命中），再穷举全部合法槽位 0/1/2/3。
      *  ★ 旧版只列 [存值,0,1]，漏掉 keyNo=2/3 —— 实测有车机的授权槽恰在 2/3
-     *   （C346BEEA7FE2：keyNo=3 恒定拒签、keyNo=2 一次过），导致换槽自愈永远试不到对的槽。
+     *   （02:00:00:00:00:15：keyNo=3 恒定拒签、keyNo=2 一次过），导致换槽自愈永远试不到对的槽。
      *   现在穷举全部 4 槽，任一槽被车机受理即停。 */
     private fun keyNoCandidates(stored: Int): List<Int> {
         val out = LinkedHashSet<Int>()

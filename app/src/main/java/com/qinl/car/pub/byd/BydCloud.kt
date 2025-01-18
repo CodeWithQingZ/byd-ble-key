@@ -101,7 +101,7 @@ internal object BydCloud {
     //     来自 pybyd 参考实现，**官方 App 里没有这个路径** —— 本机官方 `_byd.apk` 的 dex 中，
     //     `getLatestConfig` 只出现在 **`app/config/getLatestConfig`**（retrofit 注解路径）
     //     与 `VehicleRequest$finishGetVehicle$3$getLatestConfig$1`（取车流程里的调用点）。
-    //     旧路径实测（02:00:00:00:00:0F / v3.15.72）**15 次调用 0 次成功**，
+    //     旧路径实测（02:00:00:00:00:11 / v3.15.72）**15 次调用 0 次成功**，
     //     异常被静默吞掉 ⇒ 能力永远判不出 ⇒ 「闪灯」永远不变「关后备箱」。
     const val EP_LATEST_CONFIG = "/app/config/getLatestConfig"
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
@@ -537,10 +537,10 @@ internal object BydCloud {
         //     锁成了 2 —— 于是非车主账号验 PIN 走了一条和官方**完全不同**的路径，云端拿另一个
         //     身份去比对，回 `code=16 操作密码错误` / `code=3 密码错误`。
         //
-        //     同一台手机的对照（`unbound-anon0004`）：
+        //     同一台手机的对照（`unbound-anon0008`）：
         //       15:28:50  idt=- → `code=0 msg=success`（验 PIN 过，接着 remoteControl 也过）
         //       20:43:00  idt=2 → `code=16 操作密码错误`
-        //     全库唯一一次云端四联动全 ✓ 的设备（02:00:00:00:00:0E）全程 `idt=-`。
+        //     全库唯一一次云端四联动全 ✓ 的设备（02:00:00:00:00:12）全程 `idt=-`。
         //
         //   ⇒ controlPath = true 时：
         //     · identifierType **按官方口径**（有 vin → 0），**不读 preferIdentifierType2**；
@@ -607,7 +607,7 @@ internal object BydCloud {
         // ★ 3.14.185：控车链路**不读**身份档记忆（按官方口径发 idt=0）。
         // ★★★ 3.14.188（2026-10-08 深夜）：但**必须让控车链路也能回落到 2** —— 185 只做了前一半。
         //
-        //   铁证（`unbound-anon0004`，同一台手机、同一套代码，一天里换过 4 个账号）：
+        //   铁证（`unbound-anon0008`，同一台手机、同一套代码，一天里换过 4 个账号）：
         //     · 15:28  账号 → 车 秦L DM-i（imeiMd5 前6 **HASH_C**）
         //              `idt=-` → verify **`code=0 msg=success`** → remoteControl `code=0`   ✅ **一次就通**
         //     · 20:42  换成 秦PLUS EV（imeiMd5 前6 **HASH_B**）

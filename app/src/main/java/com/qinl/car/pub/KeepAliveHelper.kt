@@ -176,20 +176,35 @@ object KeepAliveHelper {
                 "3. 在弹出的「手动管理」里，把<b>允许自启动 / 允许关联启动 / 允许后台活动</b>三个开关全部打开\n" +
                 "4. 点「确定」保存"
         "xiaomi", "redmi", "poco" ->
-            "1. 在「自启动管理」里允许本应用自启动\n" +
-                "2. 回到本应用信息页 →「省电策略」→ 选<b>无限制</b>\n" +
-                "3. 最近任务里给本应用<b>加锁</b>（下拉卡片点锁头），避免被一键清理"
+            // ★ 3.21.79 按 2026 年各机型实测口径校准（多来源交叉核对）：
+            //   自启动两个入口（手机管家 / 设置→应用）都指同一开关；加锁手势
+            //   MIUI 是下拉卡片、HyperOS 是长按卡片，两个都写。
+            "1. 「手机管家 → 应用管理」或「设置 → 应用设置 → 应用管理」→ 本应用 → 打开<b>自启动</b>\n" +
+                "2. 本应用信息页 →「省电策略」→ 选<b>无限制</b>\n" +
+                "3. 最近任务里给本应用卡片<b>加锁</b>（MIUI 下拉卡片 / HyperOS 长按卡片，出现锁头）\n" +
+                "4. 「设置 → 电池」右上角齿轮 →「锁屏清理内存」选<b>从不</b>"
         "oppo", "oneplus", "realme", "oplus" ->
-            "1. 允许本应用<b>自启动</b>\n" +
-                "2. 「耗电管理」里允许<b>后台运行</b>、允许<b>后台联网</b>\n" +
-                "3. 关闭对本应用的「智能省电」限制"
+            // ★ 3.21.79：旧文案「耗电管理 / 智能省电」是泛称，落不到具体开关；
+            //   按 ColorOS 实际路径重写（自启动 / 允许后台运行 / 关后台冻结）。
+            "1. 「设置 → 应用 → 应用管理」→ 本应用 → 打开<b>自启动</b>\n" +
+                "2. 本应用信息页 →「耗电管理」→ 选<b>允许后台运行</b>，并关闭<b>「允许完全后台行为」类限制 / 后台冻结</b>\n" +
+                "3. 最近任务里本应用卡片菜单 → <b>锁定</b>"
         "vivo", "iqoo" ->
-            "1. 「自启动」里允许本应用\n" +
-                "2. 「后台高耗电」里允许本应用后台运行\n" +
-                "3. 关闭「后台自动清理」对本应用的限制"
+            "1. 「设置 → 应用」或「i管家 → 应用管理」→ 本应用 → 打开<b>自启动</b>\n" +
+                "2. 「设置 → 电池 → 后台耗电管理」→ 本应用 → 允许<b>后台高耗电</b>\n" +
+                "3. 关闭「后台自动清理」对本应用的限制\n" +
+                "4. 最近任务里下拉本应用卡片<b>加锁</b>"
         "samsung" ->
+            // ★ 3.21.79 补第三步：三星会把"未使用应用"自动塞回休眠名单，
+            //   只加「从不休眠」不够，还要确认它不在休眠/深度休眠列表里。
             "1. 「设置 → 电池 → 后台使用限制」→ 把本应用加入<b>从不休眠的应用</b>\n" +
-                "2. 「设置 → 应用 → 本应用 → 电池」→ 选<b>不受限制</b>"
+                "2. 确认本应用<b>不在</b>「休眠应用 / 深度休眠应用」名单里（在就移除）\n" +
+                "3. 「设置 → 应用 → 本应用 → 电池」→ 选<b>不受限制</b>"
+        "meizu" ->
+            // ★ 3.21.79：魅族官方社区口径（meizu.cn/thread/22419302）。
+            "1. 「手机管家 → 权限管理 → 后台管理」→ 本应用 → <b>允许后台运行</b>\n" +
+                "2. 「手机管家 → 权限管理 → 自启动管理」→ 本应用 → <b>允许自启动</b>\n" +
+                "3. 最近任务里点本应用卡片图标 → 选<b>锁定</b>"
         else ->
             "1. 在系统设置里允许本应用<b>自启动 / 后台运行</b>\n" +
                 "2. 电池设置里选<b>不受限制</b>"
@@ -310,10 +325,18 @@ object KeepAliveHelper {
      * ⚠ 蓝牙权限 / 后台定位那些由通知主文案和设置页各自负责，不在这里重复。
      */
     fun issues(ctx: Context): List<Issue> {
-        val out = ArrayList<Issue>(3)
+        val out = ArrayList<Issue>(4)
         try { if (!isBatteryOk(ctx)) out.add(Issue("未加入电池白名单", "battery")) } catch (_: Throwable) {}
         try { if (autoStartState(ctx) == "off") out.add(Issue("未允许自启动", "autostart")) } catch (_: Throwable) {}
         try { if (isPowerSaveMode(ctx)) out.add(Issue("省电模式开着", "powersave")) } catch (_: Throwable) {}
+        // ★★★ 3.16.62：无障碍保活排在**最后** —— 它是"锦上添花"，不是必需项。
+        //   前三条是基础（不做基本保不住），这一条是加固（扛得住"被系统清后台"）。
+        //   顺序同时决定 openFixSettings 的落点 ⇒ 用户按「去设置」永远先修最要命的那一项。
+        try {
+            if (!com.qinl.car.pub.keepalive.KeepAliveA11yService.isEnabled(ctx)) {
+                out.add(Issue("未开启无障碍保活（可选，最抗杀）", "a11y"))
+            }
+        } catch (_: Throwable) {}
         return out
     }
 
@@ -340,6 +363,15 @@ object KeepAliveHelper {
     private const val LAUNCH_WINDOW_MS = 24 * 3600_000L
 
     /**
+     * 记录条数上限。
+     *
+     * ★★★ 3.21.54：随阈值抬到 20 一并从 30 提到 **64** —— 阈值 20 若还踩着 30 条窗口，
+     *   一旦用户真被强杀 25 次（中间还夹着几次正常重建），截断后 `kills24h` 可能只数到
+     *   十七八次，反而把病态机判成"健康"。多存 34 条只是几十字节，不值得省。
+     */
+    private const val LAUNCH_LOG_MAX = 64
+
+    /**
      * 24 小时内「**被系统清掉**」超过这个次数 ⇒ 判定「后台没保住」。
      *
      * ★★★ 3.16.71（用户 2026-10-21「通知栏有时候会显示后台没有保住，这种是怎么回事？」）：
@@ -349,15 +381,22 @@ object KeepAliveHelper {
      *     · 手机重启 / App 覆盖安装 —— 系统必然杀旧进程，服务重建一次；
      *     · 用户自己从最近任务里划掉 App —— 服务被回收，再打开时重建一次；
      *     · 一天点开几次 App（服务已被回收的前提下）—— 每次都算一次。
-     *   一天里凑够 4 次太容易了，这就是「有时候显示后台没保住」的真正来源 ——
+     *   一天里凑够 4 次（旧阈值）太容易了，这就是「有时候显示后台没保住」的真正来源 ——
      *   **不是保活失败，是判据把正常操作当成了故障**。
      *
      *   现在只在「**我们被系统清掉、又靠自愈通道自己爬回来**」时计数：
      *   心跳闹钟（[com.qinl.car.pub.ServiceWatchdogReceiver.ACTION_HEARTBEAT]）、
      *   阶梯重试（ACTION_LADDER）、托管扫描唤醒（BleScanService.ACTION_OFFLOAD_SCAN）。
      *   这三条 action 只可能由**系统在后台**发出 —— 走到了就说明进程确实被清过。
+     *
+     * ★★★ 3.21.54（用户 2026-11-07）：
+     *   **4 次这个阈值本身就是误报源。** 阈值低到 4，等于「只要系统今天稍微凶一点就报」，
+     *   而通知栏那条告警（`⚠ 后台没保住 · 点这里修复`）点进去只是回到 App ——
+     *   用户**没有任何可点的修复入口**，看到的就是一条永远消不掉的假故障。
+     *   ⇒ 阈值抬到 **20 次/24 小时**：能到 20 次是真·病态（后台基本被按死），
+     *     这时提示才有意义 —— 文案也改成直接说人话：`系统强杀次数过多 请检查保活设置`。
      */
-    private const val UNSTABLE_LAUNCHES = 4
+    private const val UNSTABLE_LAUNCHES = 20
 
     /** 装机 / 更新后的**免判期**（见 [runtime] 的误报护栏）。 */
     private const val FRESH_GRACE_MS = 24 * 3600_000L
@@ -367,7 +406,7 @@ object KeepAliveHelper {
 
     /**
      * 服务每次启动都来记一笔（[com.qinl.car.pub.BleScanService.onCreate] 调用）。
-     * 只留 24 小时窗口内的，最多存 30 条。
+     * 只留 24 小时窗口内的，最多存 [LAUNCH_LOG_MAX] 条。
      *
      * ⚠ 服务**已经在跑**时 `startForegroundService` 是幂等的、不会走 `onCreate`，
      *   所以这里记到的每一次都真的是"服务被重建"（不是心跳闹钟的噪音）。
@@ -381,7 +420,7 @@ object KeepAliveHelper {
             val now = System.currentTimeMillis()
             val kept = launchLog(ctx).filter { now - it.at < LAUNCH_WINDOW_MS }
             val txt = (kept.map { it.at.toString() + ":" + (if (it.killed) "k" else "n") } +
-                (now.toString() + ":-")).takeLast(30).joinToString(",")
+                (now.toString() + ":-")).takeLast(LAUNCH_LOG_MAX).joinToString(",")
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_LAUNCH_LOG, txt).apply()
         } catch (_: Throwable) {
@@ -401,7 +440,7 @@ object KeepAliveHelper {
             if (i < 0) return
             val fixed = log.toMutableList()
             fixed[i] = fixed[i].copy(killed = killed)
-            val txt = fixed.takeLast(30).joinToString(",") { it.at.toString() + ":" + (if (it.killed) "k" else "n") }
+            val txt = fixed.takeLast(LAUNCH_LOG_MAX).joinToString(",") { it.at.toString() + ":" + (if (it.killed) "k" else "n") }
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_LAUNCH_LOG, txt).apply()
         } catch (_: Throwable) {
@@ -553,6 +592,7 @@ object KeepAliveHelper {
                 } catch (_: Throwable) {
                     openAppDetails(activity)
                 }
+                "a11y" -> com.qinl.car.pub.keepalive.KeepAliveA11yService.openSettings(activity)
                 else -> openAppDetails(activity)
             }
         } catch (t: Throwable) {

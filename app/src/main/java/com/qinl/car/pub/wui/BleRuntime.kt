@@ -207,6 +207,9 @@ object BleRuntime {
 
     fun setTempPark(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(TEMP_PARK, on).apply()
+        // ★★★ 3.21.58：重新勾选 = 重新授权本轮「媒体判据」——
+        //   清掉 30 分钟安全阀留下的到期标记，否则上一次超时作废后勾了也不再生效。
+        try { com.qinl.car.pub.AutoPause.resetTempParkHold(ctx) } catch (_: Throwable) {}
         // ★★★ 3.21.35：「临时下车·媒体蓝牙连着」是第四条停采条件，
         //   开关一翻就得当场重判。不在这里触发的话：勾上后要等下一次心跳（1 分钟）
         //   才停采、取消勾选要等下一次心跳才恢复 —— 用户体感就是「点了没反应」。
@@ -320,24 +323,89 @@ object BleRuntime {
      *   先 29+ 的现代路径，读不到（-127 / 0）再用老的兜一次。
      */
     /**
-     * ★ 3.20.94：「读不到 WiFi 名」时该给用户什么指引，按系统版本分开说。
+     * ★ 3.20.94：「读不到 WiFi 名」时该给用户什么指引。
      *
-     *  · Android 13(API 33)+ ⇒ 有 `NEARBY_WIFI_DEVICES`（且声明 neverForLocation）就能读
-     *    SSID/RSSI，**不需要定位**。所以指引是"开附近的设备 → WiFi"。
-     *  · Android 12 及以下 ⇒ 平台层面只认 `ACCESS_FINE_LOCATION` + 定位服务开着，
-     *    没有别的路可走。这是系统限制，不是我们的选择。
+     * ★★★ 3.21.63（用户 2026-11-07「照提示开了还是不给名字」）：
+     *   **3.20.94 / 3.21.61 这里的说法是错的，已按 Android 官方文档改正。**
+     *
+     *   官方原文（developer.android.com/develop/connectivity/wifi/wifi-permissions）：
+     *     「Even when your app targets Android 13 or higher, **several Wi-Fi APIs require
+     *       the ACCESS_FINE_LOCATION permission**. Examples: getScanResults(), startScan().」
+     *   而 `WifiInfo` 的文档写着：
+     *     「In the connected state, access to location sensitive fields requires **the same
+     *       permissions as WifiManager.getScanResults**. If such access is not allowed,
+     *       getSSID() will return WifiManager.UNKNOWN_SSID.」
+     *
+     *   ⇒ **读「当前连接的 WiFi 名」在 Android 12 及以上一律需要 ACCESS_FINE_LOCATION + 系统定位开启，
+     *     没有任何免定位的替代路径。**
+     *   `NEARBY_WIFI_DEVICES` 覆盖的是「连接已知 SSID / Wi-Fi Aware / P2P / 热点 / RTT」，
+     *   **不覆盖读 SSID**；给它加 `neverForLocation` 更只是声明"不拿 WiFi 推位置"，
+     *   对读名字零帮助。旧文案让用户去开「附近的设备 → WiFi」，开了也没用 —— 这是纯误导。
+     *
+     *   所以现在的指引必须是事实陈述：要名字 = 要定位，系统限制，绕不过去。
      */
     fun wifiNameHint(): String =
-        if (android.os.Build.VERSION.SDK_INT >= 33)
-            "去系统设置给本 App 开「附近的设备 → WiFi」权限"
+        if (android.os.Build.VERSION.SDK_INT >= 31)
+            "系统设置 → 应用 → BYD 控车 → 权限 → 位置 → **始终允许**" +
+                "（只给「仅在使用时允许」时，划掉后台就读不到 WiFi 名）"
         else
             "要开「精确定位」权限 + 系统定位服务"
 
+    /** ★★★ 3.21.79：SSID 场景匹配 —— 精确相等，或**带分隔符边界**的前缀/后缀。
+     *  规则（a = 实际连的，b = 场景里填的）：
+     *  · a == b（各自 trim 后）→ 命中；
+     *  · a 比 b 长且以 b 结尾，且交界字符是分隔符 → 命中（ROM 在尾部补 " " / "-x"）；
+     *  · a 比 b 长且以 b 开头，且交界字符是分隔符 → 命中（填 "MyHome"，连上 "MyHome-5G"/"MyHome_Guest"）；
+     *  · b 比 a 长且以 a 结尾，交界是分隔符 → 命中（极少见的短读）。
+     *  否则一律不命中 —— 裸 endsWith 会把邻居家的 "xxHome" 算进你的 "Home" 场景。 */
+    /**
+     * ★★★ 3.21.80：**SSID 匹配收紧为「精确 + 频段后缀变体」**。
+     *
+     *   为什么不能模糊：用户实测「车载 WiFi 改了个名字，软件还识别着」——
+     *   旧口径（≤3.21.78）是**双向裸 endsWith**，场景名和新 SSID 只要互为后缀就命中
+     *   （场景 MyCar ↔ 新名 Car ⇒ 命中；场景 Home ↔ 邻居 xxHome ⇒ 命中）。
+     *   3.21.79 的分隔符边界规则修了一半，但保留了双向前缀/后缀 ⇒ 改名后仍可能误命中。
+     *
+     *   现在只有两条路算命中：
+     *     ① 去掉首尾空白后**精确相等**（SSID 官方语义大小写敏感，不忽略大小写）；
+     *     ② 双频路由器变体：剥掉频段尾巴后相等 —— "-5G"/"_5G"/" 5G"/"-2.4G"/"-2G" 等，
+     *       两边对称剥（场景填主名、连的是 5G 副名，或反过来，都行）。
+     *   改名成不相干的名字 ⇒ 永远不再命中，必须回 App 重选场景 —— 这才是对的。
+     */
+    private fun ssidMatch(a0: String, b0: String): Boolean {
+        val a = a0.trim(); val b = b0.trim()
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        fun bandSuffix(s: String): String {
+            // 找「分隔符 + 频段」结尾：5G/5g/5GHz/2.4G/2.4g/2G/2g/6G/6g
+            val m = Regex("[\\-_ .－＿．]((5|2\\.4|2|6)[Gg](Hz)?)$").find(s) ?: return s
+            return s.substring(0, m.range.first)
+        }
+        return bandSuffix(a) == bandSuffix(b)
+    }
+
     fun wifiLink(ctx: Context): WifiLink? {
+        /* ★★★ 3.21.61（用户「我就获取一个 WiFi 信号值，你一直在后台给我拉定位权限」）：
+           两道闸，专治「系统权限管理里位置一直被访问」：
+
+           ① **10 秒缓存**：判定循环 15 秒一轮、加上亮屏/心跳，实际每分钟要读 6~10 次。
+              WiFi 信号变化本来就慢，10 秒缓存对判定没有任何影响；
+              网络真变了（连上/断开）由 QinlApp 的 WiFi 广播调 [invalidateWifiCache] 立刻作废。
+           ② **Android 13+ 不再走 `WifiManager.connectionInfo`**：
+              那条是 deprecated 路径，系统仍按「位置」审计 —— 即使已经给了
+              NEARBY_WIFI_DEVICES（neverForLocation），它每调一次就记一次位置访问。
+              13+ 有 `transportInfo` 就够读 SSID/RSSI，直接跳过老路径。 */
+        val nowMs = System.currentTimeMillis()
+        if (wifiCacheValid && nowMs - wifiCacheAt in 0..WIFI_CACHE_MS) return wifiCache
+
         var ssid = ""
         var rssi = -127
         /** 只要确认「确实关联着某个 AP」就置真 —— 与能不能读到名字无关。 */
         var linkUp = false
+        /* ★★★ 3.21.63：诊断用 —— 两条读取路径各自拿到的**原始 SSID 字符串**。
+           只在「判定因为读不到名字而失败」时限频打进日志，平时不写，不刷屏。 */
+        var tiRaw = "(未调用)"
+        var ciRaw = "(未调用)"
 
         // ── ① 现代路径：遍历**所有**网络找 WIFI transport。
         // ★★★ 3.20.72 修：这里原来只查 `cm.activeNetwork`，正是「连着 WiFi 却显示未连接」的本体。
@@ -358,6 +426,7 @@ object BleRuntime {
                         linkUp = true
                         if (android.os.Build.VERSION.SDK_INT >= 29) {
                             val ti = try { cap.transportInfo as? android.net.wifi.WifiInfo } catch (_: Throwable) { null }
+                            tiRaw = if (ti == null) "(null)" else try { ti.ssid ?: "(null)" } catch (_: Throwable) { "(异常)" }
                             if (ti != null) {
                                 try {
                                     val s = (ti.ssid ?: "").removeSurrounding("\"")
@@ -375,17 +444,31 @@ object BleRuntime {
         } catch (_: Throwable) {
         }
 
-        // ── ② 兜底（全版本）：WifiManager。
+        // ── ② 兜底：WifiManager（**Android 13+ 一律跳过**）。
         // ★★★ 3.20.72 修：原来"ssid 读不到就直接 return null"，把这一整段兜底跳过了 ——
-        //   API 29 以下根本没有 transportInfo，老机型等于**这条功能从来没生效过**；
-        //   API 31+ 没给「精确定位」时 ssid 也拿不到，同样掉进 null。
-        //   现在改成：**先用 networkId 判"有没有连上"**，能不能读到名字是另一件事。
-        try {
+        //   API 29 以下根本没有 transportInfo，老机型等于**这条功能从来没生效过**。
+        // ★★★ 3.21.61：13+ 上 `connectionInfo` 是 deprecated 且仍按位置审计 ——
+        //   这是「一直在拉定位」的直接来源。
+        // ★★★ 3.21.63：条件再改一次 —— **13+ 且没有定位权限**时才跳过。
+        //   理由：定位权限一旦给了，`connectionInfo` 就不再产生"越权访问"记录，
+        //   它可以作为 `transportInfo` 的对照（有些 ROM 的 TransportInfo 会被提前脱敏）。
+        //   没有定位权限时仍然不调它 —— 那是纯粹的位置审计噪音，读到的也只会是
+        //   `<unknown ssid>`，官方文档已明确。
+        val hasFine = try {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx, android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+        val skipLegacy = android.os.Build.VERSION.SDK_INT >= 33 && !hasFine
+        if (!skipLegacy) try {
             val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
             if (wm != null) {
                 @Suppress("DEPRECATION")
                 val info = wm.connectionInfo
                 if (info != null) {
+                    ciRaw = try { info.ssid ?: "(null)" } catch (_: Throwable) { "(异常)" }
                     @Suppress("DEPRECATION")
                     val nid = info.networkId
                     if (nid != -1) linkUp = true
@@ -405,13 +488,54 @@ object BleRuntime {
         } catch (_: Throwable) {
         }
 
-        if (!linkUp) return null
-        // ★ 连着但名字读不到 ⇒ 返回空 ssid 的对象，**不许假装没连**：
-        //   调用方要如实告诉用户"已连 WiFi，但系统不给名字，去开精确定位"，
-        //   否则用户永远查不出为什么 WiFi 停扫不生效。
-        val nameKnown = ssid.isNotEmpty() && ssid != "<unknown ssid>"
-        return WifiLink(if (nameKnown) ssid else "", rssi, rssi != -127 && rssi != 0)
+        val result = if (!linkUp) null else {
+            // ★ 连着但名字读不到 ⇒ 返回空 ssid 的对象，**不许假装没连**：
+            //   调用方要如实告诉用户"已连 WiFi，但系统不给名字，去开精确位置"，
+            //   否则用户永远查不出为什么 WiFi 停扫不生效。
+            val nameKnown = ssid.isNotEmpty() && ssid != "<unknown ssid>"
+            WifiLink(if (nameKnown) ssid else "", rssi, rssi != -127 && rssi != 0)
+        }
+        // ★ 3.21.61：连同 null 一起缓存 —— 「没连 WiFi」也是稳定结论，同样不必 15 秒重读一次。
+        wifiDiag = "linkUp=$linkUp｜transportInfo=$tiRaw｜connectionInfo=$ciRaw｜rssi=$rssi｜FINE=$hasFine"
+        wifiCache = result
+        wifiCacheAt = System.currentTimeMillis()
+        wifiCacheValid = true
+        return result
     }
+
+    /** ★ 3.21.61：WiFi 读取缓存（10 秒）。网络变化由 [invalidateWifiCache] 立即作废。 */
+    private const val WIFI_CACHE_MS = 10_000L
+
+    @Volatile
+    private var wifiCache: WifiLink? = null
+
+    @Volatile
+    private var wifiCacheAt = 0L
+
+    @Volatile
+    private var wifiCacheValid = false
+
+    /** 网络连通性变化（连上/断开/切换）时调用 —— 下一次 wifiLink 立刻重新读，不吃缓存。 */
+    fun invalidateWifiCache() {
+        wifiCacheValid = false
+    }
+
+    /**
+     * ★★★ 3.21.63：上一次 wifiLink 的原始读数（两条路径各自拿到的 SSID 原文）。
+     *
+     * 存在的唯一目的：**把「读不到 WiFi 名」从猜测变成可核对的事实**。
+     * 判定失败时由 [wifiPauseActive] 限频（60s 一次）写进日志：
+     *   · `transportInfo` 与 `connectionInfo` 都是 `<unknown ssid>` ⇒ 权限没给到位；
+     *   · 一个有名字一个没有 ⇒ 该 ROM 在某条路径上额外脱敏，可按结果改走另一条；
+     *   · 两个都有名字但判定仍失败 ⇒ 问题不在读取，在场景匹配（名字对不上）。
+     */
+    @Volatile
+    var wifiDiag: String = ""
+        private set
+
+    /** 诊断日志节流（60 秒一次，避免 15 秒一轮的判定把日志刷满）。 */
+    @Volatile
+    private var wifiDiagLogAt = 0L
 
     /**
      * 停扫判定的**迟滞内存态**：true = 上一次判定为「信号够强，可以停扫」。
@@ -494,16 +618,37 @@ object BleRuntime {
             // ★★★ 3.20.72：连着但读不到名字 —— 不能当成"未连"（用户会以为 WiFi 功能坏了），
             //   也不能拿空 ssid 去 endsWith（恒真 ⇒ 随便哪个 WiFi 都命中场景 ⇒ 乱停后台）。
             if (link.ssid.isEmpty()) {
-                wifiVerdict = "已连 WiFi，但系统不给 WiFi 名（" + wifiNameHint() + "）→ 无法匹配场景"
+                /* ★★★ 3.21.63：这里必须把「为什么停不了」和「那怎么办」一次说清 ——
+                   12+ 上这是**平台硬限制**（读 SSID 只认定位权限），不是用户没开某个开关。
+                   旧文案让人去开「附近的设备 → WiFi」，开了也没用，属纯误导。 */
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - wifiDiagLogAt >= 60_000L) {
+                    wifiDiagLogAt = nowMs
+                    val nearby = try {
+                        androidx.core.content.ContextCompat.checkSelfPermission(
+                            ctx, "android.permission.NEARBY_WIFI_DEVICES"
+                        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    } catch (_: Throwable) { false }
+                    val locOn = try {
+                        (ctx.getSystemService(Context.LOCATION_SERVICE)
+                            as? android.location.LocationManager)?.isLocationEnabled == true
+                    } catch (_: Throwable) { false }
+                    com.qinl.car.pub.AppLog.add(
+                        "⚠ WiFi 名读不到 → 停扫无法匹配场景｜" + wifiDiag +
+                            "｜附近的设备=" + nearby + "｜系统定位开关=" + locOn
+                    )
+                }
+                wifiVerdict = "已连 WiFi，但读不到名字（" + wifiNameHint() +
+                    "）→ WiFi 停扫无法匹配场景；可改用「定时停扫 / 充电停扫」"
                 wifiRssiAbove = false
                 wifiHoldSsid = ""
                 return false
             }
-            // 后缀匹配沿用旧口径：个别 ROM 会在 SSID 尾部补空格/后缀。
-            // ★ 3.20.72：补上反方向 —— 场景填短名（MyHome）、实际连的是 MyHome-5G 也要能命中。
-            val hit = scenes.firstOrNull {
-                link.ssid == it.ssid || link.ssid.endsWith(it.ssid) || it.ssid.endsWith(link.ssid)
-            }
+            // ★★★ 3.21.79：SSID 场景匹配从「裸 endsWith」收紧成「带分隔符边界的前后缀」。
+            //   旧口径三连等/后缀会把邻居家的 "xxHome" 也算进你的 "Home" 场景（乱停扫），
+            //   反过来它声称能命中的「场景填 MyHome、实际连 MyHome-5G」其实 endsWith 根本
+            //   匹配不上（前缀关系）。新规则见 [ssidMatch]。
+            val hit = scenes.firstOrNull { ssidMatch(link.ssid, it.ssid) }
             if (hit == null) {
                 wifiVerdict = "当前 ${link.ssid} 不在任何场景"
                 wifiRssiAbove = false
@@ -564,7 +709,8 @@ object BleRuntime {
         //   只改 active 不改这里：每分钟一次的心跳会把服务拉起来、发现 bgPaused=false 就直接起采集 ——
         //   睡眠被心跳一分钟打破一次，停采等于没停。
         return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx) ||
-            com.qinl.car.pub.AutoPause.tempParkMediaActive(ctx)
+            com.qinl.car.pub.AutoPause.tempParkMediaActive(ctx) ||
+            com.qinl.car.pub.AutoPause.mediaSupAllActive(ctx)   // ★ 3.21.80：媒体抑制全选停采，与 active 同口径
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -771,6 +917,30 @@ object BleRuntime {
     private const val BLE_OFF_FAIL_N = "ble_pwr_off_fail_n"
     private const val BLE_OFF_UNSUP = "ble_pwr_off_unsup"
 
+    /**
+     * ★★★ 3.21.81（用户 2026-11-09）：「支持 0x3D 的用户不加入这个判决 —— 因为支持 0x3D 的
+     *   用户不会出现这种问题」。
+     *
+     * 0x3D 是车机主动推的车况帧；会推它 = 新车机 / 认码，`0x02`(启动) 与 `0x09`(熄火)
+     * 都能正常受理，不存在「不认码」这个场景。对这种车做学习只会把偶然丢回执误判成
+     * 「本车不支持」，所以**收到过一次 0x3D 就永久退出学习**（持久标记）。
+     */
+    private const val BLE_COND3D_SEEN = "ble_cond3d_seen"
+
+    @Volatile private var cond3dSeenMem = false
+
+    /** 本车是否收到过 0x3D（true ⇒ 启动/熄火自学习不参与）。 */
+    fun cond3dSeen(ctx: Context): Boolean =
+        cond3dSeenMem || try { prefs(ctx).getBoolean(BLE_COND3D_SEEN, false) } catch (_: Throwable) { false }
+
+    /** 收到 0x3D 时置位（只写一次；内存短路后不再碰 prefs）。 */
+    fun markCond3dSeen(ctx: Context) {
+        if (cond3dSeenMem) return
+        cond3dSeenMem = true
+        try { prefs(ctx).edit().putBoolean(BLE_COND3D_SEEN, true).apply() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.AppLog.add("车机推过 0x3D（新车机）→ 启动/熄火自学习不参与") } catch (_: Throwable) {}
+    }
+
     /** 本车蓝牙**启动**已判定不可用？（true ⇒ start 一律强制云端，一次蓝牙都不试） */
     fun bleStartUnsupported(ctx: Context): Boolean =
         try { prefs(ctx).getBoolean(BLE_START_UNSUP, false) } catch (_: Throwable) { false }
@@ -822,7 +992,9 @@ object BleRuntime {
             prefs(ctx).edit()
                 .remove(BLE_START_FAIL_N).remove(BLE_START_UNSUP)
                 .remove(BLE_OFF_FAIL_N).remove(BLE_OFF_UNSUP)
+                .remove(BLE_COND3D_SEEN)
                 .apply()
+            cond3dSeenMem = false
         } catch (_: Throwable) {}
     }
 

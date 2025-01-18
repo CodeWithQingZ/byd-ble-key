@@ -153,7 +153,7 @@ internal object BydCar {
      *     · `/control/remoteControlResult` 的响应**永远是 `code=0 4字段`**（163 次），
      *       这 4 个键里**不含** `controlState` / `res`（否则上一行就该有命中）；
      *     · ⇒ 原来 8 轮里，**第 2~8 轮 100% 白等**：`d` 非空 → 取不到状态 → `return@repeat`。
-     *     · 实测每步耗时（成功链的 `锁车联动：… 完成` 行，`FAD01F2C52DE` / `unbound-anon0005`）：
+     *     · 实测每步耗时（成功链的 `锁车联动：… 完成` 行，`02:00:00:00:00:17` / `unbound-anon0008`）：
      *       **11~12 秒/步**，四步 ≈ 48 秒 —— 用户报的「1 分钟」就是它，且**几乎全是空等**。
      *
      *   ⇒ 压到 2 轮（300 + 800ms ≈ 1.1 秒）：真给出终态时第 1 轮就能拿到（语义不变），
@@ -750,7 +750,7 @@ internal object BydCar {
         //   官方**每个**控车动作都会先打一次唤醒**，与 commandType 无关 —— 源码里没有任何
         //   按动作分支的写法。
         //
-        //   为什么要改（现场铁证，`unbound-anon0004` 2026-10-08 22:52，3.14.186）：
+        //   为什么要改（现场铁证，`unbound-anon0008` 2026-10-08 22:52，3.14.186）：
         //     [PIN] 送验 → verifyControlPassword 回 240（186 已按官方"免密缓存命中"路径放行）
         //       → 【直接】→ remoteControl 也回 240（`/control/rc/remoteControl`）
         //   而全库 `remoteAwakeRequest` 请求计数 = **0** —— 闪灯 `flash` 不在旧白名单里，

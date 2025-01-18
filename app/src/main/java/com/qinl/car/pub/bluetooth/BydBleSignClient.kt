@@ -283,17 +283,19 @@ class BydBleSignClient private constructor(private val context: Context) {
     /** 规范化 UUID：去连字符、转小写，便于模糊/精确比较 */
     private fun normUuid(u: String?): String = (u ?: "").lowercase().replace("-", "").trim()
 
-    /** 把车机真实服务/特征 UUID 落盘，便于排障（设置页「发送日志」会带上） */
+    /**
+     * 把车机真实服务/特征 UUID 推给 AppLog（导出诊断包时能看到）。
+     *
+     * ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动保存」。这里原来还有一句
+     *   `File(context.filesDir, "ble_diag.txt").appendText(...)` —— 那是一个**只写不读**的文件：
+     *   全仓 grep `ble_diag` 只有这一处引用，从来没有任何代码读它、也没有任何界面展示它，
+     *   但每次握手/认证都会往里追加一行，装得越久越大。
+     *   现在直接删掉落盘，改由 AppLog 记（内存，导出诊断时带出）。
+     */
     private fun writeDiag(text: String) {
-        try {
-            File(context.filesDir, "ble_diag.txt").appendText(text + "\n")
-        } catch (_: Throwable) {
-        }
         Log.i(TAG, text)
-        // ★★★ 2026-09-26（用户报「日志里看不到蓝牙内部任何一步」）：
-        //   以前这里只写文件 + Logcat，**不进 AppLog** ⇒「发送日志到邮箱」导出的运行日志里
-        //   一行蓝牙诊断都没有（3.13.1 加的认证帧/2bd8 诊断等于白加，白折腾好几轮）。
-        //   现在同步进 AppLog，导出的日志就能看到握手 → 认证 → 控车的每一步。
+        // ★★★ 2026-09-26（用户报「日志里看不到蓝牙内部任何一步」）：同步进 AppLog，
+        //   导出的日志就能看到握手 → 认证 → 控车的每一步。
         try {
             com.qinl.car.pub.AppLog.add("[蓝牙] " + text.trim())
         } catch (_: Throwable) {

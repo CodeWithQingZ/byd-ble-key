@@ -188,7 +188,15 @@ object UpdateChecker {
         try {
             exec.execute {
                 var obj: JSONObject? = null
-                for (u in urls) { obj = fetchJson(u); if (obj != null) break }
+                /* ★ 3.21.80（用户「服务器更新老是不稳定」）：服务端排查无故障（YOUR_SERVER_IP
+                   负载 0.08、本机回环 1.3ms、无入侵痕迹），服务端日志里的失败全是
+                   「客户端中途断流」（弱网/基站切换）⇒ 弱网下单次握手常超时。
+                   改成两轮轮询：所有地址各试一遍，全失败再补一轮；自动检查有 24h 节流，
+                   多一轮不会造成请求风暴。 */
+                for (round in 0 until 2) {
+                    for (u in urls) { obj = fetchJson(u); if (obj != null) break }
+                    if (obj != null) break
+                }
                 val out = JSONObject()
                 when {
                     obj == null -> {

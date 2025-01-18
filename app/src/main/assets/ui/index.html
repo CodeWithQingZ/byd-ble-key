@@ -733,9 +733,9 @@
 
         <div class="ble-actions" style="margin-top:10px">
 
-          <button class="btn btn-primary" id="btnBleConn">立即连接</button>
+          <button class="btn btn-primary" id="btnBleConn">启动采集</button>
 
-          <button class="btn btn-ghost" id="btnBleDisc">断开</button>
+          <button class="btn btn-ghost" id="btnBleDisc">停止采集</button>
 
         </div>
 
@@ -749,7 +749,7 @@
         <button class="ble-tab on" data-tab="tune">波形调整</button>
         <button class="ble-tab" data-tab="near">走近解锁</button>
         <button class="ble-tab" data-tab="far">离开锁车</button>
-        <button class="ble-tab" data-tab="misc">其它</button>
+        <button class="ble-tab" data-tab="misc">抑制</button>
       </div>
 
 
@@ -862,7 +862,22 @@
 
           </div>
 
-          <div id="nearSub">
+           <div id="nearSub">
+
+          <!-- ★ 3.21.80（用户「解锁 上锁阈值 需要添加手动输入的 拖动保留」）：
+               进入/离开阈值原来只能长按波形上的阈值线拖，现在加数字输入，
+               拖动照旧可用（两条路写同一个 key）。 -->
+          <div class="kv kv-th">
+
+            <span class="kv-k">进入阈值（dBm）</span>
+
+            <input class="tune-input" id="inRssiEnter" type="number" inputmode="numeric"
+
+                   min="-90" max="-30" step="1" value="-70">
+
+          </div>
+
+          <div class="hint">自动解锁的信号门槛，默认 -70；车停得远/信号差就调到 -80 左右。也可在波形上长按绿线拖动。</div>
 
           <!-- ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关（**默认关**）+「趋势跨度」输入框。
 
@@ -930,48 +945,9 @@
 
                解锁/锁车阈值仍在示波器波形上长按拖动设定。 -->
 
-          <!-- ★★★ 3.16.12（用户 2026-10-16：「只保留媒体蓝牙抑制开关。
-
-               **如果媒体蓝牙已连接，就不执行自动解锁**，这样不就好了吗？」）：
-
-               · 开关默认**关** —— 不让存量用户被动开启；
-
-               · 开 → 判据只有一个布尔量：手机**此刻是否连着绑定的那台车机**的媒体蓝牙(A2DP/HFP)；
-
-                 连着 ⇒ **不执行自动解锁**；
-
-               · **不再做任何信号检测**，示波器上也没有媒体曲线 / 媒体阈值线；
-
-               · 需先绑定「车机媒体蓝牙」：系统蓝牙里跟车机配好「媒体音频(A2DP)」，再从这里选。 -->
-
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">媒体蓝牙抑制</span>
-
-            <span class="switch" id="swBtSup"><i></i></span></div>
-
-          <div class="hint" id="btSupHint">
-
-            媒体蓝牙连着车机时不自动解锁（只看连接状态）。只拦解锁，锁车照旧。<br>
-勾了「临时下车」时，这里绑的车机媒体蓝牙还负责判断车有没有熄火（连着 = 没熄火 = 暂停采集）。
-
-          </div>
-
-          <div id="btSupBind" hidden>
-
-            <div class="kv"><span class="kv-k">已绑定</span><span class="kv-v" id="btSupBound">未绑定</span></div>
-
-            <div class="kv"><span class="kv-k">连接</span><span class="kv-v" id="btSupConn">--</span></div>
-
-            <div class="ble-actions" style="margin-top:8px">
-
-              <button class="btn btn-ghost" id="btnBtSupPick">选择车机蓝牙</button>
-
-              <button class="btn btn-ghost" id="btnBtSupClear">清除绑定</button>
-
-            </div>
-
-            <div id="btSupList" hidden style="margin-top:8px"></div>
-
-          </div>
+          <!-- ★★★ 3.21.75（用户 2026-11-09）：本块的「蓝牙音频抑制 + 车机蓝牙绑定」
+               已整体搬到「蓝牙 → 后台停采（WiFi / 定时 / 充电）」页的「车机蓝牙」卡里，
+               和「临时下车」「通话音频也算连着」放在一起 —— 三个开关共用同一个绑定。 -->
 
           <!-- ★★★ 3.20.61（用户 2026-10-29 23:1x）：「WiFi 定时停扫 这个和蓝牙抑制放到一起；
                wifi 用选择连接过的 wifi，定时用时间选择器；注意弹窗和 ui 保持主题一致 好看」。
@@ -1041,6 +1017,70 @@
             <div id="nearTuneSens"><div class="empty">读取中…</div></div>
           </div>
 
+<!-- ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电**（2 选 1 指令）。
+
+               用户原话：「自动上电 指令0x02 或者 开空调指令 做成2选1。只要确保蓝牙连接状态，
+               用户拉车门，获取到这个拉车门这个状态就可以。然后用户选择指令 0x02，
+               或者开空调，这里去发送启动。」
+
+               · 开关默认关（不碰存量用户）；
+               · 开 ⇒ 解锁后 60 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
+               · 指令由用户在这里 2 选 1：上电(0x02) / 开空调(0x03)。
+
+               ★★★ 3.20.27（用户 2026-10-27）：「做成选项按钮 启动 上电 开空调 三选一」，
+                 并明确「（启动 = ）APP 首页的启动控制」⇒ 下拉框换成三枚 radio。
+               ★★★ 3.20.29（用户 2026-10-27）：「取消启动 保留上电 开空调」⇒ 收回两枚 radio。
+                 · 上电（默认）= 只发蓝牙 0x02（不进云端，拉门的人就在车边）；
+                 · 开空调 = 0x03（蓝牙失败可回落云端）。
+                 ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
+                   所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
+
+            <span class="switch" id="swDoorStart"><i></i></span></div>
+
+          <!-- ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
+               去掉 start（启动）：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
+               留着只是多一个让人纠结的选项。默认 = 上电。存量选过「启动」的，原生归一成上电。 -->
+          <div class="fld" id="doorStartRow" style="display:none"><span>拉门后发送</span>
+            <div class="opt-row">
+              <label class="opt on"><input type="radio" name="doorStartCmd" value="power">上电</label>
+              <label class="opt"><input type="radio" name="doorStartCmd" value="ac_on">开空调</label>
+            </div>
+          </div>
+
+          <!-- ★★★ 3.20.26（用户 2026-10-26）：**判据来源 云端 / 蓝牙 二选一**。
+
+               用户原话：「那就出个选项 云端蓝牙二选一。如果选云端，就让用户自定义解锁后
+               延迟多少秒开始调取云端车况，默认3秒，之后间隔一秒一次，直到车辆开主驾驶门，
+               最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
+
+               ★ 用户当日修订：「这个二选一不要做成选择框，做成单选按钮」
+                 ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
+
+               为什么要这个选项：0x3D 车况帧**不是每台车机都推**
+               （2026-10-26 三台车实测：测试车03 推；测试车04 / 测试车11 一帧都没有，
+                op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
+               云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
+          <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
+            <div class="opt-row">
+              <label class="opt on"><input type="radio" name="doorStartSrc" value="ble">蓝牙车况</label>
+              <label class="opt"><input type="radio" name="doorStartSrc" value="cloud">云端车况</label>
+            </div>
+          </div>
+
+          <!-- ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
+               不再显示延时自定义输入」⇒ 原来的「解锁后延迟（秒）」输入框整块删除。
+               ⚠ 不是"藏起来"，是删掉：延迟已是原生常量（BleRuntime.DOOR_START_CLOUD_DELAY_MS），
+               留着输入框只会让用户以为还能改。
+               ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消」⇒ 该常量已改 0，
+               解锁即开始查，文案同步成「解锁后立即每秒查一次」（不再写 3 秒）。
+               ★ 3.20.38（用户 2026-10-27，三个诊断包定案）：以前「一直查」其实是在查同一份数据
+               （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
+
+          <div class="hint" id="doorStartHint" data-keep style="display:none">
+            解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
+          </div>
+
           </div>
 
                   </div>
@@ -1057,7 +1097,20 @@
 
             <span class="switch" id="swFar"><i></i></span></div>
 
-          <div id="farSub">
+           <div id="farSub">
+
+          <!-- ★ 3.21.80：离开阈值手动输入（拖动照旧），与进入阈值写同一个 key。 -->
+          <div class="kv kv-th">
+
+            <span class="kv-k">离开阈值（dBm）</span>
+
+            <input class="tune-input" id="inRssiExit" type="number" inputmode="numeric"
+
+                   min="-100" max="-40" step="1" value="-80">
+
+          </div>
+
+          <div class="hint">自动锁车的信号门槛，默认 -80；比进入阈值低 10dB 左右防抖。也可在波形上长按橙线拖动。</div>
 
           <div class="kv" style="margin-bottom:2px"><span class="kv-k">锁车动作</span>
 
@@ -1174,35 +1227,9 @@
 
           </div>
 
-          <!-- ★ 3.15.114 新增「临时下车」（用户：「如果用户勾选了，临时下车选项 车辆在不熄火的
-
-               情况下，不进行自动控制。这个按钮下方要进行文字说明。」）：
-
-               勾选 = 暂停「走近自动解锁 / 离开自动锁车」，不动用户原来的两个开关设置，
-
-               取消勾选即恢复；手动控车不受影响，也不熄火。
-
-               ★★★ 3.16.21（用户 2026-10-16）：「临时下车」**只豁免锁车，不再拦解锁** ——
-
-               勾着它走近车边也要能开门（旧行为会把人拦在门外罚站）。 -->
-
-          <!-- ★★★ 3.21.47（用户 2026-11-06）：「临时下车，为啥下面有两条线？」——
-               这一行本身是 .switch-row（带 border-bottom），紧跟的「锁车报警铃声」块
-               .bgstop 又带 border-top，中间只隔 14px ⇒ 两条平行细线。
-               去掉本行那条，交接线交给 .bgstop 的 border-top（它本来就是"分节线"）。 -->
-          <div class="kv switch-row" style="margin-top:10px;border-bottom:0"><span class="kv-k">临时下车</span>
-
-            <span class="switch" id="swTempPark"><i></i></span></div>
-
-          <div class="hint" id="tempParkHint">
-
-            勾选后要满足下面<b>任意一条</b>，才「不自动锁车」：① 车辆未熄火（车况明确还着着车）；② 手机还连着车机的媒体蓝牙（连着 = 车还通着电）。<br>
-
-            同时手机会<b>暂停采集</b>（不再读信号）——只要它还连着车机的媒体蓝牙，就说明人没走远、车也没熄火，这段时间没有任何判定要做。<br>
-
-            两条都<b>不</b>成立（车已熄火、媒体蓝牙也已断开）＝ 人真的走了，<b>照常自动锁车</b>（宁可锁上，不留安全缺口）。没绑车机媒体蓝牙时只剩①这一条；车况读不到也按已熄火处理。走近解锁不受影响，照样开门；手动按钮也不受影响。
-
-          </div>
+          <!-- ★★★ 3.21.75（用户 2026-11-09）：「临时下车」已搬到
+               蓝牙 →「后台停采（WiFi / 定时 / 充电）」页的「车机蓝牙」卡里，
+               与「通话音频也算连着」「蓝牙音频抑制」放在一起（三个开关共用同一个车机蓝牙绑定）。 -->
 
           <!-- ★★★ 2026-11-02：锁车「没锁好」报警自定义铃声 -->
           <div class="bgstop">
@@ -1241,94 +1268,80 @@
 
       </div>
 
-      <div class="card" id="bleTabMisc" style="display:none">
+      <!-- ★★★ 3.21.79（用户 2026-11-09）：「其他这个标签改成抑制，点开就是所有抑制类，
+           不需要二次点击进入抑制界面」—— 原 page-bgstop 子页（btnBgOpen 二跳）取消，
+           五张卡直接平铺；「拉门自动上电」同一指令搬到「走近解锁」标签。 -->
+      <div id="bleTabMisc" style="display:none">
 
-        <div class="sec-inline">其它</div>
+        <div class="card">
+        <!-- ★★★ 3.21.79：通话音频独立成开关（「和解锁上锁抑制选项分开，本来就不是一个功能」），
+             媒体抑制只留 解锁 / 上锁 两颗。 -->
+        <div class="card">
+          <div class="sec-inline">车机蓝牙</div>
+          <div class="hint">下列功能都认「手机连着车机蓝牙」。先在系统蓝牙里与车机配对（媒体音频），再回来绑定。</div>
 
-        <div class="fold-body">
-
-<!-- ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电**（2 选 1 指令）。
-
-               用户原话：「自动上电 指令0x02 或者 开空调指令 做成2选1。只要确保蓝牙连接状态，
-               用户拉车门，获取到这个拉车门这个状态就可以。然后用户选择指令 0x02，
-               或者开空调，这里去发送启动。」
-
-               · 开关默认关（不碰存量用户）；
-               · 开 ⇒ 解锁后 60 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
-               · 指令由用户在这里 2 选 1：上电(0x02) / 开空调(0x03)。
-
-               ★★★ 3.20.27（用户 2026-10-27）：「做成选项按钮 启动 上电 开空调 三选一」，
-                 并明确「（启动 = ）APP 首页的启动控制」⇒ 下拉框换成三枚 radio。
-               ★★★ 3.20.29（用户 2026-10-27）：「取消启动 保留上电 开空调」⇒ 收回两枚 radio。
-                 · 上电（默认）= 只发蓝牙 0x02（不进云端，拉门的人就在车边）；
-                 · 开空调 = 0x03（蓝牙失败可回落云端）。
-                 ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
-                   所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
-
-            <span class="switch" id="swDoorStart"><i></i></span></div>
-
-          <!-- ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
-               去掉 start（启动）：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
-               留着只是多一个让人纠结的选项。默认 = 上电。存量选过「启动」的，原生归一成上电。 -->
-          <div class="fld" id="doorStartRow" style="display:none"><span>拉门后发送</span>
-            <div class="opt-row">
-              <label class="opt on"><input type="radio" name="doorStartCmd" value="power">上电</label>
-              <label class="opt"><input type="radio" name="doorStartCmd" value="ac_on">开空调</label>
+          <div id="btSupBind">
+            <div class="kv"><span class="kv-k">已绑定</span><span class="kv-v" id="btSupBound">未绑定</span></div>
+            <div class="kv"><span class="kv-k">媒体音频 A2DP</span><span class="kv-v" id="btSupConn">--</span></div>
+            <div class="kv"><span class="kv-k">通话音频 HFP</span><span class="kv-v" id="btSupConnHfp">--</span></div>
+            <div class="ble-actions" style="margin-top:8px">
+              <button class="btn btn-ghost" id="btnBtSupPick">选择车机蓝牙</button>
+              <button class="btn btn-ghost" id="btnBtSupClear">清除绑定</button>
             </div>
+            <div id="btSupList" hidden style="margin-top:8px"></div>
           </div>
 
-          <!-- ★★★ 3.20.26（用户 2026-10-26）：**判据来源 云端 / 蓝牙 二选一**。
+          <div class="kv switch-row" style="margin-top:14px"><span class="kv-k">临时下车</span>
+            <span class="switch" id="swTempPark"><i></i></span></div>
+          <!-- ★★★ 3.21.82（用户 2026-11-09）：「下一个版本更新一下临时下车的描述吧，
+               『勾选后只要满足下面任意一条，自动锁车功能失效』」⇒ 按判据逐条列出来，
+               不再用「车没熄火且蓝牙连着」这种和实现不完全对得上的概括。 -->
+          <div class="hint">勾选后只要满足下面任意一条，自动锁车功能失效：<br>
+            · 手机连着车机的<b>媒体音频</b>（系统蓝牙里显示已连接）<br>
+            · 打开了上面「通话音频也算连着」，且手机连着车机的<b>通话音频</b><br>
+            同时后台采集也会暂停（最省电）。蓝牙一断开立即恢复，照常判走近 / 走远；同一条判据最长保持 30 分钟，之后自动恢复采集，重新勾选可再次生效。</div>
 
-               用户原话：「那就出个选项 云端蓝牙二选一。如果选云端，就让用户自定义解锁后
-               延迟多少秒开始调取云端车况，默认3秒，之后间隔一秒一次，直到车辆开主驾驶门，
-               最多调用5次。选蓝牙就默认现在的状态。自定义延时只出现在选云端后。」
+          <div class="kv switch-row" style="margin-top:14px"><span class="kv-k">通话音频也算连着</span>
+            <span class="switch" id="swBtHfp"><i></i></span></div>
+          <div class="hint">只连通话音频（HFP）也算「连着车机」，上面各条判据同时生效。默认关 —— 通话音频熄火后可能挂很久。</div>
 
-               ★ 用户当日修订：「这个二选一不要做成选择框，做成单选按钮」
-                 ⇒ 下拉框改成两枚 radio（.opt-row / .opt），点哪枚选哪枚，选中态 JS 加 .on。
-
-               为什么要这个选项：0x3D 车况帧**不是每台车机都推**
-               （2026-10-26 三台车实测：测试车03 推；测试车04 / 测试车11 一帧都没有，
-                op=0x01 查 35 次连 0x2b 都不回）⇒ 那些车上蓝牙判据永远没输入。
-               云端判据走 `leftFrontDoor`（0=关 / 1=开 / -1=未上报），是这类车的第二条路。 -->
-          <div class="fld" id="doorStartSrcRow" style="display:none"><span>判据来源</span>
-            <div class="opt-row">
-              <label class="opt on"><input type="radio" name="doorStartSrc" value="ble">蓝牙车况</label>
-              <label class="opt"><input type="radio" name="doorStartSrc" value="cloud">云端车况</label>
-            </div>
+          <div class="kv" style="margin-top:14px"><span class="kv-k">媒体抑制</span>
+            <span class="chan-tag ghost" id="tagBtSup">关</span></div>
+          <div class="hint">连着车机音频时：只选「解锁」或「上锁」一颗 = 只拦那个方向的自动动作；<b>两颗全选 = 直接暂停采集</b>（人在车边听歌没判定要做，断开蓝牙立即恢复）。全不选 = 关。</div>
+          <div class="seg-row" id="btSupSeg" style="margin:8px 0 0">
+            <button class="seg-btn" data-sup="unlock">解锁</button>
+            <button class="seg-btn" data-sup="lock">上锁</button>
           </div>
+        </div>
 
-          <!-- ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
-               不再显示延时自定义输入」⇒ 原来的「解锁后延迟（秒）」输入框整块删除。
-               ⚠ 不是"藏起来"，是删掉：延迟已是原生常量（BleRuntime.DOOR_START_CLOUD_DELAY_MS），
-               留着输入框只会让用户以为还能改。
-               ★ 3.20.36（用户 2026-10-27 14:26）：「把开门上电延时 3 秒取消」⇒ 该常量已改 0，
-               解锁即开始查，文案同步成「解锁后立即每秒查一次」（不再写 3 秒）。
-               ★ 3.20.38（用户 2026-10-27，三个诊断包定案）：以前「一直查」其实是在查同一份数据
-               （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
-
-          <div class="hint" id="doorStartHint" data-keep style="display:none">
-            解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
+          <div class="sec-inline">WiFi 停采<span class="chan-tag ghost" id="tagWifiCnt">1</span></div>
+          <div class="hint">连上所选 WiFi 且信号达到该场景门槛就停扫。家里 / 公司各设各的门槛，互不干扰。</div>
+          <div id="wifiSceneList" class="scenelist"></div>
+          <div class="ble-actions" style="margin-top:10px">
+            <button class="btn btn-ghost" id="btnAddWifi">＋ 添加 WiFi 场景</button>
           </div>
+        </div>
 
-          <div class="bgstop">
-
-            <div class="bgstop-t">后台扫描抑制</div>
-
-            <!-- ★★★ 3.20.68（用户 2026-10-30）：「WiFi 和定时 功能 做成一个按钮。点开之后是
-                 这两个的设置页。这个里面可以设置多场景」——
-                 原来这里是「到家（WiFi）选择 + 一个全局信号门槛 + 一个定时段」三行平铺，
-                 现在收成一行入口；详细配置（多场景、每场景独立门槛）在 page-bgstop 子页。 -->
-            <!-- ★★★ 3.21.24（用户 2026-11-04）：「WiFi 停扫和定时这个里面我们加了电量，
-                 但你卡片上没更新文字」⇒ 标签补上「充电」。
-                 里面现在有三条并列的停采条件：WiFi / 定时 / 充电。 -->
-            <div class="kv"><span class="kv-k">WiFi / 定时 / 充电</span>
-              <button class="btn-mini" id="btnBgOpen">打开设置</button></div>
-
-            <div class="bgstop-v" id="bgSummary">读取中…</div>
-
+        <div class="card">
+          <div class="sec-inline">定时停采<span class="chan-tag ghost" id="tagTimeCnt">1</span></div>
+          <div class="hint">时段内停扫（可跨夜，如 23:00 → 06:30），到点自动恢复。多段独立。</div>
+          <div id="timeSceneList" class="scenelist"></div>
+          <div class="ble-actions" style="margin-top:10px">
+            <button class="btn btn-ghost" id="btnAddTime">＋ 添加定时场景</button>
           </div>
+        </div>
 
+        <div class="card">
+          <div class="sec-inline">充电停采</div>
+          <div class="kv switch-row"><span class="kv-k">插电就停，拔掉就恢复（默认关）</span>
+            <span class="switch" id="swChargePause"><i></i></span></div>
+          <div class="hint">插拔即时生效；系统吞广播时 2 分钟内自动复核一次。</div>
+        </div>
+
+
+        <div class="card">
+          <div class="sec-inline">现在</div>
+          <div class="bgstop-v" id="bgSigLine">读取中…</div>
         </div>
 
       </div>
@@ -1516,9 +1529,13 @@
 
         <div class="kv"><span class="kv-k">当前车机</span><span class="kv-v" id="carBound">未绑定</span></div>
 
-        <div class="ble-actions" style="margin-top:10px">
+        <!-- ★ 3.21.80（用户「把扫码按钮和解除授权放一排 长度比例2:1」）：
+             移除授权从授权弹窗挪到这里与扫码并排（2:1），红钮仍带二次确认弹窗。 -->
+        <div class="ble-actions" style="margin-top:10px;display:flex;gap:8px;align-items:stretch">
 
-          <button class="btn btn-primary" id="btnKeySync">🔑 扫码授权钥匙</button>
+          <button class="btn btn-primary" id="btnKeySync" style="flex:2;min-width:0">🔑 扫码授权钥匙</button>
+
+          <button class="btn btn-danger" id="btnWqRemove" style="flex:1;min-width:0;padding-left:4px;padding-right:4px">移除授权</button>
 
         </div>
 
@@ -1640,11 +1657,11 @@
 
         <!-- ★★★ 3.14.177（用户 2026-10-08：「诊断 车况获取不到点他 这个按钮取消，
 
-             相关代码已删除。只记录日志供上传」）：整块诊断按钮 + 结果回填逻辑**全部删除**。
+             相关代码已删除。」）：整块诊断按钮 + 结果回填逻辑**全部删除**。
 
-             车况取不到这件事已由「日志自动上传」覆盖 —— 失败现场会自动进作者端，
-
-             不再需要用户手动点一下再把文本复制出来发出来。 -->
+             ★ 3.21.76 起失效的旧说法：这里原本写「车况取不到已由『日志自动上传』覆盖」——
+             那条链路已经整条停掉（日志只存内存、不上传）。现在用户遇到问题，
+             走设置页「导出诊断包」，自己把包发出来。 -->
 
         </div>
 
@@ -1883,8 +1900,10 @@
            那个文件」—— 真根因是文件被系统在卸载时清掉了，见 AndroidManifest 里
            MANAGE_EXTERNAL_STORAGE 那段说明。这里给一个开关入口，开了之后备份文件不再归本 App 所有，
            卸载重装也还留在 Download 里，开机自动恢复才真正成立。 -->
-      <div class="card" id="cardConfBak">
-        <div class="sec-inline">配置备份</div>
+      <!-- ★ 3.21.79（用户「配置卡片没有折叠，默认打开设置是折叠的」）：配置备份卡默认折叠。 -->
+      <div class="card foldable folded" id="cardConfBak">
+        <div class="sec-inline fold-head">配置备份</div>
+        <div class="fold-body">
         <div class="kv switch-row">
           <span class="kv-k">卸载重装也能自动恢复</span>
           <button class="btn-mini" id="btnConfAllFiles">去开启</button>
@@ -1893,33 +1912,19 @@
         <div class="bgstop-v" id="confBakState">上次恢复：读取中…</div>
         <div class="conf-bak-act"><button class="btn-mini" id="btnConfRestore">从手机备份恢复一次</button></div>
         <div class="tune-tip" id="confAllFilesHint">
-          开启「所有文件访问」后，备份会写成一个普通的 Download 文件（不再归本 App 所有），
-          卸载 App 不会把它一起删掉，重装第一次开机就能自动读回来。<br>
-          不开也能用，但只对「清除数据」有效 —— 卸载时系统会把备份连同文件一起清掉。
+          开「所有文件访问」后备份存在 Download，卸载不删、重装自动恢复；不开只对「清除数据」有效。
+        </div>
         </div>
       </div>
 
 
 
-      <!-- ★★★ 3.14.177（用户 2026-10-08：「运行日志，前台的卡片全部去掉。用户基本用不到这种。
-
-           保留后台记录和自动上传」）：整张「运行日志」卡片**删除**（含 读取 / 复制全部 /
-
-           上传日志 / 清空 四个按钮、接收地址与端口两个输入框、日志文本框、上传状态行）。
-
-
-
-           ★ 只删**前台入口**，后台链路一条不少：
-
-             · AppLog 照常记录、落盘（保留 7 天）；
-
-             · LogUploader 照常自动上传 —— 启动 90 秒后首次、之后每天一次，
-
-               <b>蓝牙/云端解锁失败</b>若当天还没传过则提前传那一次（3.14.173 起覆盖**所有用户**）；
-
-             · 上传内容照常在服务端 sanitize（手机号 / 车架号打码）。
-
-           ⇒ 用户看不到、也不用管这一块，出问题时作者端照样拿得到现场。 -->
+      <!-- ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动上传，取消日志自动保存功能，
+           清理用户手机上历史的日志…只保留导出诊断日志」。
+           ⇒ 这条注释原来写的是"后台链路一条不少"（AppLog 落盘 7 天 + LogUploader 每天自动上传）。
+             那套链路**已整体停掉**：日志只存在内存、退出即清，历史文件在每次启动时被扫掉，
+             任何自动网络上报都不存在了。
+           ⇒ 日志的唯一出口 = 设置页「导出诊断包」（DiagExport，用户主动点、写到用户自己选的位置）。 -->
 
 
 
@@ -2005,6 +2010,20 @@
 
           <button class="btn btn-ghost" id="btnOpenAutoStart">打开启动管理</button>
 
+          <!-- ★★★ 3.16.62：**无障碍保活**（照抄 DriveLinkPro v1.4.1 的核心手段）。
+
+               这是目前唯一一条「进程被杀后由**系统主动重启**」的通道 ——
+
+               普通前台服务只能靠 START_STICKY 或闹钟，都有延迟与成功率问题。
+
+               代价：系统设置里会显示「此应用可查看屏幕内容」；
+
+               但我们 canRetrieveWindowContent=false、只收窗口切换事件、处理函数空实现，
+
+               一个字节的屏幕内容都不读。文案必须说清楚，否则用户会以为在偷看。 -->
+
+          <button class="btn btn-ghost" id="btnA11y">开启无障碍保活</button>
+
         </div>
 
         <!-- ★★★ 3.14.174：分厂商的「怎么开自启动」步骤（原生 autoStartSteps 提供）——
@@ -2014,6 +2033,14 @@
              旧实现只把用户甩到启动管理**列表页**、一个字都不说，这是"保活不住"里最便宜的一环。 -->
 
         <div class="hint" id="autoStartSteps" style="display:none" data-keep="1"></div>
+
+        <!-- ★★★ 3.16.62：无障碍保活的实时状态。
+
+             「开关打开了」≠「服务在跑」（enabled vs running）—— 两个状态分开说，
+
+             避免用户以为开了就生效，结果服务被 ROM 掐了还不知道。 -->
+
+        <div class="hint" id="a11yHint">--</div>
 
         <!-- ★★★ 3.14.174：**保活体检** —— 机型 / 服务启动次数 / 最近一次被拉起的时间与原因。
 
@@ -2141,36 +2168,28 @@
 
            生成后原生会弹选择框：发图片 / 发日志 / 发 zip。 -->
 
-      <div class="card">
-
-        <div class="sec-inline">导出诊断包</div>
-
+      <!-- ★ 3.21.79：导出诊断包卡默认折叠 + 文字精简。 -->
+      <div class="card foldable folded">
+        <div class="sec-inline fold-head">导出诊断包</div>
+        <div class="fold-body">
         <div class="hint">
-
-          一键把 <b>运行日志</b> + <b>示波器当前画面</b> + <b>你改过的所有设置（含每项是干什么的）</b>
-
-          打包导出，可以直接发给 AI 帮你看问题。<br>
-
-          想复现问题：先把示波器调到出问题的那个时间点（双指缩放 / 单指拖动），再点导出 —— 导出的就是你看到的这一屏。
-
+          一键打包<b>运行日志 + 示波器当前画面 + 全部设置</b>，发给 AI 排查问题。
+          先把示波器调到出问题的时间点再导出，导出的就是你看到的这一屏。
         </div>
-
         <div class="ble-actions" style="margin-top:10px">
-
           <button class="btn btn-primary" id="btnExportDiag">📤 导出诊断包</button>
-
         </div>
-
-        <div class="hint" id="diagExportHint" data-keep="1">还没导出过。文件会存到「/sdcard/Download/」（手机/车机文件管理器里的「下载」）。</div>
-
+        <div class="hint" id="diagExportHint" data-keep="1">还没导出过。文件存在「下载」文件夹（/sdcard/Download/）。</div>
+        </div>
       </div>
 
 
 
-      <div class="card">
+      <!-- ★ 3.21.79：关于卡默认折叠（版本号底栏常驻可见，不丢信息）。 -->
+      <div class="card foldable folded">
 
-        <div class="sec-inline">关于</div>
-
+        <div class="sec-inline fold-head">关于</div>
+        <div class="fold-body">
         <div class="kv"><span class="kv-k">版本</span><span class="kv-v" id="abVersion">--</span></div>
 
         <!-- ★★★ 3.14.155：手动「检查更新」入口（自动检查之外的第二条路）。
@@ -2214,6 +2233,7 @@
 
         </div>
 
+        </div>
       </div>
 
 
@@ -2235,28 +2255,31 @@
       <!-- ★★★ 3.21.37（用户 2026-11-06）：「把 q&a 文件在设置里面做一个常见问题解答按钮，
            点开之后就是这个文件，把这个文件放到服务器，和日志一样，服务器更新」。
            内容不内置，来自 <服务器>/qa（见 DocsStore.kt），作者改服务器上的 qa.json 即刻生效。 -->
-      <div class="card">
+      <!-- ★ 3.21.79：常见问题 / 更新日志两卡默认折叠。 -->
+      <div class="card foldable folded">
 
-        <div class="sec-inline">常见问题</div>
-
+        <div class="sec-inline fold-head">常见问题</div>
+        <div class="fold-body">
         <div class="hint">解锁不灵、蓝牙连不上、后台被杀、小爱没反应…… 常见问题都写在这里。<b>内容从服务器取，随时会更新。</b></div>
 
         <button class="btn btn-ghost" id="btnQa" type="button" style="width:100%;margin-top:10px">📖 打开常见问题</button>
 
         <div class="hint" id="qaMeta" data-keep="1"></div>
 
+        </div>
       </div>
 
-      <div class="card">
+      <div class="card foldable folded">
 
-        <div class="sec-inline">更新日志</div>
-
+        <div class="sec-inline fold-head">更新日志</div>
+        <div class="fold-body">
         <div class="kv"><span class="kv-k">当前版本</span><span class="kv-v" id="chgVer">--</span></div>
 
         <div class="log chg" id="chgBody">--</div>
 
         <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。<b>这份日志来自服务器，打开 App 时自动取最新的</b> —— 作者补改文案不用发新版本。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。<b>想装回老版本，点日志条下面的「⬇ 下载」</b>（安卓需先在系统里卸载本 App 再装）。</div>
 
+        </div>
       </div>
 
 
@@ -2266,63 +2289,6 @@
 
 
 
-    <!-- ═══════════════════ ⑥ WiFi 与定时（3.20.68，从设置页「后台扫描抑制」进入）═══════════════════ -->
-    <section class="page" id="page-bgstop">
-
-      <div class="bgp-head">
-        <button class="bgp-back" id="btnBgBack">‹ 返回</button>
-        <span class="bgp-title">WiFi / 定时 / 充电</span>
-      </div>
-
-      <div class="hint" style="margin-bottom:10px">
-        三种「后台停扫」条件，<b>任一命中就停</b>：<br>
-        · <b>WiFi 场景</b>：连上这个 WiFi 且信号不弱于该场景自己的门槛；<br>
-        · <b>定时场景</b>：在这个时段内（可跨夜，如 23:00 → 06:30）；<br>
-        · <b>充电场景</b>：手机插着充电器（默认关，需在上面打开）。<br>
-        停扫期间不扫蓝牙、不做自动解锁/锁车，<b>后台动作全停</b>，这是最省电的状态。<br>另外还有一条不在这里配：蓝牙页勾了「临时下车」且手机连着车机媒体蓝牙时，同样停采（车一熄火媒体蓝牙断开，立刻恢复）。
-      </div>
-
-      <div class="card">
-        <div class="sec-inline">WiFi 场景<span class="chan-tag ghost" id="tagWifiCnt">1</span></div>
-        <div class="tune-tip">每个场景一个 WiFi + 一个专属门槛。家里路由器信号强、公司 AP 弱，各设各的，不会一头误停一头白扫。</div>
-        <div id="wifiSceneList" class="scenelist"></div>
-        <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-ghost" id="btnAddWifi">＋ 添加 WiFi 场景</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="sec-inline">定时场景<span class="chan-tag ghost" id="tagTimeCnt">1</span></div>
-        <div class="tune-tip">到点自动恢复扫描；多段之间互相独立，可以配成「夜里 + 午休」两段。</div>
-        <div id="timeSceneList" class="scenelist"></div>
-        <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-ghost" id="btnAddTime">＋ 添加定时场景</button>
-        </div>
-      </div>
-
-      <!-- ★★★ 3.21.15（用户 2026-11-04）：「加入手机充电关闭采集开关 默认关
-           和定时wifi功能一样 不充电就开始采集」 -->
-      <div class="card">
-        <div class="sec-inline">充电时停止采集</div>
-        <div class="kv switch-row"><span class="kv-k">充电就停，拔掉就恢复<br>
-          <span style="font-size:12px;color:var(--muted)">默认关。开了之后：插着充电器时后台不采集（最省电）；拔掉立刻恢复扫描与自动解锁。</span></span>
-          <span class="switch" id="swChargePause"><i></i></span></div>
-        <div class="tune-tip" style="margin-top:6px">
-          与上面两条（WiFi / 定时）并列，<b>任一命中就停</b>。停采期间插拔充电器即时生效；
-          若系统吞广播，2 分钟内也会自己复核一次。
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="sec-inline">现在</div>
-        <div class="bgstop-v" id="bgSigLine">读取中…</div>
-        <div class="tune-tip" style="margin-top:6px">
-          停扫期间复核走轻量广播（只拉起进程、不启服务、不连 MQTT），且连续几次结论不变会自己放宽到 10 / 20 分钟；
-          信号贴到门槛边上时保持 5 分钟一次，不会把自动解锁掐掉。
-        </div>
-      </div>
-
-    </section>
 
   </main>
 
@@ -2452,10 +2418,26 @@
 
     </div>
 
+    <!-- ★ 3.21.80：「移除授权」已挪到账户页与「扫码授权钥匙」并排（2:1），此处不再重复。
+         点击逻辑见 app.js 的 btnWqRemove 绑定（二次确认弹窗在两处通用）。 -->
+
     <pre class="log" id="wqLog">等待中…</pre>
 
   </div>
 
+</div>
+
+<!-- ★★★ 3.21.79：通用确认弹窗（WebChromeClient 是空实现，window.confirm 在部分 ROM 上不弹 ——
+     项目铁律：破坏性操作一律用这里的 sheet 弹窗确认，点两次那种只适合列表内的小删除）。 -->
+<div class="sheet" id="sheetConfirm" hidden>
+  <div class="sheet-card">
+    <div class="sheet-title" id="cfmTitle">确认</div>
+    <div class="sheet-sub" id="cfmMsg" style="min-height:0"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnCfmCancel">取消</button>
+      <button class="btn btn-danger" id="btnCfmOk">确认</button>
+    </div>
+  </div>
 </div>
 
 
@@ -2584,33 +2566,18 @@
 
          控车时是 App <b>直接跟比亚迪官方云端通信</b>，不经过作者。</p>
 
-      <!-- ★★★ 3.14.155：加了「自动检测更新」之后，旧口径（声称数据完全不落任何服务器）已不成立
+      <!-- ★★★ 3.21.76（用户 2026-11-09）：**日志自动上传已取消**，联网点只剩「检查更新」一处。
+           文案必须同步改 —— 旧版这里写着"所有用户每天自动上传、解锁失败提前传"，
+           那是实现，现在实现没了，再留着就是骗人。 -->
 
-           —— 自动检查会主动连作者端。必须如实写清联网点，别糊弄用户。
+      <p>只有<b>一处</b>会连到作者这边，而且跟你说清楚了：<br>
 
-           ★★★ 3.14.166：又加了「老钥匙用户自动上传日志」—— 联网点由两处变三处，照样如实写。
-
-           ★★★ 3.14.173：自动上传的范围由「仅老钥匙用户」扩到**所有用户**，
-
-             并新增「解锁失败（蓝牙/云端）当场触发」。口径同步改写，别让文案落后于实现。
-
-           ★★★ 3.14.177：运行日志的**前台卡片已删**（用户要求），但自动上传照旧 ——
-
-             文案里不再提「点上传日志」这个已不存在的按钮，只说自动上传。 -->
-
-      <p>只有两处会连到作者这边，而且<b>都跟你讲清楚了</b>：<br>
-
-         ·「日志自动上传」——<b>所有用户</b>：启动后、之后每天一次；若当天还没传过，
-
-           <b>解锁失败</b>（蓝牙 / 云端）时会提前上传那一次，<b>全天最多一次</b>。
-
-           上传的日志会带<b>设备信息（手机机型 / 系统）与车机蓝牙标识</b>，仅用于<b>区分不同用户</b>；
-
-           <b>手机号、车架号等隐私一律打码</b>（不含账号密码）。用来帮作者修「解锁慢 / 解锁不了」的问题；<br>
-
-         ·「检查更新」——启动时自动查一次有没有新版本（<b>只读取</b>版本号和更新说明，不上传任何东西），
+         ·「检查更新」—— 启动时查一次有没有新版本（<b>只读取</b>版本号和更新说明，<b>不上传任何东西</b>），
 
            有新版会提醒你，<b>更不更新完全随你</b>。</p>
+
+      <p>运行日志<b>只存在内存里</b>：不上传、不写文件、退出 App 即清空，也不写进系统日志。
+         只有你自己点「导出诊断包」时，它才会被打包给你（存到你手机上的位置由你选）。</p>
 
       <p>除此之外，没有任何后台上报。代码干什么、数据去哪，全部清清楚楚。</p>
 

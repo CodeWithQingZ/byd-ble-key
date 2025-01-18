@@ -19,8 +19,11 @@ import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CarStateGate
 import com.qinl.car.pub.CredentialManager
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -320,6 +323,21 @@ object BleDirectSession {
     private val BLIND_RETRY_STEPS_MS = longArrayOf(
         3_000L, 3_000L, 5_000L, 5_000L, 5_000L, 8_000L, 8_000L, 10_000L,
         15_000L, 30_000L, 60_000L, 120_000L
+    )
+
+    /**
+     * ★★★ 3.21.52：**息屏专用阶梯** —— 前密后更疏，且没有 3 秒档。
+     *
+     * 理由只有一条，但很硬：息屏时 `connectGatt` 拿不到任何回调（见 [onScreenState] 的实测），
+     * 3 秒一枪等于每 3 秒唤醒一次射频去撞南墙 —— 既连不上，又把控制器拖进"零回调"脏状态，
+     * 等用户亮屏时还得先从这个状态里爬出来。这是"罚站越站越久"的直接成因。
+     *
+     * 息屏起步 8 秒：真要有回调（少数机型不休眠蓝牙栈），8 秒也足够；没有就按阶梯后退。
+     * 用户一按电源键，[onScreenState] 会立刻把阶梯清零并催一枪 —— 那时才是真正的窗口。
+     */
+    private val BLIND_RETRY_STEPS_DARK_MS = longArrayOf(
+        8_000L, 15_000L, 30_000L, 60_000L, 60_000L, 60_000L, 120_000L,
+        120_000L, 120_000L, 120_000L, 120_000L, 120_000L
     )
 
     /**
@@ -625,12 +643,151 @@ object BleDirectSession {
     /** 该回显码最近一次「结果=1」的毫秒时刻；没收到过返回 0。 */
     fun lastAckOkAt(cmd: Int): Long = ackOkAt[cmd] ?: 0L
 
+    // ══════════════════════════════════════════════════════════════════════
+    // 控车「事后确认」+ 失败自学习（★ 3.21.48）
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * ★★★ 3.21.48（用户 2026-11-06「能不能在解锁后再判定需不需要加自学习，这样就不会影响正常用」）
+     *
+     * ## 为什么是"事后"
+     *   3.20.41 把所有控车统一改成 [sendCommandNoWait]（写帧即返回），体感最快，但代价是
+     *   **永远不知道车机收没收到** —— 界面一律报"已发出"。diag-20261106-120111 里
+     *   11:38:10 / 11:47:10 等 6 次回执 `结果=1`，可 5 次零回执的失败对用户完全静默：
+     *   点了解锁、车没开、界面还说成功，只能反复手点。
+     *
+     * ## 为什么不能"事前检查"
+     *   事前判会话年龄 ⇒ 过期就先重认证 ⇒ **每一次**控车都多等 1.2~1.8s，
+     *   而同一份日志里老钥匙认证成功率只有 20%（90 次开始 / 18 次通过 / 304 次版本帧超时）。
+     *   让 100% 的用户为 16% 的失败买单，方向反了。
+     *
+     * ## 本机制的三条硬约束（不满足就别改）
+     *   ① **绝不阻塞调用方**：[armPostConfirm] 只起后台协程，[sendCommandNoWait] 的返回值
+     *      与耗时一字不变（正常路径体感零影响）。
+     *   ② **绝不动首发写帧**：只在"写成功之后"挂观察窗，不碰 `writeFrame` 的时序、重试、间隙
+     *      （用户硬要求：修 BLE 不能拖慢解锁灵敏度）。
+     *   ③ **失败才补救**：1.2s 内收到 `0x24` 且回显匹配 ⇒ 只记一行日志；
+     *      收不到才进 [onPostConfirmMiss] → 自学习（同连接重认证）→ 补发一次（幂等动作）。
+     *
+     * 观察窗 1.2s 的依据：本机 19 份日志 129 次「控车→回执」配对，**全部落在同一秒内**
+     * （日志秒级精度，0 次跨秒），回执在百毫秒量级到达。
+     */
+    private const val POST_CONFIRM_MS = 1_200L
+
+    /**
+     * 回执没来之后的**追加**窗口：等车机主动推 0x3D 车况帧。
+     *
+     * 为什么需要它：DK 车主在连接建立后车况一变就推 0x3D，锁位一翻就是「真的执行了」，
+     * 比 0x24 回执（只代表受理）更硬。而 0x3D 往往比回执慢半拍，1.2s 窗口兜不住。
+     * 老钥匙恒不推（本机 5/5 日志 0 帧），这一段对它是纯空转 —— 后台协程在 delay 上等着，
+     * 不占 CPU、不影响任何链路动作。
+     */
+    private const val CONFIRM_3D_EXTRA_MS = 1_800L
+
+    /** 重认证落定的等待上限（补发前）。老钥匙在弱信号下握手要 1.2~1.8s，留到 3s。 */
+    private const val REAUTH_RESEND_WAIT_MS = 3_000L
+
+    /** 0x3D 能当判据的动作：解锁 / 锁车（锁位会翻）。别的动作锁位不变，看不出差异。 */
+    private val CONFIRM_BY_CONDITION = setOf(0x05, 0x07)
+
+    /** 事后确认用的后台作用域（只跑"等 1.2s → 判失败 → 补救"，不参与任何 BLE 回调）。 */
+    private val postScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** 本次待确认的控车（`echo` 码 / 结果投递口 / 发出时刻）。null = 当前没有在等确认。 */
+    @Volatile private var confirmDeferred: CompletableDeferred<Int>? = null
+    @Volatile private var confirmCmd: Int = -1
+    @Volatile private var confirmAt: Long = 0L
+
+    /**
+     * ★ 3.21.81：挂确认窗那一刻的「是否熄火」快照 —— 只给启动/熄火自学习判幂等用。
+     *   true=已熄火 / false=未熄火（通电中）/ null=判不出（15 分钟内没有车况）。
+     *   为什么要「动作前」而不是「动作后」：不支持 0x3D 的老钥匙不推车况，
+     *   动作后根本读不到；而「动作前是否已处于目标态」恰好能区分幂等静默与真没受理。
+     */
+    @Volatile private var confirmEngineOffBefore: Boolean? = null
+
+    /** 最近一次"已发出但车机未确认"的动作 —— 给上层（靠近解锁复核）决定要不要转云端。 */
+    @Volatile var lastUnconfirmedCmd: Int = -1
+        private set
+    @Volatile var lastUnconfirmedAt: Long = 0L
+        private set
+
     /**
      * 最近一次"本类自己主动断开链路"的时刻（[closeGatt] 真销毁 / [detachKeepAlive] 只断不销毁）。
      * 用来把 DISCONNECTED 回调分成**主动关闭**与**车机侧真断** —— 历史日志把两者混成一个
      * `✗ 断开` 计数（diag-20261026-065241：「9 次断开」里 7 次其实是我们自己关的）。
      */
     @Volatile private var localCloseAt: Long = 0L
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.21.52（用户 2026-11-07）：「采集启动延时」的根治开关
+    //
+    // ## 现场（diag-20261107-062550 · 3.21.48 · 小米 24129PN74C / Android 16）
+    //   06:06:19 屏=亮 → 保活读判死断开
+    //   06:06:20~06:24:38  35 次 connectGatt / 35 次零回调 / **0 次成功**（全程屏灭）
+    //   06:24:21 屏=亮 5 秒 → 06:24:29 立刻出现 status=133（回调恢复投递）
+    //   06:25:04 屏=亮 → 06:25:06 status=0 → 06:25:11 认证通过（**6 秒连上**）
+    //
+    // 同一份日志里，06:00:16~06:03:04 的 12 次尝试**全部有回调（status=133）**，
+    // 那段时间手机是亮的。两段唯一的差别就是屏幕状态。
+    //
+    // ⇒ 息屏（尤其深睡）时系统把 BLE 回调投递整个挂起，connectGatt 返回对象但永不回调。
+    //   这不是"建链慢"，是"结果送不到"；超时设 5 秒还是 12 秒都一样，只会白耗电。
+    //   托管扫描（PendingIntent 那条）在同机同样零投递，说明应用层绕不过去。
+    //
+    // 所以策略是：**息屏不发密集请求，亮屏立刻打一枪。**
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** 屏幕当前是否亮着。由 BleScanService 的 SCREEN_ON/OFF 广播维护；默认 true（乐观）。 */
+    @Volatile private var screenOn: Boolean = true
+
+    /** 连续"建连零回调"次数（收到任何回调 / 进 LIVE 即清零）。用来判"控制器已经不理我们了"。 */
+    @Volatile private var zeroStreak: Int = 0
+
+    /** 「息屏停手」这条解释只写一次，否则每 2 分钟一行，日志会被刷爆。 */
+    @Volatile private var zeroSleepLogged: Boolean = false
+
+    /**
+     * 连续这么多次零回调后**暂停主动连接**，等亮屏或外部信号。
+     *
+     * 为什么是 6：diag 里 35 次连续零回调，前 6 次已经把"这是息屏黑洞"表达得足够清楚；
+     * 再打下去只是每 5 秒唤醒一次射频。6 次 × 约 5 秒 ≈ 30 秒，是"万一是真慢"的容忍上限。
+     */
+    private const val ZERO_STREAK_LIMIT = 6
+
+    /** [closeGatt] 与下一次 [openGatt] 之间的最小间隔：给 HCI 层撤销上一个连接请求的时间。 */
+    private const val CLOSE_GAP_MS = 1_500L
+
+    /** 上一次真正 close() 的时刻 —— 用来实现 [CLOSE_GAP_MS]。 */
+    @Volatile private var lastCloseDoneAt: Long = 0L
+
+    /** 已排队的"延迟建连"，防止 CLOSE_GAP_MS 窗口内被多次调用排出一堆 openGatt。 */
+    @Volatile private var pendingOpen: Runnable? = null
+
+    /**
+     * 屏幕亮灭状态变化。由 BleScanService 在收到 SCREEN_ON/OFF 时调用。
+     *
+     * 亮屏 = BLE 回调通道恢复 ⇒ 清零零回调计数、清零盲连阶梯、**立刻催一次**。
+     * 这是整个修复里唯一"能让用户感觉到快"的动作：06:25 那种罚站 3 分钟的场景，
+     * 改成"亮屏 3 秒内连上"。
+     *
+     * @param silent 注册时补状态用，不写日志也不催（避免服务刚起来就多打一枪）
+     */
+    fun onScreenState(on: Boolean, silent: Boolean = false) {
+        val was = screenOn
+        screenOn = on
+        if (silent) return
+        if (on && !was) {
+            zeroStreak = 0
+            zeroSleepLogged = false
+            blindRetryStreak = 0
+            lastNudgeAt = 0L   // 亮屏是最高优先级信号，绕过节流
+            AppLog.add("[直连] 📱 屏幕点亮 → 回调通道恢复：清零阶梯并立即催一次主动连接")
+            nudgeReconnect("亮屏")
+        } else if (!on && was) {
+            AppLog.add("[直连] 🌙 屏幕熄灭 → 主动连接降频（息屏下回调不投递，密集重试只会白耗电）")
+        }
+    }
 
     // ★ 3.20.16 纯核对：RSSI 读成功/失败计数（只打日志，不改任何行为）
     private val rssiHist = LinkedHashMap<String, Int>()
@@ -719,10 +876,11 @@ object BleDirectSession {
         return nowMs - lastBlindTryAt >= blindRetryGapMs()
     }
 
-    /** 盲连间隔阶梯：8s → 8s → 10s → 15s → 30s → 60s → 120s（封顶）。 */
+    /** 盲连间隔阶梯：亮屏 3/3/5/5/5/8/8/10/15/30/60/120；息屏走 [BLIND_RETRY_STEPS_DARK_MS]。 */
     private fun blindRetryGapMs(): Long {
-        val i = blindRetryStreak.coerceIn(0, BLIND_RETRY_STEPS_MS.size - 1)
-        return BLIND_RETRY_STEPS_MS[i]
+        val steps = if (screenOn) BLIND_RETRY_STEPS_MS else BLIND_RETRY_STEPS_DARK_MS
+        val i = blindRetryStreak.coerceIn(0, steps.size - 1)
+        return steps[i]
     }
 
     /**
@@ -1414,7 +1572,7 @@ object BleDirectSession {
                 //
                 //   `blindRetryStreak = 0`：人刚动过 ⇒ 阶梯回到第一档（8s），
                 //   否则一次失败就把下一次尝试推到 2 分钟后，人已经从车边走过去了。
-                if (nowN - lastNudgeAt >= 3_000L) {
+                if (nowN - lastNudgeAt >= (if (screenOn) 3_000L else 30_000L)) {
                     lastNudgeAt = nowN
                     nudgeCount++
                     blindRetryStreak = 0
@@ -1609,6 +1767,9 @@ object BleDirectSession {
         setPhase(Phase.IDLE)
         stopPoll(); stopAlive(); stopCcrPoll()
         handler.removeCallbacksAndMessages(null)
+        pendingOpen = null          // ★ 3.21.52：延迟建连队列一并作废（removeCallbacksAndMessages 已撤，这里清标记）
+        zeroStreak = 0
+        zeroSleepLogged = false
         try { authSession?.cancel() } catch (_: Throwable) {}
         authSession = null
         authRxSink = null
@@ -1645,7 +1806,7 @@ object BleDirectSession {
      * @param n       控制计数 counter（调用方负责先取自增前的值，成功后自增）
      * @return success((帧, 是否老钥匙帧族)) / failure(造不出的准确原因)
      */
-    private fun buildCtrlFrame(cmdCode: Int, n: Int): Result<Pair<ByteArray, Boolean>> {
+    private fun buildCtrlFrame(cmdCode: Int, n: Int, payload8: ByteArray? = null): Result<Pair<ByteArray, Boolean>> {
         // ★★★ 3.16.73（实机日志铁证 2026-10-21 20:16:05「锁车 失败：不支持的车控码 0x07」）：
         //   上一版把 **raw 控制码**（0x05 解锁 / 0x07 锁车 / 0x1a 开尾箱…）直接塞给
         //   `BtJniUtils.getCmdCtrlCode(int functionId)` —— 它的入参是 **functionId（9001/9002…）**，
@@ -1672,7 +1833,14 @@ object BleDirectSession {
         val fr = try {
             if (isLegacy) {
                 val login = LegacyBleFrames.resolveLoginCandidates()
-                val uid11 = login?.first?.firstOrNull().orEmpty()
+                // ★★★ 3.21.48（用户 2026-11-06「自学习」）：控车帧必须用**认证实际用过的那一档 uid**。
+                //   原来这里固定取候选 0（`firstOrNull()`），而认证侧走 `legacyUidIdx` 轮换：
+                //   diag-20261106-120111 里候选 0 的 uid11 报 `isUserInfoAuthPass=40`（车机不认），
+                //   换到候选 1 才通过 —— 于是"认证用候选 1、控车却拿候选 0 造帧"，自学习等于白记
+                //   （3.21.06 已经把成功档位落盘到 `BLE_UID_GOOD_IDX`，只差这里接上）。
+                val cands = login?.first ?: emptyList()
+                val pick = if (cands.isEmpty()) 0 else legacyUidIdx % cands.size
+                val uid11 = cands.getOrNull(pick).orEmpty()
                 val pwd14 = login?.second
                 if (uid11.isEmpty() || pwd14 == null) {
                     null
@@ -1693,7 +1861,7 @@ object BleDirectSession {
                 }
             } else {
                 if (dkHex.isEmpty() || car8 == null || app8 == null) null
-                else WatchBleCrypto.buildCtrlFrame(dkHex, car8, app8, cmdCode, n)
+                else WatchBleCrypto.buildCtrlFrame(dkHex, car8, app8, cmdCode, n, payload8)
             }
         } catch (t: Throwable) {
             return Result.failure(Exception("造控制帧异常：${t.message}"))
@@ -1830,7 +1998,12 @@ object BleDirectSession {
      * @param gapMs 帧间隔。NO_RESPONSE 没有链路层确认，背靠背连写实测会丢帧，
      *              所以这里必须留出车机处理时间（默认 [SEND_GAP_MS]）。
      */
-    suspend fun sendCommandNoWait(cmdCode: Int, gapMs: Long = SEND_GAP_MS): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun sendCommandNoWait(
+        cmdCode: Int,
+        gapMs: Long = SEND_GAP_MS,
+        confirm: Boolean = true,
+        payload8: ByteArray? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         if (!isLive()) {
             return@withContext Result.failure(IllegalStateException("直连未就绪（${phase}）"))
         }
@@ -1840,7 +2013,7 @@ object BleDirectSession {
         }
         try {
             val n = nextCtrlCounter()
-            val built = buildCtrlFrame(cmdCode, n).getOrElse { return@withContext Result.failure(it) }
+            val built = buildCtrlFrame(cmdCode, n, payload8).getOrElse { return@withContext Result.failure(it) }
             val fr = built.first
             val isLegacy = built.second
             // ★ 不挂 deferred、不设回显期望 —— 这一步就是"发完不管"。
@@ -1861,6 +2034,10 @@ object BleDirectSession {
                     Exception("控制帧没写出去（重试 ${WRITE_RETRY_MAX} 次仍失败·链路/通道已失效）")
                 )
             }
+            // ★★★ 3.21.48：写成功之后挂一个**后台**观察窗（不阻塞、不改返回、不动首发时序）。
+            //   正常路径：这里只是起一个协程，`delay(gapMs)` 照旧 ⇒ 调用方耗时零变化。
+            //   失败路径：1.2s 无回执 → onPostConfirmMiss → 自学习 + 补发。
+            if (confirm) armPostConfirm(cmdCode)
             if (gapMs > 0) delay(gapMs)
             Result.success(Unit)
         } catch (t: Throwable) {
@@ -1868,6 +2045,156 @@ object BleDirectSession {
         } finally {
             cmdBusy.set(false)
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 事后确认 ⇒ 自学习 ⇒ 补发（★ 3.21.48）
+    // ══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 挂一个观察窗。**只起后台协程，立即返回** —— 调用方感知不到任何延迟。
+     *
+     * 1.2s 内 [onCtrlReply] 把结果投进 [confirmDeferred]；到点没投就判"车机没受理"。
+     */
+    private fun armPostConfirm(cmd: Int) {
+        val d = CompletableDeferred<Int>()
+        val t0 = System.currentTimeMillis()
+        confirmCmd = cmd
+        confirmAt = t0
+        confirmDeferred = d
+        // ★ 3.21.81：给启动/熄火自学习留「动作前」车况快照（只读内存长记忆，不做云请求）
+        confirmEngineOffBefore = try { CarStateGate.engineOffMemo() } catch (_: Throwable) { null }
+        postScope.launch {
+            // 第一级：等 0x24 控车回执（老钥匙 + DK 都有，百毫秒级到达）
+            var r = withTimeoutOrNull(POST_CONFIRM_MS) { d.await() }
+            var via = "回执"
+            // 第二级：回执没来 ⇒ 等车机主动推的 0x3D（DK 有效；老钥匙必然空转）
+            if (r == null && confirmDeferred === d) {
+                r = withTimeoutOrNull(CONFIRM_3D_EXTRA_MS) { d.await() }
+                via = "车况帧"
+            }
+            // 期间又发了新控车 ⇒ 本次观察作废（新控车会自己重新挂窗，不能两个都去补救）
+            if (confirmDeferred !== d) return@launch
+            confirmDeferred = null
+            confirmCmd = -1
+            when {
+                r == null -> onPostConfirmMiss(cmd, t0)
+                r == 1 -> AppLog.add(
+                    "[直连] ✓ 事后确认 cmd=0x%02x 车机已受理（%s，%dms）"
+                        .format(cmd, via, System.currentTimeMillis() - t0)
+                )
+                else -> AppLog.add(
+                    "[直连] ✗ 事后确认 cmd=0x%02x 车机拒绝执行（结果=%d）".format(cmd, r)
+                )
+            }
+        }
+    }
+
+    /** [onCtrlReply] 投递用：本帧是否正是当前在等的那个动作。 */
+    private fun deliverConfirm(echo: Int, result: Int) {
+        val d = confirmDeferred ?: return
+        if (d.isCompleted) return
+        if (echo != confirmCmd) return
+        d.complete(result)
+    }
+
+    /**
+     * 控车已写出、但 [POST_CONFIRM_MS] 内车机没有回执 —— 判定**本条未执行**。
+     *
+     * 处置顺序（每一步都做得起才做，做不起就如实留痕）：
+     *   ① 链路已不在 LIVE ⇒ 不折腾，交给重连后的下一次动作；
+     *   ② 打 [lastUnconfirmedCmd] / [lastUnconfirmedAt]，上层（靠近解锁复核）据此转云端补一刀；
+     *   ③ 自学习：同连接重认证 —— 复用 [tryReauth] 现成的节流（[REAUTH_MIN_GAP_MS]）与
+     *      连续上限（[REAUTH_MAX_STREAK]），不另写一套；
+     *   ④ 重认证落定（[lastAuthOkAt] 前进）⇒ 补发一次。解锁/锁车都是幂等动作，重发无副作用。
+     */
+    private suspend fun onPostConfirmMiss(cmd: Int, t0: Long) {
+        lastUnconfirmedCmd = cmd
+        lastUnconfirmedAt = System.currentTimeMillis()
+        AppLog.add(
+            "[直连] ⚠ 事后确认超时 %dms：cmd=0x%02x 已写出但车机无回执 → 判定**未执行**"
+                .format(System.currentTimeMillis() - t0, cmd)
+        )
+        if (!enabled || phase != Phase.LIVE) {
+            AppLog.add("[直连]   链路不在 LIVE（$phase）→ 不补发，等重连后的下一次动作")
+            return
+        }
+        // ★ 3.21.81：把「写出去了但车机不受理」补给启动/熄火自学习（只对不支持 0x3D 的车生效）
+        notePowerLearnIfUnachieved(cmd)
+        val authBefore = lastAuthOkAt
+        tryReauth("控车无回执 · cmd=0x%02x".format(cmd))
+        // 等的是「认证真的落定」（lastAuthOkAt 前进），不是 phase 变 LIVE ——
+        // 会话被作废时 phase 一直是 LIVE，等 phase 等于不等。
+        val authed = withTimeoutOrNull(REAUTH_RESEND_WAIT_MS) {
+            while (lastAuthOkAt <= authBefore) delay(100L)
+            true
+        } ?: false
+        if (!authed) {
+            AppLog.add(
+                "[直连]   重认证 ${REAUTH_RESEND_WAIT_MS}ms 内未落定 → 放弃补发（已记 lastUnconfirmed，交给云端复核）"
+            )
+            return
+        }
+        delay(120L)   // 让车机把新会话装好
+        if (!isLive()) return
+        AppLog.add("[直连] ↻ 补发一次 cmd=0x%02x（重认证后·幂等动作·不再挂观察窗）".format(cmd))
+        val r = sendCommandNoWait(cmd, 0L, confirm = false)
+        if (r.isFailure) {
+            AppLog.add("[直连]   补发失败：${r.exceptionOrNull()?.message}")
+        } else {
+            AppLog.add("[直连]   补发已写出（成败由上层复核判定）")
+        }
+    }
+
+    /**
+     * ★★★ 3.21.81（用户 2026-11-09）：启动/熄火自学习的失败信号补给。
+     *
+     * ## 为什么需要
+     *   3.20.41 把成功判据改成「帧写进蓝牙栈」之后，CarActionRunner / WebBridge 两条
+     *   学习入口再也拿不到「发了但没回执」这个信号（`noteBlePowerLearn(false)` 成了死代码），
+     *   学成条件永远不成立 —— `ble_pwr_start_unsup` / `ble_pwr_off_unsup` 永远是 false。
+     *   这里用 3.21.48 已有的事后确认窗口补上原料：回执 1.2s + 0x3D 1.8s 都没来 ⇒ 本条未执行。
+     *
+     * ## 两道门（用户定）
+     *   ① **支持 0x3D 的车机完全不参与** —— 会推 0x3D = 新车机、认码，不会出现
+     *      「车机不认 0x02/0x09」，学它只会带来误判风险（`ble_cond3d_seen` 持久标记）。
+     *   ② 不支持 0x3D 的老钥匙，动作后车况不可知 ⇒ 用**动作前**快照判幂等：
+     *      · 动作前已是目标态（已熄火→熄火 / 已上电→启动）⇒ 车机沉默是幂等静默，不计数；
+     *      · 动作前未达成 + 无回执 ⇒ 车机真的没受理，计一次；
+     *      · 动作前判不出（15 分钟没车况）⇒ 不学。宁可学不到，不可误学。
+     *
+     * ⚠ 补发那次是 `confirm=false`（不挂窗），所以一次点击最多记一次。
+     */
+    private fun notePowerLearnIfUnachieved(cmd: Int) {
+        val c = appCtx ?: return
+        // ① 新车机（见过 0x3D）→ 永不参与
+        if (com.qinl.car.pub.wui.BleRuntime.cond3dSeen(c)) return
+
+        val action = try {
+            val m = BydNativeBtBridge.getCommandCodes()
+            when (cmd) {
+                m["START_ENGINE"] -> "start"
+                m["STALL_VEHICLE"] -> "off"
+                else -> return
+            }
+        } catch (_: Throwable) { return }
+
+        // ② 动作前车况快照：判不出就不学
+        val before = confirmEngineOffBefore ?: return
+        val achievedBefore = if (action == "start") (before == false) else (before == true)
+        val cn = if (action == "start") "启动" else "熄火"
+        if (achievedBefore) {
+            AppLog.add("[直连] 0x%02x 无回执，但动作前车况已是目标态（$cn 幂等静默）→ 不记失败".format(cmd))
+            return
+        }
+        try {
+            if (action == "start") com.qinl.car.pub.wui.BleRuntime.noteBleStartResult(c, false)
+            else com.qinl.car.pub.wui.BleRuntime.noteBleOffResult(c, false)
+            AppLog.add(
+                "[直连] 蓝牙${cn}自学习：0x%02x 写出后无回执，且动作前车况未达成 → 记一次「车机未受理」"
+                    .format(cmd)
+            )
+        } catch (_: Throwable) {}
     }
 
     /** 立刻发一次车况查询（仅 LIVE 态有效）。 */
@@ -1905,6 +2232,42 @@ object BleDirectSession {
             return
         }
         btOff = false
+        /* ★★★ 3.21.52：**息屏 + 连续零回调 ⇒ 别再发请求**。
+         *
+         * 这条闸是"停手"真正生效的地方 —— 上面的零回调分支只负责计数并抬高阶梯，
+         * 但 `scheduleReconnect` 最快 1.2 秒就会把 `reconnectFire` 叫醒，它照样会走到
+         * [openGatt]。所以必须在这里拦。
+         *
+         * 兜底：静默超过 10 分钟允许再试一次 —— 防止"用户整天不亮屏导致永久不连"。
+         * 正常用户十几分钟内必然亮屏一次（看时间/解锁），那时 [onScreenState] 立刻催连。
+         */
+        if (!screenOn && zeroStreak >= ZERO_STREAK_LIMIT &&
+            System.currentTimeMillis() - lastBlindTryAt < 10 * 60_000L
+        ) {
+            setPhase(Phase.WAIT_RETRY)
+            return
+        }
+        /* ★★★ 3.21.52：**close 与 connect 之间强制留 [CLOSE_GAP_MS]**。
+         *
+         * `rebuildClient` 是 close 紧跟 open，两者零间隔。`close()` 只是释放本地对象，
+         * HCI 层撤销上一条 `LE_Create_Connection` 需要时间；这条撤销还没完成就发新的，
+         * 控制器会"返回对象但永不回调"—— 这正是 diag-20261107 里 35 连发零回调的形态。
+         *
+         * 只在**确实刚 close 过**时才等，正常首连（lastCloseDoneAt=0）零延迟，
+         * 所以对正常用户没有任何影响。
+         */
+        val sinceClose = System.currentTimeMillis() - lastCloseDoneAt
+        if (lastCloseDoneAt > 0L && sinceClose in 0 until CLOSE_GAP_MS) {
+            if (pendingOpen != null) return
+            val waitMs = CLOSE_GAP_MS - sinceClose
+            val r = Runnable {
+                pendingOpen = null
+                openGatt()
+            }
+            pendingOpen = r
+            handler.postDelayed(r, waitMs)
+            return
+        }
         // ★★★ 3.21.32：**记下「真正发起尝试」的时刻** —— 盲连阶梯的起算点。
         //
         // 为什么不能拿 lastDropAt / lastConnectedAt 当参照：那是固定值。阶梯封顶（120s）后
@@ -2014,6 +2377,29 @@ object BleDirectSession {
                     }
                     scheduleReconnect()
                 }
+                // ★★★ 3.21.52：**连续零回调到阈值就停手等亮屏**。
+                //
+                //   放在两条出口之后统一计数 —— 无论这次走的是"立刻重建"还是"再等等"，
+                //   都是一次"发出去了但没人理"。diag-20261107 里这段是 35 连发，
+                //   每一次都在 5 秒后白醒一次射频。
+                zeroStreak++
+                if (!screenOn && zeroStreak >= ZERO_STREAK_LIMIT) {
+                    // 息屏 + 连续 6 次零回调 ⇒ 判定回调通道已被系统挂起。
+                    // 不再重建（重建只会多占一个 GATT client 槽），把阶梯推到最大档，
+                    // 只保留"每 2 分钟碰一次"的最低存在感，主等待交给 SCREEN_ON。
+                    blindRetryStreak = BLIND_RETRY_STEPS_DARK_MS.size - 1
+                    setPhase(Phase.WAIT_RETRY)
+                    if (!zeroSleepLogged) {
+                        zeroSleepLogged = true
+                        AppLog.add(
+                            "[直连] 💤 连续 ${zeroStreak} 次零回调 + 屏幕熄灭 ⇒ 判定息屏回调挂起，" +
+                                "停手等亮屏（不再空转；亮屏会立刻催一次）"
+                        )
+                    }
+                    scheduleReconnect()
+                } else if (zeroStreak == 1) {
+                    zeroSleepLogged = false   // 有了新的失败序列，允许下次再报一次
+                }
             }
         }
         hangTask = h
@@ -2048,7 +2434,7 @@ object BleDirectSession {
     /**
      * ★★★ 断开链路但**保留 GATT 对象** —— 让 autoConnect=true 的托管连接自己回来。
      *
-     * 3.16.29 实测（服务器日志 `pub-logs/EEF69C61EF12-测试车/20261017.log`）：
+     * 3.16.29 实测（服务器日志 `pub-logs/02:00:00:00:00:13-测试车/20261017.log`）：
      *   车机每 23~24s 主动踢一次（`✗ 断开 status=8｜保持 24s`），紧接着 `✓ 已连接（耗时 0s）`，
      *   屏灭状态下连续 60 分钟在线（心跳累计 605 次）。
      *   **那次 0 秒秒回，靠的就是断开后没有销毁客户端 —— 系统侧托管登记还在，控制器自己连回来。**
@@ -2175,6 +2561,11 @@ object BleDirectSession {
         hangTask = null
         try { g?.disconnect() } catch (_: Throwable) {}
         try { g?.close() } catch (_: Throwable) {}
+        /* ★★★ 3.21.52：记下真正 close 的时刻。
+         * `close()` 是**同步返回**的，但 HCI 层撤销 LE_Create_Connection 不是 ——
+         * 紧接着发 connectGatt 会撞上"槽位还没释放/控制器仍忙"，表现正是
+         * 「返回对象、永不回调」。间隔 [CLOSE_GAP_MS] 是唯一不花钱的规避手段。 */
+        if (g != null) lastCloseDoneAt = System.currentTimeMillis()
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -2465,6 +2856,9 @@ object BleDirectSession {
     private val cb = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            // ★★★ 3.21.52：**只要收到回调，就说明通道是通的** —— 不管 status 是 0/133/8/147。
+            //   零回调计数归零，并解除"息屏停手"（下一轮如果又全是零回调，会重新累计）。
+            if (zeroStreak != 0) { zeroStreak = 0; zeroSleepLogged = false }
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     reconnectFail = 0
@@ -2932,6 +3326,14 @@ object BleDirectSession {
                     //   拆完再认证成功、再留着闹钟 …… 8.5 分钟 225 轮。
                     setPhase(Phase.LIVE)
                     AppLog.add("[直连] ✓✓ 认证通过（$detail）→ 进入 LIVE：保持连接、复用连接控车、蓝牙取车况")
+
+                    // ★★★ 3.21.66（修正 3.21.65）：0x40 **不再**在认证通过后立刻发。
+                    //   3.21.65 实测（diag-20261108-204125）：20:38:21 发 0x40 时车还在
+                    //   READY=1 / 车辆=2 / 未锁，车机只回了一条全 FF 的空受理
+                    //   （a5 5a 24 e5 40 01 ff ff ff ff ff ff ff ff ff ff ff 62 f5 fa），
+                    //   之后 3 分钟零 0x27、零遥控态帧 —— 等于没进通道。
+                    //   遥控驾驶要求 P 档 + 熄火 + 车门关闭 + 已上锁，所以改到
+                    //   「车况显示 四门全锁 && READY=0」时才发，见 maybeEnterRemoteChannel()。
                     // ★ 官方在认证前一律关掉「已存在连接就重建」的分支；我们这里连接已建立，
                     //   认证通过后不再动链路 —— 后续控车直接写（这就是"连接后直接认证"）。
                     // ★★★ 3.20.33（用户 2026-10-27「为什么有车况查询？」）：**认证通过后首查删了**。
@@ -3128,14 +3530,17 @@ object BleDirectSession {
                 CODE_CTRL -> onCtrlReply(pl)
                 CODE_CAR_CONDITION -> onCarCondition(pl, fromNotify = true)
                 // ★ 3.20.13 微动开关排查：只观测、不动作。看到了就是"车机会上报"，再谈怎么用。
-                CODE_MICRO_SWITCH ->
+                CODE_MICRO_SWITCH -> {
                     AppLog.add("[抓包] ★★ 微动开关帧 type=0x25 (${pl.size}B) ${hex(pl)}")
+                }
                 // ★★★ 3.20.33：这两个以前落进 `else -> 忽略`，正是"解锁发了车没开"的病根。
                 CODE_CAR_RANDOM -> onCarRandomChallenge(pl)
                 CODE_AUTH_RESULT -> onAuthResultLive(pl)
-                else -> AppLog.add(
-                    "[直连] ← 下行帧 type=0x%02x（忽略）%s".format(type, hex(pl))
-                )
+                else -> {
+                    AppLog.add(
+                        "[直连] ← 下行帧 type=0x%02x（忽略）%s".format(type, hex(pl))
+                    )
+                }
             }
         }
     }
@@ -3146,12 +3551,25 @@ object BleDirectSession {
         val doors = try { BtJniUtils.parseDoorStates(pl).toInt() and 0x3F } catch (_: Throwable) { 0 }
         AppLog.add("[直连] ← 控车回执：回显=0x%02x 结果=%d 门位=0x%02x".format(echo, result, doors))
 
+        // ★★★ 3.21.65：门把手微动开关被按下 —— 车机主动退出遥控。
+        //   实测帧 a5 5a 24 e5 fb 01 00 …（echo=0xFB AutoForceStop / result=1），
+        //   与普通控车回执同一个 0x24 帧族，唯一区别就是回显码。
+        //   注意 0xFB 不在 0x01..0x3F 的控车动作区间，下面的 ackOkAt 登记自然跳过它。
+        if (echo == CTRL_AUTO_FORCE_STOP) {
+            onMicroSwitchEvent(result)
+        }
+
         // ★★★ 3.20.24：**先登记，再走原来的等待分支**。
         //   必须放在 `cmdDeferred ?: return` 之前 —— "不等回执"那条路（sendCommandNoWait）
         //   压根不挂 cmdDeferred，放后面就永远登记不到，而自动控车走的正是那条路。
         //   这里只写一个时间戳，不 await、不加锁等待、不进任何主链 ⇒ 对体感零影响。
-        if (result == 1 && echo in 0x01..0x3F) {
-            ackOkAt[echo] = System.currentTimeMillis()
+        if (echo in 0x01..0x3F) {
+            if (result == 1) ackOkAt[echo] = System.currentTimeMillis()
+            // ★★★ 3.21.48：把结果投给「事后确认」观察窗。
+            //   必须放在 `cmdDeferred ?: return` 之前 —— sendCommandNoWait 压根不挂 cmdDeferred，
+            //   放后面就永远投不到，而自动控车/靠近解锁走的正是那条路。
+            //   这里只 complete 一个 Deferred，不 await、不加锁 ⇒ 对体感零影响。
+            deliverConfirm(echo, result)
         }
 
         // ★ 3.16.89：控车回执同样是「链路活着且已认证」的证据 —— 与车况帧同一条纠正规则。
@@ -3172,6 +3590,87 @@ object BleDirectSession {
             d.complete(Result.success(ctrlOkText(echo, doors)))
         } else {
             d.complete(Result.failure(Exception("车机拒绝执行（结果码=$result 回显=0x%02x）".format(echo))))
+        }
+    }
+
+    /**
+     * ★★★ 3.21.65：微动开关事件。
+     *
+     * 车机在遥控通道里检测到门把手微动被按下时，会主动退出遥控并连发两条
+     * `24 e5 fb 01`（间隔约 1.2s）；这里做 800ms 去抖，只认第一次。
+     */
+    private fun onMicroSwitchEvent(result: Int) {
+        val now = System.currentTimeMillis()
+        if (now - lastMicroSwitchAt < 800L) return
+        lastMicroSwitchAt = now
+        AppLog.add("[直连] ★★ 微动开关按下：车机上报 AutoForceStop(0xFB) 结果=$result → 退出遥控")
+        try {
+            onMicroSwitchTriggered?.invoke(now)
+        } catch (t: Throwable) {
+            AppLog.add("[直连] ⚠ onMicroSwitchTriggered 回调异常：${t.javaClass.simpleName}: ${t.message}")
+        }
+        // 识别即解锁：人已经在门边拉把手了，车机刚退出遥控 → 补一帧 0x05。
+        // 150ms 是留给车机收尾通道切换的余量（现场 09:12:12 的 0x05 就是在 0xFB 之后发出的，
+        // 车机正常回了 24 e5 05 01，说明这个顺序车端接受）。
+        if (microSwitchArmed && autoUnlockOnMicroSwitch) {
+            postScope.launch {
+                delay(150)
+                val r = sendCommandNoWait(CTRL_UNLOCK_FOUR_DOORS, gapMs = 0L)
+                AppLog.add(
+                    "[直连] → 微动解锁 cmd=0x05：%s".format(
+                        r.fold({ "已发出" }, { it.message ?: "失败" })
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * ★★★ 3.21.65：进入遥控通道，开始监听门把手微动开关。
+     *
+     * 复用同一条长连接（车机只允许一条 GATT），只发一帧 0x40，不等回执。
+     * 成功返回后由 [onNotify] → [onCtrlReply] 自动捕获后续的 0xFB。
+     */
+    suspend fun enterRemoteChannel(): Result<Unit> {
+        if (!isLive()) return Result.failure(IllegalStateException("直连未就绪（$phase）"))
+        microSwitchArmed = true
+        AppLog.add("[直连] → 进入遥控通道 cmd=0x40（随后监听微动开关 AutoForceStop）")
+        val r = sendCommandNoWait(CTRL_START_TCP_ENTER, gapMs = 0L, confirm = false)
+        if (r.isFailure) {
+            microSwitchArmed = false
+            AppLog.add("[直连] ✗ 进入遥控通道失败：${r.exceptionOrNull()?.message}")
+        }
+        return r
+    }
+
+    /** ★★★ 3.21.65：主动退出遥控通道并停止监听。 */
+    suspend fun exitRemoteChannel(): Result<Unit> {
+        microSwitchArmed = false
+        AppLog.add("[直连] → 退出遥控通道 cmd=0x43")
+        return sendCommandNoWait(CTRL_TCP_EXIT, gapMs = 0L, confirm = false)
+    }
+
+    /**
+     * ★★★ 3.21.66：只在「车真的可以遥控」时才发 0x40。
+     *
+     * 3.21.65 的教训：认证一通过就发，那时车还上着电、没锁，车机只回了空受理。
+     * 现在要求 四门全锁(=2) + READY=0，才认为进了可遥控状态；60 秒内不重复。
+     */
+    private fun maybeEnterRemoteChannel(st: CarConditionStatus) {
+        if (microSwitchArmed) return
+        val enabled = try { AdvancedConfig.bool("ble.remoteChannelWatch") } catch (_: Throwable) { true }
+        if (!enabled) return
+        val locked = st.doorLockLeftFront.toInt() == 2 && st.doorLockRightFront.toInt() == 2 &&
+            st.doorLockLeftRear.toInt() == 2 && st.doorLockRightRear.toInt() == 2
+        val engineOff = st.readyLight.toInt() == 0
+        if (!locked || !engineOff) return
+        val now = System.currentTimeMillis()
+        if (now - lastRemoteChannelTryAt < 60_000L) return
+        lastRemoteChannelTryAt = now
+        AppLog.add("[直连] · 3.21.66：车已上锁且熄火 → 自动进入遥控通道（等微动）")
+        postScope.launch {
+            delay(300)
+            enterRemoteChannel()
         }
     }
 
@@ -3461,6 +3960,8 @@ object BleDirectSession {
         }
         lastCarCondition = st
         lastCarConditionAt = now
+        // ★ 3.21.81：收到过 0x3D ⇒ 本车是「新车机 / 认码」⇒ 启动熄火自学习永久不参与（用户 2026-11-09 定）
+        try { appCtx?.let { com.qinl.car.pub.wui.BleRuntime.markCond3dSeen(it) } } catch (_: Throwable) {}
         // ★ 映射成与云端同键名的 brief（界面直接能显示，不需要第二套解析）
         latestBriefJson = buildBrief(st)
         // ★★★ 落库：让 CarStateGate 一套判定同时吃云端与蓝牙（不再另起 store）
@@ -3469,7 +3970,38 @@ object BleDirectSession {
         } catch (t: Throwable) {
             AppLog.add("[直连] ⚠ recordBle 异常：${t.message}")
         }
+        // ★ 3.21.66：车况到了就顺手判断「是否已进入可遥控状态」
+        try { maybeEnterRemoteChannel(st) } catch (_: Throwable) {}
+        // ★★★ 3.21.50（用户 2026-11-06「3d 实时接收了，为什么不更新 APP 数据和卡片」）：
+        //   0x3D 一到就刷**显示层**，不再等 WebView 的 setInterval —— 那个定时器在息屏/后台会被
+        //   系统挂起，而靠近解锁恰恰都发生在那个时候，于是「数据实时到了、界面和卡片不动」。
+        //   落盘 + 桌面卡片 + 媒体卡片由 BleBriefSink 统一做（1.5 秒合并一拍，不多耗电）；
+        //   主界面在就顺手推一份，不在就跳过（回前台会自己拉一次）。
+        //   ⚠ 必须放在 latestBriefJson / recordBle 之后：它读的就是这两份刚写好的值。
+        try { com.qinl.car.pub.BleBriefSink.onBleCondition(latestBriefJson, now) } catch (_: Throwable) {}
         AppLog.add("[直连] ← 车况（蓝牙）：${st.toChineseSummary()}")
+        // ★★★ 3.21.48（用户 2026-11-06「0x3d 也能加入解锁和锁车判据」）：
+        //   车况帧是**执行结果**最硬的证据 —— 比 0x24 回执强（回执只代表"受理"，且老钥匙常不回）。
+        //   解锁成功后锁位由「已锁」翻成「未锁」，锁车反之；锁位一对上就判本条**确实执行了**，
+        //   让「事后确认」提前收工，不必再走重认证 + 补发。
+        //
+        //   ⚠ 四道门，缺一不可（否则旧帧/无关帧会把失败误判成成功）：
+        //     ① 有正在等的控车；② 动作是解锁/锁车；③ 在观察窗内；④ 锁位真的吻合预期。
+        run {
+            val d = confirmDeferred ?: return@run
+            if (d.isCompleted) return@run
+            val cmd = confirmCmd
+            if (cmd !in CONFIRM_BY_CONDITION) return@run
+            if (now - confirmAt > POST_CONFIRM_MS + CONFIRM_3D_EXTRA_MS) return@run
+            val lockedNow = runCatching { BtJniUtils.isDoorLockLocked(st) }.getOrNull() ?: return@run
+            if (lockedNow == (cmd == 0x07)) {
+                AppLog.add(
+                    "[直连] ✓ 0x3D 佐证 cmd=0x%02x 已执行（锁位=%s，距发帧 %dms）"
+                        .format(cmd, lockedNow, now - confirmAt)
+                )
+                d.complete(1)
+            }
+        }
         // ★★★ 3.20.22（用户 2026-10-25）：**拉门自动上电**的实时判据 —— 0x3D 帧里
         //   左前门 关(1)→开(2) 这个沿就是「用户拉车门」。未布防时这里一行就 return，零开销；
         //   布防中命中则按用户选的指令（0x02 上电 / 开空调）走 CarActionRunner。
@@ -3627,6 +4159,53 @@ object BleDirectSession {
      *   所以这里写死 0x25，不去碰 native —— 免得为了一行排查日志引入 UnsatisfiedLinkError。
      */
     private val CODE_MICRO_SWITCH: Int = 0x25
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.21.65：遥控通道 + 门把手微动开关（微动解锁链路）
+    //
+    //   现场实证（b10.log 09:11:53 ~ 09:12:25，官方 App 遥控驾驶中）：
+    //     按一次门把手微动 → 车机主动 Notify
+    //       a5 5a | 24 e5 | fb | 01 | 00 c6 8c 53 19 df a6 6c 32 f8 bf | 9e f5 fa
+    //                     ↑echo ↑result
+    //     echo = 0xFB = getCtrlCodeAutoForceStop（自动强制停止）。
+    //     官方 App 正是收到这条才弹「按了微动开关，退出遥控」。
+    //     同一时刻 0x23 车况帧的 carState 由 ff → fe，交叉印证车已退出遥控。
+    //
+    //   关键约束：微动反馈**只在遥控通道存续期间**才由车机推上来，平时（普通控车
+    //   连接）根本不会出现 —— 所以必须先发 0x40 把通道打开，再等 0xFB。
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** getCtrlCodeStartTcpEnter —— 进入遥控 / 透传通道 */
+    const val CTRL_START_TCP_ENTER = 0x40
+
+    /** getCtrlCodeTcpExit —— 主动退出遥控通道 */
+    const val CTRL_TCP_EXIT = 0x43
+
+    /** getCtrlCodeAutoForceStop —— 车机强停（微动被按下的官方反馈） */
+    const val CTRL_AUTO_FORCE_STOP = 0xFB
+
+    /** getCtrlCodeUnlockFourDoors —— 解锁四门 */
+    const val CTRL_UNLOCK_FOUR_DOORS = 0x05
+
+    /** 识别到微动后是否自动补发解锁（默认开） */
+    @Volatile
+    var autoUnlockOnMicroSwitch: Boolean = true
+
+    /** 微动开关按下（车机退出遥控）事件回调；参数 = 触发时间戳 */
+    @Volatile
+    var onMicroSwitchTriggered: ((Long) -> Unit)? = null
+
+    /** 是否处于「遥控通道监听」模式（进通道成功后置位） */
+    @Volatile
+    var microSwitchArmed: Boolean = false
+
+    @Volatile
+    private var lastMicroSwitchAt: Long = 0L
+
+    /** 上次自动尝试进遥控通道的时间（60s 节流，避免每次重连都发 0x40） */
+    @Volatile
+    private var lastRemoteChannelTryAt: Long = 0L
+
 
     private fun hex(b: ByteArray): String =
         if (b.isEmpty()) "" else b.joinToString(" ") { "%02X".format(it) }

@@ -49,6 +49,7 @@ class QinlApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        appContext = this
         CrashHandler.install(this)
         // ★★★ 3.21.03：主线程卡顿看门狗 —— 卡住超过 2.5 秒就把主线程调用栈写进日志，
         //   下次「界面不刷新、点不动」时不用再猜，导出诊断日志直接看卡在哪个方法。
@@ -153,9 +154,11 @@ class QinlApp : Application() {
             if (wq != null) android.util.Log.w("QinlApp", "WatchBleCrypto.selfTest FAIL: " + wq)
         } catch (_: Throwable) {
         }
-        // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
-        //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
-        //   用户要日志是为了排障，能力保留、落点换成本机。
+        // ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动上传，取消日志自动保存，
+        //   清理用户手机上历史的日志…只保留导出诊断日志」。
+        //   ⇒ 这里现在**只做清理**：把历代版本攒在 filesDir/logs/ 下的 app-*.txt 全删掉
+        //     （旧版按天写、保留 7 天，重度用户能攒到几十 MB）。
+        //     本版起日志只存在 AppLog 的内存数组里，退出即清。
         try {
             LogUploader.start(this)
         } catch (_: Throwable) {
@@ -217,11 +220,14 @@ class QinlApp : Application() {
                 cm.registerNetworkCallback(req, object : android.net.ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: android.net.Network) {
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            // ★ 3.21.61：网络真的变了 ⇒ 作废 WiFi 读取缓存（否则要等 10 秒 TTL）
+                            try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
                             try { AutoPause.sync(applicationContext, "WiFi 连上") } catch (_: Throwable) {}
                         }, 3000L)
                     }
 
                     override fun onLost(network: android.net.Network) {
+                        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
                         try { AutoPause.sync(applicationContext, "WiFi 断开") } catch (_: Throwable) {}
                     }
 
@@ -245,6 +251,8 @@ class QinlApp : Application() {
                         val prev = lastCapSyncAt.get()
                         if (now - prev < 20_000L) return
                         if (!lastCapSyncAt.compareAndSet(prev, now)) return
+                        // ★ 3.21.61：RSSI 变了 ⇒ 缓存必须作废，否则 10 秒 TTL 内判的是旧信号
+                        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
                         try { AutoPause.sync(applicationContext, "WiFi 信号变化") } catch (_: Throwable) {}
                     }
                 })
@@ -431,6 +439,16 @@ class QinlApp : Application() {
     }
 
     companion object {
+        /**
+         * ★★★ 3.21.50：全局 Application Context。
+         *
+         * 给**不依赖 Activity/WebView** 的后台路径用（典型：[BleBriefSink] 在 BLE notify 回调里
+         * 收到 0x3D 后要落盘 + 刷卡片，那条线程拿不到任何界面对象）。
+         * 存 Application 实例不会泄漏 —— 它本来就与进程同生命周期。
+         */
+        @Volatile
+        var appContext: android.content.Context? = null
+
         /** 常驻引用，避免被 SharedPreferences 的弱引用收掉（见 onCreate 内的注册） */
         @Volatile
         var widgetBriefListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null

@@ -747,8 +747,17 @@ class CarWidgetProvider : AppWidgetProvider() {
                 CarActionRunner.ACTION_NEAR -> BleRuntime.autoNear(ctx)
                 CarActionRunner.ACTION_TEMP_PARK -> BleRuntime.tempPark(ctx)
                 CarActionRunner.ACTION_DOOR_START -> BleRuntime.doorStart(ctx)
-                // ★ 采集开关是"反向"的：存的是 bgPaused（暂停=关），卡片要显示"开/关采集"
-                CarActionRunner.ACTION_BG_TOGGLE -> !BleRuntime.bgPaused(ctx)
+                /* ★★★ 3.21.52（用户 2026-11-07）：「**卡片显示必须和手动完全挂钩，手动优先级永远最高**」。
+                 *
+                 * 旧写法读 `bgPaused()` —— 那个判据是把「用户总开关」和「WiFi/定时/充电/临时下车
+                 * 四种自动停采」**或**在一起。后果：定时停采时段里卡片显示"采集已关"，
+                 * 而用户明明没关过；此时点一下卡片，`pause = !userPauseOn` 又算出 true（因为
+                 * 总开关是开的），**点"开"反而把总开关真关了**。用户视角就是开关乱跳。
+                 *
+                 * 现在只读 `userPauseOn`（= 用户手动按下的那个开关，落盘值）：
+                 *   · 自动停采是"临时休眠"，卡片照常显示"开"，符合用户心智；
+                 *   · 手动停 = 显示"关"，且只有手动才能改回来（自动条件解除不会悄悄把它打开）。 */
+                CarActionRunner.ACTION_BG_TOGGLE -> !BleRuntime.userPauseOn(ctx)
                 else -> false
             }
         } catch (_: Throwable) { false }

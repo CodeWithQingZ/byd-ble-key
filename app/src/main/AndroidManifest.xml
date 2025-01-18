@@ -3,37 +3,63 @@
     xmlns:tools="http://schemas.android.com/tools"
     package="com.qinl.car.pub">
 
-    <!-- ★★★ 2026-09-22 修复（用户小米15 点扫描无反应）：
-         neverForLocation 在小米 HyperOS 上有兼容性 bug —— 权限管理里不显示「附近的设备」，
-         requestPermissions 也不弹窗，导致 BLUETOOTH_SCAN 永远拿不到、点扫描静默无反应。
-         已去掉 neverForLocation，并恢复 ACCESS_FINE_LOCATION（去掉 maxSdkVersion=30），
-         因为去掉 neverForLocation 后 Android 12+ 的 BLE 扫描又需要定位权限了。
-         现在 Android 12+ 正常弹「附近的设备(蓝牙扫描/连接)」+「位置」两组权限。 -->
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <!-- ★★★ 3.21.61（用户 2026-11-07「把这个定位权限完全取消」）：
+         **Android 12(API 31) 及以上，本 App 不再声明、不再申请、不再需要任何定位权限。**
+         · BLUETOOTH_SCAN 恢复 neverForLocation ⇒ 系统不再把 BLE 扫描当定位能力；
+         · 三条定位权限全部 `maxSdkVersion="30"` ⇒ 12+ 安装包里**根本不存在**这三条声明，
+           权限列表看不到、系统设置里也不会显示、运行时申请更不会弹。
+         ⚠ Android 11 及以下为什么不删：平台硬限制，BLE 扫描**必须** ACCESS_FINE_LOCATION，
+           删掉 = 老机型/车机（Android 10）彻底扫不到车。这不是我们的选择，是系统规则。
+         历史（2026-09-22）：曾因小米 HyperOS 不显示「附近的设备」去掉过 neverForLocation，
+         现在恢复，代价是 12+ 小米要重新验证一次扫描（见 3.21.61 发版说明）。 -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="31" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- ★★★ 车机 Android 10（API 29）的 BLE connectGatt 需要旧权限 BLUETOOTH/BLUETOOTH_ADMIN
          （Android 12+ 才用 BLUETOOTH_SCAN/CONNECT）。maxSdkVersion=30 封顶，避免 Android 12+ 冗余。 -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <!-- ★ 定位权限全版本保留（去掉 maxSdkVersion）：Android 11- 强制、Android 12+ 去掉
-         neverForLocation 后同样需要。 -->
+    <!-- ★★★ 3.21.63（用户 2026-11-07「确实没有抑制，再核实一下定位权限到底能不能取消」）：
+         **核实结论：不能取消。**（三条官方依据，不是猜测）
+           ① developer.android.com/develop/connectivity/wifi/wifi-permissions：
+              「Even when your app targets Android 13 or higher, several Wi-Fi APIs require
+                the ACCESS_FINE_LOCATION permission. Examples: getScanResults(), startScan().」
+           ② WifiInfo#getSSID：
+              「In the connected state, access to location sensitive fields requires the same
+                permissions as WifiManager.getScanResults. If such access is not allowed,
+                getSSID() will return WifiManager.UNKNOWN_SSID.」
+           ③ 官方 NEARBY_WIFI_DEVICES 的适用清单里只有「热点 / Wi-Fi Aware / P2P / RTT /
+              连接已知 SSID」，**没有「读取当前 SSID」**。
+         ⇒ 「当前 WiFi 名」在 Android 12+ 属位置敏感字段，唯一钥匙就是 ACCESS_FINE_LOCATION。
+           不给它 = 永久 `<unknown ssid>` = WiFi 停扫永远匹配不上场景（这就是"确实没有抑制"）。
+         ⇒ **但它可以「平时不申请」**：声明保留，申请时机挪到 MainActivity ——
+           只有用户**已经配了 WiFi 停扫场景**时才弹一次；没配的人永远见不到定位框。
+         （旧版 3.21.61 把声明整个删掉，等于连"用户自愿给"这条路都堵死了。） -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <!-- ★ 3.20.61：读 WiFi 名单（当前 SSID / 保存过的 / 周边扫描）要这个 normal 权限。
-         安装即授予、不弹窗；不声明时 `transportInfo` 会返回 null ⇒
-         「到家自动停后台」永远判不出 SSID（等于功能没生效过），列表也是空的。 -->
+    <!-- ★★★ 3.21.63（用户 2026-11-07「照提示开了『附近的设备→WiFi』还是不给名字」）：
+         **`NEARBY_WIFI_DEVICES` 整条删除** —— 3.20.94 加它是基于一个错误认知，
+         以为它 + neverForLocation 能替代定位去读 SSID。官方文档明确否定：
+           · developer.android.com/develop/connectivity/wifi/wifi-permissions：
+             「Even when your app targets Android 13 or higher, several Wi-Fi APIs require
+               the ACCESS_FINE_LOCATION permission. Examples: getScanResults(), startScan().」
+           · WifiInfo#getSSID：
+             「access to location sensitive fields requires the same permissions as
+               WifiManager.getScanResults ... getSSID() will return WifiManager.UNKNOWN_SSID.」
+         ⇒ 它覆盖的是「连接已知 SSID / Wi-Fi Aware / P2P / 热点 / RTT」，**不覆盖读 SSID**；
+           留着只会让用户在系统设置里看到一个"开了也没用"的开关。
+         ⚠ 后果（须知）：Android 12+ 上读不到 WiFi 名 ⇒ WiFi 停扫场景无法匹配。
+           这不是 bug，是平台硬限制；要么接受（用定时/充电停扫替代），要么单独申请定位。
+         ⚠ 保留 ACCESS_WIFI_STATE：它是 normal 权限，不影响隐私，但少了连 RSSI 都读不到。 -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
-    <!-- ★★★ 3.20.94（用户 2026-11-04「为什么不是申请 WiFi 权限？获取 WiFi 名称和信号值？
-         为什么非要申请个定位？」）：
-         Android 13(API 33) 起，读 **当前连接的 WiFi 名 + 信号值** 可以用
-         NEARBY_WIFI_DEVICES 替代 ACCESS_FINE_LOCATION —— 条件是声明 neverForLocation
-         （= 声明"我不拿 WiFi 推导你的地理位置"）。
-         加了它之后：Android 13+ 只弹「附近的设备 → WiFi」一项就能读 SSID/RSSI，
-         定位权限只剩"蓝牙扫描"这一处用途（见下方 BLUETOOTH_SCAN 的注释）。
-         ⚠ Android 12 及以下没有这个权限，系统层面只认定位，绕不过去 —— 那是平台限制。
-         ⚠ 周边 WiFi 名单（getScanResults）在 Android 13+ 仍可能被系统按位置判定过滤，
-           本 App 只依赖"当前连接"这一条，所以不受影响。 -->
+    <!-- ★★★ 3.21.64（用户「Wifi 的定位权限恢复到 50 版本」）：
+         `NEARBY_WIFI_DEVICES` **严格对齐 3.21.50** —— 带回 `neverForLocation`。
+         3.21.63 曾把它去掉（理由是"它对读 SSID 零帮助，留着是误导"），这个判断在功能上没错，
+         但既然要回到 50 的权限模型做对比，就先把变量减到最少：**声明与 50 完全一致**。
+         ⚠ 读 WiFi 名真正靠的是 ACCESS_FINE_LOCATION + ACCESS_BACKGROUND_LOCATION，
+           这条只影响"附近的设备"组里 WiFi 子项是否显示，不改变能不能读到名字。 -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="33" />
@@ -53,11 +79,16 @@
          ⚠ 这是敏感权限，只在设置页给一个按钮引导用户自己去开，不在启动时骚扰。
          ⚠ 本 App 是自用 sideload，不走应用商店，不涉及上架审核问题。 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
-    <!-- ★★★ 3.14.43（用户报「切后台/熄屏扫描压根不动作」根因②）：
-         去掉 neverForLocation 后，BLE 扫描吃定位权限；而定位权限在**后台**必须
-         「始终允许」（ACCESS_BACKGROUND_LOCATION）才生效 —— 只有「仅使用期间」时，
-         App 一进后台系统就把扫描结果整个丢弃，表现 = 前台正常、后台不动作。
-         运行时申请见 MainActivity.maybeRequestBgLocation()（Android 10+ 必须单独弹）。 -->
+    <!-- ★★★ 3.21.64（用户 2026-11-07「Wifi 的定位权限恢复到 50 版本」）：
+         **恢复 3.21.50 的声明：全版本保留，不设 maxSdkVersion。**
+         为什么 12+ 也必须声明 —— 划掉后台后 `getSSID()` 返回 `<unknown ssid>` 的原因就在这里：
+           · 位置权限的三档是「不允许 / 仅在使用时允许 / 始终允许」；
+           · 只有「始终允许」才允许 App 在**没有可见界面**时访问位置敏感字段；
+           · 而 3.21.61 把这条声明砍掉之后，12+ 连"始终允许"这个选项都不会出现
+             ⇒ 划掉后台必然读不到 WiFi 名 ⇒ WiFi 停扫失效（重新打开 App 又正常，
+               因为一有可见界面系统就按"使用中"放行 —— 现象与实测完全吻合）。
+         ⚠ 申请时机仍受控：只有**已配 WiFi 停扫场景**时才引导（见 MainActivity.maybeRequestBgLocation），
+           没配场景的人不会看到这一项。 -->
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
@@ -282,6 +313,32 @@
             android:stopWithTask="false"
             android:exported="false" />
 
+        <!-- ★★★ 3.16.62：**无障碍保活服务**（照抄 DriveLinkPro v1.4.1 的核心手段）。
+             这是目前所有保活路线里唯一一条「进程被杀后由**系统**主动重启」的通道：
+             普通 Service / 前台服务只能靠 START_STICKY 或闹钟，都有延迟和成功率问题。
+
+             exported 必须为 true：绑定方是 system_server 的 AccessibilityManagerService。
+             permission 必须是 BIND_ACCESSIBILITY_SERVICE，缺了系统不认。
+
+             实现见 keepalive/KeepAliveA11yService.kt：
+               · onServiceConnected 挂一个 1×1 的 TYPE_ACCESSIBILITY_OVERLAY 窗口
+                 （2032 专供无障碍服务，**不需要悬浮窗权限**）—— 作用是抬高进程优先级；
+               · canRetrieveWindowContent=false，事件只收窗口切换，处理函数空实现 ⇒ **不读屏幕**。
+             ⚠ 用户必须手动在「设置 → 无障碍」里打开，App 无法自己开启 ⇒
+               设置页必须配套引导（见 KeepAliveHelper.issues / app.js 的 #btnA11y）。 -->
+        <service
+            android:name=".keepalive.KeepAliveA11yService"
+            android:exported="true"
+            android:label="@string/keep_alive_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/keep_alive_a11y_config" />
+        </service>
+
         <!-- ★ 2026-10-09 废弃清理：此处原注册 `.bluetooth.LegacyProbeService`
              （3.14.160 老钥匙凭据校验的 :probe 独立进程入口）。
              ★ 该类在工程里**已不存在**，且触发点也已不在（全工程零引用）——
@@ -362,6 +419,11 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <!-- ★ 3.16.62：覆盖安装/升级后自启（升级完不点开 App 也是活的） -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <!-- ★ 3.16.62：充电即拉起。电源广播在隐式广播豁免名单里，
+                     不受厂商「自启动」开关限制；与 ChargeReceiver 各干各的，不冲突。 -->
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
             </intent-filter>
         </receiver>
 

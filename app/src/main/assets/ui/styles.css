@@ -487,11 +487,13 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
 
 /* 温度滑轨特殊样式（带刻度标记感） */
 #acTemp{--track-ok:var(--ok);--track-mid:var(--warn)}
+/* ★★★ 3.21.79（用户「渐变色太深了」）：原色阶直接用主题实色（#64B5F6→00E676→FFB74D→FF6B6B，
+   全饱和四段，观感又重又艳）—— 换成同色相的浅粉彩（Material 200 级），保持「冷→暖」语义不变。 */
 #acTemp::-webkit-slider-runnable-track{
   height:8px;border-radius:5px;
   background:linear-gradient(90deg,
-    #64B5F6 0%, var(--ok) 30%, var(--ok) 55%,
-    var(--warn) 75%, var(--danger) 100%);
+    #BBDEFB 0%, #C8E6C9 30%, #C8E6C9 55%,
+    #FFE0B2 75%, #FFCDD2 100%);
 }
 
 /* 风量滑轨（蓝色系，与温度区分） */
@@ -663,6 +665,11 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 }
 .btn-primary:active{box-shadow:0 2px 8px rgba(59,158,255,.2)}
 .btn-ghost{background:var(--card2);color:var(--txt);border:1px solid var(--line)}
+/* ★★★ 3.21.79：红色危险按钮（移除授权等破坏性操作，确认弹窗的确认键同款）。 */
+.btn-danger{
+  background:var(--danger-bg);color:var(--danger);border:1px solid var(--danger-line);
+}
+.btn-danger:active{background:var(--danger);color:#fff;transform:scale(.97)}
 .btn.busy{opacity:.5;pointer-events:none}
 .ble-actions{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 
@@ -1496,7 +1503,8 @@ body.ble-live .ble-badge{
    ══════════════════════════════════════════════════════════════ */
 
 /* ── 蓝牙页卡片：更厚的玻璃质感 + 顶部微渐变 ── */
-#page-ble > .card{
+ /* ★ 3.21.79：抑制标签改容器（内含多张卡）—— #bleTabMisc > .card 一并纳入同款样式。 */
+#page-ble > .card, #page-ble > #bleTabMisc > .card{
   position:relative;overflow:hidden;
   background:linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.012) 42%, transparent 100%),
              var(--card);
@@ -1505,7 +1513,7 @@ body.ble-live .ble-badge{
   box-shadow:var(--shadow);
 }
 /* 左上角一道极淡的高光，卡片不至于平得像纸 */
-#page-ble > .card::before{
+#page-ble > .card::before, #page-ble > #bleTabMisc > .card::before{
   content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
   background:radial-gradient(560px 180px at 12% -40%, rgba(59,158,255,.10), transparent 70%);
 }
@@ -1760,14 +1768,26 @@ html[data-theme="light"] .tune-tip.sec-tip{background:rgba(25,118,210,.06)}
 .cfm{
   position:fixed;top:0;right:0;bottom:0;left:0;z-index:120;
   display:flex;align-items:center;justify-content:center;padding:24px;
+  /* ★★★ 3.21.82（用户 2026-11-09「主页确认弹窗出现的触摸穿透」）：
+     弹窗打开时触摸不许"漏"到下面 —— 两道一起上：
+       ① touch-action:none —— 这一层上的滑动不再产生滚动手势（Android WebView 默认会把它
+          转交给最近的可滚动祖先 #content，于是弹窗还在、背后的首页却在滑）；
+       ② overscroll-behavior:contain —— 即使还有残余滚动链，也到此为止，不再往外传。
+     另外 JS 侧还会把 #content 的 overflow 锁死（见 app.js cfmLockScroll），双保险。 */
+  touch-action:none;
+  overscroll-behavior:contain;
 }
 .cfm[hidden]{display:none}
+/* 弹窗打开期间，页面本身不许滚（否则遮罩外的区域仍能被拖动，视觉上就是"穿透"） */
+html.cfm-open,body.cfm-open{overflow:hidden;overscroll-behavior:none}
+#content.cfm-lock{overflow:hidden !important}
 .cfm-mask{
   position:absolute;top:0;right:0;bottom:0;left:0;
   background:radial-gradient(circle at 50% 38%, rgba(8,14,26,.66), rgba(3,6,12,.92));
   backdrop-filter:blur(14px) saturate(120%);
   -webkit-backdrop-filter:blur(14px) saturate(120%);
   animation:cfmFade .16s ease-out;
+  touch-action:none;
 }
 @keyframes cfmFade{from{opacity:0}to{opacity:1}}
 .cfm-card{
@@ -1921,6 +1941,17 @@ html[data-theme="light"] .sw-mini.on i{background:var(--ok)}
 .rst:active{background:var(--card2);color:var(--accent);border-color:var(--accent)}
 /* 数字参数行（.kv）里的输入框本来固定 118px，给按钮让 10px 出来，行不会被撑破 */
 .kv .tune-input{flex:0 1 118px;width:auto;min-width:70px}
+
+/* ★★★ 3.21.82（用户 2026-11-09「刚加的解锁上锁阈值的输入框 他的上下位置没有居中
+   偏上了，离那个上面的那条标签线太近了」）：
+   **不是 input 自己没居中** —— 实测 .kv 的 align-items:center 生效，上下各 12/13px。
+   病根是这两行分别是 #nearSub / #farSub 的**首个子元素**，命中上面的
+   `.kv:first-child{padding-top:0}` ⇒ 顶部内边距被吃掉（0），底部仍有 12px
+   ⇒ 整行内容上移，输入框贴上方的分割线，下方却空出一截。
+   修法：给两行打 .kv-th，补回完整上下内边距；input 的对齐与盒模型一并写死，
+   避免不同 WebView 对 input 默认高度/行高的算法差异。 */
+.kv.kv-th{padding-top:12px;padding-bottom:12px}
+.kv.kv-th .tune-input{align-self:center;box-sizing:border-box;height:38px;line-height:normal}
 /* 趋势跨度这一行是 id 选择器定的死宽（96px），加了重置按钮后要允许收缩，否则挤爆标签 */
 #nearTrendWinRow .tune-input{flex:0 1 96px;width:auto;min-width:64px}
 

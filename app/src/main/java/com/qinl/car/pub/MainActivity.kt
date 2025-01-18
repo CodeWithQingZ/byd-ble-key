@@ -333,14 +333,28 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeRequestBgLocation(manual: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        // ★★★ 3.16.71（用户 2026-10-21「定位权限不需要就去掉」）：**车机已绑定 ⇒ 彻底不要定位**。
-        //   后台定位只为「熄屏后广播扫描继续投递」服务；而 3.16.70 起已绑定用户的扫描
-        //   整条停掉（判定 = 直连 RSSI），这条权限对他没有作用 —— 连「始终允许」都不该问。
-        //   只在**还没认车**（要靠扫描找车）时才继续下面的申请流程。
+        /* ★★★ 3.21.64（用户 2026-11-07「Wifi 的定位权限恢复到 50 版本」）：
+           **恢复 3.21.50 的模型：12+ 也需要「始终允许」。**
+           为什么：位置权限三档里，只有「始终允许」允许 App 在**没有可见界面**时访问
+           位置敏感字段；而 WiFi 名（SSID）正是位置敏感字段。3.21.61 砍掉这条声明后，
+           12+ 连"始终允许"这个选项都不存在 ⇒ 划掉后台必读不到名字 ⇒ WiFi 停扫失效；
+           一打开 App 有可见界面就恢复 —— 与实测现象完全一致。
+           ⚠ 仍然只在**已配 WiFi 停扫场景**时才提，没配的人不打扰。 */
+        val wifiSceneNeeded = try {
+            com.qinl.car.pub.BgScene.wifi(this).any { it.usable }
+        } catch (_: Throwable) {
+            false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !wifiSceneNeeded) {
+            if (manual) AppLog.add("后台定位权限：Android 12+ 只服务「WiFi 停扫」，当前没配场景 → 跳过")
+            return
+        }
+        // ★★★ 3.16.71：11 及以下，车机已绑定（纯直连不扫描）时这条权限没有作用，不必问。
+        //   12+ 不能跳过 —— 它现在服务的是 WiFi 名，与 BLE 扫描无关。
         val bound = try {
             CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim().isNotEmpty()
         } catch (_: Throwable) { false }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && bound) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && bound) {
             if (manual) AppLog.add("后台定位权限：车机已绑定 + 纯直连不扫描 → 不需要定位权限，跳过申请")
             return
         }
@@ -363,13 +377,24 @@ class MainActivity : AppCompatActivity() {
                 setBgAskCount(count + 1)
                 AppLog.add(
                     "后台定位权限：已自动申请 $BG_LOCATION_MAX_ASK 次仍未获得「始终允许」→ 停止自动申请。" +
-                        "（不影响前台使用；要后台/熄屏自动解锁，请到 系统设置 → 应用 → BYD 控车 → " +
+                        "（不影响前台使用；要后台/熄屏自动解锁或 WiFi 停扫，请到 系统设置 → 应用 → BYD 控车 → " +
                         "权限 → 位置，选「始终允许」）"
                 )
             }
             return
         }
         setBgAskCount(count + 1)
+        /* ★★★ 3.21.64：Android 11+ 对 ACCESS_BACKGROUND_LOCATION **不再弹窗** ——
+           requestPermissions 会立刻回 denied（系统只允许用户自己去设置页选）。
+           所以 12+ 不调 launcher，只留一条带路径的日志；11 及以下照旧走弹窗。 */
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AppLog.add(
+                "后台定位权限：Android 12+ 需要手动改成「始终允许」才读得到 WiFi 名 —" +
+                    "→ 系统设置 → 应用 → BYD 控车 → 权限 → 位置 → 始终允许" +
+                    "（第 ${count + 1}/$BG_LOCATION_MAX_ASK 次提示，不跳系统页）"
+            )
+            return
+        }
         AppLog.add(
             "后台定位权限：申请「始终允许」第 ${count + 1}/$BG_LOCATION_MAX_ASK 次" +
                 "（后台/熄屏扫描的硬前提，Android 10+ 必须单独弹）"
@@ -426,14 +451,30 @@ class MainActivity : AppCompatActivity() {
                     != PackageManager.PERMISSION_GRANTED
                 ) need.add(Manifest.permission.BLUETOOTH_CONNECT)
             }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            /* ★★★ 3.21.63（用户 2026-11-07「确实没有抑制，再核实一下定位权限到底能不能取消」）：
+               **核实结论：不能取消**（依据见 AndroidManifest 里 ACCESS_FINE_LOCATION 那段注释）。
+               但可以做到「只在真用得上时才要」，这比旧版「启动就无条件要」和 3.21.61「彻底不要」
+               都更准确：
+                 · Android 11 及以下：BLE 扫描本身就要定位，无条件要；
+                 · Android 12+：**只有用户已经配了 WiFi 停扫场景**才要 ——
+                   没配场景的人永远见不到定位框（BLE 扫描 12+ 已与定位脱钩）。 */
+            val wifiSceneNeeded = try {
+                com.qinl.car.pub.BgScene.wifi(this).any { it.usable }
+            } catch (_: Throwable) {
+                false
+            }
+            if ((Build.VERSION.SDK_INT < Build.VERSION_CODES.S || wifiSceneNeeded) &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED
             ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
-            /* ★★★ 3.20.94（用户：「为什么不是申请 WiFi 权限？获取 WiFi 名称和信号值？
-               为什么非要申请个定位？」）：Android 13+ 用 NEARBY_WIFI_DEVICES 读 SSID/RSSI，
-               不再依赖定位。定位权限仍然要（BLE 扫描在 Android 12+ 需要），但它不再是
-               读 WiFi 名的前提。 */
-            if (Build.VERSION.SDK_INT >= 33 &&
+            /* ★★★ 3.21.63（更正 3.20.94 的错误认知）：
+               `NEARBY_WIFI_DEVICES` **不能替代定位去读 SSID** —— 官方文档里它的适用清单只有
+               「连接已知 SSID / 热点 / Wi-Fi Aware / P2P / RTT」，读取当前连接的名字不在其中；
+               `WifiInfo#getSSID` 明确要求与 `getScanResults()` 同级的权限，而后者在 13+ 仍要
+               ACCESS_FINE_LOCATION。所以这里**不再把它当成"读名字的门票"**，
+               只在用户确实配了 WiFi 场景时随批量一起要（同属「附近的设备」组，无额外打扰），
+               它的作用降级为诊断对照。 */
+            if (wifiSceneNeeded && Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(this, "android.permission.NEARBY_WIFI_DEVICES")
                 != PackageManager.PERMISSION_GRANTED
             ) need.add("android.permission.NEARBY_WIFI_DEVICES")

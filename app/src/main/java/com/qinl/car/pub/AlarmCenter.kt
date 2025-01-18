@@ -122,6 +122,15 @@ object AlarmCenter {
     /** 正在播的锁车报警自定义音（再响一次前先掐掉上一次，免得两段叠在一起）。 */
     @Volatile private var lockAlarmMp: android.media.MediaPlayer? = null
 
+    /** ★ 3.21.48：超长自定义音的截断任务（播到 10 秒强制停），完成/出错/重播时都要撤掉。 */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var lockAlarmStop: Runnable? = null
+
+    private fun cancelLockAlarmStop() {
+        lockAlarmStop?.let { try { mainHandler.removeCallbacks(it) } catch (_: Throwable) {} }
+        lockAlarmStop = null
+    }
+
     /**
      * 单独播放自定义音效（通知渠道静音，这里补一声自定义报警音）。
      * ⚠ 用 prepareAsync，不用 prepare —— raise() 有从主线程（WebBridge/UI）进来的路径，
@@ -130,6 +139,7 @@ object AlarmCenter {
     private fun playLockAlarmSound(ctx: Context) {
         val f = lockAlarmSoundFile(ctx)
         if (!f.isFile || f.length() <= 0L) return
+        cancelLockAlarmStop()
         try { lockAlarmMp?.let { runCatching { it.stop() }; runCatching { it.release() } } } catch (_: Throwable) {}
         lockAlarmMp = null
         try {
@@ -141,12 +151,32 @@ object AlarmCenter {
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )
-            mp.setOnPreparedListener { runCatching { it.start() } }
+            mp.setOnPreparedListener { p ->
+                runCatching { p.start() }
+                // ★★★ 3.21.48（用户 2026-11-06「自定义音效按用户文件时长播，最长 10 秒」）：
+                //   本路径靠 onCompletion 自然释放，用户选一段 30 秒的铃声就会响 30 秒。
+                //   超过 10 秒的，到点强制停 —— 与按钮音 [com.qinl.car.pub.ActionFeedback.holdMsFor] 同一口径。
+                val dur = runCatching { p.duration.toLong() }.getOrDefault(-1L)
+                if (dur > com.qinl.car.pub.ActionFeedback.CUSTOM_SOUND_MAX_MS) {
+                    val r = Runnable {
+                        if (lockAlarmMp === p) {
+                            runCatching { p.stop() }
+                            runCatching { p.release() }
+                            lockAlarmMp = null
+                        }
+                        lockAlarmStop = null
+                    }
+                    lockAlarmStop = r
+                    mainHandler.postDelayed(r, com.qinl.car.pub.ActionFeedback.CUSTOM_SOUND_MAX_MS)
+                }
+            }
             mp.setOnCompletionListener { p ->
+                cancelLockAlarmStop()
                 runCatching { p.release() }
                 if (lockAlarmMp === p) lockAlarmMp = null
             }
             mp.setOnErrorListener { p, _, _ ->
+                cancelLockAlarmStop()
                 runCatching { p.release() }
                 if (lockAlarmMp === p) lockAlarmMp = null
                 true
@@ -154,6 +184,7 @@ object AlarmCenter {
             mp.setDataSource(f.absolutePath)
             mp.prepareAsync()
         } catch (_: Throwable) {
+            cancelLockAlarmStop()
             runCatching { lockAlarmMp?.release() }
             lockAlarmMp = null
         }

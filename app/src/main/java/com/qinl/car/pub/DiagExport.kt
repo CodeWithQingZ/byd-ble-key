@@ -233,20 +233,17 @@ object DiagExport {
         sb.appendLine("════════════════════════════════════════════════════════════")
         sb.appendLine(" 四、运行日志（按时间正序，越靠后越新）")
         sb.appendLine("════════════════════════════════════════════════════════════")
-        // ★ 3.16.83：默认值与 AdvancedConfig 的 log.maxLines 对齐（500 → 8000，约 20~40 分钟）。
-        //   这里若还写 500，参数读失败时会悄悄退回旧窗口 —— 正是用户抱怨"日志看不到东西"的成因之一。
-        val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(8000)
-        val logText = try {
-            LogUploader.flushAsync()
-            Thread.sleep(180)   // 让 flush 落盘（flushAsync 是异步的，不等就可能读到旧文件）
-            LogUploader.readRecent(maxLines.coerceIn(200, 20000))
-        } catch (_: Throwable) {
-            runCatching { AppLog.recent(8000) }.getOrDefault("")
-        }
+        // ★★★ 3.21.76（用户 2026-11-09）：日志**只存内存**，不再落盘 ⇒
+        //   这里直接读 AppLog 的环形数组，不再 flush + sleep 等文件。
+        //   （旧的 `flushAsync(); Thread.sleep(180)` 现在是纯浪费 —— 那 180ms 白等。）
+        val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(2000)
+        val logText = runCatching {
+            AppLog.recent(maxLines.coerceIn(100, 20_000))
+        }.getOrDefault("")
         if (logText.isBlank()) {
-            sb.appendLine("（没有日志 —— 可能刚清空过，或日志服务未启动）")
+            sb.appendLine("（内存里暂无日志 —— 可能刚清空过，或服务还没跑起来）")
         } else {
-            sb.appendLine("（共 ${logText.lines().size} 行；本机日志文件保留 ${runCatching { AdvancedConfig.int("log.keepDays") }.getOrDefault(7)} 天）")
+            sb.appendLine("（共 ${logText.lines().size} 行；日志只存在内存，退出 App 即清空）")
             sb.appendLine()
             sb.appendLine(logText)
         }
@@ -348,8 +345,31 @@ object DiagExport {
         row("连接方式", "纯直连（固定）",
             "App 直接连车机蓝牙并完成认证，用连接态信号强度判走近 / 离开；控车与车况都走这一条连接。" +
                 "广播扫描只在**未绑定车机地址**时用于认车，绑定后整条停掉。")
-        row("媒体蓝牙抑制", onOff(runCatching { MediaBtProbe.enabled() }.getOrDefault(false)),
-            "开 = 车机媒体蓝牙（音乐/电话）连着时不自动解锁（人在车里听歌、手机在兜里晃，别把车反复解锁）。★ 只抑制解锁，不抑制锁车。")
+        run {
+            val u = runCatching { MediaBtProbe.suppressUnlock() }.getOrDefault(false)
+            val l = runCatching { MediaBtProbe.suppressLock() }.getOrDefault(false)
+            val h = runCatching { MediaBtProbe.hfpEnabled() }.getOrDefault(false)
+            val sel = listOfNotNull(
+                if (h) "通话" else null,
+                if (u) "解锁" else null,
+                if (l) "上锁" else null
+            ).joinToString("+").ifEmpty { "关" }
+            row("媒体抑制", sel,
+                "三颗选择按钮（多选）：通话 = 判据认通话音频(HFP)；解锁 = 连着车机音频时不自动解锁；" +
+                    "上锁 = 连着车机音频时不自动锁车。判据只有连接状态，不看信号；没绑定车机蓝牙则空转。" +
+                    "★ 3.21.78 起三选；旧版开着「蓝牙音频抑制」升级后自动落在「解锁」上。")
+        }
+
+        // ★ 3.21.81：「启动/熄火突然不试蓝牙了」必须能在这张表里一眼看到原因
+        run {
+            val seen3d = runCatching { com.qinl.car.pub.wui.BleRuntime.cond3dSeen(ctx) }.getOrDefault(false)
+            val su = runCatching { com.qinl.car.pub.wui.BleRuntime.bleStartUnsupported(ctx) }.getOrDefault(false)
+            val of = runCatching { com.qinl.car.pub.wui.BleRuntime.bleOffUnsupported(ctx) }.getOrDefault(false)
+            row("启动/熄火自学", "见过0x3D=${if (seen3d) 1 else 0}｜不支持蓝牙启动=${if (su) 1 else 0}｜不支持蓝牙熄火=${if (of) 1 else 0}",
+                "见过 0x3D = 新车机认码 ⇒ 永不参与学习（学习分支第一行就退出）。" +
+                    "「不支持」= 连续 3 次「写出去了但车机无回执、且动作前车况未达成」，之后该动作直接走云端、不再试蓝牙；" +
+                    "蓝牙成功一次会自动清零并撤销。换车/换钥匙会重新学（resetPowerLearn）。")
+        }
 
         // ★★★ 3.20.65：「切了图标桌面没看到」最容易扯皮 —— 这里把三套别名的**系统状态**和
         //   系统报告的入口数一起写出来：入口数=1 说明包是有图标的（桌面自己没刷新/没放回去），

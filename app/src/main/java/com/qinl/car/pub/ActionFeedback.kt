@@ -219,6 +219,34 @@ object ActionFeedback {
     private fun customSoundFile(ctx: Context, act: String): java.io.File =
         java.io.File(ctx.filesDir, "btn_custom_sound__$act")
 
+    /**
+     * ★★★ 3.21.48（用户 2026-11-06「自定义音效 按照用户自定义的文件时长来播放，最长不要超过 10 秒」）：
+     *   自定义音最长可播时长。超过就在这个点强制停（[MediaPlayer.release] 立即静音）。
+     */
+    const val CUSTOM_SOUND_MAX_MS = 10_000L
+
+    /** 播完留一点尾巴再 release，避免卡在最后一帧被截出「咔」声。 */
+    private const val CUSTOM_SOUND_TAIL_MS = 120L
+
+    /**
+     * 从**已 prepare** 的 MediaPlayer 取"该等多久再 release"。
+     *
+     * ★★★ 3.21.48：历史实现是固定 `Thread.sleep(3000)` —— 用户选 5 秒的音，播到 3 秒就被
+     * release 掐断（听感＝"自定义了却只响一下"）；选 1 秒的又白占线程 3 秒。
+     * 现在按文件真实时长走：1~10s 播满，>10s 截到 10s，读不出时长（-1 / 抛异常）回落 3 秒
+     * 与旧行为一致。
+     *
+     * 两个播放点共用本函数（[playCustomForAction] 与 `WebBridge.playBtnSound`），避免漂移。
+     */
+    fun holdMsFor(mp: MediaPlayer): Long {
+        val dur = try { mp.duration.toLong() } catch (_: Throwable) { -1L }
+        return when {
+            dur in 1L..CUSTOM_SOUND_MAX_MS -> dur + CUSTOM_SOUND_TAIL_MS
+            dur > CUSTOM_SOUND_MAX_MS -> CUSTOM_SOUND_MAX_MS
+            else -> 3_000L
+        }
+    }
+
     /** 自定义音播放池（daemon cached：并行播、线程复用；3.20.15 自查项，与 WebBridge.sndPlayExecutor 同策略）。 */
     private val customSndExecutor: java.util.concurrent.ExecutorService =
         java.util.concurrent.Executors.newCachedThreadPool { r ->
@@ -247,6 +275,7 @@ object ActionFeedback {
         val v = customVol(ctx, act) / 100f
         customSndExecutor.execute {
             var mp: MediaPlayer? = null
+            var holdMs = 3_000L
             try {
                 mp = MediaPlayer()
                 mp.setDataSource(f.absolutePath)
@@ -259,9 +288,11 @@ object ActionFeedback {
                 mp.setVolume(v, v)
                 mp.prepare()
                 mp.start()
+                // ★ 3.21.48：按用户文件的实际时长播（最长 10 秒），不再固定 3 秒。
+                holdMs = holdMsFor(mp)
             } catch (_: Throwable) {
             } finally {
-                try { Thread.sleep(3000) } catch (_: Throwable) {}
+                try { Thread.sleep(holdMs) } catch (_: Throwable) {}
                 try { mp?.release() } catch (_: Throwable) {}
             }
         }

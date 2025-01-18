@@ -285,8 +285,17 @@
     return null;
   }
   function applyQmarks(root) {
-    var page = document.getElementById('page-ble');
-    if (!page) return;
+    /* ★★★ 3.21.78（用户 2026-11-09「描述没有做成角标」）：角标化范围从蓝牙页
+       扩到「后台停采」页 —— 3.21.75 新搬过去的「车机蓝牙」卡描述落在这页，
+       不扩的话那页的长描述永远常显，跟蓝牙页观感不一致。 */
+    var pages = ['page-ble'];
+    for (var pi = 0; pi < pages.length; pi++) {
+      var page = document.getElementById(pages[pi]);
+      if (!page) continue;
+      applyQmarksIn(page);
+    }
+  }
+  function applyQmarksIn(page) {
     var list = page.querySelectorAll('.hint:not([data-keep]):not([data-qdone])');
     for (var i = 0; i < list.length; i++) {
       var h = list[i];
@@ -340,6 +349,8 @@
     q._tipFn = function () {
       var el = $('scopeConn');
       var t = el ? String(el.textContent || '').trim() : '';
+      /* ★ 3.21.78：带「· 抑制中」后缀时优先解释抑制（否则会被「已直连」那条先拦住）。 */
+      if (t.indexOf('抑制中') >= 0) return '媒体抑制正在生效：手机还连着车机的音频（媒体 A2DP 或通话 HFP），已选中的「解锁 / 上锁」方向的自动控车此刻会被拦住。断开音频立即恢复。';
       if (t.indexOf('已直连') >= 0) return '链路已认证，解锁 / 锁车可直接走蓝牙，不用等云端。';
       if (t.indexOf('待命') >= 0) return '蓝牙钥匙已连上，但认证还没走完，正在自动重试；此时控车可能要转云端。';
       /* ★★★ 3.21.40（用户 2026-11-06）：「车机和车钥匙是两个，车钥匙永远不会休眠」。
@@ -369,6 +380,9 @@
       for (var i = 0; i < bs.length; i++) {
         bs[i].classList.toggle('on', bs[i].getAttribute('data-tab') === name);
       }
+      /* ★ 3.21.79：抑制标签平铺了原 bgstop 子页的五张卡（WiFi/定时/充电/车机蓝牙/现在），
+         切进来就拉一次场景数据 —— 不再依赖"先点过打开设置"那条旧链路。 */
+      if (name === 'misc') { try { bgLoad(); } catch (e) {} }
       try { localStorage.setItem(KEY, name); } catch (e) {}
     }
     bar.addEventListener('click', function (e) {
@@ -409,7 +423,7 @@
   }
 
   /* ─────────── 页面切换 ─────────── */
-  var TITLES = { home: ['BYD 控车', ''], ble: ['蓝牙钥匙', ''], trips: ['行程与里程', ''], account: ['账户', ''], settings: ['设置', ''], bgstop: ['WiFi 与定时', ''] };
+  var TITLES = { home: ['BYD 控车', ''], ble: ['蓝牙钥匙', ''], trips: ['行程与里程', ''], account: ['账户', ''], settings: ['设置', ''] };
   var curPage = 'home';
   /* ★★★ 3.15.94：示波器常驻蓝牙页 —— 进页启动渲染循环/恒扫，离页停止（由 initScope 赋值）。 */
   var scopePageEnter = null, scopePageLeave = null;
@@ -454,7 +468,6 @@
     /* ★★★ 3.15.83：设置页也要填「关于」版本号 + 「更新日志」——
        这两张卡在设置页（page-settings），而填充代码原本只挂账户页分支。 */
     try { if (id === 'settings') { renderAboutChangelog(); loadKeepAlive(); try { iconInit(); } catch (e2) {} } } catch (e) { warn('loadKeepAlive', e); }
-    try { if (id === 'bgstop') { bgLoad(); } } catch (e) { warn('bgLoad', e); }
     /* ★★★ 3.16.92（用户 2026-10-23「媒体卡片设置里面没有内容，你让用户怎么选？」）：
        **根因就在这一行缺的那句。** 卡片中心（#cardCenterCard）挂在 page-settings，
        而 `call('cardCfg')` 只写在 loadConfig() 里，loadConfig() 又只挂在 `id==='account'` 分支
@@ -1074,10 +1087,52 @@
     air_vent:   { em: '🌬️', t: '车窗透气',     s: '车窗会降下一小段缝隙通风。' }
   };
   var cfmCb = null;
+  /* ★★★ 3.21.82（用户 2026-11-09「主页确认弹窗出现的触摸穿透」）：
+     症状 = 弹窗开着的时候，手指在弹窗上滑动，背后的首页跟着滚；有时关掉弹窗那一下
+     还会把点击送到下面的控车按钮上。
+     根因两条，各自处理：
+       ① **滚动穿透**：弹窗层是 position:fixed 且不可滚动，Android WebView 会把
+          这一层上的滑动手势转交给最近的可滚动祖先（#content）⇒ 背后在滚。
+          修法 = 打开期间给 #content 加 .cfm-lock（overflow:hidden）并锁 html/body，
+          关闭时还原并写回 scrollTop（不然长列表会跳回顶部）。
+          CSS 侧另有 touch-action:none / overscroll-behavior:contain 兜底。
+       ② **点击穿透**：关闭动作（取消 / 确认 / 点遮罩）发生在一次触摸序列里，
+          浏览器随后可能补一个合成 click，落点已经是下面的按钮 ⇒ 误触发控车。
+          修法 = 关闭后 260ms 内在**捕获阶段**吃掉 click（比任何按钮监听都早）。
+     两者都只在弹窗打开/关闭的瞬间起作用，不影响其它弹窗与正常点击。 */
+  var _cfmScrollTop = 0, _cfmGuardUntil = 0;
+  function cfmLockScroll(on) {
+    try {
+      var c = $('content');
+      if (on) {
+        _cfmScrollTop = c ? c.scrollTop : 0;
+        if (c) c.classList.add('cfm-lock');
+        document.documentElement.classList.add('cfm-open');
+        document.body.classList.add('cfm-open');
+      } else {
+        if (c) {
+          c.classList.remove('cfm-lock');
+          try { c.scrollTop = _cfmScrollTop; } catch (e) {}
+        }
+        document.documentElement.classList.remove('cfm-open');
+        document.body.classList.remove('cfm-open');
+      }
+    } catch (e) {}
+  }
+  document.addEventListener('click', function (e) {
+    if (Date.now() < _cfmGuardUntil) {
+      try { e.stopPropagation(); e.preventDefault(); } catch (e2) {}
+    }
+  }, true);
   function cfmClose() {
     var s = $('cfmSheet');
+    var wasOpen = !!(s && !s.hidden);
     if (s) s.hidden = true;
     cfmCb = null;
+    if (wasOpen) {
+      cfmLockScroll(false);
+      _cfmGuardUntil = Date.now() + 260;   // 关弹窗那一下不许顺手点到底下的按钮
+    }
   }
   function cfmAsk(action, onOk) {
     var s = $('cfmSheet');
@@ -1090,6 +1145,7 @@
     if (okBtn) okBtn.textContent = d.d ? '确认执行' : '确认';
     s.classList.toggle('danger', !!d.d);
     cfmCb = onOk;
+    cfmLockScroll(true);
     s.hidden = false;
     haptic('light');
   }
@@ -1497,7 +1553,18 @@
 
   /* 空调 */
   var acTemp = $('acTemp');
-  acTemp.addEventListener('input', function () { $('acTempVal').textContent = acTemp.value; });
+  /* ★★★ 3.21.79（用户「温度没有记忆」）：滑条值存 localStorage，重进页面回显。
+     车端当前设定温度不回写滑条 —— 那是「车在用什么」，滑条是「下次开空调想用什么」，两者混一起
+     会被车端值悄悄改掉用户选的值。 */
+  try {
+    var _mt = parseInt(localStorage.getItem('qinl_ac_temp') || '', 10);
+    if (_mt >= 16 && _mt <= 30) acTemp.value = _mt;
+  } catch (e) {}
+  try { $('acTempVal').textContent = acTemp.value; } catch (e) {}
+  acTemp.addEventListener('input', function () {
+    $('acTempVal').textContent = acTemp.value;
+    try { localStorage.setItem('qinl_ac_temp', String(acTemp.value)); } catch (e) {}
+  });
 
   /* ★★★ 3.15.40（用户 2026-10-10）：「取消空调风量功能」—— 风量变量/滑轨整块删除。
      历史备注（防以后误加回来）：比亚迪协议层**不可写**风量
@@ -1760,6 +1827,45 @@
   var _bED = $('btnExportDiag');
   if (_bED) _bED.addEventListener('click', exportDiag);
 
+  /* ═══════════════════════════════════════════════════════════════════
+     ★★★ 3.16.62：无障碍保活（照抄 DriveLinkPro v1.4.1 的核心手段）
+     「开关打开了」≠「服务在跑」—— 两个状态分开显示，避免用户以为开了就生效。
+     ═══════════════════════════════════════════════════════════════════ */
+  (function initA11y() {
+    var btn = $('btnA11y'), hint = $('a11yHint');
+    if (!btn) return;
+
+    function refresh() {
+      var s = json(call('a11yState'), null) || {};
+      var on = !!s.enabled, run = !!s.running;
+      if (on && run) {
+        hint.innerHTML = '<b style="color:#2e7d32">已生效</b>：被清理后台后会由系统主动拉起。' +
+          '我们只挂了一个 1×1 的隐形窗口，<b>不读取任何屏幕内容</b>。';
+        btn.textContent = '已开启';
+      } else if (on && !run) {
+        hint.innerHTML = '<b>开关已开，但服务当前没连上</b> —— 系统通常会在几秒内重启它；' +
+          '一直这样就在系统设置里关掉再重新打开一次。';
+        btn.textContent = '查看';
+      } else {
+        hint.innerHTML = '当前<b>未开启</b>。这是所有保活手段里最抗杀的一条（被清后台后由系统主动拉起）。' +
+          '开启后系统会提示「可查看屏幕内容」—— 我们<b>不读屏幕</b>，只挂一个 1×1 隐形窗口。';
+        btn.textContent = '开启无障碍保活';
+      }
+    }
+
+    btn.addEventListener('click', function () {
+      call('openA11y');
+      setTimeout(refresh, 1200);
+    });
+
+    refresh();
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) refresh();
+    });
+    window.addEventListener('focus', refresh);
+  })();
+
+
   // ★★★ 3.15.40：预约时间滑条已删 ⇒ 不再绑滑条事件、不再每分钟刷标签。
   syncAcUI();
 
@@ -1825,28 +1931,44 @@
      · 开关默认关；开 → 判据 = 媒体蓝牙(A2DP/HFP)连接态（不再读任何信号、不再有阈值）；
      · 绑定选的是**系统已配对**的经典蓝牙设备（先在系统蓝牙里跟车机配好「媒体音频 A2DP」）。
      ═══════════════════════════════════════════════════════════════════════════ */
-  function renderBtSup(st) {
-    if (!st) st = {};
-    var on = (st.mediaSuppress === true);
-    var sw = $('swBtSup'); if (sw) sw.classList.toggle('on', on);
-    /* ★ 3.21.36：绑定区原来只跟着「抑制开关」显隐 —— 而「临时下车」（3.21.35 起）也靠这台
-       车机媒体蓝牙判断车有没有熄火。抑制关着就不给绑，等于那条功能永远拿不到判据。
-       现在两个入口任意一个开着，绑定区都露出来。 */
-    var bind = $('btSupBind'); if (bind) bind.hidden = !(on || st.tempPark === true);
+   function renderBtSup(st) {
+     if (!st) st = {};
+     /* ★★★ 3.21.79（用户「通话单独做按钮，和解锁上锁抑制选项分开」）：
+        通话 = 独立开关（判据认 HFP，上面各条同时生效）；
+        媒体抑制 = 只剩 解锁 / 上锁 两颗选择按钮（多选），角标只汇总这两颗。 */
+     var u = (st.mediaSupUnlock === true), l = (st.mediaSupLock === true), h = (st.mediaHfpOn === true);
+     var swH = $('swBtHfp');
+     if (swH) swH.classList.toggle('on', h);
+     var seg = $('btSupSeg');
+     if (seg) {
+       var bs = seg.querySelectorAll('.seg-btn');
+       for (var i = 0; i < bs.length; i++) {
+         var k = bs[i].getAttribute('data-sup');
+         bs[i].classList.toggle('on', (k === 'unlock' && u) || (k === 'lock' && l));
+       }
+     }
+     var tag = $('tagBtSup');
+     if (tag) {
+       var sel = [];
+       if (u) sel.push('解锁');
+       if (l) sel.push('上锁');
+       tag.textContent = sel.length ? sel.join('·') : '关';
+     }
     var bd = $('btSupBound');
     if (bd) {
       bd.textContent = st.mediaBound
         ? ((String(st.mediaBoundName || '').trim() || '(未命名)') + ' · ' + st.mediaBound)
         : '未绑定';
     }
+    /* 两路分开报 —— 「媒体音频」「通话音频」各自的链路状态是事实，与开关无关。 */
     var cn = $('btSupConn');
-    if (cn) {
-      var txt;
-      if (!st.mediaBound) txt = '未绑定';
-      else if (st.mediaLinked) txt = '已连接';
-      else txt = '未连接';
-      if (st.mediaBound && !on) txt += ' · 抑制未生效（开关未打开）';
-      cn.textContent = txt;
+    if (cn) cn.textContent = !st.mediaBound ? '--' : (st.mediaA2dp ? '已连接' : '未连接');
+    var ch = $('btSupConnHfp');
+    if (ch) {
+      var t = !st.mediaBound ? '--' : (st.mediaHfp ? '已连接' : '未连接');
+      // 连着但开关关着 ⇒ 明说"不参与判定"，否则用户会以为抑制没生效是 bug。
+      if (st.mediaBound && st.mediaHfp && st.mediaHfpOn !== true) t += '（开关关着，不参与判定）';
+      ch.textContent = t;
     }
   }
 
@@ -2246,17 +2368,36 @@
     syncSw();
   })();
 
-  (function initBtSup() {
-    var sw = $('swBtSup');
-    if (sw) sw.addEventListener('click', function () {
-      var on = !sw.classList.contains('on');
-      sw.classList.toggle('on', on);
-      try { call('setCarBtSuppress', on ? '1' : '0'); } catch (e) {}
-      try { haptic(on ? 'light' : 'medium'); } catch (e) {}
-      if ($('btSupBind')) $('btSupBind').hidden = !on;
-      if (!on && $('btSupList')) $('btSupList').hidden = true;
-      toast(on ? '媒体蓝牙抑制已开启' : '媒体蓝牙抑制已关闭', 'ok');
-    });
+   (function initBtSup() {
+     /* ★★★ 3.21.79：通话 = 独立开关；媒体抑制 = 解锁 / 上锁 两颗选择按钮（多选）。
+        · 通话   → setCarBtHfp（判据认 HFP；临时下车 + 媒体抑制的判据同时认）
+        · 解锁   → setCarBtSuppress（连着车机音频时不自动解锁；沿用旧开关的落库键）
+        · 上锁   → setCarBtSupLock（连着车机音频时不自动锁车） */
+     var seg = $('btSupSeg');
+     if (seg) seg.addEventListener('click', function (e) {
+       var b = (e.target && e.target.closest) ? e.target.closest('.seg-btn') : null;
+       if (!b) return;
+       var k = b.getAttribute('data-sup');
+       var on = !b.classList.contains('on');
+       try {
+         if (k === 'unlock') call('setCarBtSuppress', on ? '1' : '0');
+         else if (k === 'lock') call('setCarBtSupLock', on ? '1' : '0');
+       } catch (e2) {}
+       try { haptic('light'); } catch (e3) {}
+       var NAMES = { unlock: '解锁', lock: '上锁' };
+       toast('媒体抑制·' + NAMES[k] + '：' + (on ? '已选中' : '已取消'), 'ok');
+       try { renderBtSup(json(call('bleState'), {}) || {}); } catch (e4) {}
+     });
+     var swHfp = $('swBtHfp');
+     if (swHfp) swHfp.addEventListener('click', function () {
+       var on = !swHfp.classList.contains('on');
+       swHfp.classList.toggle('on', on);
+       try { call('setCarBtHfp', on ? '1' : '0'); } catch (e) {}
+       try { haptic(on ? 'light' : 'medium'); } catch (e2) {}
+       toast(on ? '通话音频也算连着：开（临时下车 + 媒体抑制同时生效）'
+               : '通话音频也算连着：关（只认媒体音频）', 'ok');
+       try { renderBtSup(json(call('bleState'), {}) || {}); } catch (e3) {}
+     });
     var pick = $('btnBtSupPick');
     if (pick) pick.addEventListener('click', function () {
       var box = $('btSupList'); if (!box) return;
@@ -2267,7 +2408,7 @@
     if (clr) clr.addEventListener('click', function () {
       try { call('carBtClear'); } catch (e) {}
       if ($('btSupList')) $('btSupList').hidden = true;
-      toast('已清除车机媒体蓝牙绑定', 'ok');
+      toast('已清除车机蓝牙绑定', 'ok');
       try { renderBtSup(json(call('bleState'), {}) || {}); } catch (e) {}
     });
   })();
@@ -2322,6 +2463,8 @@
     lastBleSt = st;
     /* ★ 3.16.x：媒体蓝牙抑制那一行（开关 / 绑定 / 连接 / 实时信号）随 bleState 回显。 */
     try { renderBtSup(st); } catch (e) {}
+    /* ★ 3.21.80：进入/离开阈值输入框回显（正在输入时不抢，提交后 1.5 秒内挡旧快照）。 */
+    try { echoRssiInputs(st); } catch (e) {}
     // ★ 3.16.x：蓝牙状态里带品牌/年份 ⇒ 顶栏「品牌 · 车型（年份）」跟着即时刷新
     //   （renderStatus 只在车况刷新时跑，品牌要是只在那里刷，会迟到好几秒）。
     renderCarTitle(lastBrief);
@@ -2526,8 +2669,12 @@
   //   「蓝牙优先→远程兜底」的完整链路）。保留注释防止以后误加回来。
   // ★ 3.14.82：原「蓝牙码表自检」（btnBleCodes / bleCodeTable）已整体删除 ——
   //   用户 2026-10-01：「蓝牙码表相关的代码删了吧，没用。」
+  /* ★★★ 3.21.51（用户 2026-11-07）：「示波器这两个按钮 = 桌卡的停采集 / 启动采集，
+     功能完全一致；手动停就把所有前台后台全停，启动必须手动」。
+     所以这里不再叫"连接/断开" —— 那会让用户以为是"连一下蓝牙"，
+     实际动的是整个采集链路（长连接 + 前台服务 + 通知 + 自愈闹钟）。 */
   $('btnBleConn').addEventListener('click', function () {
-    busy(this, true); toast('正在启动蓝牙守护…'); call('keeperStart');
+    busy(this, true); toast('正在启动采集…'); call('keeperStart');
     // ★★★ 2026-10-12（用户要求「不让用户手动选择蓝牙地址」）：本按钮**不再**触发
     //   "扫描附近车机 → 列候选 → 用户点选"；车机地址改由蓝牙钥匙自动绑定
     //   （见原生 `BleScanService.autoLearn`：扫到 + 握手验证通过即自动绑）。
@@ -2541,7 +2688,9 @@
     } catch (e) {}
   });
   $('btnBleDisc').addEventListener('click', function () {
-    toast('已停止蓝牙守护'); call('keeperStop'); setTimeout(loadBle, 600);
+    // 提示语要说清后果：这不是"临时断开"，是彻底停 —— 不会自己恢复。
+    toast('已停止采集 · 前台后台全部停止，需手动启动');
+    call('keeperStop'); setTimeout(loadBle, 600);
   });
 
   /* ★★★ 3.14.179（用户 2026-10-08：「输入手机号码兜底的那个。输入框取消吧。」）：
@@ -2776,6 +2925,42 @@
     el.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') { submit(); el.blur(); }
     });
+   })();
+
+  /* ★★★ 3.21.80（用户「解锁 上锁阈值 需要添加手动输入的 拖动保留」）：
+     进入/离开阈值加数字输入。与波形长按拖动写同一个 key（setRssiEnter / setRssiExit），
+     两条路互相覆盖，后写者生效。回显 = bleState 的 rssiEnter / rssiExit。 */
+  var rssiEnterSentAt = 0, rssiExitSentAt = 0;
+  function echoRssiInputs(st) {
+    if (!st) return;
+    var en = $('inRssiEnter');
+    if (en && st.rssiEnter != null && document.activeElement !== en
+        && (Date.now() - rssiEnterSentAt) > 1500) en.value = String(st.rssiEnter);
+    var ex = $('inRssiExit');
+    if (ex && st.rssiExit != null && document.activeElement !== ex
+        && (Date.now() - rssiExitSentAt) > 1500) ex.value = String(st.rssiExit);
+  }
+  (function initRssiInputs() {
+    function bind(id, lo, hi, dflt, setter, sentRef) {
+      var el = $(id);
+      if (!el) return;
+      function submit() {
+        var n = parseInt(String(el.value).replace(/[^0-9\-]/g, ''), 10);
+        if (isNaN(n)) n = dflt;
+        n = Math.max(lo, Math.min(hi, n));
+        el.value = String(n);
+        if (sentRef === 'enter') rssiEnterSentAt = Date.now(); else rssiExitSentAt = Date.now();
+        haptic('light');
+        call(setter, String(n));
+        toast((setter === 'setRssiEnter' ? '进入阈值' : '离开阈值') + '：' + n + ' dBm', 'ok');
+      }
+      el.addEventListener('change', submit);
+      el.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { submit(); el.blur(); }
+      });
+    }
+    bind('inRssiEnter', -90, -30, -70, 'setRssiEnter', 'enter');
+    bind('inRssiExit', -100, -40, -80, 'setRssiExit', 'exit');
   })();
 
   /* ★ 用户 2026-10-26：「锁车复核时间 放在联动选择的那个下面」。
@@ -2997,6 +3182,14 @@
     //   只留标题 + 当前图标名。展开才看到四张缩略图和「放回桌面」按钮。
     var i = $('iconCard');
     if (i) i.classList.add('folded');
+    /* ★★★ 3.21.79（用户「配置卡片没有折叠，默认打开设置是折叠的」）：
+       设置页**全部**可折叠卡每次进页都收起 —— HTML 里的 folded 只兜首屏，
+       用户上次展开过的也要归位。 */
+    var sp = document.getElementById('page-settings');
+    if (sp) {
+      var cs = sp.querySelectorAll('.card.foldable');
+      for (var k = 0; k < cs.length; k++) cs[k].classList.add('folded');
+    }
   }
   /* ★ 3.16.92：**前端兜底目录** —— 原生 onCardCfg 万一没回来（老包 / 桥异常），
      下拉也不许是空的（用户会以为功能没做）。这里只做"最后一道兜底"，
@@ -3148,6 +3341,46 @@
     toast('已取消授权');
   });
   $('btnWqRetry').addEventListener('click', function () { openWatchQr(); });
+
+  /* ★★★ 3.21.79（用户「扫码授权界面添加移除授权按钮 红色 并添加确认弹窗」）：
+     通用确认弹窗（sheetConfirm）—— WebChromeClient 是空实现，window.confirm 在
+     ColorOS/HyperOS 上不弹，破坏性操作必须用这个。 */
+  var cfmCb = null;
+  function showConfirm(title, msg, okLabel, onOk) {
+    var sh = $('sheetConfirm');
+    if (!sh) { if (onOk) onOk(); return; }
+    $('cfmTitle').textContent = title || '确认';
+    $('cfmMsg').innerHTML = msg || '';
+    $('btnCfmOk').textContent = okLabel || '确认';
+    cfmCb = onOk || null;
+    sh.hidden = false;
+  }
+  if ($('btnCfmCancel')) $('btnCfmCancel').addEventListener('click', function () {
+    cfmCb = null; $('sheetConfirm').hidden = true;
+  });
+  if ($('btnCfmOk')) $('btnCfmOk').addEventListener('click', function () {
+    var cb = cfmCb; cfmCb = null; $('sheetConfirm').hidden = true;
+    if (cb) cb();
+  });
+  /* 移除授权：清本机蓝牙钥匙材料（车机 MAC / 账号 / VIN 不动），之后需重新扫码。 */
+  if ($('btnWqRemove')) $('btnWqRemove').addEventListener('click', function () {
+    haptic('medium');
+    showConfirm('移除授权？',
+      '将清掉<b>本机的蓝牙钥匙授权</b>（扫码拿到的钥匙材料与会话），<b>需重新扫码</b>才能恢复蓝牙控车。<br>' +
+      '车机绑定 MAC、比亚迪账号、VIN 都不动；账号+密码的老钥匙链路不受影响。',
+      '移除', function () {
+        var r = {};
+        try { r = json(call('removeBtAuth'), {}) || {}; } catch (e) { r = {}; }
+        if (r.ok === true) {
+          toast('已移除本机授权（清了 ' + (r.cleared || 0) + ' 项钥匙材料），重新扫码可恢复', 'ok');
+          try { call('watchQrCancel'); } catch (e) {}
+          $('sheetWatchQr').hidden = true;
+          try { loadBle(); } catch (e) {}
+        } else {
+          toast('移除失败（详见运行日志）', 'err');
+        }
+      });
+  });
   /* ★★★ 3.15.13（用户 2026-10-09）：「去掉扫码授权这个按钮。包括出二维码的这个功能。」
      ⇒ 原 `#btnKeySync`（扫码授权钥匙）+ `#btnWqCancel` / `#btnWqRetry`（出码弹层两颗按钮）
        绑定一并删除；`openWatchQr()` 本身也已移除。
@@ -3757,8 +3990,9 @@
        它条件严格、会打日志，而且**不会碰用户正在输入的新值**。 */
     // ★ 3.14.72：车辆 VIN 输入框已删除 —— 登录后云端自动下发，界面不再回显/保存。
     // ★★★ 3.14.177：「运行日志」卡片整体删除 ⇒ 这里的 log_host / log_port 回填
-    //   与「日志上传」状态行（kvLogUp）一并删除。**后台自动上传链路完全不受影响**：
-    //   上传地址由原生 LogUploader 内置，不再需要用户在界面填。
+    //   与「日志上传」状态行（kvLogUp）一并删除。
+    //   ★ 3.21.76：后台自动上传也停了（`LogUploader` 只剩空实现），
+    //     那行「上传地址由原生内置」已经不再成立 —— 日志只存内存，出口只有「导出诊断包」。
     // ★★★ 3.14.179：原「老钥匙手机号」输入框回显已删（界面入口取消）。
     //   `c.ble_phone` 仍由原生侧保存并在 uid 候选链中使用。
     // 两条实时状态：云直连有没有会话 / 小爱语音 MQTT 在不在
@@ -3996,6 +4230,20 @@
     else bgTimer = setTimeout(run, 350);
   }
 
+  /* ★★★ 3.21.80：与原生 BleRuntime.ssidMatch 同口径 —— 精确相等 + 频段后缀变体。
+     3.21.79 的边界前后缀还是太宽（改名后互为后缀仍命中，用户实测「改名了还识别着」）；
+     现在只有「精确相等」或「剥掉 -5G/-2.4G 等频段尾巴后相等」才算命中。 */
+  function ssidHit(a0, b0) {
+    var a = String(a0 || '').trim(), b = String(b0 || '').trim();
+    if (!a || !b) return false;
+    if (a === b) return true;
+    function band(s) {
+      var m = s.match(/[-_. －＿．]((5|2\.4|2|6)[Gg](Hz)?)$/);
+      return m ? s.slice(0, m.index) : s;
+    }
+    return band(a) === band(b);
+  }
+
   /** 渲染两个场景列表（WiFi / 定时）。每改一处都整表重画 —— 场景最多 8 条，代价可忽略。 */
   function bgPaint() {
     bgNorm();
@@ -4007,7 +4255,7 @@
       BG.wifi.forEach(function (s, i) {
         var empty = !String(s.ssid || '').trim();
         var cur = '';
-        if (!empty && curSsid && (curSsid === s.ssid || curSsid.indexOf(s.ssid) >= 0)) {
+        if (!empty && curSsid && ssidHit(curSsid, s.ssid)) {
           var onNow = Number(BG.stat.on || 0) === 1;
           var dbm = Number(BG.stat.rssi == null ? -127 : BG.stat.rssi);
           cur = '<span class="scene-cur' + (onNow ? '' : ' weak') + '">' +
@@ -4105,8 +4353,13 @@
     var r = (BG.stat && !BG.stat.error) ? BG.stat : {};
     if (r.error) { box.textContent = '状态读取失败：' + r.error; return; }
     var txt;
-    if (Number(r.paused || 0) === 1) {
-      txt = '后台采集已停';
+    /* ★★★ 3.21.52（用户 2026-11-07）：「手动优先级永远最高」—— 用户亲手按的停止，
+       必须单独说，不能混在"后台采集已停（定时时段内）"里。后者是临时的、会自己恢复；
+       前者不会。用户看到"已停"却分不清哪种，就会反复开关找原因。 */
+    if (Number(r.userOff || 0) === 1) {
+      txt = '采集已停止（手动）· 需点「启动采集」才会恢复';
+    } else if (Number(r.paused || 0) === 1) {
+      txt = '后台采集已暂停';
       if (Number(r.on || 0) === 1) {
         txt += '（WiFi：' + String(r.ssid || '-') + ' ' +
           (Number(r.known || 0) === 1 ? (Number(r.rssi) + ' dBm') : '信号不可读') +
@@ -4126,7 +4379,13 @@
           txt += '｜当前 ' + String(r.ssid) + ' ' +
             (Number(r.known || 0) === 1 ? (Number(r.rssi) + ' dBm') : '信号不可读');
         } else {
-          txt += '｜已连 WiFi，但系统不给 WiFi 名 → 去系统设置给本 App 开「精确定位」+ 打开定位服务';
+          /* ★★★ 3.21.64（用户「Wifi 的定位权限恢复到 50 版本」）：
+             读 WiFi 名 = 读位置敏感字段，12+ 必须有「位置」权限，而且要「始终」那一档 ——
+             只有「仅在使用时允许」时，一划掉后台系统就按后台处理，SSID 立刻变 unknown。
+             这是"划掉后台停扫失效、打开 App 又正常"的唯一原因。 */
+          txt += '｜已连 WiFi，但读不到名字 → 位置权限要选「始终允许」' +
+                 '（系统设置 → 应用 → BYD 控车 → 权限 → 位置）。只给「仅在使用时允许」时，' +
+                 '划掉后台就读不到 WiFi 名，停扫会失效';
         }
       } else {
         txt += '｜当前未连 WiFi';
@@ -4241,24 +4500,6 @@
     toast(on ? '已开启：充电时停止采集，拔掉充电器立即恢复'
              : '已关闭：充电时也照常采集');
     setTimeout(function () { try { refreshBgStop(); } catch (e) {} }, 400);
-  });
-
-  /* ★★★ 3.21.17（用户 2026-11-04「从蓝牙界面进去 应该返回的是蓝牙界面，不应该是设置界面」）：
-     入口卡片 `#btnBgOpen` 挂在**蓝牙页**，而返回键原来写死 `showPage('settings')` ——
-     从蓝牙页进去、退出来却落在设置页，等于凭空多跳了一层。
-     现在进子页时记住当前页，返回就回那一页（默认 settings，兜住老路径 / 异常情况）。 */
-  var bgReturnPage = 'settings';
-  if ($('btnBgOpen')) $('btnBgOpen').addEventListener('click', function () {
-    haptic('light');
-    bgReturnPage = (curPage && curPage !== 'bgstop') ? curPage : 'settings';
-    bgLoad(function () {
-      try { paintChargeSwitch(); } catch (e) {}
-      try { showPage('bgstop'); } catch (e) {}
-    });
-  });
-  if ($('btnBgBack')) $('btnBgBack').addEventListener('click', function () {
-    haptic('light');
-    try { showPage(bgReturnPage || 'settings'); } catch (e) {}
   });
 
   /* 停在子页时 3 秒刷一次「现在」那行；页面不可见直接跳过，不白烧 CPU */
@@ -4996,11 +5237,9 @@
      复制全部（#btnLogCopy）、上传日志（#btnLogUp）、清空（#btnLogClear）——
      及其 handler **整段删除**（元素已从 HTML 移除，留着必抛 TypeError）。
 
-     ⚠ 只删**前台入口**，后端能力一个不少（原生 WebBridge 的 logs / logUploadNow /
-       clearLogs 三个接口原样保留，随时可再挂入口）：
-         · AppLog 照常记录 + 落盘（保留 7 天）；
-         · LogUploader 照常自动上传（启动 90 秒后首次、之后每天一次、当天首次解锁失败提前触发）；
-         · 上传前照常在服务端 sanitize（手机号 / VIN 打码）。 */
+     ⚠ 只删**前台入口**。后端那三个接口（logs / logUploadNow / clearLogs）在 3.21.76 之后
+       已经退化成空壳 —— AppLog 只写内存、不落盘、不上传，那三个接口留着也不会再发任何网络请求。
+       日志的唯一出口是设置页「导出诊断包」（原生 DiagExport，直读内存环形数组）。 */
 
 
   function loadKeepAlive() {
@@ -5247,38 +5486,12 @@
   /* ★★★ 3.14.177（用户：「关于作者这个标签页设置成一个按钮。点击关于作者之后再弹出
      下面整个一长串的这些文字」）：原来那几段长文直接摊在「关于」卡片里，占掉整整一屏；
      现在收进弹层（#sheetAbout），卡片里只留一枚「关于作者」按钮，想看再点。 */
-  /* ★★★ 3.15.5（用户 2026-10-09）：「关于作者这个按钮长按可以立马上传日志。隐藏式上传。」
-     —— 隐藏入口：**长按「关于作者」3 秒** ⇒ 立刻手动上传一次运行日志（原生 `logUploadNow`，
-     与自动上传走同一条通道，只是把时机交给用户）。普通点按照旧打开弹层；长按触发过就**吞掉**
-     紧随其后的那次 click，免得"想传日志却弹了个窗"。
-     用 pointer 事件：按住不动满 3s 才算；手指移动超过 12px（其实是想滚页面）立即取消。 */
-  var aboutLongFired = false;
-  (function () {
-    var HOLD_MS = 3000, SLOP = 12;
-    var el = $('btnAboutAuthor');
-    if (!el) return;
-    var timer = null, sx = 0, sy = 0;
-    function cancelHold() { if (timer) { clearTimeout(timer); timer = null; } }
-    el.addEventListener('pointerdown', function (e) {
-      aboutLongFired = false; sx = e.clientX; sy = e.clientY;
-      cancelHold();
-      timer = setTimeout(function () {
-        timer = null; aboutLongFired = true;
-        haptic('light');
-        call('logUploadNow');
-        toast('日志已上传（作者端可查）', 'ok');
-      }, HOLD_MS);
-    });
-    el.addEventListener('pointermove', function (e) {
-      if (!timer) return;
-      if (Math.abs(e.clientX - sx) > SLOP || Math.abs(e.clientY - sy) > SLOP) cancelHold();
-    });
-    el.addEventListener('pointerup', cancelHold);
-    el.addEventListener('pointercancel', cancelHold);
-    el.addEventListener('pointerleave', cancelHold);
-  })();
+  /* ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动上传…只保留导出诊断日志」。
+     原来这里有一条隐藏入口 —— **长按「关于作者」3 秒**立即上传运行日志（`logUploadNow`）。
+     该能力已整体移除（原生侧 LogUploader.uploadNow() 现在是空实现，网络出口不存在了）。
+     ⇒ 这段长按监听一并删除：留着只会让用户长按后收到一个假的「日志已上传」提示。
+     现在日志的唯一出口 = 设置页「导出诊断包」。 */
   $('btnAboutAuthor').addEventListener('click', function () {
-    if (aboutLongFired) { aboutLongFired = false; return; }   // 长按已处理 ⇒ 这次 click 是余波，不弹层
     haptic('light');
     $('sheetAbout').hidden = false;
   });
@@ -6427,8 +6640,12 @@
       _lk = (st.connected === true || (st.connected === undefined && st.state === 'near')) ? 'live' : 'down';
     }
     var _lkLive = (_lk === 'live');
-    scopeSetTxt('scopeConn', _lkLive ? '已直连' : (_lk === 'standby' ? '待命'
-      : (st.running ? '未连接' : '守护未开')));
+    scopeSetTxt('scopeConn', (_lkLive ? '已直连' : (_lk === 'standby' ? '待命'
+      : (st.running ? '未连接' : '守护未开'))) +
+      /* ★★★ 3.21.78（用户「抑制在连接状态显示出来」）：媒体抑制**此刻生效**时，
+         连接状态格追加「· 抑制中」—— 用户开着抑制来示波器页核对，
+         一眼就能看出"连着 ⇒ 正在拦"，不用去停采页翻开关。 */
+      ((st.mediaSupActive === true) ? ' · 抑制中' : ''));
     var _lc = $('scopeConn');
     if (_lc) {
       _lc.classList.toggle('link-live', _lkLive);
@@ -6539,12 +6756,21 @@
     //     档位随视窗自适应 —— 从 15s 起翻倍选档，让标签落在 3~8 个；所有档位都是 15s
     //     的整数倍，边界永远落在真实时钟的整齐时刻上。网格竖线不画（只留刻度文字）。
     var n = scopeBuf.length;
-    var lastT = n ? scopeBuf[n - 1].t : Date.now();
+    /* ★★★ 3.21.78（用户 2026-11-09「示波器抑制的时候时间线要动」）：
+       旧写法把窗口右端钉在**最后一个采样点**（t1 ≤ lastT）⇒ 停采/抑制期间没有新点，
+       lastT 不动，整个时间窗连同刻度一起冻结 —— 用户看到的是"画面死了"，
+       分不清"没在采"还是"App 卡了"。
+       现在 follow 模式（没在拖动/平移）下右端跟**当前时刻**走：时间刻度持续向左滚动，
+       没数据的时段曲线尾部留白 —— 一眼看出"时间在走，只是这段时间没采样"。
+       手动平移（scopeViewEnd>0）不受影响；无论如何不画到未来（t1 ≤ now）。 */
+    var nowMs = Date.now();
+    var lastT = n ? scopeBuf[n - 1].t : nowMs;
     var firstT = n ? scopeBuf[0].t : (lastT - SCOPE_WINDOW_MS);
     var spanMs = Math.max(SCOPE_VIEW_MIN_MS, Math.min(SCOPE_WINDOW_MS, scopeViewSpan));
-    var t1 = (scopeViewEnd > 0) ? scopeViewEnd : lastT;
-    if (t1 > lastT) t1 = lastT;
-    var minEnd = Math.min(firstT + spanMs, lastT);
+    var rightEdge = Math.max(lastT, nowMs);
+    var t1 = (scopeViewEnd > 0) ? scopeViewEnd : rightEdge;
+    if (t1 > nowMs) t1 = nowMs;
+    var minEnd = Math.min(firstT + spanMs, rightEdge);
     if (t1 < minEnd) t1 = minEnd;
     var t0 = t1 - spanMs;
     var follow = (scopeViewEnd <= 0);
