@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- ★ 3.20.86（用户「正常状态浅绿色就行」）：昼·良好胶囊由深墨绿 #1F9E5A 改为浅草绿 #4CAF50，
-     更浅更亮；异常红底（widget_capsule_alert #E5484D）不变。白字仍可读。 -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#4CAF50" />
-    <corners android:radius="99dp" />
-</shape>

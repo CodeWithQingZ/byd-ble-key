@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- 小组件控车按钮底（控车中）：比常态更淡，配合 40% 文字色表达"忙" -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="@color/w_btn_bg_busy" />
-    <corners android:radius="16dp" />
-</shape>

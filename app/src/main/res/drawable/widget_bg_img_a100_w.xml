@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- ★ 2026-10-17 主题档（用户「两套主题 白/黑」）：白主题遮罩 100% —— 静态命名、无 night 限定符 -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#FFFFFFFF" />
-    <corners android:radius="26dp" />
-</shape>

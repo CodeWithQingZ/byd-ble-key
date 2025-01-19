@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- 小组件卡片背景 · 透明度 30%（七改滑条 11 档；day 档 = 白基色 alpha 73/242） -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#49FFFFFF" />
-    <corners android:radius="26dp" />
-</shape>

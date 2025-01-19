@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- ★ 3.20.83 胶囊徽章（夜·良好）：亮一档的绿底白字（与 App 主题 ok 色 #22C55E 同族），
-     压深底卡片不闷；昼版用深一档的 #1F9E5A，白字对比才够 -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="#22C55E" />
-    <corners android:radius="99dp" />
-</shape>
