@@ -307,6 +307,167 @@ class BleScanService : Service() {
         /** 记录「刚刚真扫到目标」。信号新鲜度 = now - lastSeenAt 越小越新鲜。 */
         fun markSeen() { lastSeenAt = System.currentTimeMillis() }
 
+        // ══════════════════════════════════════════════════════════════════
+        // ★★★ 3.14.164（用户 2026-10-07：「能不能出一个手动选择蓝牙？新老用户都不自动
+        //   绑定。手动选择。好多用户反馈。选错车了。」）
+        //
+        //   背景：老版本靠 [autoLearn] 扫到"疑似比亚迪车机"就**自动写死** BLE_TARGET_MAC。
+        //   问题是附近常有**别的比亚迪车**（广播 Service UUID 是通用的，名字也都叫
+        //   `BYD BLE3`），一旦先扫到别人的车就会绑错 ⇒ 用户报「选错车了」「连不上蓝牙」。
+        //
+        //   定案：**不再自动绑定**。扫描过程中把所有"像比亚迪车机"的设备收进下面这张
+        //   发现表，由用户在 App 蓝牙页**自己点选**要绑的那台（界面按信号强弱排序 ——
+        //   站在自己车旁信号最强的那台一般就是它）。
+        //
+        //   ⚠ 只做加法：**已经绑好的老用户不动**（BLE_TARGET_MAC 保留原值），
+        //     绝不因为这次改动把现有可用状态清掉（见 [bindCar] 的注释）。
+        // ══════════════════════════════════════════════════════════════════
+
+        /** 一条「附近车机」采样。 */
+        data class DiscoveredCar(
+            val mac: String,
+            val name: String,
+            val rssi: Int,
+            val at: Long,
+            /** 是否已通过数字加签握手证明"是本车钥匙"（界面上优先建议选它）。 */
+            val verified: Boolean
+        )
+
+        /** 附近车机发现表（key = MAC 大写）。扫描回调持续写入；[carDiscoveryJson] 按信号降序读。 */
+        private val discoveredCars = LinkedHashMap<String, DiscoveredCar>()
+
+        /** 发现表里一项多久算过期（界面只展示这个窗口内的）。 */
+        const val DISCOVERY_TTL_MS = 60 * 1000L
+
+        /** 最近一次「扫描附近车机」的时刻（诊断/界面用）。 */
+        @Volatile
+        var discoveryStartedAt: Long = 0L
+            private set
+
+        /**
+         * 扫描"挂载代次"：绑/解绑后 +1，扫描主循环发现代次变了就重挂一次扫描
+         * （filter 从「无过滤」↔「UUID」切换，判定分支也跟着换）。
+         */
+        @Volatile
+        var scanFilterEpoch: Int = 0
+            private set
+
+        /**
+         * 记一条附近车机（扫描回调调用）。
+         * 只在 `looksLikeBydCar` 通过时调用 —— 不是比亚迪设备的不进表。
+         */
+        fun noteDiscovered(mac: String, name: String, rssi: Int) {
+            if (mac.isBlank()) return
+            val key = mac.uppercase()
+            synchronized(discoveredCars) {
+                val old = discoveredCars[key]
+                discoveredCars[key] = DiscoveredCar(
+                    mac = key,
+                    name = name.ifBlank { old?.name ?: "BYD 车机" },
+                    rssi = if (rssi in RSSI_VALID_MIN..-1) rssi else (old?.rssi ?: RSSI_INVALID),
+                    at = System.currentTimeMillis(),
+                    verified = old?.verified ?: false
+                )
+                // 只留最近活跃的 12 台，防止表无限涨（按 at 淘汰最旧的）
+                while (discoveredCars.size > 12) {
+                    discoveredCars.entries.minByOrNull { it.value.at }?.let { discoveredCars.remove(it.key) }
+                }
+            }
+        }
+
+        /** 标记某台车机「握手验证通过」（[autoLearn] 的识别结果写回表里）。 */
+        fun markDiscoveredVerified(mac: String) {
+            if (mac.isBlank()) return
+            val key = mac.uppercase()
+            // ★ 3.14.164：验证结果单独存 [verifiedMacs] —— 用户点「重新扫描」会清空发现表，
+            //   但"这台是本人钥匙能开的车"这个结论不该被清掉（清了还得再握一次手）。
+            synchronized(verifiedMacs) { verifiedMacs.add(key) }
+            synchronized(discoveredCars) {
+                val old = discoveredCars[key]
+                discoveredCars[key] = DiscoveredCar(
+                    mac = key,
+                    name = old?.name ?: "BYD 车机",
+                    rssi = old?.rssi ?: RSSI_INVALID,
+                    at = System.currentTimeMillis(),
+                    verified = true
+                )
+            }
+        }
+
+        /** 「已验证是本车钥匙」的车机 MAC 集合（独立于发现表，清列表不会丢）。 */
+        private val verifiedMacs = LinkedHashSet<String>()
+
+        /** 该 MAC 是否已验证过是本车钥匙。 */
+        fun isVerifiedMac(mac: String): Boolean =
+            if (mac.isBlank()) false else synchronized(verifiedMacs) { verifiedMacs.contains(mac.uppercase()) }
+
+        /**
+         * 用户点「扫描附近车机」：清空旧表、记下开始时刻，并**顺手拉起服务**确保扫描在跑。
+         * 不阻塞、不等结果 —— 界面自行轮询 [carDiscoveryJson]。
+         */
+        fun startCarDiscovery(ctx: Context) {
+            synchronized(discoveredCars) { discoveredCars.clear() }
+            discoveryStartedAt = System.currentTimeMillis()
+            // 未绑定时本就无过滤扫描；已绑定时主循环走"持续扫描"（UUID 过滤是比亚迪通用，
+            // 别的 BYD 车照样进得来）⇒ 两种状态都能收集。这里只保证服务活着。
+            try {
+                if (!isRunning) {
+                    val it = Intent(ctx, BleScanService::class.java)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(it)
+                    else ctx.startService(it)
+                } else {
+                    // 已在跑也要重挂一次（可能正处在"连接态停扫"）—— 让发现表能拿到新广播
+                    scanFilterEpoch++
+                }
+            } catch (_: Throwable) {}
+        }
+
+        /** 发现表 → JSON 数组（按信号从强到弱，过期的丢掉）。 */
+        fun carDiscoveryJson(): String {
+            val now = System.currentTimeMillis()
+            val rows = synchronized(discoveredCars) {
+                discoveredCars.values.filter { now - it.at <= DISCOVERY_TTL_MS }.sortedByDescending { it.rssi }
+            }
+            val sb = StringBuilder("[")
+            rows.forEachIndexed { i, c ->
+                if (i > 0) sb.append(',')
+                sb.append("{\"mac\":\"").append(c.mac)
+                    .append("\",\"name\":\"").append(c.name.replace("\"", "'"))
+                    .append("\",\"rssi\":").append(c.rssi)
+                    .append(",\"verified\":").append(if (isVerifiedMac(c.mac)) "true" else "false")
+                    .append(",\"ageMs\":").append(now - c.at)
+                    .append('}')
+            }
+            return sb.append(']').toString()
+        }
+
+        /**
+         * 用户选定了自己的车机 → 写下目标 MAC（**手动**绑定，不是自动学习）。
+         * 写完后 `scanFilterEpoch++` 触发扫描重挂（filter 与判定分支都要按新 MAC 走）。
+         */
+        fun bindCar(mac: String, name: String) {
+            val m = mac.trim().uppercase()
+            if (m.isBlank()) return
+            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, m)
+            CredentialManager.put(CredentialManager.BLE_WATCH_MAC, m)
+            CredentialManager.put(
+                CredentialManager.BLE_TARGET_NAME,
+                name.trim().ifBlank { "BYD 车机" }
+            )
+            scanFilterEpoch++
+        }
+
+        /** 用户点「解绑」：清掉目标 MAC（不碰钥匙材料 —— 那只由扫码/换账号管）。 */
+        fun unbindCar() {
+            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, "")
+            CredentialManager.put(CredentialManager.BLE_WATCH_MAC, "")
+            CredentialManager.put(CredentialManager.BLE_TARGET_NAME, "")
+            scanFilterEpoch++
+        }
+
+        /** 目标车机 MAC（大写，空串=未绑定）。 */
+        fun boundMac(): String = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
+
         // ★★ 3.14.28（用户定的迟滞三段）：当前是否处在「中间段」（exit < 强度 < enter）。
         //   中间段的语义是**不做任何动作**，界面上标出来，用户一眼就能确认判定对不对
         //   （他就是靠「信号 -38 却显示已远离」发现问题的，显示必须如实反映判定）。
@@ -787,9 +948,17 @@ class BleScanService : Service() {
             if (delayMs > 0L) delay(delayMs)
             while (isActive) {
                 try {
+                    // ★★★ 3.14.164：用户绑 / 解绑车机后，filter 与判定分支都得按新 MAC 走 ——
+                    //   检测到「挂载代次」变化就先把当前扫描注销，下一轮自动按新状态重挂。
+                    if (lastFilterEpoch != scanFilterEpoch) {
+                        lastFilterEpoch = scanFilterEpoch
+                        stopContinuousScan(adapter)
+                        log("车机绑定已变更 → 重新挂载扫描（目标=" +
+                            CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").ifBlank { "未绑定" } + "）")
+                    }
                     val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
                     if (mac.isEmpty()) {
-                        // 还没认车 → 无过滤窗口扫一次；autoLearn 里做加签握手认车
+                        // 还没认车 → 无过滤窗口扫一次；autoLearn 只做身份验证，不再自动绑定
                         lowPowerWindowScan(adapter)
                         autoLearn()
                     } else {
@@ -1042,18 +1211,33 @@ class BleScanService : Service() {
     }
 
     /**
-     * 自动认车：把本轮扫描里信号最强的比亚迪设备拿去跑一次真实数字加签握手，
-     * 握手通过才把 MAC 落库（密码学证明，不会认错车）。
+     * ★★★ 3.14.164（用户 2026-10-07：「新老用户都不自动绑定，手动选择」）：
+     * **认车不再自动落库**。
+     *
+     * 老版本扫到"本轮信号最强的比亚迪设备"就握手 → 通过就把 MAC 写死；
+     * 附近有**别的比亚迪车**时会绑错（用户报「选错车了」「连不上蓝牙」）。
+     *
+     * 现在这里只做一件事：**把本轮候选车机跑一次数字加签握手做"身份验证"，
+     * 结果（verified）写回发现表** —— 用户在蓝牙页看到哪台打了 ✅「已验证」，
+     * 就知道那是自己车的钥匙能开的那台。**绑定动作交给用户点选**（[bindCar]）。
+     *
+     * ⚠ 仍然只在"还没绑车"时跑；已绑定用户不需要这份验证，也不该被无谓握手打扰。
      */
     @SuppressLint("MissingPermission")
     private fun autoLearn() {
         if (CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim().isNotEmpty()) return
         val mac = candMac
-        if (mac.isEmpty() || candRssi < -70) return
+        // 门限放宽到 -85（原 -70 太严，站在车边也只 -75 的会永远验不到）。
+        if (mac.isEmpty() || candRssi < -85) return
+        // 同一台车机 30 秒内只验一次 —— 握手要建 GATT 连接，不能每轮都打。
+        val now = System.currentTimeMillis()
+        if (mac.equals(lastVerifyMac, ignoreCase = true) && now - lastVerifyAt < 30_000L) return
         val keyMgr = com.qinl.car.pub.bluetooth.BydBleKeyManager.getInstance(this)
         // ★ 3.14.79：老钥匙可用也要认车 —— 认车的握手本来就走 legacy 帧，与 dk 无关。
         if (!keyMgr.isKeyReady && !com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()) return
-        log("发现疑似车钥匙 ${candName.ifBlank { mac }}（$candRssi dBm），正在握手确认…")
+        lastVerifyMac = mac
+        lastVerifyAt = now
+        log("发现疑似车机 ${candName.ifBlank { mac }}（$candRssi dBm），验证是否为本车钥匙…")
         val ok = try {
             val sc = com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(this)
             kotlinx.coroutines.runBlocking { sc.verifyVehicleHandshake(mac) }.getOrDefault(false)
@@ -1061,19 +1245,19 @@ class BleScanService : Service() {
             false
         }
         if (ok) {
-            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, mac)
-            CredentialManager.put(CredentialManager.BLE_WATCH_MAC, mac)
-            CredentialManager.put(
-                CredentialManager.BLE_TARGET_NAME,
-                if (candName.isNotEmpty() && candName != "未知") candName else "BYD 车钥匙"
-            )
-            // ★ 本地化：原来这里还会 `BleKeySync.syncUp()` 把钥匙上传到服务器托管，
-            //   服务器整条砍掉后这步没有落点了（托管功能已移除），直接删掉。
-            log("✓ 握手通过，已自动绑定车钥匙（$mac）—— 以后无需任何配置")
+            markDiscoveredVerified(mac)
+            log("✓ 验证通过：$mac 是本车钥匙能开的车机 → 已标进「附近车机」列表，请到蓝牙页点选绑定")
         } else {
-            log("握手未通过，暂不绑定（可能不是本车）")
+            log("验证未通过：$mac（可能不是本车，或钥匙还没扫码授权）")
         }
     }
+
+    /** ★ 3.14.164：autoLearn 的同机节流（30s 内不重复对同一台车机握手验证）。 */
+    private var lastVerifyMac: String = ""
+    private var lastVerifyAt: Long = 0L
+
+    /** ★ 3.14.164：本实例已应用的「扫描挂载代次」（与 companion 的 scanFilterEpoch 比对，变了就重挂）。 */
+    private var lastFilterEpoch: Int = -1
 
     private var targetRssi: Int = -100
 
@@ -1135,6 +1319,19 @@ class BleScanService : Service() {
 
             val targetMac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "")
 
+            // ★★★ 3.14.164：**手动选择车机** —— 不管有没有绑定过，只要这台像 BYD 车机，
+            //   就收进发现表（供界面「扫描附近车机」列表展示，用户自己选要绑哪台）。
+            //   ⚠ 必须放在下面 macMatch 排他判断**之前** —— 否则已绑定用户的列表里
+            //     永远只剩本车一台，"选错车想改"时看不到别的候选。
+            val looksBydForList = com.qinl.car.pub.bluetooth.BydBleSignClient.looksLikeBydCar(
+                name,
+                result.scanRecord?.serviceUuids?.map { it.uuid },
+                result.scanRecord?.manufacturerSpecificData?.let { d ->
+                    (0 until d.size()).map { d.keyAt(it) }
+                }
+            )
+            if (looksBydForList) noteDiscovered(mac, name, rssi)
+
             if (targetMac.isNotEmpty()) {
                 val macMatch = mac.equals(targetMac, ignoreCase = true)
                 // ★★★ 3.14.139：**只认本车 MAC**（原先是「MAC 或名字匹配，任一即放行」）。
@@ -1142,7 +1339,7 @@ class BleScanService : Service() {
                 //   `BYD BLE3`）会被一并收进来；名字兜底会把它们**当成本车**写进 RSSI/lastSeenAt
                 //   ⇒ 判定链被污染 ⇒ 车里出现「1 分钟内 8 次锁车又 8 次解锁」的反复横跳
                 //   （2026-10-05 19:01~19:03 实测）。MAC 是本车唯一可靠的身份。
-                //   ⚠ targetMac 为空（还没认车）时走下面的 looksLikeBydCar + autoLearn，不受影响。
+                //   ⚠ targetMac 为空（还没认车）时走下面的 looksLikeBydCar + 发现表，不受影响。
                 if (!macMatch) {
                     val n = System.currentTimeMillis()
                     if (n - lastMacMismatchLogAt >= 60_000L) {
@@ -1152,14 +1349,7 @@ class BleScanService : Service() {
                     return
                 }
             } else {
-                val looksByd = com.qinl.car.pub.bluetooth.BydBleSignClient.looksLikeBydCar(
-                    name,
-                    result.scanRecord?.serviceUuids?.map { it.uuid },
-                    result.scanRecord?.manufacturerSpecificData?.let { d ->
-                        (0 until d.size()).map { d.keyAt(it) }
-                    }
-                )
-                if (!looksByd) return
+                if (!looksBydForList) return
                 noteCandidate(mac, name, rssi)
             }
 

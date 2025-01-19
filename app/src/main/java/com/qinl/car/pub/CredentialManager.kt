@@ -357,22 +357,19 @@ object CredentialManager {
         setOnly(BLE_KEY_NO, b["key_no"])
         setOnly(BLE_WATCH_VIN, b["vin"])
         setOnly(BLE_WATCH_MAC, b["mac"])
-        // ★★★ 2026-09-26（用户质问，他是对的）：
-        //   「服务器下发钥匙的话应该有 mac 地址吧？你为什么还要发现疑似车机呢？
-        //     你根据那个地址匹配的就是车机呀。」
-        //   原来下发的 mac **只写进 BLE_WATCH_MAC**（那个常量注释还写着"伪地址，仅供参考"），
-        //   而真正参与扫描匹配的 BLE_TARGET_MAC **从来没被写过** ——
-        //   于是每次都得靠 autoLearn()「发现疑似车钥匙」现场猜，猜不到就一直干等。
-        //   现在下发即绑定：本机没绑过真实车机 MAC 时，直接用下发值填 BLE_TARGET_MAC，
-        //   之后就稳定走「按 MAC 直连」分支，不再出现"发现疑似"。
-        //   ⚠ 若本机已有 BLE_TARGET_MAC（来自 autoLearn 的握手验证），**不覆盖** ——
-        //     那是实测握手通过后写下的，可信度高于扫码链路带下来的值。
-        if (get(BLE_TARGET_MAC).trim().isEmpty()) {
-            setOnly(BLE_TARGET_MAC, b["mac"])
-            if (get(BLE_TARGET_MAC).trim().isNotEmpty() &&
-                get(BLE_TARGET_NAME).trim().isEmpty()
-            ) put(BLE_TARGET_NAME, "BYD 车钥匙")
-        }
+        // ★★★ 3.14.164（用户 2026-10-07：「新老用户都不自动绑定。手动选择。好多用户反馈。
+        //   选错车了。」）
+        //
+        //   这里原来是**第二个自动绑定点**（第一个在 BleScanService.autoLearn）：
+        //   2026-09-26 为了让"扫码后不用再猜车机"而加 —— 本机没绑过 MAC 时，直接把扫码
+        //   下发的 mac 填进 BLE_TARGET_MAC（"下发即绑定"）。
+        //
+        //   现在**整块删除**：下发值来自扫码链路，无法保证就是用户站的那台车；
+        //   与 autoLearn 一样会绑错（用户实测反馈"选错车了"）。
+        //   ⇒ 扫码只落 [BLE_WATCH_MAC]（参考值，供「车机选择」列表预填/诊断用），
+        //     **BLE_TARGET_MAC 的唯一写入点 = 用户在界面上手动点选**
+        //     （见 BleScanService.bindCar；清空见 unbindCar）。
+        //   ⚠ 只做减法到这里为止：**已绑定的老用户 MAC 原样保留**，不会被这段改动清掉。
         setOnly(BLE_WATCH_IMEI, b["watch_imei"])
         setOnly(BLE_WATCH_USER_ID, b["user_id"])
         setOnly(BLE_ENCRY_TOKEN, b["encry_token"])

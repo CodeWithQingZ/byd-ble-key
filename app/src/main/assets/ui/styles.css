@@ -501,6 +501,14 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .btn.busy{opacity:.5;pointer-events:none}
 .ble-actions{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 
+/* ★★★ 3.14.164 手动选择车机：附近车机列表行 */
+.car-list{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.car-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card2)}
+.car-main{flex:1;min-width:0}
+.car-name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.car-sub{font-size:12px;opacity:.65;margin-top:2px;word-break:break-all}
+.car-pick{flex:0 0 auto;padding:6px 14px}
+
 /* ═══════════════════ 键值行（车况详情）═════════════════════════════ */
 .kv{
   display:flex;justify-content:space-between;align-items:center;

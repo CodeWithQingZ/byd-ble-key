@@ -1016,7 +1016,16 @@
     }
 
     $('bleName').textContent = st.name || 'BYD 车钥匙';
-    $('bleMac').textContent = st.mac || '未发现设备（自动扫描中）';
+    $('bleMac').textContent = st.mac || '未指定车机（到下面「车机选择」选）';
+    // ★★★ 3.14.164：车机选择卡片回显（手动选择车机）
+    var carBound = $('carBound');
+    if (carBound) {
+      carBound.textContent = st.mac
+        ? ((st.name || 'BYD 车机') + '（' + String(st.mac).slice(-5) + '）')
+        : '未绑定 —— 请点下面「📡 扫描附近车机」选择你的车';
+    }
+    var _ub = $('btnCarUnbind');
+    if (_ub) _ub.style.display = st.mac ? '' : 'none';
     // ★★ 3.14.26（用户：「信号动画和信号没关联，一直没颜色没填充」）：两处根因都已修 ——
     //   ① 动画值原先只吃 st.rssi 瞬时值：蓝牙瞬时 RSSI 抖动极大、没扫到就是 -100，
     //      动画于是跟着一闪一灭。现在优先吃原生给的**去极值平均** st.rssiAvg（稳得多）。
@@ -1296,6 +1305,85 @@
     toast('已取消授权');
   });
   $('btnWqRetry').addEventListener('click', function () { openWatchQr(); });
+
+  /* ═══════════ ★★★ 3.14.164 手动选择车机 ═══════════
+     用户 2026-10-07：「能不能出一个手动选择蓝牙？新老用户都不自动绑定。手动选择。
+     好多用户反馈。选错车了。」
+     旧行为 = 自动绑定（扫到疑似 BYD 车机就写死 MAC，附近有别的 BYD 车就绑错）。
+     新行为 = 扫描列出附近所有 BYD 车机，**用户自己点选**要绑哪台。 */
+  var carScanTimer = null;
+
+  function stopCarScan() {
+    if (carScanTimer) { clearInterval(carScanTimer); carScanTimer = null; }
+  }
+
+  function renderCarList(arr) {
+    var box = $('carList');
+    if (!box) return;
+    if (!arr || !arr.length) {
+      box.innerHTML = '<div class="hint">还没扫到车机 —— 请走到<b>你的车</b>旁边（1~2 米内），保持蓝牙开启，再等几秒。</div>';
+      return;
+    }
+    var html = '';
+    arr.forEach(function (c) {
+      var sig = (c.rssi != null && c.rssi > -100) ? (Math.round(c.rssi) + ' dBm') : '--';
+      html += '<div class="car-row">'
+        + '<div class="car-main">'
+        +   '<div class="car-name">' + (c.verified ? '✅ ' : '📶 ') + (c.name || 'BYD 车机') + '</div>'
+        +   '<div class="car-sub">' + (c.mac || '') + ' · ' + sig
+        +     (c.verified ? ' · 已验证是本车钥匙' : '') + '</div>'
+        + '</div>'
+        + '<button class="btn btn-ghost car-pick" data-mac="' + (c.mac || '') + '" data-name="'
+        +   String(c.name || 'BYD 车机').replace(/"/g, '') + '">选它</button>'
+        + '</div>';
+    });
+    box.innerHTML = html;
+    $$('.car-pick', box).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var mac = btn.getAttribute('data-mac');
+        var nm = btn.getAttribute('data-name') || 'BYD 车机';
+        call('bleBind', mac, nm);
+        stopCarScan();
+        box.style.display = 'none';
+        toast('已选定车机：' + nm + '（' + String(mac || '').slice(-5) + '）');
+        call('haptic', 'light');
+        loadBle();
+      });
+    });
+  }
+
+  function startCarScan() {
+    call('bleDiscover');
+    var box = $('carList');
+    if (!box) return;
+    box.style.display = 'block';
+    box.innerHTML = '<div class="hint">正在扫描附近车机…（站到你的车旁边，几秒内出现）</div>';
+    stopCarScan();
+    var deadline = Date.now() + 25000;
+    carScanTimer = setInterval(function () {
+      var arr = json(call('bleCars'), []) || [];
+      renderCarList(arr);
+      if (Date.now() > deadline) {
+        stopCarScan();
+        if (!arr.length) {
+          box.innerHTML = '<div class="hint">扫描结束，附近没扫到车机。可能：① 车机蓝牙没开 / 车不在附近；'
+            + '② 蓝牙权限没给；③ 车机被别人连着时它不广播。把手机拿到车边、重开一次蓝牙再试。</div>';
+        }
+      }
+    }, 1500);
+  }
+
+  if ($('btnCarScan')) $('btnCarScan').addEventListener('click', function () {
+    call('haptic', 'light');
+    startCarScan();
+  });
+  if ($('btnCarUnbind')) $('btnCarUnbind').addEventListener('click', function () {
+    call('bleUnbind');
+    stopCarScan();
+    var l = $('carList'); if (l) l.style.display = 'none';
+    toast('已解绑 —— 请重新扫描选择你的车');
+    loadBle();
+  });
   // ★ 3.14.6：日志功能已按用户要求整体移除（界面日志卡/导出/自动上传全删）
 
   function appendBleLog(msg) {

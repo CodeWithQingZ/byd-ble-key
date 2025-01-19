@@ -1702,6 +1702,48 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ───────────────────────── 蓝牙 ─────────────────────────
 
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.164 手动选择车机
+    //   （用户 2026-10-07：「能不能出一个手动选择蓝牙？新老用户都不自动绑定。手动选择。
+    //     好多用户反馈。选错车了。」）
+    //
+    //   旧行为：autoLearn 扫到「信号最强的疑似 BYD 车机」→ 握手通过就**自动写死** MAC。
+    //           附近常有别的 BYD 车（广播 UUID 通用、名字也叫 BYD BLE3）⇒ 先扫到谁就绑谁
+    //           ⇒ 用户报「选错车了」「连不到蓝牙」。
+    //   新行为：扫描列出附近**所有** BYD 车机（界面按信号排序），**由用户点选**要绑哪台。
+    //           已绑定的老用户**保留原 MAC 不动** —— 这次改动只做加法，不制造"永不可用"。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 点「扫描附近车机」：清空发现表并确保扫描在跑（界面随后轮询 [bleCars]）。 */
+    @JavascriptInterface
+    fun bleDiscover() {
+        com.qinl.car.pub.BleScanService.startCarDiscovery(act)
+        nativeLog("开始扫描附近车机…")
+    }
+
+    /** 取「附近车机」列表 JSON（界面每 1.5 秒轮询一次，直到用户选定或超时）。 */
+    @JavascriptInterface
+    fun bleCars(): String = com.qinl.car.pub.BleScanService.carDiscoveryJson()
+
+    /**
+     * 用户点选了某台车机 → **手动**绑定（不是自动学习）。
+     * 写完立刻把蓝牙状态推给界面，避免界面靠轮询等下一拍。
+     */
+    @JavascriptInterface
+    fun bleBind(mac: String, name: String) {
+        com.qinl.car.pub.BleScanService.bindCar(mac, name)
+        nativeLog("已绑定车机：${name.ifBlank { "BYD 车机" }}（$mac）")
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+    }
+
+    /** 解绑当前车机（只清目标 MAC，不动钥匙材料 —— 钥匙只由扫码/换账号管）。 */
+    @JavascriptInterface
+    fun bleUnbind() {
+        com.qinl.car.pub.BleScanService.unbindCar()
+        nativeLog("已解绑车机 —— 请重新点选你的车")
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+    }
+
     // ★★★ 2026-10-03（用户：「登录账号就不用直接下发，我们直接扫码就行了」）：
     //   原「登录直下发」整条链路已删除 —— doSyncBleKey / syncBleKey / keySync /
     //   BleKeyServerSync / BydLocal.bleKey 全部移除。
