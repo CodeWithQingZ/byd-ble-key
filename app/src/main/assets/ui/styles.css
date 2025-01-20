@@ -501,13 +501,18 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .btn.busy{opacity:.5;pointer-events:none}
 .ble-actions{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 
-/* ★★★ 3.14.164 手动选择车机：附近车机列表行 */
+/* ★★★ 3.14.164 手动选择车机：附近车机列表行
+   ⚠⚠ `.btn` 自带 `width:100%` + `min-height:50px` —— 行内小按钮必须**显式覆盖这两条**，
+      否则按钮会撑满整行、把左侧车机名挤成 0 宽 ⇒ 文字逐字竖排、行高爆炸
+      （2026-10-07 21:07 用户截图那个"一团乱"就是这个：`.car-pick` 撑满 = `.car-main` 坍缩）。
+   ⚠ `.car-sub` 用 nowrap+ellipsis 单行省略，**不要** word-break:break-all（窄宽度下会逐字换行）。 */
 .car-list{margin-top:12px;display:flex;flex-direction:column;gap:8px}
 .car-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card2)}
-.car-main{flex:1;min-width:0}
+.car-main{flex:1 1 auto;min-width:0}
 .car-name{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.car-sub{font-size:12px;opacity:.65;margin-top:2px;word-break:break-all}
-.car-pick{flex:0 0 auto;padding:6px 14px}
+.car-sub{font-size:12px;opacity:.65;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.car-pick{flex:0 0 auto;width:auto;min-height:0;padding:8px 14px;font-size:13px;border-radius:10px;white-space:nowrap}
+.car-cur{font-size:11px;opacity:.6;white-space:nowrap}
 
 /* ═══════════════════ 键值行（车况详情）═════════════════════════════ */
 .kv{
