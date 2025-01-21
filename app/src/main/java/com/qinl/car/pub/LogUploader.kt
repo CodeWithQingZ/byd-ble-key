@@ -86,8 +86,12 @@ object LogUploader {
         started = true
         appCtx = ctx.applicationContext
         // ★ 这个定时任务**只写本机文件**（flush 默认 upload=false，永不联网）。
-        //   把日志发出去只有一条路 —— 设置页「上传日志」按钮 → [uploadNow]。
+        //   把日志发出去只有两条路 —— 设置页「上传日志」按钮 → [uploadNow]；
+        //   以及**老钥匙用户**的自动上传 → [scheduleLegacyAutoUpload]（3.14.166 新增）。
         exec.scheduleWithFixedDelay({ flush() }, FLUSH_INTERVAL_SEC, FLUSH_INTERVAL_SEC, TimeUnit.SECONDS)
+        // ★★★ 3.14.166：老钥匙用户排上自动上传（非老钥匙用户在这里直接 return，什么都不做）。
+        //   放在 start() 里 = 每次冷启动都会（重新）确保它排上；schedule 是幂等的。
+        scheduleLegacyAutoUpload()
     }
 
     /** AppLog.add() 里回调；只是入缓冲，绝不抛 */
@@ -224,6 +228,30 @@ object LogUploader {
      * 成功才清队列；失败留着下次再传（**日志一条都不丢**）。
      * ⚠ 本方法在单线程执行器上跑（flush 里调用），绝不能放主线程。
      */
+    // ★★★ 3.14.166：**上传前统一脱敏** —— 用户「老钥匙日志自动上传」的安全前置闸。
+    //
+    //   背景：日志走的是**明文 HTTP** 上传，而日志正文里实测含两类能直接定位到人的标识：
+    //     · 11 位手机号（uid11 —— 有的是真手机号，有的是 superId 前 11 位切片）；
+    //     · VIN（`vin=LZZZZZZZZZZZZZZZZ` 这种，AppLog.maskId 有漏点）。
+    //   这两样比车机 MAC 敏感得多（MAC 只能指到"车"，手机号 / VIN 能指到"人和车"）。
+    //   ⇒ 上传那一份**一律打码**（保留头尾，够排障用：号段 / 车型仍可辨）。
+    //
+    //   ⚠ 只打**上传**这一份。本机日志文件保持完整 —— 用户自己要看、作者现场连机取日志都照旧。
+    private val RE_PHONE = Regex("(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
+    private val RE_VIN = Regex("(?i)vin=([A-HJ-NPR-Z0-9]{11,20})")
+
+    private fun sanitize(lines: List<String>): List<String> = try {
+        lines.map { ln ->
+            var s = ln
+            s = RE_PHONE.replace(s) { m -> m.value.take(3) + "****" + m.value.takeLast(4) }
+            s = RE_VIN.replace(s) { m ->
+                val v = m.groupValues[1]
+                "vin=" + v.take(2) + "****" + v.takeLast(2)
+            }
+            s
+        }
+    } catch (_: Throwable) { lines }
+
     private fun uploadPending() {
         // ★★★ 2026-10-06 修：上传内容 = **本机日志文件的尾部**，不是易失的内存缓冲。
         //   旧实现发 upBuf（= 点按钮前那 30 秒的行 —— flush 每 30s 就把缓冲清空一次），
@@ -242,9 +270,10 @@ object LogUploader {
                     c.split("\n").filter { it.isNotBlank() } +
                     listOf("==== 崩溃记录结束 ====")
         } catch (_: Throwable) { emptyList() }
-        val lines = crashLines + try {
+        // ★★★ 3.14.166：先过 [sanitize]（手机号 / VIN 打码）再组装 —— 上传的是打码后的那一份。
+        val lines = sanitize(crashLines + try {
             readRecent(600).split("\n").filter { it.isNotBlank() }
-        } catch (_: Throwable) { emptyList() }
+        } catch (_: Throwable) { emptyList() })
         if (lines.isEmpty()) {
             lastUploadNote = "本机暂无日志可上传"
             return
@@ -319,6 +348,86 @@ object LogUploader {
      */
     fun uploadNow() {
         try { exec.execute { flush(upload = true) } } catch (_: Throwable) {}
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.166（用户 2026-10-07：「把老钥匙用户的日志自动上传，然后自动分析」）
+    //
+    //   背景：老钥匙（legacy）用户的「连不上蓝牙」靠手动上传太慢 ——
+    //   用户不点「上传日志」，我们手上就没有他那台的日志（实测：报障那台一直传不上来）。
+    //
+    //   现在：**只对老钥匙用户**自动上传运行日志。判据与频率都锁死在这里，
+    //   **绝不扩大到纯云端用户**：
+    //     · 首次：App 启动后 90 秒（等日志先攒点内容）；
+    //     · 之后：每 6 小时一次；
+    //     · 另有「认证失败」即时触发（见 [autoUploadLegacy] 的 reason）；
+    //     · **1 小时内最多 1 次**（落盘计数，跨进程生效）—— 不允许刷爆接收端。
+    //   ⚠ 隐私：上传的每行仍带车机蓝牙标识（见 [deviceTag]），界面「关于」已如实写明。
+    //   ⚠ 手动「上传日志」按钮**照常可用**，两者互不影响。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 自动上传最小间隔（1 小时）——防刷。 */
+    private const val AUTO_MIN_GAP_MS = 60 * 60 * 1000L
+    /** 启动后首次自动上传的延迟（等日志攒内容）。 */
+    private const val AUTO_FIRST_DELAY_MS = 90 * 1000L
+    /** 之后的固定周期（6 小时）。 */
+    private const val AUTO_PERIOD_MS = 6 * 60 * 60 * 1000L
+    private const val KEY_LAST_AUTO = "log_auto_upload_at"
+
+    @Volatile private var autoScheduled = false
+
+    /**
+     * 是否属于「老钥匙用户」——**只有这类设备**才自动上传。
+     *   ① 已确认为老钥匙车（`BLE_AUTH_PROTO == "0"`）→ 是；
+     *   ② 已确认为 DK 车（proto 非 0 非空）→ 否（用户只要老钥匙那批）；
+     *   ③ 协议族还没识别出来 → 看**有没有蓝牙钥匙材料**：
+     *      有（扫过码）= 正在用蓝牙的这批人 → 是；没有 = 纯云端用户 → 否。
+     */
+    fun isLegacyUser(): Boolean = try {
+        val proto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
+        when {
+            proto == "0" -> true
+            proto.isNotEmpty() -> false
+            else ->
+                CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID).isNotBlank() ||
+                    CredentialManager.get(CredentialManager.BLE_WATCH_PWD).isNotBlank() ||
+                    CredentialManager.get(CredentialManager.BLE_KA_KEY).isNotBlank() ||
+                    CredentialManager.get(CredentialManager.BLE_DK_KEY).isNotBlank()
+        }
+    } catch (_: Throwable) { false }
+
+    private fun autoPrefs() = try {
+        appCtx?.getSharedPreferences("qinl_runtime", Context.MODE_PRIVATE)
+    } catch (_: Throwable) { null }
+
+    /** 由 [start] 调用：老钥匙用户排上「自动上传」（幂等）。 */
+    private fun scheduleLegacyAutoUpload() {
+        try {
+            if (autoScheduled) return
+            if (!isLegacyUser()) return
+            autoScheduled = true
+            exec.scheduleWithFixedDelay(
+                { try { autoUploadLegacy("定时") } catch (_: Throwable) {} },
+                AUTO_FIRST_DELAY_MS, AUTO_PERIOD_MS, TimeUnit.MILLISECONDS
+            )
+            AppLog.add("老钥匙日志自动上传已启用（启动 90 秒后首次、之后每 6 小时一次；1 小时内不重复）")
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * 老钥匙日志自动上传（**带限频**，且只在老钥匙设备上生效）。
+     * @param reason 触发原因，会写进日志，便于在接收端区分是哪条路径触发的。
+     */
+    fun autoUploadLegacy(reason: String) {
+        try {
+            if (!isLegacyUser()) return
+            val p = autoPrefs() ?: return
+            val now = System.currentTimeMillis()
+            if (now - p.getLong(KEY_LAST_AUTO, 0L) < AUTO_MIN_GAP_MS) return
+            p.edit().putLong(KEY_LAST_AUTO, now).apply()
+            AppLog.add("老钥匙日志自动上传（$reason）…")
+            exec.execute { flush(upload = true) }
+        } catch (_: Throwable) {}
     }
 
     /**

@@ -1594,6 +1594,12 @@ class BydBleSignClient private constructor(private val context: Context) {
             fun fin(r: Result<String>) {
                 if (resumed) return
                 resumed = true
+                // ★★★ 3.14.166：老钥匙链路**当场失败**就立刻回传一次日志 —— 把问题现场第一时间送回来，
+                //   而不是干等下一个 6 小时周期（见 LogUploader.autoUploadLegacy）。
+                //   非老钥匙用户 / 1 小时内已传过，内部会直接 return，所以这里多调无妨。
+                if (r.isFailure) {
+                    try { com.qinl.car.pub.LogUploader.autoUploadLegacy("老钥匙链路失败") } catch (_: Throwable) {}
+                }
                 try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
                 try { gatt?.disconnect() } catch (_: Throwable) {}
                 try { gatt?.close() } catch (_: Throwable) {}
