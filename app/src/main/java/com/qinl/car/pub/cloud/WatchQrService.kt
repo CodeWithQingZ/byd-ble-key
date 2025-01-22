@@ -331,10 +331,29 @@ object WatchQrService {
         //   正则抓到的号码进 [CredentialManager.BLE_WATCH_PHONE_CANDS]，作为主链路 uid11 的兜底来源。
         fun phoneCandsOf(o: Any?): List<String> {
             if (o == null) return emptyList()
-            val rx = Regex("(?<!\\d)1\\d{10}(?!\\d)")
-            val out = LinkedHashSet<String>()
-            rx.findAll(o.toString()).forEach { out.add(it.value) }
-            return out.toList()
+            // ★★★ 3.14.167（合并自测试版线 3.15.11）：**逐 JSON 叶子取值**，只认「值本身 == 11 位、1 开头、全数字」。
+            //
+            //   旧实现是 `Regex("(?<!\\d)1\\d{10}(?!\\d)").findAll(o.toString())` —— 对 JSON 全文**滑窗**：
+            //   · 会把 superId（18 位 identifier）**切成前 11 位**当成"号码候选"（实证：13800138000
+            //     = identifier 170435425876512768 的前 11 位）；
+            //   · 会把云端 JSON 里任何"恰好 11 位、1 开头"的数字（时间戳/其他标识符）当成号码。
+            //   而 `saveKey` 在「直取未命中」时**用候选首个兜底写进 BLE_WATCH_PHONE** ⇒ 成为 uid11 首选
+            //   ⇒ 车机 code=40（本车实测：uid 走 superId 切片必被拒）。
+            //   ⇒ 改成只从**叶子值**判定，杜绝子串切碎。
+            val set = LinkedHashSet<String>()
+            fun walkLeaf(x: Any?, depth: Int) {
+                if (x == null || depth > 6) return
+                when (x) {
+                    is JSONObject -> for (k in x.keys()) walkLeaf(x.opt(k), depth + 1)
+                    is org.json.JSONArray -> for (i in 0 until x.length()) walkLeaf(x.opt(i), depth + 1)
+                    else -> {
+                        val s = x.toString().trim()
+                        if (s.length == 11 && s[0] == '1' && s.all { it.isDigit() }) set.add(s)
+                    }
+                }
+            }
+            walkLeaf(o, 0)
+            return set.toList()
         }
 
         val DK_KEYS = arrayOf("dk", "bluetoothDk", "watchBlueToothKey", "empowerBluetoothKey")
@@ -432,18 +451,32 @@ object WatchQrService {
         CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "扫码授权")
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd.trim())
         // ★★★ 3.14.162：号码候选落盘（uid11 兜底 + 一次上机核对）。
+        // ★ 3.14.167：候选本身也收紧形态（11 位、1 开头、全数字），与 [phoneCandsOf] 同口径。
         val cands = bi.optString("phoneCands", "").trim()
-        val candsList = cands.split(',').map { it.trim() }.filter { it.length == 11 }
+        val candsList = cands.split(',').map { it.trim() }
+            .filter { it.length == 11 && it[0] == '1' && it.all { ch -> ch.isDigit() } }
         if (cands.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, cands)
         // ★ 2026-10-07：老钥匙 uid11 首选 = 云端手机号。**绝不用空值清掉已存值**（否则用户手填会被抹掉）。
         // ★ 3.14.162：phone 直取未命中时，用「号码候选首个」兜底落盘（自愈，避免单键为空就废链路）。
-        val phoneEff = phone.trim().ifEmpty { candsList.firstOrNull().orEmpty() }
+        // ★★★ 3.14.167（合并自测试版线 3.15.11）：**直取到的值也必须是规规矩矩的 11 位手机号**才用它落盘 ——
+        //   PHONE_KEYS 里有 `username` / `account` 这类键，云端万一把它填成 18 位 superId，
+        //   形态不符就**不落盘**，退回干净候选（否则 uid11 会直接拿它去握手，车机必 code=40）。
+        val phoneDirect = phone.trim().takeIf { it.length == 11 && it[0] == '1' && it.all { ch -> ch.isDigit() } }
+        val phoneEff = phoneDirect ?: candsList.firstOrNull().orEmpty()
         if (phoneEff.isNotEmpty()) {
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, phoneEff)
-            val src = if (phone.trim().isNotEmpty()) "云端字段直取" else "云端号码候选首个（正则兜底）"
+            val src = if (phoneDirect != null) "云端字段直取" else "云端号码候选首个（正则兜底）"
             AppLog.add("[扫码] ✓ uid11 手机号已落盘 = ${AppLog.maskId(phoneEff)}（来源：$src，老钥匙 uid11 首选）")
         } else {
-            AppLog.add("[扫码] ⚠ 云端未给手机号字段 —— 老钥匙 uid11 将退化为 identifier(superId) 前 11 位（本车实测=code 40 根因）")
+            val manual = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE, "").trim()
+            if (manual.isNotEmpty()) {
+                AppLog.add("[扫码] · 云端未给手机号 —— 沿用本机已填的老钥匙手机号 = ${AppLog.maskId(manual)}")
+            } else {
+                AppLog.add(
+                    "[扫码] ⚠ 云端未给手机号、本机也没填 —— uid11 将退化为 identifier(superId) 前 11 位" +
+                        "（本车实测 = code 40）。请到「设置 → 蓝牙钥匙 → 老钥匙手机号」填一次（填完永久生效）。"
+                )
+            }
         }
 
         // ★★★ 3.14.107：**协议族落盘 —— 「扫码后自动选方案」的总开关**。

@@ -278,6 +278,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             put("queue_wait", CloudCmdQueue.waitingCount().toString())
             put("queue_busy", if (CloudCmdQueue.busy()) "1" else "0")
             // ★ 公版：日志接收地址（默认空 = 不上传）+ 最近一次上传结果
+            // ★★★ 3.14.167：老钥匙手机号（uid11 首选来源）—— 云端不给 `shared_bt_phone` 时，用户可手填兜底。
+            put("ble_phone", CredentialManager.get(CredentialManager.BLE_WATCH_PHONE))
             put("log_host", LogUploader.logHost())
             put("log_port", LogUploader.logPort())
             put("log_note", LogUploader.lastNote())
@@ -353,6 +355,18 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 CredentialManager.put(CredentialManager.BYD_VIN, newVin)
             }
             // ★ 公版：日志接收地址（留空 = 不上传，只存本机）
+            // ★★★ 3.14.167：**老钥匙手机号（手填兜底）** —— 写进 uid11 首选，立刻生效、不用重扫码。
+            //   ⚠⚠ **绝不用空值/非法值清掉已存值**：用户手滑点一下「保存」就把好号抹掉 = 直接把能用的变不能用。
+            //   只有"填了内容、且是规范 11 位手机号（1 开头全数字）"才写。
+            if (o.has("ble_phone")) {
+                val bp = o.optString("ble_phone").trim()
+                if (bp.length == 11 && bp[0] == '1' && bp.all { it.isDigit() }) {
+                    CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, bp)
+                    AppLog.add("老钥匙手机号已手填保存 = ${AppLog.maskId(bp)}（uid11 首选，立即生效）")
+                } else if (bp.isEmpty()) {
+                    AppLog.add("老钥匙手机号：留空保存 → 未改动本机已存号码")
+                }
+            }
             if (o.has("log_host")) CredentialManager.put(CredentialManager.LOG_HOST, o.optString("log_host").trim())
             if (o.has("log_port")) CredentialManager.put(CredentialManager.LOG_PORT, o.optString("log_port").trim())
 

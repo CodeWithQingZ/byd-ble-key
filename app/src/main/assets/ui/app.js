@@ -1200,6 +1200,26 @@
     toast('已停止蓝牙守护'); call('keeperStop'); setTimeout(loadBle, 600);
   });
 
+  /* ★★★ 3.14.167：老钥匙手机号（手填兜底）——
+     云端偶尔不给 shared_bt_phone（或只给到被污染的候选），uid11 就退化成 superId 前 11 位
+     ⇒ 车机 code=40（本车实测此路必拒）。这里让用户手填一次「车主账号那个手机号」，
+     写进 uid11 首选，**立刻生效、不用重扫码**。
+     ⚠ 留空点保存 = 什么都不改（原生侧 saveConfig 同口径）——防手滑把好号抹掉。 */
+  if ($('btnBlePhoneSave')) $('btnBlePhoneSave').addEventListener('click', function () {
+    var el = $('cfBlePhone');
+    var v = (el ? el.value : '').replace(/\D/g, '');
+    if (!v) { toast('没填内容 —— 本机已存号码不会改动'); return; }
+    if (!/^1\d{10}$/.test(v)) { toast('手机号要 11 位、1 开头'); return; }
+    var r = json(call('saveConfig', JSON.stringify({ ble_phone: v })), {}) || {};
+    if (r.ok === false) { toast(r.msg || '保存失败'); return; }
+    toast('已保存，立刻生效 —— 去连蓝牙试试');
+    var h = $('blePhoneHint');
+    if (h) {
+      h.innerHTML = '已保存 <b>' + v.replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2') +
+        '</b> —— 现在点上面的圆环「重新连接」试试。';
+    }
+  });
+
   [['rgEnter', 'lbEnter'], ['rgExit', 'lbExit'], ['rgDeb', 'lbDeb']].forEach(function (p) {
     var r = $(p[0]);
     r.addEventListener('input', function () { $(p[1]).textContent = r.value; });
@@ -1505,6 +1525,8 @@
     // ★ 公版：日志接收地址（默认空 = 不上传）+ 最近一次上传结果
     if ($('cfLogHost')) $('cfLogHost').value = c.log_host || '';
     if ($('cfLogPort')) $('cfLogPort').value = c.log_port || '';
+    // ★★★ 3.14.167：老钥匙手机号（手填兜底）—— 回显本机已存的值，用户能看见自己填过什么。
+    if ($('cfBlePhone')) $('cfBlePhone').value = c.ble_phone || '';
     setKV('kvLogUp', c.log_note || '尚未上传', (c.log_note || '').indexOf('已上传') === 0 ? 'ok' : '');
     // 两条实时状态：云直连有没有会话 / 小爱语音 MQTT 在不在
     setKV('cfgCloud', c.cloud_on === '1' ? '已登录' : '未登录（填好后保存即会自动登录）',
