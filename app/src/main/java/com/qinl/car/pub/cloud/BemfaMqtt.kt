@@ -60,6 +60,32 @@ object BemfaMqtt {
     private const val DEAD_ROUNDS = 3
     private const val DEBOUNCE_MS = 2_000L
 
+    /**
+     * ★★★ 3.14.168：**连接"活过这么久"才算真的稳**，否则视为「连上即断」。
+     *
+     *   2026-10-07 用户日志（`FC6EBABF3D64` v3.14.165）实证：21:23:53~21:24:32 出现
+     *   「正在连接 → 已在线(12 主题) → 断开」**每 2 秒一轮、连续 32 轮、从不自愈**；
+     *   而**同一时刻**车机 GATT 正常（`♥ 心跳 OK #6`、RSSI -88）、云端车况全量正常
+     *   ⇒ 唯一异常就是 MQTT「连上即被对端关掉」。
+     *   MQTT 协议层：**同一个 clientId（= 巴法云私钥 UID）只允许一个连接在线**，
+     *   新连接会把旧连接踢掉 ⇒ **两处用同一个私钥的客户端互相踢，谁也别想稳住**。
+     *   （我们这个 clientId 就是 UID，见 [connectPacket]。）
+     */
+    private const val STABLE_ALIVE_MS = 15_000L
+    private const val MAX_BACKOFF_MS = 30_000L
+
+    /**
+     * ★ 3.14.168：连续多少轮「连上即断」。
+     *   <p>为什么要有它：原来 `backoff` 在"连上"那一刻就重置回 2 秒 ⇒ 死循环时
+     *   变成「每 2 秒握手一次」的靶机，一路刷日志、一路耗电，而且把 broker 也打着。
+     *   现在**只有活够 [STABLE_ALIVE_MS] 才重置退避**；短命连接让退避一路涨到 [MAX_BACKOFF_MS]，
+     *   并在第 1/2 次、之后每 20 次打一条**明确的诊断**（告诉用户去关掉另一头）。
+     */
+    private var shortLivedRounds = 0
+
+    /** 最近一次"网络变化主动重连"的时刻（那种断是正常的，不该算进「连上即断」）。 */
+    @Volatile private var netWakeAt = 0L
+
     // ── 外部回调（都在 MQTT 线程里回调，调用方自己切线程）─────────────
 
     /** 连接状态变化：connected=true 表示已连上并订阅完成 */
@@ -240,6 +266,7 @@ object BemfaMqtt {
     /** 网络变化 → 关掉当前 socket，让主循环立刻重连（幂等：没连时什么也不做） */
     private fun wakeUp(why: String) {
         val s = activeSock ?: return
+        netWakeAt = System.currentTimeMillis()      // ★ 3.14.168：这种断是正常的，别算进「连上即断」
         AppLog.add("小爱语音：$why → 立即重连 MQTT")
         try { s.close() } catch (_: Throwable) {}
     }
@@ -247,6 +274,7 @@ object BemfaMqtt {
     /** UID 变了要重连（界面改配置后调用） */
     fun restart(ctx: Context) {
         stop()
+        shortLivedRounds = 0      // ★ 3.14.168：用户主动改过配置 ⇒ 重新开始计数（也算给了他一次干净的重试）
         start(ctx)
     }
 
@@ -256,8 +284,14 @@ object BemfaMqtt {
         var backoff = 2_000L
         while (running) {
             var sock: Socket? = null
+            /** ★ 3.14.168：本轮「连上」的时刻（0 = 本轮压根没连上，别算进存活时长）。 */
+            var connAt = 0L
+            var livedMs = 0L
+            // ★ 3.14.168：已经连续多轮「连上即断」⇒ 这一轮的常规状态行静音（汇总由下面打），
+            //   否则就是每 2 秒两行的刷屏。前两轮照实报，方便一眼看出问题起点。
+            val quiet = shortLivedRounds >= 2
             try {
-                setState(false, "正在连接巴法云…")
+                setState(false, "正在连接巴法云…", quiet)
                 sock = Socket()
                 sock.connect(InetSocketAddress(HOST, PORT), 8_000)
                 sock.soTimeout = SO_TIMEOUT_MS
@@ -271,11 +305,18 @@ object BemfaMqtt {
 
                 for (t in TOPIC_ACTIONS.keys) {
                     out.write(subscribePacket(t, nextPacketId())); out.flush()
-                    readPacket(inp)        // SUBACK，内容不看（巴法云对每个 filter 都回码）
+                    // ★★★ 3.14.168：**SUBACK 必须核**。
+                    //   原来这里 `readPacket(inp)` 连返回值都不看 —— 订阅阶段连接被对端关掉时
+                    //   （正是「连上即断」的情形），照样往下走 ⇒ `connected = true` +
+                    //   打一条「已在线」= **谎报在线**，用户以为小爱能用，其实一条指令都收不到。
+                    val sa = readPacket(inp)
+                    if (sa == null || sa.type != 9) {
+                        throw java.io.IOException("订阅 $t 未收到 SUBACK（type=${sa?.type}）")
+                    }
                 }
                 connected = true
-                backoff = 2_000L
-                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size} 个主题）")
+                connAt = System.currentTimeMillis()
+                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size} 个主题）", quiet)
 
                 // ★ 3.14.101：连续无回包轮数。收到**任何**报文就清零，
                 //   连续 DEAD_ROUNDS 轮（每轮 SO_TIMEOUT_MS）什么都没有 ⇒ 判定僵尸连接。
@@ -303,19 +344,42 @@ object BemfaMqtt {
                     }
                 }
                 connected = false
-                setState(false, "巴法云断开，准备重连")
+                livedMs = if (connAt > 0L) System.currentTimeMillis() - connAt else 0L
+                setState(false, "巴法云断开，准备重连", quiet)
             } catch (e: InterruptedException) {
                 break
             } catch (t: Throwable) {
                 connected = false
-                setState(false, "巴法云连接失败：${t.message ?: t.javaClass.simpleName}")
+                livedMs = if (connAt > 0L) System.currentTimeMillis() - connAt else 0L
+                setState(false, "巴法云连接失败：${t.message ?: t.javaClass.simpleName}", quiet)
             } finally {
                 if (activeSock === sock) activeSock = null
                 try { sock?.close() } catch (_: Throwable) {}
             }
             if (!running) break
+            // ★★★ 3.14.168：**退避只在"真的稳了"才重置**。
+            //   原来 `backoff = 2_000L` 写在"连上"那一刻 ⇒ 「连上即断」时退避永远回到 2 秒
+            //   ⇒ 每 2 秒一轮的握手风暴（实测 32 轮/64 秒）。现在：
+            //     · 活够 STABLE_ALIVE_MS（真的稳）→ 清零并回到 2 秒；
+            //     · 连上但活不够      → 判为「连上即断」，退避一路涨到 30 秒，
+            //       并在第 1/2 次、之后每 20 次打一条**能指明方向**的诊断。
+            //   ⚠ 「网络变化主动重连」（wakeUp）造成的短断不算 —— 那是我们自己关的。
+            val recentNetWake = netWakeAt > 0L &&
+                System.currentTimeMillis() - netWakeAt < STABLE_ALIVE_MS
+            if (connAt > 0L && livedMs >= STABLE_ALIVE_MS) {
+                shortLivedRounds = 0
+                backoff = 2_000L
+            } else if (connAt > 0L && !recentNetWake) {
+                shortLivedRounds++
+                if (shortLivedRounds == 1 || shortLivedRounds == 2 || shortLivedRounds % 20 == 0) {
+                    AppLog.add("小爱语音：⚠ 连续 $shortLivedRounds 轮「连上即断」（上轮只活了 " +
+                        "${livedMs / 1000}s）—— 巴法云上**同一个私钥只允许一个连接在线**，" +
+                        "后连上的会把先连上的踢掉。请确认**没有别的设备 / 别的 App（含车机端）" +
+                        "在用同一个巴法云私钥**；只保留一处即可恢复。")
+                }
+            }
             try { Thread.sleep(backoff) } catch (_: InterruptedException) { break }
-            backoff = (backoff * 2).coerceAtMost(30_000L)      // 2s → 4s → … → 30s 封顶
+            backoff = (backoff * 2).coerceAtMost(MAX_BACKOFF_MS)   // 2s → 4s → … → 30s 封顶
         }
         connected = false
     }
@@ -426,8 +490,16 @@ object BemfaMqtt {
         synchronized(activeChains) { activeChains.remove(key) }
     }
 
-    private fun setState(c: Boolean, note: String) {
+    /**
+     * 连接状态变化。
+     *
+     * ★ 3.14.168：加 [quiet] —— 「连上即断」死循环时**不再每 2 秒刷两行**。
+     *   静音只掐**日志与回调**，[connected] 状态照样如实更新（界面读的是它，不是日志）。
+     *   真正的问题汇总由 [loop] 里那条「⚠ 连续 N 轮『连上即断』」负责，信息不会丢。
+     */
+    private fun setState(c: Boolean, note: String, quiet: Boolean = false) {
         connected = c
+        if (quiet) return
         AppLog.add("小爱语音：$note")
         try { onState?.invoke(c, note) } catch (_: Throwable) {}
     }

@@ -16,6 +16,17 @@ import java.util.*
 object AppLog {
 
     private const val MAX_LINES = 500
+
+    /**
+     * ★ 3.14.168：**单行字符上限**。
+     *
+     *   实测有一次性把 110+ 个字段拼成一行的日志（4000+ 字符）—— 一条这样的行要吃掉
+     *   500 行窗口里的 8 行，而它的信息密度远低于"同等行数的 8 条短行"。
+     *   截断（而不是整条丢掉）既保住头部信息，又不让它挤占窗口。
+     *   ⚠ 真正要紧的异常/堆栈行通常都在 200 字符内，2000 是很宽的余量。
+     */
+    private const val MAX_LINE_CHARS = 2_000
+
     private val lines = Collections.synchronizedList(mutableListOf<String>())
 
     /**
@@ -35,7 +46,12 @@ object AppLog {
 
     fun add(msg: String) {
         val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        val line = "[$ts] $msg"
+        var line = "[$ts] $msg"
+        // ★ 3.14.168：超长行截断（见 [MAX_LINE_CHARS]）。
+        if (line.length > MAX_LINE_CHARS) {
+            val full = line.length
+            line = line.take(MAX_LINE_CHARS) + "…（本行共 $full 字符，已截断）"
+        }
         synchronized(lines) {
             lines.add(line)
             while (lines.size > MAX_LINES) lines.removeAt(0)

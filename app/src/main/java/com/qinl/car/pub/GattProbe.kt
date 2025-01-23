@@ -91,6 +91,20 @@ object GattProbe {
     private const val INVALID_LOG_MS = 5_000L
 
     /**
+     * ★ 3.14.168：**「有效 RSSI」那条日志的限频**。
+     *
+     *   它原来**每次读回有效 RSSI 就打一条**（≈每秒一条），而内容与 BleScanService 的
+     *   「靠近诊断」高度重复（都是 RSSI + 屏态）。实测上传日志里噪声占 **42%**，
+     *   500 行的窗口被这种行顶满 ⇒ 连 `Application 就绪`（版本号）都被挤出去，排障时读不到用户版本。
+     *   现在 10 秒一条；RSSI 跳变 ≥ [RSSI_LOG_JUMP]（信号突变，最有诊断价值的时刻）立刻照打。
+     *   ⚠ **只降日志频率**：[lastConnRssi] / [lastAliveAt] 仍每次刷新，判定链一个字没动。
+     */
+    private const val RSSI_LOG_MIN_MS = 10_000L
+    private const val RSSI_LOG_JUMP = 8
+    private var lastRssiLogAt = 0L
+    private var lastRssiLogValue = Int.MIN_VALUE
+
+    /**
      * 心跳间隔：读一次设备名，让 ATT 链路上始终有包（车机的 24 秒空闲墙进不来）。
      *
      * ★ 3.14.146（用户 2026-10-06「这 5 秒的空档时间太长了，改吧」）：10s → **6s**。
@@ -442,7 +456,16 @@ object GattProbe {
                 //   把「连接态 RSSI」与「确认活着的时刻」暴露给判定链。
                 lastConnRssi = rssi
                 lastAliveAt = System.currentTimeMillis()
-                AppLog.add("[GATT探针] RSSI=${rssi}dBm status=$status｜有效 $rssiOk/$rssiTotal｜屏=${screenWord()}")
+                // ★ 3.14.168：见 [RSSI_LOG_MIN_MS] —— 10 秒一条；跳变 ≥ 8dB 立刻照打。
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastRssiLogAt >= RSSI_LOG_MIN_MS ||
+                    lastRssiLogValue == Int.MIN_VALUE ||
+                    kotlin.math.abs(rssi - lastRssiLogValue) >= RSSI_LOG_JUMP
+                ) {
+                    lastRssiLogAt = nowMs
+                    lastRssiLogValue = rssi
+                    AppLog.add("[GATT探针] RSSI=${rssi}dBm status=$status｜有效 $rssiOk/$rssiTotal｜屏=${screenWord()}")
+                }
             } else {
                 lastConnRssi = INVALID_RSSI
                 val now = System.currentTimeMillis()

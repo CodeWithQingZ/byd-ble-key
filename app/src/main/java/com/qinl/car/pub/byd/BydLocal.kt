@@ -398,6 +398,17 @@ object BydLocal {
     private const val VEH_TTL_OK = 60 * 60_000L      // 成功：1 小时
     private const val VEH_TTL_FAIL = 5 * 60_000L     // 失败：5 分钟内不重试（别拖慢每次刷新）
 
+    // ★★★ 3.14.168：**「车况全量」那一行的降噪**。
+    //
+    //   原来每次车况刷新都把全部 110+ 字段打一整行（实测单次 4000+ 字符 / 78 行共 134 KB）。
+    //   而这一行的用途是「**发现云端新给了哪些字段**」—— 字段集合没变时它只是重复刷屏，
+    //   直接把 500 行的上传窗口顶满（实测多个用户上传的日志里连 `Application 就绪`（版本号）
+    //   都被挤出去了，排障时连用户版本都读不到）。
+    //   现在：**字段集合一变就立刻打**（保住它原本的用途），否则每 10 分钟保底打一条。
+    @Volatile private var fullDumpKeysSig: String = ""
+    @Volatile private var fullDumpAt: Long = 0L
+    private const val FULL_DUMP_INTERVAL_MS = 10 * 60_000L
+
     /**
      * 拉一次「车牌 / 车型」并缓存。失败静默（车牌拿不到绝不影响车况主链路）。
      * 与 [brief] 同处一个会话（[withSession]）里调用。
@@ -607,10 +618,21 @@ object BydLocal {
             } else {
                 tireKeys.joinToString(" ") { "$it=${r[it]}" }
             })
-            r.entries.sortedBy { it.key.toString() }
-                .joinToString("  ") { "${it.key}=${it.value}" }
-                .chunked(3000)
-                .forEachIndexed { i, chunk -> AppLog.add("[车况] 全量#${i + 1}：$chunk") }
+            // ★ 3.14.168：见 [fullDumpKeysSig] —— 集合没变就 10 分钟才打一条（原来每次都打）。
+            val keysSig = r.keys.map { it.toString() }.sorted().joinToString(",")
+            val nowMs = System.currentTimeMillis()
+            val keysChanged = keysSig != fullDumpKeysSig
+            if (keysChanged || nowMs - fullDumpAt >= FULL_DUMP_INTERVAL_MS) {
+                fullDumpKeysSig = keysSig
+                fullDumpAt = nowMs
+                val whyTag = if (keysChanged) "字段集合变化" else "10 分钟保底"
+                r.entries.sortedBy { it.key.toString() }
+                    .joinToString("  ") { "${it.key}=${it.value}" }
+                    .chunked(3000)
+                    .forEachIndexed { i, chunk ->
+                        AppLog.add("[车况] 全量#${i + 1}（$whyTag）：$chunk")
+                    }
+            }
         }
         fun rawNum(vararg keys: String, def: Double = 0.0): Double {
             for (k in keys) {
