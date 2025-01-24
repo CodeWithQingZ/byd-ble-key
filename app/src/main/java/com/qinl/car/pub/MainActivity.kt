@@ -266,12 +266,25 @@ class MainActivity : AppCompatActivity() {
                 CarCompanion.startObserving(this, mac)
                 return
             }
-            // ★ 3.14.45：已经自动问过一次 → 永不自动弹框。
-            //   根因：小米 HyperOS 的 myAssociations 会漏报已关联的 BLE 设备，
-            //   导致 isAssociated 每次判 false、每次开 App 都弹框。
-            //   force=true 时无视这道闸（留给用户主动重开）。
-            if (!force && CarCompanion.everAsked(this)) {
-                AppLog.add("CDM：已询问过关联，跳过自动弹框")
+            // ★★★ 3.14.169：门控从「弹过就算」改成「**关联成功了才算**」+ 失败 3 次停手。
+            //   原来 `associate()` 一进来就落 asked_once ⇒ 用户第一次在**家/办公室**打开 App
+            //   （车不在旁边、系统选择框里一个设备都没有，只能取消）⇒ 那次机会**一次性用光**
+            //   ⇒ "系统后台常驻（划掉后台也能被唤醒）"**永久开不成**。这是用户 2026-10-07
+            //   亲自指出来的真缺陷。
+            //   `canAutoAsk` = 没成功过 && 失败次数 < 3。`force=true` 可无视闸门 —— 但当前**界面
+            //   没有 CDM 手动入口**，force 只保留给将来；真正的"重试"靠 onResume 回到前台自动再试。
+            if (!force && !CarCompanion.canAutoAsk(this)) {
+                AppLog.add(
+                    "CDM：跳过自动弹框（" +
+                        (if (CarCompanion.everAsked(this)) "已关联成功过"
+                        else "已失败 ${CarCompanion.failCount(this)} 次，不再自动弹") + "）"
+                )
+                return
+            }
+            // ★★★ 3.14.169：**附近没有车就不弹** —— 否则选择框里一个设备都没有，白用一次机会。
+            //   （车机连着、或扫描发现表里有新鲜样本 ⇒ 认为车在附近。）
+            if (!force && !com.qinl.car.pub.BleScanService.hasNearbyCar()) {
+                AppLog.add("CDM：附近暂无车机（选择框里会没得选）→ 本次不弹框，等车在附近时再弹")
                 return
             }
             AppLog.add(
@@ -546,6 +559,19 @@ class MainActivity : AppCompatActivity() {
             }
         } catch (t: Throwable) {
             AppLog.add("回到前台补拉蓝牙服务异常 " + (t.message ?: t.javaClass.simpleName))
+        }
+
+        // ★★★ 3.14.169：**回到前台也试一次 CDM 关联**。
+        //   原来只在 onCreate 试一次 ⇒ 用户装完 App 在家打开（车不在旁边、系统选择框里
+        //   一个设备都没有、只能取消）就把机会用光了。而现在**用户"走到车边"那一刻的
+        //   典型动作就是重新打开/切回 App** —— 那正是选择框里能列出车机的时机。
+        //   幂等：ensureCompanion 内部会把"已关联 / 已成功过 / 失败满 3 次 / 附近没车"
+        //   全部直接 return，所以这里多调不会有副作用，也不会骚扰。
+        try {
+            web.postDelayed({
+                if (!isFinishing && !isDestroyed) ensureCompanion()
+            }, 1200)
+        } catch (_: Throwable) {
         }
 
         bridge?.attachBleLog()

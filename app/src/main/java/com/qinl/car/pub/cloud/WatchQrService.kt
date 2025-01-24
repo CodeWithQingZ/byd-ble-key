@@ -447,6 +447,40 @@ object WatchQrService {
             dk, c.encryToken, c.signToken, keyNo,
             mac.ifEmpty { null }, vin.ifEmpty { null }, c.identifier, c.watchImei
         )
+
+        // ══════════════════════════════════════════════════════════════════════
+        // ★★★ 3.14.169（用户 2026-10-07：「**扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
+        //   不让用户手动选择。用户手动选择。全是问题。**」）
+        //
+        //   真因：3.14.164 把「下发即绑定」整块删了，改成"让用户自己点选车机"——
+        //   于是扫码明明**拿到了车机 MAC**，却不写进 BLE_TARGET_MAC ⇒ 用户必须手点一次
+        //   ⇒ 手点就是各种错（列表里几台都叫 `BYD BLE3`，看信号强弱根本分不清）。
+        //
+        //   **实证这个字段一定在**（同一台老钥匙车的键路径 dump）：
+        //     `[扫码] watchBlueInfo 全键：… bluetoothMacAddress=02:00:00:00:00:21
+        //                              authBluetoothProtocol=0 …`
+        //   ⇒ ① 云端确实返回车机蓝牙 MAC；② **`authBluetoothProtocol=0`（老钥匙 legacy）
+        //      同样有这个字段** ⇒ 老钥匙用户也走通"扫码即绑定"，不依赖手动选择。
+        //
+        //   为什么这次敢直接绑（164 的顾虑并不成立）：这个值来自**用户自己账号下、自己扫的那把钥匙**
+        //   （`watchBlueToothKeyStatInfo` 里），是**云端权威值**，不是"附近扫到谁的算谁"
+        //   —— 164 说的"选错车"根源在 [BleScanService.autoLearn] 那条**按广播猜**的路，
+        //   那条我们保持关闭（现在只在**握手密码学验证通过**后才兜底写入，见 autoLearn）。
+        // ══════════════════════════════════════════════════════════════════════
+        val boundMac = CredentialManager.normMac(mac)
+        if (boundMac.isNotEmpty()) {
+            val old = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
+            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, boundMac)
+            CredentialManager.put(CredentialManager.BLE_TARGET_NAME, "BYD 车机")
+            com.qinl.car.pub.BleScanService.bumpScanFilterEpoch()
+            log("✔ 已按扫码返回的车机地址自动绑定 = $boundMac（云端下发，无需手动选择）" +
+                if (old.isNotEmpty() && !old.equals(boundMac, ignoreCase = true)) "（原绑定 $old 已更正）" else "")
+        } else {
+            log("⚠ 扫码未返回可用的车机地址（云端值=" +
+                (if (mac.isBlank()) "空" else AppLog.maskId(mac)) +
+                "）→ 稍后由「握手验证通过」自动补齐绑定（仍然不需要手动选择）")
+        }
+
         // ★ 3.14.2：标记钥匙来源 = 本机扫码授权（界面「来源」一栏据此显示）。
         CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "扫码授权")
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd.trim())

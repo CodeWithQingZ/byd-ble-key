@@ -202,6 +202,21 @@ object CredentialManager {
     fun getInt(key: String, default: Int = 0): Int = p()?.getInt(key, default) ?: default
 
     /**
+     * ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
+     *   不让用户手动选择」）：**车机蓝牙 MAC 规范化 + 形态校验**。
+     *
+     *   云端 `bluetoothMacAddress` 实测形如 `02:00:00:00:00:21`（12 位 hex + 冒号），
+     *   但分隔符/大小写/格式可能因车型或接口版本而异。**脏值写进 [BLE_TARGET_MAC] 比不写还糟**
+     *   —— 那样会直接连一台根本不存在的设备，用户看到的是"一直连不上"。
+     *   ⇒ 统一成 `AA:BB:CC:DD:EE:FF`（大写、冒号）；**不合格返回空串**，调用方据此放弃绑定。
+     */
+    fun normMac(raw: String?): String {
+        val hex = raw.orEmpty().trim().replace(Regex("[^0-9A-Fa-f]"), "")
+        if (hex.length != 12) return ""
+        return hex.uppercase().chunked(2).joinToString(":")
+    }
+
+    /**
      * ★ 3.14.150：锁车四联动是否开启（默认开）。
      *
      * 两条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain]）**共用**本判据，
@@ -358,18 +373,27 @@ object CredentialManager {
         setOnly(BLE_WATCH_VIN, b["vin"])
         setOnly(BLE_WATCH_MAC, b["mac"])
         // ★★★ 3.14.164（用户 2026-10-07：「新老用户都不自动绑定。手动选择。好多用户反馈。
-        //   选错车了。」）
+        //   选错车了。」）—— 本条只在「服务端下发」这条路径上成立，见下面的 169 修正。
         //
         //   这里原来是**第二个自动绑定点**（第一个在 BleScanService.autoLearn）：
-        //   2026-09-26 为了让"扫码后不用再猜车机"而加 —— 本机没绑过 MAC 时，直接把扫码
-        //   下发的 mac 填进 BLE_TARGET_MAC（"下发即绑定"）。
+        //   2026-09-26 为了让"扫码后不用再猜车机"而加 —— 本机没绑过 MAC 时，直接把**服务端
+        //   下发**的 mac 填进 BLE_TARGET_MAC（"下发即绑定"）。
         //
-        //   现在**整块删除**：下发值来自扫码链路，无法保证就是用户站的那台车；
-        //   与 autoLearn 一样会绑错（用户实测反馈"选错车了"）。
-        //   ⇒ 扫码只落 [BLE_WATCH_MAC]（参考值，供「车机选择」列表预填/诊断用），
-        //     **BLE_TARGET_MAC 的唯一写入点 = 用户在界面上手动点选**
-        //     （见 BleScanService.bindCar；清空见 unbindCar）。
-        //   ⚠ 只做减法到这里为止：**已绑定的老用户 MAC 原样保留**，不会被这段改动清掉。
+        //   现在**整块删除**：服务端下发值无法保证就是用户站的那台车；
+        //   与 autoLearn（按广播猜）一样会绑错（用户实测反馈"选错车了"）。
+        //   ⇒ 服务端下发在这里只落 [BLE_WATCH_MAC]（参考值，供「车机选择」列表预填/诊断用）。
+        //
+        //   ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
+        //   不让用户手动选择。用户手动选择。全是问题。」）——
+        //   与上面**不是同一件事**：164 删的是「服务端下发即绑定」（来源不可信）；
+        //   169 恢复的是「**扫码响应**里的 bluetoothMacAddress 直绑」（见 WatchQrService.saveKey）：
+        //   那个值来自用户**自己账号、自己刚扫的那把钥匙**（watchBlueToothKeyStatInfo），
+        //   是云端权威值，且老钥匙（authBluetoothProtocol=0）同样返回（日志实证）。
+        //   ⇒ 现在 BLE_TARGET_MAC 的写入口共三处，**要么取云端权威值、要么过握手核验**：
+        //     ① WatchQrService.saveKey —— 扫码直绑（主路径）；
+        //     ② BleScanService.bindCar —— 界面点选，WebBridge 后台握手核验，非本车自动撤销；
+        //     ③ BleScanService.autoLearn —— 握手验证通过后补空白绑定。
+        //   ⚠ 只做加法/更正，**已绑定的老用户 MAC 原样保留**，不会被这段改动清掉。
         setOnly(BLE_WATCH_IMEI, b["watch_imei"])
         setOnly(BLE_WATCH_USER_ID, b["user_id"])
         setOnly(BLE_ENCRY_TOKEN, b["encry_token"])

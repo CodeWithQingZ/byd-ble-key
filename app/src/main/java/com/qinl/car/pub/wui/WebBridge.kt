@@ -1740,14 +1740,75 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun bleCars(): String = com.qinl.car.pub.BleScanService.carDiscoveryJson()
 
     /**
-     * 用户点选了某台车机 → **手动**绑定（不是自动学习）。
-     * 写完立刻把蓝牙状态推给界面，避免界面靠轮询等下一拍。
+     * 用户点选了某台车机 → **绑定它，并在后台核验"是不是本车"**（★ 3.14.169）。
+     *
+     * 用户 2026-10-07：「点重新连接的时候，让用户再选一次呀。**并且 mac 地址要和用户的车辆一样**。」
+     * ⇒ 手动选择保留（点圆环即扫描），但**选了不等于绑上** —— 必须过"钥匙 ↔ 车机握手"这道核验。
+     *
+     * ⚠ 核验为什么必须异步：`verifyVehicleHandshake` 要建 GATT 连接 + 走完整握手（几秒）。
+     *   在 `@JavascriptInterface` 里同步 `runBlocking` 会**卡死 WebView 的 JS 线程**
+     *   ⇒ 整个界面转不动。所以采用「**先绑（用户立刻可用）+ 后台线程核验 + 不是本车就自动撤销**」：
+     *   结果通过 `onCarBindResult` 推回界面。
      */
     @JavascriptInterface
     fun bleBind(mac: String, name: String) {
-        com.qinl.car.pub.BleScanService.bindCar(mac, name)
-        nativeLog("已绑定车机：${name.ifBlank { "BYD 车机" }}（$mac）")
+        val m = CredentialManager.normMac(mac)
+        if (m.isEmpty()) {
+            nativeLog("⚠ 车机地址不合法，已忽略：$mac")
+            return
+        }
+        val prevMac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
+        val prevName = CredentialManager.get(CredentialManager.BLE_TARGET_NAME).trim()
+        com.qinl.car.pub.BleScanService.bindCar(m, name)
         try { push("onBleState", bleState()) } catch (_: Throwable) {}
+
+        // ★★★ 3.14.169：**没有钥匙材料就别做核验** —— 核验要靠"钥匙 ↔ 车机握手"，
+        //   没扫码授权时必然失败 ⇒ 会把这个选择**撤销掉**，还会弹出"不是你的车"
+        //   （正好是用户最反感的误报）⇒ 用户"选不了车"。
+        //   规则（同 [feedback-missing-precondition]）：**缺前置条件不要"不干活"** ——
+        //   绑定照常生效，只是如实告诉用户"暂时无法核验"，并给出恢复路径（扫码）。
+        val keyMgr = com.qinl.car.pub.bluetooth.BydBleKeyManager.getInstance(act)
+        val canVerify = try {
+            keyMgr.isKeyReady || com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!canVerify) {
+            nativeLog("已选定车机：${name.ifBlank { "BYD 车机" }}（$m）—— 尚未扫码授权钥匙，暂时无法核验")
+            AppLog.add("车机绑定：尚无钥匙材料 → **跳过核验**（绑定已生效，但无法确认是不是你的车；扫一次「授权蓝牙钥匙」后即可自动核验）")
+            try {
+                push("onCarBindResult", "{\"ok\":true,\"verified\":false,\"mac\":\"$m\"}")
+            } catch (_: Throwable) {}
+            return
+        }
+
+        nativeLog("已选定车机：${name.ifBlank { "BYD 车机" }}（$m）→ 正在核验是不是你的车…")
+        Thread({
+            val ok = try {
+                kotlinx.coroutines.runBlocking {
+                    com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(act)
+                        .verifyVehicleHandshake(m)
+                }.getOrDefault(false)
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) {
+                AppLog.add("✔ 车机核验通过：$m 就是本车钥匙能开的车机")
+                try { push("onCarBindResult", "{\"ok\":true,\"mac\":\"$m\"}") } catch (_: Throwable) {}
+            } else {
+                // ★ 不是本车 ⇒ **撤销这次选择**，恢复到选之前的绑定（原来是空的就回到「未绑定」）。
+                if (prevMac.isEmpty()) {
+                    com.qinl.car.pub.BleScanService.unbindCar()
+                } else {
+                    com.qinl.car.pub.BleScanService.bindCar(prevMac, prevName)
+                }
+                AppLog.add(
+                    "✗ 车机核验未通过：$m 不是本车（钥匙握手失败）→ 已撤销这次选择" +
+                        if (prevMac.isEmpty()) "（回到未绑定）" else "（恢复原绑定 $prevMac）"
+                )
+                try { push("onCarBindResult", "{\"ok\":false,\"mac\":\"$m\"}") } catch (_: Throwable) {}
+            }
+        }, "car-bind-verify").start()
     }
 
     /** 解绑当前车机（只清目标 MAC，不动钥匙材料 —— 钥匙只由扫码/换账号管）。 */

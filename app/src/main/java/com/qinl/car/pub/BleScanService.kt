@@ -353,6 +353,36 @@ class BleScanService : Service() {
             private set
 
         /**
+         * ★ 3.14.169：**外部改了 [CredentialManager.BLE_TARGET_MAC] 之后，让扫描 filter 重挂**。
+         *   扫码链路（[com.qinl.car.pub.cloud.WatchQrService]）在**服务之外**写 MAC，
+         *   原来只有 [bindCar]/[unbindCar] 会 `++` ⇒ 扫码绑定的新 MAC 要等下一轮才发现。
+         */
+        fun bumpScanFilterEpoch() { scanFilterEpoch++ }
+
+        /**
+         * ★★★ 3.14.169：**此刻附近有没有车机** —— 用来决定"要不要弹 CDM 关联框"。
+         *
+         *   为什么需要它：CDM 的系统选择框列的是**那一刻能扫到的设备**。而用户第一次打开 App
+         *   往往是在家 / 在办公室（车不在旁边）⇒ 框里**一个设备都没有**，用户只能取消
+         *   ⇒ 白白用掉一次机会（配合"点了就算问过"的老逻辑 ⇒ 后台常驻**永久开不成**，
+         *   这正是用户 2026-10-07 指出的缺陷）。现在**弹框前先问这一句**：
+         *   没有车就干脆不弹，把机会留到用户真站在车边的时候。
+         */
+        fun hasNearbyCar(): Boolean {
+            // 车机正连着 = 人肯定在附近（最直接、且不依赖扫描是否在跑）。
+            if (GattProbe.isConnected()) return true
+            // 否则看「附近车机」发现表里有没有新鲜样本（未绑定用户常态扫描会持续填它）。
+            return try {
+                val now = System.currentTimeMillis()
+                synchronized(discoveredCars) {
+                    discoveredCars.values.any { now - it.at <= DISCOVERY_TTL_MS }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
          * 记一条附近车机（扫描回调调用）。
          * 只在 `looksLikeBydCar` 通过时调用 —— 不是比亚迪设备的不进表。
          */
@@ -442,19 +472,28 @@ class BleScanService : Service() {
         }
 
         /**
-         * 用户选定了自己的车机 → 写下目标 MAC（**手动**绑定，不是自动学习）。
+         * 写下目标 MAC（绑定）。调用方：
+         *  · ★ 3.14.169 起**主路径 = 扫码**（[com.qinl.car.pub.cloud.WatchQrService] 直接用云端
+         *    `bluetoothMacAddress` 写，不再走这里）；
+         *  · 这里现在只服务 [autoLearn] 的**握手验证通过**兜底。
          * 写完后 `scanFilterEpoch++` 触发扫描重挂（filter 与判定分支都要按新 MAC 走）。
          */
         fun bindCar(mac: String, name: String) {
-            val m = mac.trim().uppercase()
-            if (m.isBlank()) return
+            // ★ 3.14.169：统一走 normMac 规范化（脏值写进去 = 永远连不上，比不绑还糟）。
+            val m = CredentialManager.normMac(mac)
+            if (m.isBlank()) {
+                // companion object 里没有实例方法 log，走全局日志。
+                AppLog.add("⚠ 忽略非法车机地址（$mac）—— 未绑定")
+                return
+            }
             CredentialManager.put(CredentialManager.BLE_TARGET_MAC, m)
             CredentialManager.put(CredentialManager.BLE_WATCH_MAC, m)
-            CredentialManager.put(
-                CredentialManager.BLE_TARGET_NAME,
-                name.trim().ifBlank { "BYD 车机" }
-            )
+            val nm = name.trim().ifBlank { "BYD 车机" }
+            CredentialManager.put(CredentialManager.BLE_TARGET_NAME, nm)
             scanFilterEpoch++
+            // ★ 169：这条诊断日志一直是老钥匙日志分析（analyze_logs.py）里"用户到底绑了哪台车"
+            //   的依据，重写本函数时必须保留（原来漏了 = 分析侧看不到绑定动作）。
+            AppLog.add("已绑定车机：$nm（$m）")
         }
 
         /** 用户点「解绑」：清掉目标 MAC（不碰钥匙材料 —— 那只由扫码/换账号管）。 */
@@ -1246,7 +1285,23 @@ class BleScanService : Service() {
         }
         if (ok) {
             markDiscoveredVerified(mac)
-            log("✓ 验证通过：$mac 是本车钥匙能开的车机 → 已标进「附近车机」列表，请到蓝牙页点选绑定")
+            // ★★★ 3.14.169（用户 2026-10-07：「不让用户手动选择。用户手动选择。全是问题。」）：
+            //   **握手验证通过 = 密码学证明"这把钥匙真能开这台车"** ⇒ 直接自动绑定。
+            //
+            //   这是「扫码即绑定」失效时（云端没给 `bluetoothMacAddress`）的唯一兜底 ——
+            //   比"让用户手动点选"安全得多：手动选择看的是**信号强弱 / 名字**，而附近几台都叫
+            //   `BYD BLE3`、UUID 也一样，人根本分不清（那正是 164「选错车」的根源）；
+            //   握手是钥匙与车机的**密码学互证**，认错的可能性不存在。
+            //
+            //   ⚠ 本函数开头就有「已绑定则 return」⇒ 走到这里 MAC 必然是空的，
+            //     所以这里**只会补上空白，绝不覆盖任何既有绑定**。
+            val cur = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
+            if (cur.isEmpty()) {
+                bindCar(mac, candName)
+                log("✓ 验证通过：$mac 是本车钥匙能开的车机 → **已自动绑定**（不需要手动选择）")
+            } else {
+                log("✓ 验证通过：$mac 是本车钥匙能开的车机（本机已绑定 $cur，未改动）")
+            }
         } else {
             log("验证未通过：$mac（可能不是本车，或钥匙还没扫码授权）")
         }
