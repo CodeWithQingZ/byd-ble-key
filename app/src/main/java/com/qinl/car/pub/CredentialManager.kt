@@ -213,6 +213,10 @@ object CredentialManager {
     fun normMac(raw: String?): String {
         val hex = raw.orEmpty().trim().replace(Regex("[^0-9A-Fa-f]"), "")
         if (hex.length != 12) return ""
+        // ★ 3.14.170：全 0 是"没填/占位"的典型写法（`00:00:00:00:00:00`）——
+        //   它**形态合法但绝不可能是真实车机**，写进 BLE_TARGET_MAC 会让用户
+        //   "绑定成功却永远连不上、且看不出哪里错"。宁可判为不合格、退回其它路径。
+        if (hex.all { it == '0' }) return ""
         return hex.uppercase().chunked(2).joinToString(":")
     }
 

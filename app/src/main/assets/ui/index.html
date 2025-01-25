@@ -364,15 +364,21 @@
              这里让用户手填一次「车主账号的手机号」，填完永久生效（写进 uid11 首选，不用重扫码）。
              ⚠ 留空保存**不会**清掉已存值（防手滑抹掉好号）。 -->
         <!-- ⚠ 这里**不用 `.fld`** —— 它的 `.fld span{width:80px}` 是写死的，长标签会被挤成竖排。 -->
-        <div style="margin-top:12px;padding:11px 0;border-bottom:1px solid var(--line)">
-          <div style="font-size:13.5px;color:var(--muted);font-weight:500;margin-bottom:8px">老钥匙手机号（连不上蓝牙时才需要填）</div>
-          <input id="cfBlePhone" placeholder="11 位手机号，例 13800138000" inputmode="numeric" maxlength="11" autocomplete="off" spellcheck="false"
-            style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;color:var(--txt);font-size:14px;font-family:inherit;outline:none">
+        <!-- ★★★ 3.14.170：整块**按协议显隐** —— DK 新钥匙用户**看不到**这一块。
+             用户 2026-10-07：「新老钥匙不是你自己能区分吗？为什么新钥匙也会有这个界面？」
+             规则（app.js renderBle）：fam==='0'（老钥匙）或 fam===''（还没识别）→ 显示；
+             fam 其他值（DK 新钥匙）→ 隐藏。**「🔑 扫码授权钥匙」按钮不在此容器内，始终可见。** -->
+        <div id="blePhoneBox">
+          <div style="margin-top:12px;padding:11px 0;border-bottom:1px solid var(--line)">
+            <div style="font-size:13.5px;color:var(--muted);font-weight:500;margin-bottom:8px">老钥匙手机号（连不上蓝牙时才需要填）</div>
+            <input id="cfBlePhone" placeholder="11 位手机号，例 13800138000" inputmode="numeric" maxlength="11" autocomplete="off" spellcheck="false"
+              style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;color:var(--txt);font-size:14px;font-family:inherit;outline:none">
+          </div>
+          <div class="ble-actions" style="margin-top:8px">
+            <button class="btn btn-ghost" id="btnBlePhoneSave">保存手机号</button>
+          </div>
+          <div class="hint" id="blePhoneHint">车是<b>老钥匙</b>（较早的蓝牙钥匙）且一直连不上时：填上「车主账号那个手机号」→ 点保存，立刻生效，不用重扫码。</div>
         </div>
-        <div class="ble-actions" style="margin-top:8px">
-          <button class="btn btn-ghost" id="btnBlePhoneSave">保存手机号</button>
-        </div>
-        <div class="hint" id="blePhoneHint">车是<b>老钥匙</b>（较早的蓝牙钥匙）且一直连不上时：填上「车主账号那个手机号」→ 点保存，立刻生效，不用重扫码。</div>
         <!-- ★ 3.14.82：原「🔢 蓝牙码表自检」按钮 + 结果面板已删除（用户：没用）。 -->
         <!-- ★★★ 3.14.96：**恢复「🔑 扫码授权钥匙」入口** —— 依据是实机铁证，不是偏好：
              全历史里蓝牙认证只成功过一次（09-30 20:21:55 trunk_open），那把 dk=E58434

@@ -1844,9 +1844,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★★ 3.14.27（用户：「我连了蓝牙，那个『立即连接』是不是该显示『已连接』」）：
             //   界面按钮此前拿 proximityState=='near' 当"已连接"，可「靠近判定」是另一回事 ——
             //   手机与车钥匙的 BLE 已经扫到/握手通过，就该显示「已连接」，与远近无关。
+            // ★★★ 3.14.170（用户 2026-10-07：「后台链接了 前端没显示」）：
+            //   原来这里只看 `lastFound || handshakeVerified`，而这两个现在是
+            //   `evaluateProximity()` 里的同一个 `sampleValid`
+            //   （= GATT 连着 **且** RSSI 落在 -95..-1、即 3.14.143 的"连接态有效样本"）
+            //   ⇒ **只要这一秒 RSSI 没读到 / 弱于 -95，它就翻假**，哪怕 BLE 链路明明连着：
+            //   界面圆环会从「已连接」闪回「守护中 / 重新连接」——
+            //   用户看到的就是「后台连上了、前端没显示」。
+            //   现在**以 GATT 连接态为准**（与 3.14.143 起的判定源同源）：
+            //   BLE 链路连着 = 就是「已连接」；「信号弱」交给 RSSI 数字去表达，不该否定连接事实。
             put("connected",
                 com.qinl.car.pub.BleScanService.isRunning &&
-                    (com.qinl.car.pub.BleScanService.lastFound ||
+                    (com.qinl.car.pub.GattProbe.isConnected() ||
+                        com.qinl.car.pub.BleScanService.lastFound ||
                         com.qinl.car.pub.BleScanService.handshakeVerified))
             // ★ 2026-09-26：GATT 加签握手是否通过。界面靠它区分「真扫到的 RSSI」
             //   和「没扫到广播、只是握手通了」的兜底估值，不把估值冒充实测值。
