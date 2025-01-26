@@ -410,6 +410,31 @@ object BydLocal {
     private const val FULL_DUMP_INTERVAL_MS = 10 * 60_000L
 
     /**
+     * ★ 3.14.171：车型名净化。
+     *
+     * 比亚迪云「车辆列表」(`getAllListByUserId`) 对**部分车**返回的 `modelName` 会把
+     * **生产型号代码**一起塞进来，形如 `秦L (HA3HL HA3HK HA3HU)` —— 界面上就是车名后面
+     * 跟一长串字母数字（用户 2026-10-07 截图反馈：「车型后面跟的这一长串数字。修复一下呗。」）。
+     * 实测其他车是干净的（`秦L DM-i` / `2023款秦PLUS DM-i` / `宋PLUS DM-i` / `驱逐舰05`）。
+     *
+     * 规则（**只做减法，宁可少删**）：
+     * - 删掉**括号内不含中日韩文字、且含空格（多段代码）**的括号段 —— 这是型号代码的形态；
+     * - **保留**有意义的括号：含中文的（如「（冠军版）」）、单段的（如「（120KM）」「（DM-i）」）
+     *   —— 后者与"版本/续航"没法可靠区分，删了反而丢信息；
+     * - 清理后若为空（整串都是代码）则**原样保留**，绝不让车名变空。
+     */
+    private fun cleanModelName(raw: String): String {
+        val s0 = raw.trim()
+        if (s0.isEmpty()) return ""
+        val cleaned = Regex("[（(]\\s*([^)）]*?)\\s*[)）]").replace(s0) { m ->
+            val inner = m.groupValues[1]
+            val hasCjk = inner.any { it.code in 0x4E00..0x9FFF || it.code in 0x3400..0x4DBF }
+            if (!hasCjk && inner.contains(' ')) " " else m.value
+        }
+        return cleaned.replace(Regex("\\s+"), " ").trim().ifEmpty { s0 }
+    }
+
+    /**
      * 拉一次「车牌 / 车型」并缓存。失败静默（车牌拿不到绝不影响车况主链路）。
      * 与 [brief] 同处一个会话（[withSession]）里调用。
      */
@@ -467,7 +492,9 @@ object BydLocal {
             return ""
         }
         vehPlate = deep("autoPlate", "plateNo", "plateNumber", "plate", "licensePlate", "auto_plate")
-        vehModel = deep("modelName", "displayModelName", "vehicleName", "model", "model_name")
+        // ★ 3.14.171：云端对部分车会把生产型号代码塞进 modelName（`秦L (HA3HL HA3HK HA3HU)`），
+        //   这里统一净化（见 cleanModelName），界面/日志/缓存一起干净。
+        vehModel = cleanModelName(deep("modelName", "displayModelName", "vehicleName", "model", "model_name"))
         vehOk = vehPlate.isNotEmpty() || vehModel.isNotEmpty()
         if (vehOk) AppLog.add("车况：车牌/车型已取到（${vehPlate.ifEmpty { "?" }} / ${vehModel.ifEmpty { "?" }}）")
         else AppLog.add("车况：车辆列表里没找到 autoPlate / modelName")
@@ -836,7 +863,7 @@ object BydLocal {
         // 车牌 / 车型：车况接口不给 —— 来自「车辆列表」的 autoPlate / modelName（见 refreshVehicleInfo）。
         //   取不到才退回本机手填值（老版本可能在设置页填过）。两者都没有就 null（界面显示"——"）。
         out["plate"] = vehPlate.ifBlank { CredentialManager.get("car_plate").trim() }.ifEmpty { null }
-        out["model"] = vehModel.ifBlank { CredentialManager.get("car_model").trim() }.ifEmpty { null }
+        out["model"] = cleanModelName(vehModel.ifBlank { CredentialManager.get("car_model").trim() }).ifEmpty { null }
         // ★ 本次取数时间（界面"刷新于 HH:MM:SS"靠它，每次刷新都不同）
         out["fetch_ts"] = System.currentTimeMillis()
         return out

@@ -48,6 +48,19 @@
     var n = Number(v);
     return d === undefined ? String(Math.round(n)) : n.toFixed(d);
   }
+  /* ★ 3.14.171：车型名净化（与原生 BydLocal.cleanModelName **同规则**，这里是显示层兜底）。
+     用户 2026-10-07 截图：车名显示成「秦L (HA3HL HA3HK HA3HU)」—— 云端「车辆列表」对部分车
+     把**生产型号代码**塞进了 modelName。规则（只做减法）：删掉「括号内无中文且含空格」的括号段
+     （型号代码的形态）；含中文的（如「（冠军版）」）和单段的（如「（120KM）」）一律保留。
+     为什么要在前端也做一遍：车辆信息在原生侧缓存 1 小时、车况还有 `stale` 缓存态，
+     升级后首屏可能先拿到旧的脏值 ⇒ 显示层再兜一层，保证一眼就是干净的。 */
+  function cleanModel(s) {
+    if (!s) return '';
+    return String(s).replace(/[（(]\s*([^)）]*?)\s*[)）]/g, function (m, inner) {
+      var hasCjk = /[\u4e00-\u9fff\u3400-\u4dbf]/.test(inner);
+      return (!hasCjk && inner.indexOf(' ') >= 0) ? ' ' : m;
+    }).replace(/\s+/g, ' ').trim();
+  }
   /* ★★★ 3.14.24 修（用户报「为什么时间是 1970-01-22」）★★★
      秒 / 毫秒时间戳的判据，原来用的是**字符串长度**：
          var ms = Number(ts) * (String(ts).length <= 10 ? 1000 : 1);
@@ -306,7 +319,7 @@
     // ★ 3.14.23：刷新失败时不清空界面，靠它继续显示上一份数据。
     //   2026-09-30：**空壳不算好数据**，不能用来覆盖 lastGoodBrief。
     if (!b.empty) lastGoodBrief = b;
-    $('carName').textContent = b.model || 'BYD 控车';
+    $('carName').textContent = cleanModel(b.model) || 'BYD 控车';
     // ★ 3.14.158：车牌（大牌）与顶栏副标题统一由 setPlateTexts 写 —— 隐藏态打掩码
     setPlateTexts(b);
 
