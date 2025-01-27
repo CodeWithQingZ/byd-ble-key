@@ -576,6 +576,89 @@
     try { if (call) call('haptic', type || 'light'); } catch(e) {}
   }
 
+  /* ★★★ 3.14.172（用户反馈：「预约时间和蓝牙阈值那个总是触碰到，希望能解决一下」）：
+     所有滑动条改为「**长按约 0.35 秒**才能拖动」——
+     页面上下滚、手指无意划过滑轨，值都不再被改；长按成功后**震动 + 发光**告诉用户"现在能拖了"，
+     松手（且值真的变过）补发一次 `change`，让阈值那条"松手即保存"的原逻辑照旧生效。
+
+     为什么要自己按 x 算值：滑块要设 `pointer-events:none` 才能挡住浏览器原生拖动（否则原生拖动
+     会和我们的映射在同一帧各写一次值）；可一旦由外层容器接下手指，后续 pointermove 就**不会**
+     再转交给 <input>。所以只能自己算进度写回 `input.value`（它自己会重绘手柄）。
+
+     ⚠ 两个必须记住的点：
+       ① 外壳必须带 `no-swipe` —— 否则页面切换的滑页手势会把这里重新当成切页起手点
+          （就是 2026-09-29「拖滑轨结果标签页跳走」那个 bug 的翻版）；
+       ② 只有**真的动过**才补发 change —— 否则用户长按一下就弹「阈值已保存」，比误触还烦。 */
+  function initRangeLocks() {
+    var HOLD = 350;          // 长按判定
+    var SLOP = 12;           // 长按期间允许的手指抖动（超过就当成"想滚页面"，放弃）
+    $$('input[type=range]').forEach(function (inp) {
+      if (inp.dataset.rglock) return;
+      inp.dataset.rglock = '1';
+      var wrap = document.createElement('div');
+      wrap.className = 'rglock no-swipe';
+      inp.parentNode.insertBefore(wrap, inp);
+      wrap.appendChild(inp);
+
+      var timer = null, armed = false, tracking = false, dirty = false, sx = 0, sy = 0;
+
+      function valFromX(x) {
+        var r = inp.getBoundingClientRect();
+        var ratio = r.width > 0 ? (x - r.left) / r.width : 0;
+        if (ratio < 0) ratio = 0;
+        if (ratio > 1) ratio = 1;
+        var mn = parseFloat(inp.min), mx = parseFloat(inp.max);
+        var st = parseFloat(inp.step) || 1;
+        var raw = mn + ratio * (mx - mn);
+        var v = (st >= 1)
+          ? Math.round(raw / st) * st
+          : parseFloat((Math.round(raw / st) * st).toFixed(4));
+        if (String(v) !== String(inp.value)) {
+          inp.value = v;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          dirty = true;
+        }
+      }
+      function arm() {
+        timer = null; armed = true;
+        wrap.classList.add('armed');
+        haptic('light');
+        /* ★ 长按**只解锁、不改值** —— 手指按在滑轨上不动时，值一个都不许变 */
+      }
+      function stop(all) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (!all) return;
+        if (armed && dirty) inp.dispatchEvent(new Event('change', { bubbles: true }));
+        armed = false; tracking = false; dirty = false;
+        wrap.classList.remove('armed');
+      }
+      wrap.addEventListener('pointerdown', function (e) {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        stop(true);
+        tracking = true; sx = e.clientX; sy = e.clientY;
+        // 捕获指针：手指滑出滑轨再抬起也收得到 pointerup，不会卡在"拖着"的状态
+        try { wrap.setPointerCapture(e.pointerId); } catch (_e) {}
+        timer = setTimeout(arm, HOLD);
+      });
+      wrap.addEventListener('pointermove', function (e) {
+        if (!tracking) return;
+        if (!armed) {
+          // 长按还没到时间手指就动了 → 用户其实想滚页面，放弃
+          if (Math.abs(e.clientX - sx) > SLOP || Math.abs(e.clientY - sy) > SLOP) stop(true);
+          return;
+        }
+        if (e.cancelable) e.preventDefault();
+        valFromX(e.clientX);
+      });
+      wrap.addEventListener('pointerup', function () { stop(true); });
+      wrap.addEventListener('pointercancel', function () { stop(true); });
+
+      /* ★ 最后一步才关掉原生拖动 —— 万一上面任何一步抛错，滑块仍退回"原生可拖"，
+         绝不会出现"永远调不动值"的死状态（缺前置条件要给恢复路径，别把用户丢进死局）。 */
+      inp.style.pointerEvents = 'none';
+    });
+  }
+
   $$('.ctl[data-act]').forEach(function (b) {
     b.addEventListener('click', function () {
       if (b.classList.contains('busy')) return;
@@ -2265,6 +2348,8 @@
     try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
     applyTheme(saved || 'system');
     showPage('home');
+    // ★ 3.14.172：滑动条一律「长按才能拖」（防误触改值，用户反馈预约时间/阈值老被碰到）
+    initRangeLocks();
     if (B) {
       toast('正在连接比亚迪云…');
       refreshStatus(false, true);

@@ -173,7 +173,7 @@
              演进：原生 <input type="time">（系统钟表盘，CSS 改不动）→ 48 格横向刻度轴（3.13.3）
                    → 现在这版滑条。 -->
         <div class="ac-row">
-          <div class="ac-label">预约时间 <span class="ac-hint-inline">左右拖动 · 最左 = 立即开启</span></div>
+          <div class="ac-label">预约时间 <span class="ac-hint-inline">长按后左右拖动 · 最左 = 立即开启</span></div>
           <div class="tl2">
             <div class="tl2-val" id="acTimeVal">立即</div>
             <input type="range" id="acTime" min="0" max="1440" step="15" value="0"
@@ -436,6 +436,8 @@
       <!-- 阈值 -->
       <div class="card">
         <div class="sec-inline">触发阈值</div>
+        <!-- ★ 3.14.172：用户反馈「阈值那个总是触碰到」—— 三条滑条改为长按才能拖，这里明说 -->
+        <div class="ac-hint" style="margin:8px 0 12px">滑条要<b>长按</b>住才能拖动（避免滑动页面时误碰改值）</div>
         <div class="ac-row">
           <div class="ac-label">进入 <b id="lbEnter">-60</b> dBm</div>
           <input type="range" id="rgEnter" min="-90" max="-30" step="1" value="-60" class="range">

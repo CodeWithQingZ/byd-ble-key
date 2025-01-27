@@ -359,6 +359,17 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
 
 /* ═══════════════════ 滑轨组件（HMI 舒适版 · 低对比 · 大触控）═════════ */
 
+/* ★ 3.14.172（用户反馈：「预约时间和蓝牙阈值那个总是触碰到」）：
+   每条滑轨都套一个 .rglock 外壳 —— 手指先落外壳上，**长按 0.35 秒**才解锁拖动。
+   `.armed` 是解锁态：整条轨道亮蓝边，配合一次震动，明确告诉用户"现在可以拖了"。
+   ⚠ 外壳宽度 100% + block，保证不改变原有的布局（原来 input 就是 block 全宽）。 */
+.rglock{position:relative;width:100%;touch-action:pan-y}
+.rglock.armed .range,
+.rglock.armed .tl2-range{
+  border-color:var(--accent);
+  box-shadow:0 0 0 3px rgba(59,158,255,.20);
+}
+
 /* ── 通用滑轨基础（温度 / 风量 / 阈值 共用）── */
 .range{
   -webkit-appearance:none;appearance:none;width:100%;
