@@ -601,8 +601,8 @@ android {
         //        用户看不出"账号已被锁定 3 小时"，才会一直改密码）。
         //     ④ 账号变更日志的 `$oldUser → $newUser` **明文手机号** → `AppLog.maskId()`
         //        （换过账号的用户，手机号此前会随「上传日志」明文发到作者端）。
-        versionCode 271
-        versionName "3.14.169"
+        versionCode 275
+        versionName "3.14.173"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

@@ -594,8 +594,15 @@ internal object BydCloud {
         when (data) {
             is Map<*, *> -> {
                 val n = data.size
+                // ★★★ 3.14.173（用户：「云端 / 小爱解锁特别慢，看能不能优化」）：
+                //   加 `controlState` / `res` / `message` —— 这三个是**云端控车执行确认**的状态字段
+                //   （见 [com.qinl.car.pub.byd.BydCar.pollControlResult] 的判定表）。
+                //   以前它们**不在**这个白名单里，于是日志只写「← code=0 4字段」，
+                //   **完全看不出**轮询到底有没有拿到终态 —— 也就没法判断"解锁慢"是
+                //   "车端执行慢"还是"轮询一直空转白等"。加上这三个，下一版就能一眼量出真因。
                 val interesting = listOf("requestSerial", "onlineStatus", "onlineState",
-                    "elecPercent", "powerGear", "time", "enduranceMileage")
+                    "elecPercent", "powerGear", "time", "enduranceMileage",
+                    "controlState", "res", "message")
                     .filter { data.containsKey(it) }
                     .joinToString(" ") { "$it=${data[it]}" }
                 tr("   数据：$n 个字段" + if (interesting.isEmpty()) "" else "  [$interesting]")

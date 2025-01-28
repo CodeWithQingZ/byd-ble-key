@@ -89,10 +89,19 @@ internal object BydCar {
 
     /**
      * ★ 2026-10-02：轮询**首轮**的等待（比正轮短得多）。
-     * 车端执行很快，首轮 400ms 就能覆盖"命令已生效"的常见情况，
-     * 让「已执行」反馈提前约 1.1 秒返回；没结果的再按 [CONTROL_POLL_MS] 正常退避。
+     * 车端执行很快，首轮就能覆盖"命令已生效"的常见情况，让「已执行」反馈提前返回。
+     * ★ 3.14.173（用户：「云端 / 小爱解锁特别慢」）：400 → 300ms，并新增第 2/3 轮的短等待（见下）。
      */
-    private const val CONTROL_POLL_FIRST_MS = 400L
+    private const val CONTROL_POLL_FIRST_MS = 300L
+    /**
+     * ★ 3.14.173（用户：「云端 / 小爱解锁特别慢，看能不能再优化一下」）：
+     * 第 2、3 轮的等待（800 / 1200ms，比正轮 1500ms 短）—— 车端常在 1~3 秒内执行完，
+     * 把前几轮拉密能让「已执行」反馈**平均提前约 1 秒**返回。
+     * ⚠ **总轮数不变**（仍是 [CONTROL_POLL_TIMES]）、**成功语义不变** —— 只是把
+     *   "其实早就好了、却在按 1.5 秒一下干等"的那点时间省掉；拿不到终态的照旧退避到 8 轮。
+     */
+    private const val CONTROL_POLL_EARLY2_MS = 800L
+    private const val CONTROL_POLL_EARLY3_MS = 1_200L
 
     fun cmdNames(): Set<String> = CMDS.keys
 
@@ -366,7 +375,15 @@ internal object BydCar {
             //   原来每轮**都先 sleep 1.5 秒**再查 —— 车端其实常常 1 秒内就执行完了，
             //   这种情况下也要白等满 1.5 秒才第一次问。
             //   现在首轮只等 400ms（车端最快一回就拿到终态），之后按 1.5 秒正常退避。
-            sleep(if (round == 0) CONTROL_POLL_FIRST_MS else CONTROL_POLL_MS)
+            // ★ 3.14.173：前 3 轮拉密（300 / 800 / 1200ms），第 4 轮起按官方的 1.5 秒退避。
+            sleep(
+                when (round) {
+                    0 -> CONTROL_POLL_FIRST_MS
+                    1 -> CONTROL_POLL_EARLY2_MS
+                    2 -> CONTROL_POLL_EARLY3_MS
+                    else -> CONTROL_POLL_MS
+                }
+            )
             // 每轮换新的时间戳/随机数 —— 复用同一信封会被云端按 nonce 去重当重复丢弃，
             // 车况轮询就为此白轮了 10 次（见 fetchRealtime 的注释）。
             // ⚠ requestSerial **不换**，它才是"同一次触发"的关联键。

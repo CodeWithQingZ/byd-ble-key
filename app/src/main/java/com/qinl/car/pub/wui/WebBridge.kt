@@ -1467,8 +1467,16 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                                 phone = CmdLogStore.phoneState(act)))
                             return@launch
                         }
-                        nativeLog("控车 $action → 蓝牙直控失败：" +
-                            (ble.getOrNull() ?: ble.exceptionOrNull()?.message ?: "未知") +
+                        // ★★★ 3.14.173（用户：把「未回执行结果」报红改成中性提示）：
+                        //   措辞分两档 ——
+                        //     · 「未回执行结果」= 指令**已经发出去**、只是没等到车机回执
+                        //       （车机对幂等动作——如前 12 秒刚解锁过又点启动——本就不回执），
+                        //       这是「未回执」**不是**「失败」，按中性措辞记。
+                        //     · 其余（连不上 / 认证不通 / 码被拒）= 真失败，照旧报「失败」。
+                        val bleMsg = ble.getOrNull() ?: ble.exceptionOrNull()?.message ?: "未知"
+                        val bleNoAck = bleMsg.contains("未回执行结果")
+                        nativeLog("控车 $action → " + (if (bleNoAck) "蓝牙指令已发出、车机未回执：$bleMsg"
+                                                      else "蓝牙直控失败：$bleMsg") +
                             (if (bleFallback) "，自动转远程" else ""))
                         if (!bleFallback) {
                             push("onCmd", JSONObject().apply {
@@ -1576,6 +1584,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         cancelled -> "控车 $action → 远程已取消：$why"
                         else -> "控车 $action → 远程失败：$why"
                     })
+                    // ★★★ 3.14.173（用户：「所有用户云端解锁失败都自动上传日志」）：
+                    //   云端链路的**解锁**没拿到确定成功（失败 / 未确认 / 取消）→ 当场回传一次日志。
+                    //   · 只认 `unlock`（用户点名的那条）；锁车/空调等失败不在此触发（有 6 小时定时兜底）。
+                    //   · 判据用 `!settled`：`settled` 已经把「已下发但未收到车端执行确认」排除掉了，
+                    //     那种"没确认"正是最需要现场的时候，必须传。
+                    //   · 1 小时内已传过 → [LogUploader.autoUpload] 内部直接 return，这里多调无妨。
+                    if (!settled && action == "unlock") {
+                        try {
+                            com.qinl.car.pub.LogUploader.autoUpload(
+                                if (cancelled) "云端解锁取消（30 秒无结果）" else "云端解锁失败"
+                            )
+                        } catch (_: Throwable) {}
+                    }
                 }
             }
 

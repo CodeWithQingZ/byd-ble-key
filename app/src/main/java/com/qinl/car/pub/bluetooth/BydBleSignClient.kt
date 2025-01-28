@@ -1064,7 +1064,12 @@ class BydBleSignClient private constructor(private val context: Context) {
                     handler.postDelayed({
                         if (!gotConfirm) {
                             writeDiag("   · 控制帧发出后 3s 未收到执行结果帧（24xx/3d00）→ 提前结束，尽快回落云端")
-                            finishOnce(Result.failure(Exception("车机未回执行结果(0x24xx)，已等 3s")))
+                            // ★★★ 3.14.173（用户：「把「未回执行结果」报红改成中性提示」）：
+                            //   措辞改成**中性** —— 事实是「指令已发出去、只是没等到车端回执」，
+                            //   不等于执行失败（车机对**幂等**动作如前 12 秒刚解锁过的启动，本就不回执）。
+                            //   ⚠ **关键字「未回执行结果」必须保留**：`BleLinkage.tolerantNoAck` 的判据
+                            //     就是 `why.contains("未回执行结果")`（熄火步骤宽容无回执），改掉会连累锁车链。
+                            finishOnce(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)，已等 3s —— 请确认车辆状态")))
                         }
                     }, 3000)
                 } catch (t: Throwable) {
@@ -1250,7 +1255,8 @@ class BydBleSignClient private constructor(private val context: Context) {
                 // ★ 3.14.5：成功判定 = 车机回 0x24xx 且 result==1（3d00 分支保留作兼容）。
                 handler.postDelayed({
                     if (!gotConfirm) {
-                        finishOnce(Result.failure(Exception("车机未回执行结果(0x24xx)。本次收到的下行帧 cmd = [$downLinkLog]" +
+                        // ★★★ 3.14.173：同上，措辞中性（关键字「未回执行结果」保留，供 tolerantNoAck 判定）。
+                        finishOnce(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)。本次收到的下行帧 cmd = [$downLinkLog]" +
                             (if (authSent) "；认证帧已发（官方手表算法）" else "；认证帧未发"))))
                     }
                 }, 7000)
@@ -1594,11 +1600,16 @@ class BydBleSignClient private constructor(private val context: Context) {
             fun fin(r: Result<String>) {
                 if (resumed) return
                 resumed = true
-                // ★★★ 3.14.166：老钥匙链路**当场失败**就立刻回传一次日志 —— 把问题现场第一时间送回来，
-                //   而不是干等下一个 6 小时周期（见 LogUploader.autoUploadLegacy）。
-                //   非老钥匙用户 / 1 小时内已传过，内部会直接 return，所以这里多调无妨。
+                // ★★★ 3.14.166 起：蓝牙链路**当场失败**就立刻回传一次日志 —— 把问题现场第一时间送回来，
+                //   而不是干等下一个 6 小时周期（见 LogUploader.autoUpload）。
+                // ★★★ 3.14.173（用户：「所有用户蓝牙解锁失败…都自动上传」）：
+                //   · 不再限定老钥匙用户（所有用户都传）；
+                //   · **解锁失败**单独标一个原因（`cmdCode == 0x05`，＝官方 v2CmdOf 的 OPENDOOR=5），
+                //     接收端一眼能挑出"解锁失败"那批，别的链路失败照旧归"蓝牙链路失败"。
+                //   1 小时内已传过的话内部直接 return，这里多调无妨。
                 if (r.isFailure) {
-                    try { com.qinl.car.pub.LogUploader.autoUploadLegacy("老钥匙链路失败") } catch (_: Throwable) {}
+                    val tag = if (cmdCode == 0x05) "蓝牙解锁失败" else "蓝牙链路失败"
+                    try { com.qinl.car.pub.LogUploader.autoUpload(tag) } catch (_: Throwable) {}
                 }
                 try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
                 try { gatt?.disconnect() } catch (_: Throwable) {}
@@ -1808,7 +1819,13 @@ class BydBleSignClient private constructor(private val context: Context) {
                         } else {
                             writeDiag("   · 进程内诊断已停用（3.14.151）—— 它会把 so 会话态搅乱并让后续握手连挂；如需排查请走独立进程")
                         }
-                        fin(Result.failure(Exception("老钥匙链路失败：$why")))
+                        // ★★★ 3.14.173：stage=3（控制帧已发出去、只是没等到车端回执）改用**中性**措辞 ——
+                        //   车机对**幂等**动作（如"前 12 秒刚解锁过、又点启动"）本就不回执，报"失败"是误伤。
+                        //   ⚠ 关键字「未回执行结果」必须保留：`BleLinkage.tolerantNoAck` 靠它判「熄火宽容无回执」。
+                        fin(Result.failure(Exception(
+                            if (stage == 3) "指令已发出，车机未回执行结果（已重发 $maxRetry 次）—— 请确认车辆状态"
+                            else "老钥匙链路失败：$why"
+                        )))
                         return
                     }
                     retry++
