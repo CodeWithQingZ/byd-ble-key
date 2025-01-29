@@ -580,10 +580,24 @@
              否则 setKV() 找不到 .kv-v 会抛 TypeError（详见 app.js setKV 注释） -->
         <div class="kv" id="keepBattery"><span class="kv-k">电池优化白名单</span><span class="kv-v">--</span></div>
         <div class="kv" id="keepPerm"><span class="kv-k">蓝牙权限</span><span class="kv-v">--</span></div>
+        <!-- ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：**开机自启**这一项。
+             华为 / 荣耀「应用启动管理」的三个开关（允许自启动 / 关联启动 / 后台活动）
+             **没有公开 API 可查**，所以这里的读数是**间接判定**：
+             靠「本次开机之后，我们收到过 BOOT_COMPLETED 没有」反推 —— 详见原生 KeepAliveHelper。 -->
+        <div class="kv" id="keepAutoStart"><span class="kv-k">开机自启</span><span class="kv-v">--</span></div>
         <div class="ble-actions">
           <button class="btn btn-primary" id="btnBattery">申请电池白名单</button>
           <button class="btn btn-ghost" id="btnPerm">申请蓝牙权限</button>
+          <button class="btn btn-ghost" id="btnOpenAutoStart">打开启动管理</button>
         </div>
+        <!-- ★★★ 3.14.174：分厂商的「怎么开自启动」步骤（原生 autoStartSteps 提供）——
+             华为 / 荣耀用户看到的是官方原文那套「关掉自动管理 + 打开三个开关」。
+             旧实现只把用户甩到启动管理**列表页**、一个字都不说，这是"保活不住"里最便宜的一环。 -->
+        <div class="hint" id="autoStartSteps" style="display:none"></div>
+        <!-- ★★★ 3.14.174：**保活体检** —— 机型 / 服务启动次数 / 最近一次被拉起的时间与原因。
+             它同时服务两个目的：用户自己能看出"后台是不是已经死了"，
+             作者拿到日志也能一眼判断保活链有没有在工作。 -->
+        <div class="hint" id="keepReport"></div>
       </div>
 
 
@@ -772,6 +786,10 @@
         <b>后台保活（重要）</b>
         <p>设置 → 保活：把<b>电池优化白名单</b>和系统的<b>自启动</b>都放开，否则锁屏几分钟后蓝牙守护会被系统清掉，走近就不解锁了。</p>
         <p>电池白名单：不在白名单时 App 会在启动后<b>自动跳一次</b>系统授权页（只跳一次、且只在你正看着本 App 时跳）。当时跳过了也不要紧 —— 回设置页点「<b>申请电池白名单</b>」，或按下面的提示去系统设置里手动加。</p>
+        <!-- ★★★ 3.14.174：华为 / 荣耀是"保活不住"最集中的机型 —— 它们的「应用启动管理」
+             三个开关默认关闭、且**没有 API 可查**，只能靠用户自己进设置里打开。
+             教程里必须点明「关掉自动管理」这一步，否则用户看到那个绿开关会以为已经允许了。 -->
+        <p><b>华为 / 荣耀用户必看</b>：进「设置 → 应用 → 应用启动管理」，找到本应用，<b>先关掉右侧的「自动管理」</b>（它默认是开的），再把<b>允许自启动 / 允许关联启动 / 允许后台活动</b>三个开关全部打开。保活页里会按你的机型列出具体步骤，也有「<b>打开启动管理</b>」按钮可以直接跳过去。设好之后重启手机也能自动恢复。</p>
         <div class="t-pic">🔋 电池白名单 ✔ ＋ 自启动 ✔</div>
       </div></div>
       <div class="t-step"><div class="t-num">8</div><div>

@@ -110,6 +110,28 @@ class QinlApp : Application() {
         // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
         AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
 
+        // ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：
+        //   **机型 + 保活体检**。单独一行、**不与上面那行合并** —— 上面「Application 就绪 v…」
+        //   是既有的版本号判据（分析脚本按它抓版本），一个字符都不动。
+        //
+        //   这一行回答三个定位时必须先知道的问题：什么手机 / 有没有加电池白名单 /
+        //   蓝牙权限给没给。没有它，「保活不住」就只能靠猜。
+        //
+        //   ⚠ 华为 / 荣耀「应用启动管理」的三个开关（允许自启动 / 关联启动 / 后台活动）
+        //     **没有公开 API 可以查询** —— 用户那三下点没点，代码层面判定不了，
+        //     所以这里只记「我们查得到的」，界面上的引导必须另做（见 KeepAliveHelper）。
+        try {
+            val av = "Android " + android.os.Build.VERSION.RELEASE +
+                " (API " + android.os.Build.VERSION.SDK_INT + ")"
+            AppLog.add(
+                "启动⓪：保活体检｜机型=" + AppLog.deviceModel() + "｜" + av +
+                    "｜电池白名单=" + if (KeepAliveHelper.isBatteryOk(this)) "是" else "否" +
+                    "｜省电模式=" + if (KeepAliveHelper.isPowerSaveMode(this)) "开" else "关" +
+                    "｜蓝牙权限=" + if (BleScanService.hasPermissions(this)) "有" else "缺"
+            )
+        } catch (_: Throwable) {
+        }
+
         // ★★★ 2026-09-29 本地化：启动时的「凭据上传服务器 + 从服务器拉钥匙」两步
         //   （BleKeySync.syncUp / pullIfMissing）**整体删除** —— 服务器没了，
         //   凭据只存在本机加密存储里，钥匙用主域直查或扫码授权拿，都不经过第三方机器。

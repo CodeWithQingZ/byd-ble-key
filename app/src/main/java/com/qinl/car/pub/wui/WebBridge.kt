@@ -2219,6 +2219,68 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun batteryIgnored(): String = jbool(KeepAliveHelper.isBatteryOk(act))
 
+    // ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈后台保活不住，华为用户居多」）：
+    //   自启动这一组。华为 / 荣耀「应用启动管理」的三个开关（允许自启动 / 关联启动 /
+    //   后台活动）**没有公开 API 可查**，所以这里给不出"开没开"的直接读数，只能：
+    //     ① 给出**分厂商的开启步骤**让人照着做（autoStartSteps）；
+    //     ② 用「本次开机后有没有收到 BOOT_COMPLETED」**反推**（autoStartState，间接判定）。
+
+    /** 厂商中文名（"华为" / "小米"…）—— 界面用来写人话。 */
+    @JavascriptInterface
+    fun vendorName(): String = try { KeepAliveHelper.vendorName() } catch (_: Throwable) { "本机" }
+
+    /** 该厂商「怎么开自启动」的步骤（`\n` 分隔、含 `<b>` 标记；前端负责转义 + 换行）。 */
+    @JavascriptInterface
+    fun autoStartSteps(): String = try { KeepAliveHelper.autoStartSteps() } catch (_: Throwable) { "" }
+
+    /** 自启动真实状态三态：`on` / `unknown` / `off`（间接判定，判据见 KeepAliveHelper）。 */
+    @JavascriptInterface
+    fun autoStartState(): String = try { KeepAliveHelper.autoStartState(act) } catch (_: Throwable) { "unknown" }
+
+    /** 是否华为 / 荣耀系 —— 界面据此把那套三开关引导提到最显眼处。 */
+    @JavascriptInterface
+    fun isHuaweiLike(): String = jbool(try { KeepAliveHelper.isHuaweiLike() } catch (_: Throwable) { false })
+
+    /**
+     * 打开本机「自启动 / 应用启动管理」设置页。
+     * @return `1` = 已打开；`0` = 该机型没有已知入口（界面应提示用户手动去找）。
+     */
+    @JavascriptInterface
+    fun openAutoStart(): String = try {
+        jbool(KeepAliveHelper.openAutoStartSettings(act))
+    } catch (_: Throwable) {
+        "0"
+    }
+
+    /**
+     * ★★★ 3.14.174：**保活体检**（一次拿全，界面直接摊开）。
+     *
+     *   为什么做成一个聚合读数：用户报"保活不住"时，我们需要的是**同时**看到
+     *   机型 / 电池白名单 / 自启动状态 / 服务最近一次被拉起的时间与原因 ——
+     *   分开一项项问，用户答不全，我们也判不出是哪一环断的。
+     *
+     *   返回 JSON（值都是中文可读文本）：
+     *     vendor / model / android / battery / powerSave / autoStart /
+     *     bootCount / lastStartAt / lastStartReason
+     */
+    @JavascriptInterface
+    fun keepAliveReport(): String = try {
+        val b = org.json.JSONObject()
+        b.put("vendor", KeepAliveHelper.vendorName())
+        b.put("model", AppLog.deviceModel())
+        b.put("android", android.os.Build.VERSION.RELEASE +
+            " (API " + android.os.Build.VERSION.SDK_INT + ")")
+        b.put("battery", if (KeepAliveHelper.isBatteryOk(act)) "是" else "否")
+        b.put("powerSave", if (KeepAliveHelper.isPowerSaveMode(act)) "开" else "关")
+        b.put("autoStart", KeepAliveHelper.autoStartState(act))
+        b.put("bootCount", com.qinl.car.pub.BleScanService.bootCount)
+        b.put("lastStartAt", com.qinl.car.pub.BleScanService.lastStartAt)
+        b.put("lastStartReason", com.qinl.car.pub.BleScanService.lastStartReason)
+        b.toString()
+    } catch (_: Throwable) {
+        "{}"
+    }
+
     // ★★★ 3.14.125（方案二瘦身）：删除 guardAlive() 与 accAlive()/openAccessibility() ——
     //   双进程守护（GuardService）与无障碍保活锚点（KeepAliveAccessibilityService）已整体移除。
 

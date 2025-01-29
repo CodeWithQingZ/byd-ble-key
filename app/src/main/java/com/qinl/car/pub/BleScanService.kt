@@ -210,6 +210,30 @@ class BleScanService : Service() {
         const val KEY_BOOT_COUNT = "ble_boot_count"
         const val RUNTIME_PREFS = "qinl_runtime"
 
+        /**
+         * ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：
+         *   **最近一次服务实例被创建的时刻**（持久化）。界面「保活体检」直接显示它 ——
+         *   「服务最后一次活过来是什么时候」是"保活链到底有没有在工作"最直接的读数。
+         */
+        @Volatile
+        var lastStartAt: Long = 0L
+
+        /**
+         * ★★★ 3.14.174：**最近一次拉起来源** —— `CDM 唤醒` / `心跳闹钟` / `阶梯重试` /
+         *   `Activity 或系统重启` / 具体 action。
+         *
+         *   为什么必须有它：用户报"保活不住"时必须在**一分钟内**分清两种完全不同的故障 ——
+         *     (a) 服务一直在、只是判定/扫描不工作； (b) 服务根本没被拉起来过。
+         *   没有这个读数，两者在日志里长得**一模一样**（都是"静默"）。
+         */
+        @Volatile
+        var lastStartReason: String = ""
+
+        /** 最近一次服务实例创建时刻的持久化键（见 [lastStartAt]）。 */
+        const val KEY_LAST_START_AT = "ble_last_start_at"
+        /** 最近一次拉起来源的持久化键（见 [lastStartReason]）。 */
+        const val KEY_LAST_START_REASON = "ble_last_start_reason"
+
         // ★★★ 3.14.111（用户定案：「蓝牙解锁和落锁不需要冷却，只有云端才需要」）：
         //   这个冷却**只作用于云端兜底那一段**（蓝牙失败后才会走到）。
         //   蓝牙是实时判定 + 状态门控（已在「靠近」态就不再触发解锁），
@@ -754,7 +778,13 @@ class BleScanService : Service() {
         try {
             val sp = getSharedPreferences(RUNTIME_PREFS, MODE_PRIVATE)
             bootCount = sp.getInt(KEY_BOOT_COUNT, 0) + 1
-            sp.edit().putInt(KEY_BOOT_COUNT, bootCount).apply()
+            // ★★★ 3.14.174：同时落「最近一次服务创建时刻」—— 界面「保活体检」用它显示
+            //   「服务最后一次活过来是什么时候」（与 [lastStartReason] 配对读）。
+            lastStartAt = System.currentTimeMillis()
+            sp.edit()
+                .putInt(KEY_BOOT_COUNT, bootCount)
+                .putLong(KEY_LAST_START_AT, lastStartAt)
+                .apply()
         } catch (_: Throwable) {}
         log("服务创建（第 $bootCount 次）")
         // ★ 2026-09-29：结算上一段会话的保活在线率（服务重建 = 上一段会话结束）。
@@ -789,6 +819,25 @@ class BleScanService : Service() {
             stopLockAlarm()
             if (!isRunning) stopSelf()
             return START_STICKY
+        }
+        // ★★★ 3.14.174（用户：「后台保活不住，华为用户居多」）：**记下"这次是被谁拉起来的"**。
+        //
+        //   放在**最早处**（权限检查之前）：连"缺权限导致拉起失败"这种也要留下痕迹。
+        //   ⚠ 只落盘、**不打日志** —— 心跳闹钟每 60s 就来一次，在这里打日志等于往
+        //     500 行的窗口里灌噪音（3.14.168 刚把日志噪声从 42% 降下来，不能又加回去）。
+        //     界面「保活体检」直接读这个落盘值。
+        try {
+            val why = when (intent?.action) {
+                ACTION_CDM_WAKE -> "CDM 唤醒（系统级）"
+                ServiceWatchdogReceiver.ACTION_HEARTBEAT -> "心跳闹钟（60s）"
+                ServiceWatchdogReceiver.ACTION_LADDER -> "阶梯重试（15/60/180s）"
+                null -> "Activity 或系统重启（无 action）"
+                else -> intent.action.toString()
+            }
+            lastStartReason = why
+            getSharedPreferences(RUNTIME_PREFS, MODE_PRIVATE)
+                .edit().putString(KEY_LAST_START_REASON, why).apply()
+        } catch (_: Throwable) {
         }
         // ★★★ 3.14.152（修「打开几秒就闪退」）：**缺权限就当场收工，绝不尝试进前台**。
         //   证据（用户 unbound-anon0001 / 20261007.log，App 3.14.151）：

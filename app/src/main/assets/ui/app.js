@@ -1817,9 +1817,59 @@
     // ★★★ 3.14.125（方案二瘦身）：删除「双进程守护」（guardAlive）与「无障碍保活」（accAlive）
     //   两行状态与 btnAcc 按钮 —— GuardService / KeepAliveAccessibilityService 已整体移除，
     //   保活只保留 CDM（配套设备唤醒）+ 托管扫描 + 开机自启。
+
+    // ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈后台保活不住，华为用户居多」）：
+    //   ① 开机自启状态 —— **间接判定**（判据见原生 KeepAliveHelper.autoStartState）：
+    //        on      = 本次开机后收到过 BOOT_COMPLETED ⇒ 自启动确实开着
+    //        unknown = 装完 App 还没重启过 ⇒ 尚未验证（**不冤枉用户**）
+    //        off     = 本次开机没被叫起来 ⇒ 基本就是「允许自启动」没打开
+    //      ⚠ 华为/荣耀那三个开关**没有 API 可查** —— 这里给的是"反推"结论，不是直接读数。
+    //   ② 保活体检：机型 / 服务启动次数 / 最近一次被拉起的时间与原因。
+    var rep = json(call('keepAliveReport'), {}) || {};
+    var st = rep.autoStart || 'unknown';
+    var stTxt = st === 'on' ? '已生效（本次开机自动拉起过）'
+             : (st === 'off' ? '未生效（本次开机没被自动拉起）'
+                             : '尚未验证（装好后还没重启过手机）');
+    setKV('keepAutoStart', stTxt, st === 'on' ? 'ok' : (st === 'off' ? 'danger' : 'warn'));
+
+    // 步骤提示：华为 / 荣耀系、或自启动已判「未生效」→ 把分厂商的步骤摊开
+    var box = $('autoStartSteps');
+    if (box) {
+      var hw = call('isHuaweiLike') === '1';
+      if (hw || st === 'off') {
+        var raw = (call('autoStartSteps') || '').split('\n').filter(function (s) { return s.trim(); });
+        box.innerHTML = '<b>「' + (rep.vendor || '本机') + '」怎么开自启动（设一次即可）：</b><br>' +
+          raw.join('<br>');
+        box.style.display = '';
+      } else {
+        box.style.display = 'none';
+      }
+    }
+
+    var line = $('keepReport');
+    if (line) {
+      var p = [];
+      if (rep.model) p.push('机型 ' + rep.model);
+      if (rep.android) p.push('Android ' + rep.android);
+      if (rep.powerSave) p.push('省电模式 ' + rep.powerSave);
+      if (rep.bootCount) p.push('蓝牙服务已启动 ' + rep.bootCount + ' 次');
+      if (rep.lastStartAt) {
+        p.push('最近拉起 ' + fmtTime(rep.lastStartAt) +
+               (rep.lastStartReason ? '（' + rep.lastStartReason + '）' : ''));
+      }
+      line.textContent = p.length ? p.join('｜') : '（保活体检暂不可用）';
+    }
   }
   $('btnBattery').addEventListener('click', function () { call('requestBattery'); setTimeout(loadKeepAlive, 1200); });
   $('btnPerm').addEventListener('click', function () { call('requestBlePerm'); setTimeout(loadKeepAlive, 1200); });
+  /* ★★★ 3.14.174：打开本机「自启动 / 应用启动管理」页。
+     打不开时（该机型没有已知入口）给出**可执行**的手动路径，而不是干瞪眼。 */
+  if ($('btnOpenAutoStart')) $('btnOpenAutoStart').addEventListener('click', function () {
+    var ok = false;
+    try { ok = call('openAutoStart') === '1'; } catch (e) { ok = false; }
+    toast(ok ? '请按上面列出的步骤设置一次'
+             : '本机没找到启动管理入口，请到「系统设置 → 应用 → 本 BYD 控车」里手动允许自启动与后台运行');
+  });
 
   $$('#chipTheme .chip').forEach(function (c) {
     c.addEventListener('click', function () { applyTheme(c.dataset.v); });

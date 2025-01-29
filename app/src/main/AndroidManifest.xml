@@ -75,6 +75,15 @@
            代码救不回来，必须让用户点一下授权。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈后台保活不住，华为用户居多」）：
+         **开机自启**权限。全库此前 grep `BOOT_COMPLETED` = 0 命中 —— 重启手机后
+         没有任何东西能把 App 叫起来，只能等用户自己想到去点开。
+
+         华为 / 荣耀「应用启动管理」里的「允许自启动」开关，管的就是这个权限对应的广播；
+         用户没打开它时，系统**静默不投递**（不是崩溃，是什么都不会发生）。
+         ⇒ 所以本权限必须与 [KeepAliveHelper] 的界面引导**配套**，只加代码不引导 = 白加。 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <!-- ★ 3.14.141：告诉系统「本应用要设置配套设备」—— 官方《配套设备配对》要求声明此 feature，
          否则系统的「允许 BYD 控车访问 BYD BLE3 吗」关联对话框不会出现。 -->
@@ -177,6 +186,26 @@
         <receiver
             android:name=".ServiceWatchdogReceiver"
             android:exported="false" />
+
+        <!-- ★★★ 3.14.174：**开机自启接收器**（工程里此前从未有过）。
+
+             exported 必须为 true —— 投递方是系统（system_server），不是本应用。
+
+             收到后**不直接** startForegroundService（Android 12+ 从广播起 FGS 必然被拒，
+             3.14.38 已踩过这个坑），而是排「指向服务的闹钟」
+             （`PendingIntent.getForegroundService`，系统豁免路径），见 BootReceiver 注释。
+
+             QUICKBOOT_POWERON 是小米 / HTC 系快速开机用的广播，一并收上。 -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
 
     </application>
 </manifest>

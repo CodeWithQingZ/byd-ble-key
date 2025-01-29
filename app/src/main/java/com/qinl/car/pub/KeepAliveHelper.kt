@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 
@@ -79,6 +80,106 @@ object KeepAliveHelper {
                 .edit().putBoolean(KEY_BA_PROMPTED, false).apply()
         } catch (_: Throwable) {
         }
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈后台保活不住，华为用户居多」）
+    //   下面这一组解决的是「**自启动到底开没开**」：华为 / 荣耀「应用启动管理」
+    //   的三个开关**没有公开 API 可查**，但我们不需要去查它 ——
+    //   **BOOT_COMPLETED 广播本身就是它的探针**。
+    // ══════════════════════════════════════════════════════════════════════
+
+    private const val KEY_BOOT_RECEIVED_AT = "boot_received_at"
+
+    /** 收到开机广播时落一笔（由 [com.qinl.car.pub.BootReceiver] 调用）。 */
+    fun markBootReceived(ctx: Context) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putLong(KEY_BOOT_RECEIVED_AT, System.currentTimeMillis()).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun bootReceivedAt(ctx: Context): Long = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_BOOT_RECEIVED_AT, 0L)
+    } catch (_: Throwable) {
+        0L
+    }
+
+    /** 设备**本次开机**的时刻（epoch ms）。elapsedRealtime 含睡眠时间，故两者相减准确。 */
+    private fun deviceBootAt(): Long = try {
+        System.currentTimeMillis() - SystemClock.elapsedRealtime()
+    } catch (_: Throwable) {
+        0L
+    }
+
+    /** 本 App **首次安装**时刻（epoch ms）—— 用来区分「还没重启过」与「重启了但没收广播」。 */
+    private fun installedAt(ctx: Context): Long = try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).firstInstallTime
+    } catch (_: Throwable) {
+        0L
+    }
+
+    /**
+     * ★ **自启动的真实状态**（三态）—— 本次改动里唯一能**自动**判定
+     *   「华为三开关开没开」的东西（间接判定，不动系统设置、不需要任何权限）。
+     *
+     *   判据只有一条：**本次开机之后，我们收到过 BOOT_COMPLETED 吗？**
+     *     · `on`      —— 收到过（`bootReceivedAt >= deviceBootAt`）⇒ 自启动**确实开着**
+     *     · `unknown` —— 没收到，但 **App 是本次开机之后才装的** ⇒ 装完还没重启过，
+     *                    「开机自启」这件事**尚未被验证**（不能冤枉用户说没设）
+     *     · `off`     —— 没收到，且装机早于本次开机 ⇒ 这次开机**我们没被叫起来**
+     *                    （华为 / 荣耀上几乎一定是「允许自启动」没打开）
+     *
+     *   ⚠ 唯一盲区：用户装完 App 从未重启过手机 —— 那时只能给「尚未验证」。
+     */
+    fun autoStartState(ctx: Context): String {
+        val bootAt = deviceBootAt()
+        val recv = bootReceivedAt(ctx)
+        if (recv > 0L && bootAt > 0L && recv >= bootAt) return "on"
+        val inst = installedAt(ctx)
+        if (inst > 0L && bootAt > 0L && inst > bootAt) return "unknown"
+        return "off"
+    }
+
+    /** 是否华为 / 荣耀系（「应用启动管理」那套三开关）。 */
+    fun isHuaweiLike(): Boolean = Build_MANUFACTURER_LOWER in setOf("huawei", "honor")
+
+    /**
+     * ★★★ 3.14.174：**分厂商的自启动开启步骤**（界面直接显示给用户）。
+     *
+     *   为什么必须写死这套文案：华为官方支持页原文就是「关闭…**自动管理**的开关，
+     *   打开**允许自启动、允许关联启动、允许后台活动**三个开关」——
+     *   而「自动管理」出厂默认**是开的**，用户看到那个绿开关会以为已经允许了，
+     *   实际语义恰恰是"系统智能管控"。
+     *
+     *   旧实现只把用户甩到「应用启动管理」的**列表页**就完事、一个字都不说 ——
+     *   这是「保活不住」里最便宜、也最常被忽略的一环。
+     */
+    fun autoStartSteps(): String = when (Build_MANUFACTURER_LOWER) {
+        "huawei", "honor" ->
+            "1. 在「应用启动管理」列表里找到本应用\n" +
+                "2. 关掉右侧的<b>「自动管理」</b>（它默认是开的，开着就等于允许系统随时清理后台）\n" +
+                "3. 在弹出的「手动管理」里，把<b>允许自启动 / 允许关联启动 / 允许后台活动</b>三个开关全部打开\n" +
+                "4. 点「确定」保存"
+        "xiaomi", "redmi", "poco" ->
+            "1. 在「自启动管理」里允许本应用自启动\n" +
+                "2. 回到本应用信息页 →「省电策略」→ 选<b>无限制</b>\n" +
+                "3. 最近任务里给本应用<b>加锁</b>（下拉卡片点锁头），避免被一键清理"
+        "oppo", "oneplus", "realme", "oplus" ->
+            "1. 允许本应用<b>自启动</b>\n" +
+                "2. 「耗电管理」里允许<b>后台运行</b>、允许<b>后台联网</b>\n" +
+                "3. 关闭对本应用的「智能省电」限制"
+        "vivo", "iqoo" ->
+            "1. 「自启动」里允许本应用\n" +
+                "2. 「后台高耗电」里允许本应用后台运行\n" +
+                "3. 关闭「后台自动清理」对本应用的限制"
+        "samsung" ->
+            "1. 「设置 → 电池 → 后台使用限制」→ 把本应用加入<b>从不休眠的应用</b>\n" +
+                "2. 「设置 → 应用 → 本应用 → 电池」→ 选<b>不受限制</b>"
+        else ->
+            "1. 在系统设置里允许本应用<b>自启动 / 后台运行</b>\n" +
+                "2. 电池设置里选<b>不受限制</b>"
     }
 
     /**

@@ -1,0 +1,72 @@
+package com.qinl.car.pub
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+
+/**
+ * ★★★ 3.14.174（用户 2026-10-08：「部分用户反馈，后台保活不住，华为用户居多」）：
+ *   **开机自启通道** —— 补上工程里从来就没有的那一环。
+ *
+ * ══════════════════════════════════════════════════════════════════════════
+ * ── 为什么必须有 ──
+ * ══════════════════════════════════════════════════════════════════════════
+ *   全库 grep `BOOT_COMPLETED` = **0 命中**（只有 `START_STICKY`）。也就是说：
+ *   用户重启手机之后，**没有任何东西会把 App 叫起来** —— 只能等用户自己想到去点开。
+ *   对「靠近自动解锁」这种必须常驻的能力来说，等于每次重启都回到"从没装过"的状态。
+ *
+ * ══════════════════════════════════════════════════════════════════════════
+ * ── 华为 / 荣耀为什么是重灾区 ──
+ * ══════════════════════════════════════════════════════════════════════════
+ *   华为「应用启动管理」的三个开关里，**「允许自启动」管的就是这个广播**。
+ *   ⇒ 只有用户把「自动管理」关掉、并**手动打开「允许自启动」**，本接收器才会被投递；
+ *     没开的话这条通道是**静默失效**的（不是崩溃，是什么都不会发生）。
+ *
+ *   ★ 所以本类**必须**与 [KeepAliveHelper] 的引导配套：
+ *     **只加代码、不做引导 = 白加**。华为用户大概率从没进过那个页面。
+ *
+ * ══════════════════════════════════════════════════════════════════════════
+ * ── 收到之后做什么（以及**不**做什么）──
+ * ══════════════════════════════════════════════════════════════════════════
+ *   ❌ 不直接 `startForegroundService` —— Android 12+ 从广播里起前台服务会被
+ *      `ForegroundServiceStartNotAllowedException` 拒掉。这个坑 3.14.38 已经踩过一次
+ *      （见 [ServiceWatchdogReceiver] 的长注释：那条链路"从来没有生效过"）。
+ *   ✅ 改成**排一个指向服务的闹钟**：`AlarmManager → PendingIntent.getForegroundService`，
+ *      到点由**系统**替我们启动前台服务 —— 这是 Android 12+ 的官方豁免路径。
+ *
+ *   延迟 5 秒起第一发，再挂三级阶梯（15s / 60s / 180s）兜底：
+ *   开机瞬间权限、CredentialManager 存储、蓝牙栈常常都还没就绪，
+ *   一发不成不代表不行，多给几次机会（阶梯逻辑复用 [ServiceWatchdogReceiver.scheduleLadder]）。
+ */
+class BootReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent?) {
+        // 只认我们声明过的开机类广播（避免被别的 action 串进来）
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != "android.intent.action.QUICKBOOT_POWERON" &&
+            action != "com.htc.intent.action.QUICKBOOT_POWERON"
+        ) return
+
+        // ⚠ 后台广播里抛异常会被系统记账（累计会限制该 App 的广播投递），整段包住。
+        try {
+            // ★ 落一笔「本次开机我们收到广播了」—— 这是界面判定「自启动是否生效」的**唯一依据**
+            //   （见 [KeepAliveHelper.autoStartState]：华为三开关没有公开 API，只能靠
+            //   "本机这次开机后我们有没有被叫起来"反推）。
+            KeepAliveHelper.markBootReceived(context)
+            AppLog.add("开机自启：收到 $action → 排闹钟拉起蓝牙守护服务")
+            // 第一发：5 秒后（等开机那一波系统初始化过去）
+            ServiceWatchdogReceiver.schedule(context, 5_000L)
+            // 兜底：三级阶梯（15s / 60s / 180s）—— 一发不成不代表不行
+            ServiceWatchdogReceiver.scheduleLadder(context)
+        } catch (t: Throwable) {
+            AppLog.add("开机自启：拉起失败 → " + (t.message ?: t.javaClass.simpleName))
+            Log.w(TAG, "onReceive 失败", t)
+        }
+    }
+
+    companion object {
+        private const val TAG = "QinlBoot"
+    }
+}

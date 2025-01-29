@@ -37,6 +37,34 @@ object AppLog {
     var appVersion: String = "未知"
 
     /**
+     * ★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：
+     *   **机型串（厂商 + 型号）** —— 重新理保活链之前必须先有的可观测性。
+     *
+     *   为什么必须加（这是本次改动的**前提**，不是"顺便"）：日志里原来**完全没有机型** ——
+     *   服务端全库 grep `HUAWEI` / `EMUI` / `荣耀` 一条都命中不了。于是两件事都做不到：
+     *     ① 「华为用户是否确实占多数」无法验证（只能听转述）；
+     *     ② 改完之后无法验证有没有生效（分不清某条日志来自哪个厂商）。
+     *   [reportBody]（手动导出 / 邮件）里早就有机型，但**上传那条路没有** ——
+     *   本函数是上传 body 与启动日志**共用的唯一来源**。
+     *   ⚠ 机型指不到具体的人，不构成个人标识，故**不做** [maskId] 脱敏。
+     */
+    @Volatile
+    private var deviceModelCache: String = ""
+
+    fun deviceModel(): String {
+        val c = deviceModelCache
+        if (c.isNotEmpty()) return c
+        val v = try {
+            val s = ((Build.MANUFACTURER ?: "").trim() + " " + (Build.MODEL ?: "").trim()).trim()
+            if (s.isEmpty()) "未知" else s.take(48)
+        } catch (_: Throwable) {
+            "未知"
+        }
+        deviceModelCache = v
+        return v
+    }
+
+    /**
      * 上次崩溃栈（由 QinlApp 启动时从 CrashHandler 读回注入）。
      * ★ 2026-09-26：以前崩溃只写文件、没人读，导出日志里永远看不到栈 ——
      *   闪退问题因此查不动。现在它会被 reportBody() 附在最前面。
