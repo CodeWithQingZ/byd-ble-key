@@ -58,6 +58,27 @@ object WatchQrService {
     private const val ROUND_SECS = 110L
     private const val MAX_ROUNDS = 6
 
+    /**
+     * ★★★ 3.14.175：**扫码会话被云端判为「登录失效」**的专用信号。
+     *
+     * 现象（用户实拍 + 服务端日志双重实证，`pub-logs/unbound-anon0006/20261008.log:103-131`）：
+     *   出码成功 → 官方 App 确认（appChannel=99）→ token 就绪（signToken/encryToken 各 44 字符）→
+     *   **紧接着** `getVehicleInfo` 回 `code=20 message=登录失效，请重新登录`、
+     *   `getWatchBlueInfo` 回 `code=9002 message=登录失效，请重新扫码登录`。
+     *
+     * 云端原话有实证（同一天另一位用户的两条日志：
+     *   `unbound-anon0007/20261008.log:171-173`、`unbound-anon0006/20261008.log:118-119`），
+     * 不是我推断的。
+     *
+     * 为什么要单独一种异常（旧代码的两处毛病）：
+     *   ① 旧代码把「两个端点**都请求失败**」和「两个端点都成功但**没材料**」混成一句话
+     *      （"云端没给任何钥匙材料"）⇒ 明明是会话失效，却让用户跑去官方 App 里
+     *      开通/绑定蓝牙钥匙，南辕北辙；
+     *   ② 旧代码会**在同一个已失效的会话上重试 3 次** —— 实测那个用户 3 轮全 9002，
+     *      白等 12 秒、多发 6 个请求，结果一个字都没变。
+     */
+    private class SessionInvalid(message: String) : Exception(message)
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var job: Job? = null
 
@@ -142,6 +163,9 @@ object WatchQrService {
             return
         }
         log("加密通道自检通过 ✓")
+
+        // ★ 3.14.175：连续「云端判会话失效」的轮数（见 SessionInvalid）。到 2 就停手、报**准确**原因。
+        var sessionFail = 0
 
         for (ver in 1..MAX_ROUNDS) {
             if (!running) return
@@ -233,14 +257,41 @@ object WatchQrService {
             //   ★ 3.14.107：成功判据从「拿到 dk」放宽为「拿到**任一**协议族的材料」——
             //   老钥匙车没有 dk 是**正常的**，不能再当成失败（见 fetchKeyMaterial 注释）。
             var bi: JSONObject? = null
+            var sessInvalid = false
             for (attempt in 1..3) {
                 try {
                     bi = fetchKeyMaterial(c)
                     if (bi != null && bi.optString("family", "").isNotEmpty()) break
+                    // ★ 3.14.175：bi == null 是「云端明确回了内容、但里面没有钥匙材料」——
+                    //   同一个会话再问一次结果一模一样，不必再白等 2 秒。
+                    if (bi == null) break
+                } catch (t: SessionInvalid) {
+                    // ★★★ 3.14.175：会话失效 —— **绝不原会话重试**
+                    //   （实测那位用户在同一会话上重试 3 次，3 轮全 code=9002，白等 12 秒 + 6 个请求）。
+                    sessInvalid = true
+                    log("云端判定扫码会话已失效：" + t.message)
+                    break
                 } catch (t: Throwable) {
                     log("取钥匙第 $attempt 次失败：" + t.message)
                 }
                 delay(2000)
+            }
+            // ★★★ 3.14.175：会话失效 ⇒ **换一张新码重来**（循环回到顶部会 new 一个 WatchApiClient
+            //   = 新 watchImei = 全新会话）。偶发失效这样能自愈；连续 2 轮都失效才认输，
+            //   并给出**准确**的原因 —— 旧代码在同样场景下告诉用户"云端没给钥匙材料 → 去官方 App
+            //   里开通/绑定蓝牙钥匙"，跟真实原因（会话失效）南辕北辙，用户白折腾。
+            if (sessInvalid) {
+                sessionFail++
+                if (sessionFail >= 2) {
+                    fail(
+                        "云端连续把这次扫码判为「登录失效」（云端原话：登录失效，请重新扫码登录）。\n" +
+                            "① 请先确认手机能正常上网，然后回上一页**重新点「扫码授权钥匙」再扫一次**；\n" +
+                            "② 若反复出现，请把日志发给作者（your@email.com）。"
+                    )
+                    return
+                }
+                log("第 $ver 轮会话失效 → 换一张新二维码重试（第 $sessionFail/2 次）")
+                continue
             }
             if (bi == null) {
                 fail(
@@ -370,16 +421,29 @@ object WatchQrService {
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")
 
         var v: JSONObject? = null
+        var vErr = ""
         try {
             v = c.vehicleInfo()
         } catch (t: Throwable) {
-            log("vehicleInfo 通道失败：" + (t.message ?: t.javaClass.simpleName))
+            vErr = (t.message ?: t.javaClass.simpleName)
+            log("vehicleInfo 通道失败：" + vErr)
         }
         var w: JSONObject? = null
+        var wErr = ""
         try {
             w = c.watchBlueInfo()
         } catch (t: Throwable) {
-            log("watchBlueInfo 通道失败：" + (t.message ?: t.javaClass.simpleName))
+            wErr = (t.message ?: t.javaClass.simpleName)
+            log("watchBlueInfo 通道失败：" + wErr)
+        }
+        // ★★★ 3.14.175：两个端点**都请求失败** ⇒ 这不是"这台车没有钥匙材料"，
+        //   而是「这个会话云端不认了」（实测原话见 SessionInvalid 的注释：
+        //   vehicleInfo=code=20 / watchBlueInfo=code=9002，都是"登录失效"）。
+        //   ⚠ 网络完全不通也会走到这里 —— 所以只报事实（两端点都失败 + 各自原因），
+        //     结论（"会话失效"）交给上层文案与重试策略，不在这里武断。
+        if (v == null && w == null) {
+            log("★ 两个云端端点均请求失败：vehicleInfo=$vErr ｜ watchBlueInfo=$wErr")
+            throw SessionInvalid("vehicleInfo=$vErr ｜ watchBlueInfo=$wErr")
         }
 
         val dk = deepStr(v, DK_KEYS).ifEmpty { deepStr(w, DK_KEYS) }

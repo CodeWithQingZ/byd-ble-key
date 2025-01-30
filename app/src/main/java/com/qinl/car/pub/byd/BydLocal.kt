@@ -750,7 +750,22 @@ object BydLocal {
         // 门锁：一个都没上报时返回 null（界面显示「--」），
         //   否则"全 null ⇒ all{} = false ⇒ 显示未锁车"就是凭空造了一个"没锁"的假状态。
         out["locked"] = if (locks.any { it != null }) locks.all { it == 2 } else null   // ⚠ 2 = 已锁
-        out["windows_closed"] = wins.all { it == 1 }   // ⚠ 1 = 已关
+        // ★★★ 3.14.175（用户：「车窗他确定已经关了，但是上面显示未关」）：
+        //   **车窗补「未上报」防护** —— 与门锁（上面那行 locks.any{}）、车门（door_open_known）对齐。
+        //
+        //   旧代码 `windows_closed = wins.all { it == 1 }` + `windows = wins.map { it == 1 }`：
+        //   四扇窗的字段**一个都没上报**时，`rawInt` 返回 null，而 `null == 1` 恒为 false
+        //   ⇒ `windows = [false,false,false,false]` ⇒ 前端按 `x === false` 计数得 4
+        //   ⇒ **界面必然报「4 扇开启」**。这不是车机说的，是判据造出来的假告警。
+        //   实证：同一天另一台车（PLATE_1001 宋Pro DM-i）的 117 字段全量 dump 里
+        //         leftFrontWindow/rightFrontWindow/leftRearWindow/rightRearWindow **全是 1（已关）**
+        //         ⇒ 字段名没错、编码没错（1 = 已关），错的只是"缺字段时的兜底"。
+        //
+        //   windows_known = 车机**真的上报了**几扇（0~4）。=0 ⇒ 前端显示 "--"，绝不硬报。
+        //   前端对没有这个字段的旧版原生做兼容（回退到 wins.length），所以是纯加法、不会倒退。
+        val winKnown = wins.count { it != null }
+        out["windows_known"] = winKnown
+        out["windows_closed"] = if (winKnown > 0) wins.all { it == 1 } else null   // ⚠ 1 = 已关
         out["doors"] = locks.map { it == 2 }           // ⚠ 这数组是【门锁】，true = 已锁，不是"开着"
         out["door_lock_locked_n"] = locks.count { it == 2 }     // 已锁的门数
         out["door_lock_unlocked_n"] = locks.count { it == 1 }   // 明确"未锁"的门数（0/缺失都算没上报，不算未锁）

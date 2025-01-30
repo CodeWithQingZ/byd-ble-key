@@ -382,9 +382,20 @@
     else if (b.locked === false) setKV('kvDoors', dLockedN + ' 扇已锁', 'warn');
     else setKV('kvDoors', '--', '');
 
+    /* ★★★ 3.14.175（用户：「车窗他确定已经关了，但是上面显示未关」）：
+       先看车机**真的上报了**几扇（windows_known，原生侧新加的）。
+       旧代码直接按 `x === false` 数"开着几扇" —— 四扇窗字段全没上报时，原生给出的是
+       [false,false,false,false]（null == 1 的产物），这里就会数出 4 ⇒ 硬报「4 扇开启」。
+       这不是车机说的，是判据造出来的假告警。
+       windows_known 缺失时（老 APK 的 html 混装新 js 等）回退 wins.length，行为与旧版一致。 */
     var wins = b.windows || [];
-    var wOpen = wins.filter(function (x) { return x === false; }).length;
-    setKV('kvWindows', wOpen === 0 ? '全部关闭' : (wOpen + ' 扇开启'), wOpen === 0 ? 'ok' : 'warn');
+    var wKnown = (b.windows_known != null) ? Number(b.windows_known) : wins.length;
+    if (wKnown > 0) {
+      var wOpen = wins.filter(function (x) { return x === false; }).length;
+      setKV('kvWindows', wOpen === 0 ? '全部关闭' : (wOpen + ' 扇开启'), wOpen === 0 ? 'ok' : 'warn');
+    } else {
+      setKV('kvWindows', '--', '');
+    }
 
     setKV('kvTrunk', b.trunk_open === true ? '已打开' : '已关闭', b.trunk_open === true ? 'warn' : 'ok');
 

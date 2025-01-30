@@ -612,7 +612,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         //   —— 本地直连每 5 秒就有一次自动车况请求，而"失败再重试一次"会让
                         //   一次点击变成 2 次登录，正是"22 秒锁号"的放大器（比亚迪只给 3~4 次机会，
                         //   重试等于替用户多错一次）。224/2（云端繁忙）本来也不在这里重试。
-                        if (c0 == "224" || c0 == "2" || c0 == "1" || c0 == "14") throw first
+                        // ★ 3.14.175：`NotConfigured`（还没填账号/密码、或账号名下没车）同样**不重试** ——
+                        //   它不是"瞬时失败"，重试 100 次也还是没配置。实测一天 355 次 / 27 个用户
+                        //   （最多的一个 258 次），把日志窗口灌满、把真问题（蓝牙/扫码）挤出去，还白烧电。
+                        if (c0 == "224" || c0 == "2" || c0 == "1" || c0 == "14" ||
+                            first is com.qinl.car.pub.byd.BydLocal.NotConfigured) throw first
                         AppLog.add("车况首次失败，3 秒后自动重试一次" +
                             "（" + first.javaClass.simpleName + "：" + (first.message ?: "无 message") + "）")
                         delay(3_000)
