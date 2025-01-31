@@ -981,17 +981,38 @@ class BleScanService : Service() {
         try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(old) } catch (_: Throwable) {}
         scanCallback = buildScanCallback()
         lastAnyCbAt = 0L
+        // ★★★ 3.14.176：重建 = **一次全新的注册尝试** ⇒ 把上一次的失败码清掉。
+        //   否则走「上次 onScanFailed(errorCode=2) → 重建其实成功、但附近没设备」这条路时，
+        //   lastScanFailCode 会一直留着 2，5 秒后的结果判定就会把**成功**读成「仍未生效 ✗」。
+        //   清掉不影响别的判断：真的又失败时 onScanFailed 会立刻重设这个值（见其实现）。
+        lastScanFailCode = 0
         // ★ 3.14.136（路 1 验证）：重建时把**屏幕状态**一并记下 —— 这是判断
         //   「重建到底能不能在熄屏下把扫描救回来」的核心证据（以前只能靠猜）。
-        val rebuiltAt = System.currentTimeMillis()
         log("重建扫描注册（屏=${if (isScreenOn()) "亮" else "灭"}）")
-        // 5 秒后自动判定结果，不用人肉比对日志。
-        // ⚠ 前提：车机在广播范围内。车机没在广播时，重建有效也会显示 ✗ —— 那是正常现象，不是重建失败。
+        // 5 秒后判定这次重建到底成没成 —— ★★★ 3.14.176 **换判据**（这是这条日志最大的坑）：
+        //
+        //   旧判据 `recovered = lastSeenAt >= rebuiltAt`（有没有收到**车机广播**）是错的：
+        //   · 3.14.143 起判定源已经是 **GATT 连接态**，广播只是"重连发现器"；
+        //   · 车机**不广播**恰恰是最常见的情况 —— 车不在附近、或探针已连着车机（连着就不广播）。
+        //   实测（71 个用户 / 79 份日志）这条 ✗ 共 **249 次 / 36 个用户**，其中：
+        //     96% 发生时探针「连=否」（车不在附近 = 正常状态）、53% 正在反复重连、45% 连探针进程都没有。
+        //   ⇒ 这条 ✗ 几乎全在报「车不在附近」这个**正常状态**，把真问题淹掉了。
+        //
+        //   正确判据本文件里就有（见 [scanRegistered] 的注释）：
+        //     · `scanRegistered == true` 却收不到 ⇒ **环境问题**（附近真没 BLE 广播）—— 不是重建失败；
+        //     · 系统回报了注册失败（onScanFailed / lastScanFailCode != 0）⇒ **注册/权限问题** —— 这才是失败。
+        //   ⇒ 现在**只在系统明确回报注册失败时才打 ✗**（并带 errorCode）；其余一律不打 ——
+        //     重建这个动作本身已在上一条日志留痕，成功是预期结果，只记异常才不刷屏。
+        //
+        //   ⚠ 判据**故意只看 lastScanFailCode**，不看 scanRegistered：
+        //     `scanRegistered == false` 的良性原因太多 —— 探针连着车机时本服务会**主动停扫**
+        //     （3.14.143：连着就停，省电）、还没认车时走无过滤的低功耗窗口扫描、重建前刚清过。
+        //     拿它判失败必然大面积误报。系统对「注册到底成没成」的权威回答只有 onScanFailed。
         handler.postDelayed({
-            val recovered = lastSeenAt >= rebuiltAt
-            log("重建结果（屏=${if (isScreenOn()) "亮" else "灭"}）：5 秒内" +
-                if (recovered) "已恢复收到车机 ✓ 重建有效"
-                else "仍无车机广播 ✗（重建无效，或车机没在广播）")
+            if (lastScanFailCode != 0) {
+                log("重建结果（屏=${if (isScreenOn()) "亮" else "灭"}）：扫描注册仍未生效 ✗" +
+                    "（errorCode=$lastScanFailCode）")
+            }
         }, 5_000L)
         // 错开 300ms：蓝牙栈对「同一个扫描器刚 stop 就 start」很敏感。
         startScanning(delayMs = 300L)
