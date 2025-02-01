@@ -97,6 +97,23 @@ object CmdLogStore {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putString(KEY, arr.toString()).apply()
         } catch (_: Throwable) {}
+        // ★★★ 3.14.181（用户 2026-10-08 授权改法「C」）：**台账同时写一行运行日志**。
+        //
+        //   为什么：控制台账只存本机 SharedPreferences、**不上传**（见文件头注释），
+        //   于是「用户报故障 → 我们查不到现场」会一直复发 ——
+        //   今天用户发来的那张控制日志截图（锁车 123.2s · `关空调✗→熄火✗→关车窗✗→锁车✗`）
+        //   在服务端**一条都查不到**，正是这个原因（该用户 16:34~16:47 的记录从未上传）。
+        //
+        //   这里补一行紧凑文本进 [AppLog]（内存 500 行），随日志自动上传即可见。
+        //   ⚠ 只加日志、不动台账本身的写入逻辑（上面那段一字未改）；
+        //   ⚠ 文案控制在 120 字以内，别把 AppLog 的窗口挤满（3.14.168 降噪的教训）。
+        try {
+            val rssiTxt = if (item.rssi == 0) "--" else "${item.rssi}"
+            AppLog.add(
+                "[控制] ${item.cn}｜${item.via}｜${if (item.ok) "成功" else "失败"}｜" +
+                    "${item.detail.take(120)}｜${item.costMs}ms｜信号 ${rssiTxt}｜${item.trigger}｜${item.phone}"
+            )
+        } catch (_: Throwable) {}
     }
 
     fun load(ctx: Context): List<Item> {

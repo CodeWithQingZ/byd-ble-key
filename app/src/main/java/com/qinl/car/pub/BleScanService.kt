@@ -156,6 +156,40 @@ class BleScanService : Service() {
         const val SCAN_FAIL_GRACE_MS = 60 * 1000L
 
         /**
+         * ★★★ 3.14.183（日志实锤：17 用户 / 1254 次）：**扫描注册失败后的冷却**。
+         *
+         * ## 现场（`pub-logs`）
+         *   · `unbound-anon0003` 一次上传的 600 行里，**第 0~553 行全是同一条**
+         *     「✗ 蓝牙扫描注册失败（errorCode=2）」—— 5 秒内 550 条（38/89/160/195/68）；
+         *   · `249F8943D23B`（nubia NX809J）：113 条，与
+         *     「⚡ 检测到信号 → 切持续扫描」**交替**出现。
+         *
+         * ## 根因（两个条件同时成立才触发）
+         *   ① 该机型的蓝牙栈**拒绝注册**（errorCode=2 = 全系统最多 5 个扫描注册，已超限）；
+         *   ② `GattProbe.isConnected()` 在 true/false 之间抖动 ⇒ [startScanning] 的 while
+         *      每轮（500ms）在 [stopContinuousScan] / [ensureContinuousScan] 之间来回切；
+         *      每次切回都 `startScan` → 又被拒 → 又记一条日志 ⇒ **2 条/秒、永不停止**。
+         *   [ensureContinuousScan] 里 `continuous = true` 是在 `startScan` **之后无条件**设的
+         *   —— 系统拒绝走的是**异步回调**，同步这一层根本不知道失败，于是"假记住"了。
+         *
+         * ## 修法（只作用于「已经失败」的设备）
+         *   收到 `onScanFailed` 后进入本冷却：冷却期内 [ensureContinuousScan] /
+         *   [lowPowerWindowScan] **直接返回、不再调 startScan**；日志另按
+         *   [SCAN_FAIL_LOG_GAP_MS] 降噪（同一 errorCode 至少隔 30 秒才记一条）。
+         *
+         * ## 为什么「其他用户零影响」
+         *   正常设备**永远收不到 `onScanFailed`** ⇒ 冷却值恒为 0 ⇒ 全部门控恒为 false ⇒
+         *   行为与本版之前**完全一致**。冷却只在「注册确实被系统拒绝」的设备上生效，
+         *   而那些设备在此之前**本来就一条广播都没扫到过**，不存在"变差"。
+         *
+         * ⚠ 冷却到期后会自动再试一次（自然恢复），不是永久停扫。
+         */
+        const val SCAN_REG_FAIL_COOLDOWN_MS = 30 * 1000L
+
+        /** ★ 3.14.183：注册失败日志降噪 —— 同一 errorCode 至少隔这么久才记一条。 */
+        const val SCAN_FAIL_LOG_GAP_MS = 30 * 1000L
+
+        /**
          * ★★★ 3.14.36：**开扫后多久内一条广播都没有，就判定为「注册没真正投递」并重建**。
          *
          * 用户 22:33 截图核对：进程重启后 41 秒「尚未扫到 / 41s 内无广播」。
@@ -1272,6 +1306,10 @@ class BleScanService : Service() {
     @SuppressLint("MissingPermission")
     private fun ensureContinuousScan(adapter: BluetoothAdapter) {
         if (continuous) return
+        // ★★★ 3.14.183：**注册失败冷却期内不再尝试 startScan**（见 [SCAN_REG_FAIL_COOLDOWN_MS]）。
+        //   系统已明确拒绝注册，这里每 500ms 撞一次只会刷屏 + 打爆 relay。
+        //   正常设备永远收不到 `onScanFailed` ⇒ 冷却恒为 0 ⇒ 本行永不生效（零行为变化）。
+        if (System.currentTimeMillis() < scanRegFailCooldownUntil) return
         val scanner = adapter.bluetoothLeScanner ?: return
         try {
             scanner.startScan(inAppFilters(), scanSettingsContinuous, scanCallback)
@@ -1302,6 +1340,14 @@ class BleScanService : Service() {
      */
     @SuppressLint("MissingPermission")
     private suspend fun lowPowerWindowScan(adapter: BluetoothAdapter) {
+        // ★★★ 3.14.183：**注册失败冷却期内不注册，但仍照常跑一轮判定** ——
+        //   判定源是 GATT 连接态（不以广播为准），所以跳过扫描注册不影响判定；
+        //   而"继续调 startScan"只会被系统再拒一次、再刷一条日志（见 SCAN_REG_FAIL_COOLDOWN_MS）。
+        //   正常设备冷却恒为 0 ⇒ 本分支永不进入（零行为变化）。
+        if (System.currentTimeMillis() < scanRegFailCooldownUntil) {
+            evaluateProximity()
+            return
+        }
         stopContinuousScan(adapter)
         val scanner = adapter.bluetoothLeScanner ?: return
         val settings = ScanSettings.Builder()
@@ -1403,6 +1449,11 @@ class BleScanService : Service() {
     //   时我们既不知道、也不重建，表现就是「服务活着、通知正常、但永远扫不到车」。
     @Volatile private var lastScanFailCode = 0
     @Volatile private var lastScanFailAt = 0L
+
+    // ★★★ 3.14.183：注册失败**冷却到什么时候** + 失败日志上次落盘时刻
+    //   （见 [SCAN_REG_FAIL_COOLDOWN_MS] 的完整根因）。默认 0 = 从未失败 = 全部门控恒 false。
+    @Volatile private var scanRegFailCooldownUntil = 0L
+    @Volatile private var lastScanFailLogAt = 0L
 
     // ★★★ 3.14.36：「开扫零回调」这条规则已经重建过几次。收到任何广播即清零（见 onScanResult）。
     @Volatile private var warmupRebuildCount = 0
@@ -1530,9 +1581,15 @@ class BleScanService : Service() {
                 log("ℹ 蓝牙扫描已是相同注册（errorCode=1）→ 视为正常，不重建")
                 return
             }
+            val nowFail = System.currentTimeMillis()
             lastScanFailCode = errorCode
-            lastScanFailAt = System.currentTimeMillis()
+            lastScanFailAt = nowFail
             lastAnyCbAt = 0L
+            // ★★★ 3.14.183：**进入冷却** —— 冷却期内 [ensureContinuousScan] /
+            //   [lowPowerWindowScan] 都不再调 startScan。系统已经明确拒绝，
+            //   逐个撞墙只会 2 条/秒地刷日志、把日志窗口和 relay 一起打爆
+            //   （见 [SCAN_REG_FAIL_COOLDOWN_MS] 的完整根因与现场数据）。
+            scanRegFailCooldownUntil = nowFail + SCAN_REG_FAIL_COOLDOWN_MS
             val why = when (errorCode) {
                 2 -> "注册超限（系统同时只允许 5 个扫描）或权限不足"
                 3 -> "蓝牙栈内部错误"
@@ -1540,7 +1597,17 @@ class BleScanService : Service() {
                 5 -> "蓝牙硬件资源耗尽"
                 else -> "未知错误"
             }
-            log("✗ 蓝牙扫描注册失败（errorCode=$errorCode，$why）→ 稍后自动重建")
+            // ★★★ 3.14.183：日志降噪 —— 同一 errorCode 每 [SCAN_FAIL_LOG_GAP_MS] 只记一条。
+            //   改前实况：同一秒 195 条一模一样；`unbound-anon0003` 一次上传 600 行里
+            //   550 行是它，把版本号/机型/真正有用的行全挤出了上传窗口（relay 也被打爆）。
+            if (nowFail - lastScanFailLogAt >= SCAN_FAIL_LOG_GAP_MS) {
+                lastScanFailLogAt = nowFail
+                log(
+                    "✗ 蓝牙扫描注册失败（errorCode=$errorCode，$why）→ 已进入 " +
+                        "${SCAN_REG_FAIL_COOLDOWN_MS / 1000}s 冷却（冷却期内不再重试注册；" +
+                        "同一错误在此期间不重复记录）"
+                )
+            }
         }
     }
 
@@ -1825,7 +1892,27 @@ class BleScanService : Service() {
             // ★★★ 3.14.132（用户 2026-10-05 定案）：**不再有任何仲裁 / 兜底判据** ——
             //   有钥匙就试蓝牙；蓝牙不可用或失败 → 直接走云端。删掉的判据包括：
             //   座椅占用闸门、媒体蓝牙仲裁、CDM 复核、bleWorthTrying 三分支、媒体蓝牙闭环重发。
-            if (mac.isNotEmpty() && keyOk) {
+            //
+            // ★★★ 3.14.181（用户 2026-10-08 授权改法「B」）：**只给"走远锁车"补回一条最小判据** ——
+            //   **本机与车机当前根本没连上（GATT 探针未连接）时，不试蓝牙、直接走云端**。
+            //
+            //   现场依据（用户控制台账）：
+            //     16:47:09 锁车（自动·离开）蓝牙联动·失败 `关空调✗→熄火✗→关车窗✗→锁车✗` 123.2s · **-95 dBm**
+            //   走远锁车的触发本身就是"信号衰减 / 失联"；此刻若连都没连上，蓝牙直控还要先
+            //   重新建连 + 握手，弱信号下大概率失败，纯白等一次超时；而云端通道是通的 ⇒
+            //   直接走云端更快、更稳（手动路径 3.14.66 早就是这条判据，本次只是把它补回自动路径）。
+            //
+            //   ⚠ 三重保守设计，确保不倒退：
+            //     ① **只在锁车方向**（isUnlock == false）生效 —— 走近时人正在靠近、探针常在
+            //        重连间隙，用连接态判会误伤"车就在跟前"的秒级解锁；
+            //     ② **探针必须确实在运行**（`GattProbe.isRunning()`）才用它做判据 ——
+            //        探针没跑（异常状态）时保持原行为，绝不因判据缺数据把蓝牙整条挡掉；
+            //     ③ 判据与界面角标 / 手动路径同源（都是 GATT 连接态），不另起一套。
+            val gattRunning = try { GattProbe.isRunning() } catch (_: Throwable) { false }
+            val gattConn = try { GattProbe.isConnected() } catch (_: Throwable) { true }
+            val skipBleFar = !isUnlock && gattRunning && !gattConn
+
+            if (mac.isNotEmpty() && keyOk && !skipBleFar) {
                 // 直控期间挂起靠近判定（actionBusy），避免 GATT 占用期被误判。
                 beginAction()
                 var bleOk = false
@@ -1884,8 +1971,13 @@ class BleScanService : Service() {
                     costMs = System.currentTimeMillis() - t0,
                     trigger = trig, rssi = rssiForLog(), phone = phoneSt))
             } else {
-                log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙不可用" +
-                    "（${if (mac.isEmpty()) "未发现车钥匙" else "钥匙未授权"}），跳过蓝牙直接走云端")
+                val whyBle = when {
+                    mac.isEmpty() -> "未发现车钥匙"
+                    !keyOk -> "钥匙未授权"
+                    // ★ 3.14.181（改法「B」）：走远时连都没连上 —— 试蓝牙只会白等一次超时。
+                    else -> "车机未连接（已远离）"
+                }
+                log("自动${if (isUnlock) "解锁" else "锁车"} → 蓝牙不可用（$whyBle），跳过蓝牙直接走云端")
             }
 
             // ── 云端兜底 ──

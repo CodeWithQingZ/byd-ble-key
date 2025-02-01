@@ -146,6 +146,8 @@ b{font-weight:600}
   padding-right:6px;              /* 与右侧胶囊留一道缝，别贴脸 */
 }
 .hero-name{font-size:24px;font-weight:600;letter-spacing:.3px}
+/* ★★★ 3.14.180：长按车型名（3 秒）改名字的按住反馈。纯视觉，不参与任何判定。 */
+.hero-name.holding{opacity:.7;transform:scale(.96);transition:none}
 .hero-plate{
   display:inline-block;margin-top:8px;padding:4px 12px;border-radius:10px;
   font-size:12px;font-weight:600;letter-spacing:1.5px;
@@ -731,6 +733,18 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   transition:border-color .15s;
 }
 .fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+/* ★ 3.14.184：控制 PIN 的「显示/隐藏」小控件。
+   ⚠ 它是 .fld 内的绝对定位小图标，**绝不能带 .btn 类**（.btn 有 width:100%，
+     会把这一行撑坏 —— 车机名被挤成竖排那次事故就是这个原因）。 */
+.pinbox{position:relative;flex:1;display:flex;min-width:0}
+.pinbox input{padding-right:42px}
+.pin-eye{
+  position:absolute;right:10px;top:50%;transform:translateY(-50%);
+  width:26px;height:26px;display:flex;align-items:center;justify-content:center;
+  font-style:normal;font-size:15px;line-height:1;color:var(--muted);
+  cursor:pointer;user-select:none;-webkit-user-select:none;
+}
+.pin-eye.on{color:var(--accent)}
 .hint{font-size:12.5px;color:var(--muted);margin-top:12px;min-height:18px;line-height:1.55}
 .hint.ok{color:var(--ok)}.hint.err{color:var(--danger)}
 
@@ -1046,3 +1060,17 @@ body.ble-live .ble-badge{
 .bt-name em{font-style:normal;font-size:12px;color:var(--ok);margin-left:6px}
 .bt-mac{font-size:12px;color:var(--muted);flex:none;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+/* ═══ ★ 3.14.177 锁车动作多选（锁车必选 · 关空调/熄火/关车窗可多选）═══ */
+/* 用户 2026-10-08：「这个按钮不要做成简单的开启和关闭。要做成多选项 ——
+   锁车是必选项，剩下的三个按钮是多选项。」
+   · .locksteps 一行放不下就自动换行（窄屏也不挤）；
+   · .locked（锁车那项）用弱化色 + disabled，一眼看出"取消不了"。
+   ⚠ 判据/落盘全在原生侧（CredentialManager.lockSteps），这里只管长什么样。 */
+.locksteps{display:flex;flex-wrap:wrap;gap:9px 20px;margin:7px 0 3px;padding:1px 0}
+.lstep{display:flex;align-items:center;gap:8px;font-size:14px;
+  color:var(--txt);cursor:pointer;-webkit-user-select:none;user-select:none}
+.lstep input[type=checkbox]{width:18px;height:18px;flex:none;margin:0;
+  accent-color:#3b82f6;cursor:pointer}
+.lstep.locked{color:var(--muted);cursor:default}
+.lstep.locked input[type=checkbox]{cursor:default;opacity:.7}

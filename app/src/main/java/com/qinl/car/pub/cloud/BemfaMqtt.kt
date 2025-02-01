@@ -115,14 +115,44 @@ object BemfaMqtt {
         "carflash006" to listOf(mapOf("action" to "flash")),
         "carfind006" to listOf(mapOf("action" to "find")),
         "cardoor006" to listOf(mapOf("action" to "unlock")),
-        // 锁车链：先熄火 → 再关窗 → 最后落锁（顺序不能乱，否则云端回 283）
-        "carlock006" to listOf(
-            mapOf("action" to "off"),
-            mapOf("action" to "windows"),
-            mapOf("action" to "lock"),
-        ),
+        // ★★★ 3.14.177（用户 2026-10-08：「锁车四联动。必须要保证蓝牙云端小爱这三个控制指令
+        //   都是这个按钮控制」）：**carlock006 从这张静态表里移除了** ——
+        //   它原来是**硬编码的三步**（off → windows → lock），完全不读界面配置，
+        //   所以用户在界面上改锁车动作，小爱这条路根本不听（"三边统一"卡就卡在这）。
+        //   现在改由 [actsFor] 走 [lockChainActs] **每次实时按配置生成**。
         "carwin006" to listOf(mapOf("action" to "windows")),
     )
+
+    /** ★ 3.14.177：锁车那条 topic —— 从静态表移出、改为动态生成（见 [lockChainActs]）。 */
+    private const val TOPIC_LOCK = "carlock006"
+
+    /**
+     * ★★★ 3.14.177：锁车链的**动态**动作表 —— 每次收到指令现从
+     * [CredentialManager.lockSteps] 算，与蓝牙 / 云端两条通道共用**同一份**界面配置。
+     *
+     *   · 勾了关空调 / 熄火 / 关车窗 → 按「关空调 → 熄火 → 关车窗」的**固定顺序**下发；
+     *   · **锁车永远在最后**（必选，不受配置影响）；
+     *   · 三个都没勾 → 只有一条 `lock`（等价于旧开关的"只锁车"）。
+     *
+     * ⚠ 顺序不能乱：云端「关车窗」要求车辆**已熄火**，否则固定回 code=283。
+     *   固定顺序由 [CredentialManager.lockSteps] 保证，这里只管映射成动作表。
+     */
+    private fun lockChainActs(): List<Map<String, String>> {
+        val steps = CredentialManager.lockSteps()
+        return buildList {
+            if (steps.contains("ac_off")) add(mapOf("action" to "ac_off"))
+            if (steps.contains("off")) add(mapOf("action" to "off"))
+            if (steps.contains("windows")) add(mapOf("action" to "windows"))
+            add(mapOf("action" to "lock"))          // ★ 必选：永远在
+        }
+    }
+
+    /**
+     * ★ 3.14.177：取某主题要执行的动作表。
+     * 只有锁车那条 topic 是**动态**的（因为它受界面多选配置控制），其余查静态表。
+     */
+    private fun actsFor(topic: String): List<Map<String, String>>? =
+        if (topic == TOPIC_LOCK) lockChainActs() else TOPIC_ACTIONS[topic]
 
     /**
      * ★ 3.14.102：**只认「开」**。
@@ -303,7 +333,20 @@ object BemfaMqtt {
                 val ca = readPacket(inp)
                 if (ca == null || ca.type != 2) throw java.io.IOException("CONNACK 不对：${ca?.type}")
 
-                for (t in TOPIC_ACTIONS.keys) {
+                // ★★★ 3.14.191（2026-10-08，用户「每次都有一个卡片离线」）：**订阅清单要把锁车那条补回来**。
+                //   `TOPIC_ACTIONS` 只有 11 条（`carlock006` 在 3.14.177 为「锁车动作可多选、
+                //   走 `lockChainActs()` 动态生成」被**移出了静态表**），而这里原来只遍历
+                //   `TOPIC_ACTIONS.keys` ⇒ **`carlock006` 从来没被 SUBSCRIBE 过**。
+                //   后果有两层，第二层更严重：
+                //     ① 巴法云/小爱里「锁车」那张卡片**永远显示离线**（订阅状态就是它的在线判据）
+                //        —— 用户报的「每次都有一个卡片离线」就是它，而且是**稳定复现的那一个**；
+                //     ② **小爱说「锁车」时车机侧根本收不到那条 on**（没订阅＝不入站），
+                //        锁车指令整条失效。
+                //   证据：日志里「小爱语音已在线（**12** 个主题）」是 177 以前（含 carlock006），
+                //         「（**11** 个主题）」是 177 以后；且 177+ 的机器**再没有任何**
+                //         `carlock006 收到「on」` 记录（最后一条在 v3.14.174 的 `385CFB036BDF`）。
+                //   ⚠ 动作仍然走 `actsFor()`（锁车那条动态生成），这里只是**订阅**，两件事别混。
+                for (t in TOPIC_ACTIONS.keys + TOPIC_LOCK) {
                     out.write(subscribePacket(t, nextPacketId())); out.flush()
                     // ★★★ 3.14.168：**SUBACK 必须核**。
                     //   原来这里 `readPacket(inp)` 连返回值都不看 —— 订阅阶段连接被对端关掉时
@@ -316,7 +359,7 @@ object BemfaMqtt {
                 }
                 connected = true
                 connAt = System.currentTimeMillis()
-                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size} 个主题）", quiet)
+                setState(true, "小爱语音已在线（${TOPIC_ACTIONS.size + 1} 个主题）", quiet)
 
                 // ★ 3.14.101：连续无回包轮数。收到**任何**报文就清零，
                 //   连续 DEAD_ROUNDS 轮（每轮 SO_TIMEOUT_MS）什么都没有 ⇒ 判定僵尸连接。
@@ -396,7 +439,8 @@ object BemfaMqtt {
         // ★★★ 3.14.66：**没配置的主题也记一条**。
         //   原来 `?: return` 静默丢掉 —— 万一用户那边小爱/米家的主题名跟我们表里的对不上，
         //   现象就是"喊了没反应、日志里一条都没有"，根本没法排查。现在原文留痕。
-        val acts = TOPIC_ACTIONS[topic]
+        // ★ 3.14.177：走 [actsFor] —— 锁车那条 topic 每次现按界面配置生成，其余查静态表。
+        val acts = actsFor(topic)
         if (acts == null) {
             AppLog.add("小爱语音：收到未配置的主题「$topic」=「$text」，已忽略（主题名对不上？）")
             return

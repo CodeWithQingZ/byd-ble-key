@@ -22,9 +22,9 @@
       <button class="icon-btn" id="btnTheme" title="切换主题（深/浅/跟随系统）">
         <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 109 9 7 7 0 01-9-9z"/></svg>
       </button>
-      <button class="icon-btn" id="btnRefresh" title="刷新车况">
-        <svg viewBox="0 0 24 24"><path d="M17.6 6.4A8 8 0 106 18.9l1.4-1.4A6 6 0 1118 12h-2.5l3.5 3.5L22.5 12H20a8 8 0 00-2.4-5.6z"/></svg>
-      </button>
+      <!-- ★★★ 3.14.176 → 3.14.177（用户 2026-10-08：「右上角的刷新按钮取消。
+           因为我们采用的是下拉刷新和自动刷新，没必要要它了。」）：顶栏「刷新」图标整块删除。
+           刷新入口保留两条（都在）：下拉 90px 主动刷新、控车/保存后自动刷新。 -->
     </div>
   </header>
 
@@ -333,12 +333,17 @@
         <div class="ble-name" id="bleName">BYD 车钥匙</div>
         <div class="ble-mac" id="bleMac">未发现设备</div>
         <div class="ble-rssi" id="bleRssi">-- dBm</div>
-      </div>
-
-      <!-- 信号距离尺 -->
-      <div class="card">
-        <div class="sec-inline">信号距离尺</div>
-        <div class="ruler">
+        <!-- ★★★ 3.14.177（用户 2026-10-08：「把蓝牙信号距离尺放到蓝牙信号球下面。
+             信号球上面的已连接变成已远离或者是已接近或者是安全区域，
+             然后就可以去掉当前状态这个了」）：
+             ① 距离尺整块**从原独立卡片并进这张卡**（信号球的正下方，去掉它的卡片标题）；
+             ② 环形文字（#bleRingTxt）改说**靠近判定结果**（已靠近 / 已远离 / 安全区域）；
+             ③ 原「当前状态」行（#bleStateTxt）**删除** —— 与 ② 说的是一件事，留着只是重复。
+             ⚠ 连接与否不丢：「立即连接 / 已连接」按钮 + 圆环的 .on 视觉仍在表达它。 -->
+        <!-- ⚠ margin-top 必须 ≥ 34px：`.ruler-mark` 是 `top:-28px` 的绝对定位（标记文字画在
+             尺条**上方**）—— 原来它是独立卡片、上方有标题挡着看不出来，并进本卡后上方就是
+             「-62 dBm」那行，间距不够两个就叠在一起（真渲染截图里一眼看出来）。 -->
+        <div class="ruler" style="margin-top:36px">
           <div class="ruler-bar">
             <div class="ruler-fill" id="rulerFill"></div>
             <div class="ruler-mark" id="rulerEnter" style="left:20%"><span>进入</span></div>
@@ -346,7 +351,6 @@
           </div>
           <div class="ruler-scale"><span>近</span><span>中</span><span>远</span></div>
         </div>
-        <div class="kv"><span class="kv-k">当前状态</span><span class="kv-v" id="bleStateTxt">安全区域</span></div>
       </div>
 
       <!-- 钥匙状态 -->
@@ -358,27 +362,12 @@
              用户一眼就知道自己的车该走哪种方案（老钥匙 / DK 新钥匙），不用猜也不用问。 -->
         <div class="kv"><span class="kv-k">本车协议族</span><span class="kv-v" id="btProto">扫码后自动识别</span></div>
         <div class="hint" id="btProtoHint"></div>
-        <!-- ★★★ 3.14.167：**老钥匙手机号（手填兜底）** —— 只有老钥匙用户可能用到。
-             起因：云端偶尔不给 `shared_bt_phone`（或只给过被污染的候选），此时 uid11 会退化成
-             identifier(superId) 前 11 位 ⇒ 车机 code=40（本车实测此路必拒）。
-             这里让用户手填一次「车主账号的手机号」，填完永久生效（写进 uid11 首选，不用重扫码）。
-             ⚠ 留空保存**不会**清掉已存值（防手滑抹掉好号）。 -->
-        <!-- ⚠ 这里**不用 `.fld`** —— 它的 `.fld span{width:80px}` 是写死的，长标签会被挤成竖排。 -->
-        <!-- ★★★ 3.14.170：整块**按协议显隐** —— DK 新钥匙用户**看不到**这一块。
-             用户 2026-10-07：「新老钥匙不是你自己能区分吗？为什么新钥匙也会有这个界面？」
-             规则（app.js renderBle）：fam==='0'（老钥匙）或 fam===''（还没识别）→ 显示；
-             fam 其他值（DK 新钥匙）→ 隐藏。**「🔑 扫码授权钥匙」按钮不在此容器内，始终可见。** -->
-        <div id="blePhoneBox">
-          <div style="margin-top:12px;padding:11px 0;border-bottom:1px solid var(--line)">
-            <div style="font-size:13.5px;color:var(--muted);font-weight:500;margin-bottom:8px">老钥匙手机号（连不上蓝牙时才需要填）</div>
-            <input id="cfBlePhone" placeholder="11 位手机号，例 13800138000" inputmode="numeric" maxlength="11" autocomplete="off" spellcheck="false"
-              style="width:100%;box-sizing:border-box;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;color:var(--txt);font-size:14px;font-family:inherit;outline:none">
-          </div>
-          <div class="ble-actions" style="margin-top:8px">
-            <button class="btn btn-ghost" id="btnBlePhoneSave">保存手机号</button>
-          </div>
-          <div class="hint" id="blePhoneHint">车是<b>老钥匙</b>（较早的蓝牙钥匙）且一直连不上时：填上「车主账号那个手机号」→ 点保存，立刻生效，不用重扫码。</div>
-        </div>
+        <!-- ★★★ 3.14.179（用户 2026-10-08：「老用户现在不输手机号码也可以了。输入手机号码兜底的那个。
+             输入框取消吧。」）：原「老钥匙手机号（手填兜底）」整块**已删除**
+            （3.14.167 加、3.14.170 加按协议显隐）。
+             ⚠ **只删界面入口，不动存储与链路** —— 老用户此前手填过的号码仍留在
+             [CredentialManager.BLE_WATCH_PHONE]，[LegacyBleFrames] 的 uid 候选链照旧优先用它，
+             扫码头 / 云端下发的号码也照旧生效。删掉的只是"让用户自己填"这个兜底入口。 -->
         <!-- ★ 3.14.82：原「🔢 蓝牙码表自检」按钮 + 结果面板已删除（用户：没用）。 -->
         <!-- ★★★ 3.14.96：**恢复「🔑 扫码授权钥匙」入口** —— 依据是实机铁证，不是偏好：
              全历史里蓝牙认证只成功过一次（09-30 20:21:55 trunk_open），那把 dk=E58434
@@ -415,11 +404,25 @@
           <span class="switch" id="swNear"><i></i></span></div>
         <div class="kv switch-row"><span class="kv-k">离开自动锁车</span>
           <span class="switch" id="swFar"><i></i></span></div>
-        <!-- ★★★ 3.14.150（用户 2026-10-06：「把上锁4联动做个开关 用户可以自由选择。
-             如果打开 那么上锁指令，蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」）：
-             这一枚开关**同时**管蓝牙与云端两条上锁通道，避免一边四联动一边单锁。 -->
-        <div class="kv switch-row"><span class="kv-k">锁车四联动</span>
-          <span class="switch" id="swLockChain"><i></i></span></div>
+        <!-- ★★★ 3.14.177（用户 2026-10-08：「锁车四联动。必须要保证蓝牙云端小爱这三个控制指令
+             都是这个按钮控制。并且这个按钮不要做成简单的开启和关闭。要做成多选项 ——
+             锁车是必选项，剩下的三个按钮是多选项。」）：
+             3.14.150 那枚单开关（#swLockChain，开=四联动/关=只锁车）换成**一组多选项**：
+               · 锁车 —— 恒选、不可取消（disabled）；
+               · 关空调 / 熄火 / 关车窗 —— 三个自由勾选（可全不选 = 只锁车）。
+             这一组同时决定**三条控制通道**的锁车行为，三边读的是同一份配置：
+               · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]
+               · 云端 —— [com.qinl.car.pub.CloudLockChain.chain]
+               · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
+                 （★ 3.14.177 前它是**硬编码三步、完全不读配置** —— 三链统一的关键就在这）。 -->
+        <div class="kv" style="margin-bottom:2px"><span class="kv-k">锁车动作</span>
+          <span class="kv-v" style="font-size:13px;color:var(--muted)">锁车必选 · 其余可多选</span></div>
+        <div class="locksteps" id="lockSteps">
+          <label class="lstep locked"><input type="checkbox" data-step="lock" checked disabled><span>锁车（必选）</span></label>
+          <label class="lstep"><input type="checkbox" data-step="ac_off"><span>关空调</span></label>
+          <label class="lstep"><input type="checkbox" data-step="off"><span>熄火</span></label>
+          <label class="lstep"><input type="checkbox" data-step="windows"><span>关车窗</span></label>
+        </div>
         <div class="hint" id="lockChainHint"></div>
         <!-- ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
              只管「上锁后云端复核发现没锁上」那条**循环告警铃**。
@@ -509,17 +512,31 @@
         <div class="kv" id="cfgQueue"><span class="kv-k">控车队列</span><span class="kv-v">--</span></div>
         <label class="fld"><span>比亚迪账号</span><input id="cfUser" placeholder="手机号 / 邮箱" autocomplete="off"></label>
         <label class="fld"><span>比亚迪密码</span><input id="cfPass" type="password" placeholder="比亚迪 App 登录密码" autocomplete="off"></label>
-        <label class="fld"><span>控制 PIN</span><input id="cfPin" type="password" placeholder="6 位远程控制 PIN" inputmode="numeric" autocomplete="off"></label>
+        <!-- ★★★ 3.14.184（2026-10-08 查证「官方同 PIN 能过、我们回 code=16」）：
+             ① 去掉 `inputmode="numeric"` —— 部分国产输入法在该提示下会**强制数字键盘并过滤非数字**，
+                用户的 PIN 若含字母就直接输不进去/被吞；
+             ② 加「显示/隐藏」眼睛：PIN 是密码框，用户看不到自己输了什么、输错也无从发现。
+                （全角数字这类"看着一样、md5 不同"的输入，只有让他自己看一眼才能立刻发现。）
+             ⚠ 用 div/i 而不是 span：`.fld span` 有固定 80px 宽，会把这个小控件撑坏。 -->
+        <label class="fld"><span>控制 PIN</span>
+          <div class="pinbox">
+            <input id="cfPin" type="password" placeholder="6 位远程控制 PIN" autocomplete="off">
+            <i class="pin-eye" id="cfPinEye" title="显示 / 隐藏">👁</i>
+          </div>
+        </label>
         <!-- ★ 3.14.72：车辆 VIN 输入框**整体删除** —— 登录后云端随「车辆列表」自动下发，
              不该让用户去抄 17 位车架号。VIN 由 BydLocal 在首次云会话时自动取回并加密落盘。 -->
-        <label class="fld"><span>巴法云 UID</span><input id="cfBemfa" type="password" placeholder="32 位私钥 UID（小爱语音用，不填就不启用）" autocomplete="off"></label>
+        <!-- ★★★ 3.14.177（用户 2026-10-08：「把巴法云 UID 放到小爱卡片这里。因为这个如果
+             用户不选择开启小爱功能的话，他不用填。放到上面容易影响用户判断。」）：
+             「巴法云 UID」输入框**整体移到下面的「小爱卡片」卡内**（见该卡）。
+             这里只剩比亚迪账号三件套 —— 一个「不用小爱就完全看不到」的字段，
+             不该挤在登录凭据中间。 -->
         <button class="btn btn-primary" id="btnSaveCfg">保存并测试连接</button>
         <div class="hint" id="cfgHint"></div>
-        <!-- ★ 本地化后没有服务器日志可翻了，这个按钮把整条链路的真实返回摊开，
-             车况取不到时点它，结果填到下面的日志框里，复制发作者即可定位。 -->
-        <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-ghost" id="btnDiag">🔍 诊断（车况取不到时点它）</button>
-        </div>
+        <!-- ★★★ 3.14.177（用户 2026-10-08：「诊断 车况获取不到点他 这个按钮取消，
+             相关代码已删除。只记录日志供上传」）：整块诊断按钮 + 结果回填逻辑**全部删除**。
+             车况取不到这件事已由「日志自动上传」覆盖 —— 失败现场会自动进作者端，
+             不再需要用户手动点一下再把文本复制出来发出来。 -->
       </div>
 
       <!-- ★★★ 2026-10-02（用户：「巴法云 ID 配置之后下面应该有个设置界面，他想点配置几个卡片，
@@ -529,50 +546,43 @@
            卡名固定（原生 BemfaCards.ALL，与 cloud/qinl_actions.py 的 CARD_NAMES 逐字一致）；
            云端已存在的卡一律跳过不覆盖 —— 所以小爱训练里的绑定永远不会失效。 -->
       <div class="card" id="cardCards">
-        <div class="sec-inline">小爱卡片<span class="chan-tag" id="tagCards">未开启</span></div>
-        <div class="hint">
-          勾选要用的卡片 → 点「开启所选」，App 直接在你巴法云账号里建好这些设备卡；
-          建完到 <b>米家 → 我的 → 其他平台设备 → 添加「巴法」</b> 就能看到卡片。
-          <b>卡名固定不变</b>（改了小爱自定义训练里的绑定就全废）。关闭会删掉卡片，再开启按原名字重建。
+        <div class="sec-inline">小爱卡片
+          <span class="chan-tag" id="tagCards" title="点这里展开 / 收起小爱卡片设置">未开启</span>
         </div>
-        <div id="cardList"></div>
-        <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-primary" id="btnCardsOn">开启所选</button>
-          <button class="btn btn-ghost" id="btnCardsOff">关闭（删除）</button>
-          <button class="btn btn-ghost" id="btnCardsFresh">刷新状态</button>
+        <!-- ★★★ 3.14.177（用户 2026-10-08：「APP 刚安装后小爱这个卡片是不展示的。
+             我们已经有未开启这种标签，点击未开启这个标签才展示这个卡片」）：
+             整张卡的**内容**默认折叠（`hidden`），只留标题 + 状态标签；
+             点标签展开。**不用小爱的用户永远看不到那一堆设置**，不再干扰判断。
+             另外「巴法云 UID」也搬进这里（用户：「不选择开启小爱功能的话，它不用填」）。
+             ⚠ 折叠只影响显示 —— 里面的输入框始终在 DOM 里，`saveConfig` 照常读到它的值，
+               不会因为"没展开"就把已存的 UID 清掉。 -->
+        <div id="cardsBody" hidden>
+          <label class="fld"><span>巴法云 UID</span><input id="cfBemfa" type="password" placeholder="32 位私钥 UID（小爱语音用，不填就不启用）" autocomplete="off"></label>
+          <div class="hint">
+            勾选要用的卡片 → 点「开启所选」，App 直接在你巴法云账号里建好这些设备卡；
+            建完到 <b>米家 → 我的 → 其他平台设备 → 添加「巴法」</b> 就能看到卡片。
+            <b>卡名固定不变</b>（改了小爱自定义训练里的绑定就全废）。关闭会删掉卡片，再开启按原名字重建。
+          </div>
+          <div id="cardList"></div>
+          <div class="ble-actions" style="margin-top:10px">
+            <button class="btn btn-primary" id="btnCardsOn">开启所选</button>
+            <button class="btn btn-ghost" id="btnCardsOff">关闭（删除）</button>
+            <button class="btn btn-ghost" id="btnCardsFresh">刷新状态</button>
+          </div>
+          <div class="hint" id="cardsHint">填好上面的巴法云 UID 并保存后，点「刷新状态」。</div>
         </div>
-        <div class="hint" id="cardsHint">填好上面的巴法云 UID 并保存后，点「刷新状态」。</div>
       </div>
 
-      <!-- ★★★ 3.14.173：日志口径再变 —— **所有用户**都自动上传：
-           3.14.166 起只对老钥匙用户自动上传；3.14.173（用户 2026-10-08）扩到**所有用户**，
-           并新增「**解锁失败**」（蓝牙 / 云端两条路）当场触发 —— 这两条正是用户反馈最多、
-           最需要现场的场景。频率：启动 90 秒后首次、之后每 6 小时一次、解锁/链路失败当场再传一次；
-           仍有 1 小时防刷闸。上传按**用户（设备标识）分开存放**，不会混在一起。
-           ★ 上传那一份在 LogUploader.sanitize 里已对**手机号 / VIN 打码**（明文 HTTP 通道）。 -->
-      <div class="card">
-        <div class="sec-inline">运行日志</div>
-        <div class="hint">日志保存在手机本机（保留 7 天）。<br>
-          App 会在后台<b>自动上传</b>运行日志 —— 启动后一次、之后每 6 小时一次，
-          <b>蓝牙解锁失败</b>或<b>云端解锁失败</b>时再立刻传一次，用来定位「解锁慢 / 解锁不了」这类问题。<br>
-          上传的只有日志本身（<b>手机号、车架号已打码</b>），并带<b>你这台车的蓝牙标识</b>（按用户分开存放）用来区分是谁传的。<br>
-          想主动请作者帮看，点下面的「上传日志」即可。<br>
-          <span style="opacity:.75">（手机用 4G/5G 流量时可用；<b>纯 IPv4 的老 WiFi 可能发不出去</b>，换成流量再试。）</span></div>
-        <div class="kv" id="kvLogUp"><span class="kv-k">日志上传</span><span class="kv-v">--</span></div>
-        <div class="fld-row" style="display:flex;gap:8px">
-          <label class="fld" style="flex:2"><span>接收地址 / URL（留空 = 用内置）</span><input id="cfLogHost" placeholder="内置作者地址（留空即用），也可填你自己的" autocomplete="off" spellcheck="false"></label>
-          <label class="fld" style="flex:1"><span>端口</span><input id="cfLogPort" placeholder="8799" inputmode="numeric" autocomplete="off"></label>
-        </div>
-        <textarea id="logBox" class="logbox" readonly rows="6" placeholder="点「读取」载入最近日志"></textarea>
-        <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-ghost" id="btnLogRead">读取</button>
-          <button class="btn btn-ghost" id="btnLogCopy">复制全部</button>
-          <button class="btn btn-primary" id="btnLogUp">上传日志</button>
-          <!-- ★ 3.14.158（用户：「运行日志加清空按钮」）：清掉本机日志
-               （内存 + 落盘文件 + 待上传队列），不影响已经上传到作者端的历史。 -->
-          <button class="btn btn-ghost" id="btnLogClear">清空</button>
-        </div>
-      </div>
+      <!-- ★★★ 3.14.177（用户 2026-10-08：「运行日志，前台的卡片全部去掉。用户基本用不到这种。
+           保留后台记录和自动上传」）：整张「运行日志」卡片**删除**（含 读取 / 复制全部 /
+           上传日志 / 清空 四个按钮、接收地址与端口两个输入框、日志文本框、上传状态行）。
+
+           ★ 只删**前台入口**，后台链路一条不少：
+             · AppLog 照常记录、落盘（保留 7 天）；
+             · LogUploader 照常自动上传 —— 启动 90 秒后首次、之后每 6 小时一次，
+               <b>蓝牙/云端解锁失败</b>时当场再传一次（3.14.173 起覆盖**所有用户**）；
+             · 上传内容照常在服务端 sanitize（手机号 / 车架号打码）。
+           ⇒ 用户看不到、也不用管这一块，出问题时作者端照样拿得到现场。 -->
 
       <div class="card">
         <div class="sec-inline">保活</div>
@@ -616,14 +626,10 @@
         </div>
       </div>
 
-      <div class="card">
-        <div class="sec-inline">外观</div>
-        <div class="chips" id="chipTheme">
-          <button class="chip" data-v="system">跟随系统</button>
-          <button class="chip" data-v="dark">深色</button>
-          <button class="chip" data-v="light">浅色</button>
-        </div>
-      </div>
+      <!-- ★★★ 3.14.177（用户 2026-10-08：「外观选项这个卡片去掉。因为在 APP 上面的
+           标签页是可以控制的，所以这个标签页纯粹是多余」）：卡内那组三选一 chips
+           （#chipTheme）**删除**。主题切换的唯一入口 = 顶栏那颗 🌙 图标（#btnTheme）：
+           点一下按「跟随系统 → 深色 → 浅色」循环。 -->
 
       <div class="card">
         <div class="sec-inline">使用教程</div>
@@ -645,27 +651,12 @@
         <div class="kv"><span class="kv-k">性质</span><span class="kv-v">个人测试版</span></div>
         <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">lele</span></div>
         <div class="kv"><span class="kv-k">联系方式</span><span class="kv-v">your@email.com</span></div>
-        <div class="about-author">
-          <p><b>关于作者 · lele</b></p>
-          <p>本项目<b>完全公益免费</b>，不收取任何费用，也没有任何隐藏收费项。</p>
-          <p>App <b>不会偷偷收集任何东西</b>：不读通讯录、相册、短信，也不记录你的位置轨迹。
-             你的比亚迪账号、蓝牙钥匙等敏感信息，全部只保存在<b>你自己的手机</b>上（加密存储），
-             控车时是 App <b>直接跟比亚迪官方云端通信</b>，不经过作者。</p>
-          <!-- ★★★ 3.14.155：加了「自动检测更新」之后，旧口径（声称数据完全不落任何服务器）已不成立
-               —— 自动检查会主动连作者端。必须如实写清联网点，别糊弄用户。
-               ★★★ 3.14.166：又加了「老钥匙用户自动上传日志」—— 联网点由两处变三处，照样如实写。
-               ★★★ 3.14.173：自动上传的范围由「仅老钥匙用户」扩到**所有用户**，
-                 并新增「解锁失败（蓝牙/云端）当场触发」。口径同步改写，别让文案落后于实现。 -->
-          <p>只有三处会连到作者这边，而且<b>都跟你讲清楚了</b>：<br>
-             ·「上传日志」——<b>你自己点</b>才会把运行日志（含车机蓝牙标识）发出去，用来帮作者查问题；<br>
-             ·「日志自动上传」——<b>所有用户</b>：启动后、每 6 小时，以及<b>每次解锁失败</b>
-               （蓝牙解锁失败 / 云端解锁失败）时，自动上传运行日志
-               （<b>手机号、车架号已打码</b>，不含账号密码），按用户分开存放，用来帮作者修「解锁慢 / 解锁不了」的问题；<br>
-             ·「检查更新」——启动时自动查一次有没有新版本（<b>只读取</b>版本号和更新说明，不上传任何东西），
-               有新版会提醒你，<b>更不更新完全随你</b>。</p>
-          <p>除此之外，没有任何后台上报。代码干什么、数据去哪，全部清清楚楚。</p>
-          <p>如果它帮到了你，欢迎分享给身边的朋友。有问题或建议随时联系我：
-             <b>your@email.com</b></p>
+        <!-- ★★★ 3.14.177（用户 2026-10-08：「关于作者这个标签页设置成一个按钮。
+             点击关于作者之后再弹出下面整个一长串的这些文字」）：
+             那几段长文（原来的 `.about-author` 块）**移进弹层**（见文件末尾 sheetAbout），
+             这里只留一枚按钮。设置页因此短了一屏，想看的用户点一下就能看到全文。 -->
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-primary" id="btnAboutAuthor">关于作者</button>
         </div>
       </div>
     </section>
@@ -735,6 +726,22 @@
   </div>
 </div>
 
+<!-- ★★★ 3.14.180（用户 2026-10-08：「车型 长按3秒后就能自定义」）：
+     长按顶栏车型名 3 秒打开这里。改完只在本机显示（存原生 CredentialManager），
+     不参与任何协议/判定；「恢复默认」= 清掉自定义值，回落云端下发的车型名。 -->
+<div class="sheet" id="sheetCarName" hidden>
+  <div class="sheet-card">
+    <div class="sheet-title">🚗 自定义车型名称</div>
+    <div class="sheet-sub">起个你喜欢的名字，只显示在本机（不影响车况与控车）。</div>
+    <label class="fld"><span>车型名称</span><input id="cfCarName" maxlength="24" placeholder="例如：我的小迪 / 秦L / 小白" autocomplete="off"></label>
+    <div class="hint" id="carNameHint">最多 24 个字；留空保存 = 用云端下发的车型名。</div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnCarNameCancel">取消</button>
+      <button class="btn btn-primary" id="btnCarNameSave">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- 使用教程弹层（图文说明） -->
 <div class="sheet" id="sheetTutorial" hidden>
   <div class="sheet-card" style="max-height:86vh;overflow-y:auto">
@@ -763,9 +770,11 @@
       </div></div>
       <div class="t-step"><div class="t-num">4</div><div>
         <b>自动化开关（蓝牙页 → 自动化）</b>
-        <p>四枚开关，按需开：</p>
+        <p>走近 / 离开两枚开关，再下面是<b>锁车动作多选</b>：</p>
         <p>· <b>走近自动解锁</b> / <b>离开自动锁车</b> —— 蓝牙判定你在附近还是走远；</p>
-        <p>· <b>锁车四联动</b>（默认开）—— 开：上锁时先关空调 → 熄火 → 关车窗 → 再锁车（蓝牙和云端都一样）；关：只发一条锁车指令；</p>
+        <p>· <b>锁车动作</b>（多选）—— <b>锁车必选</b>（不可取消）；<b>关空调 / 熄火 / 关车窗</b>三个按需勾选。<br>
+           这一份设置<b>三条通道共用</b>：蓝牙、云端、小爱语音（喊小爱锁车）都照它执行，不会一边联动一边单锁。
+           三个都不勾 = 只发一条锁车指令。（老版本只有"开 / 关"两态，升级后照旧：原来开着=默认全勾，原来关着=只有锁车。）</p>
         <p>· <b>锁车失败告警音</b>（默认开）—— 上锁后 App 会在 1 分钟后向云端复核，若发现<b>没锁上</b>就循环响铃 + 通知栏提醒，点通知里的「停止告警」可关。不想被一直吵就关掉它（<b>关掉只是静音，通知照发</b>）。</p>
         <p>下面「触发阈值」能调进入/离开的距离档位与去抖次数 —— 车机信号弱（穿墙、放口袋）时把它调松一点。</p>
         <div class="t-pic">🚶 靠近 → 🔓 解锁　　🚶 走远 → 🔒 关空调·熄火·关窗·锁车</div>
@@ -794,21 +803,57 @@
       </div></div>
       <div class="t-step"><div class="t-num">8</div><div>
         <b>小爱语音（可选）</b>
-        <p>控制端用的是<b>手机上的「小爱同学」</b>（不是小爱音箱）。设置页填<b>巴法云 UID</b>（在 bemfa.com 注册后控制台获取的 32 位私钥），保存后「小爱语音」会显示已在线。</p>
-        <p>然后到设置页的「<b>小爱卡片</b>」：点「刷新状态」→ 勾选要用的卡片 → 点「<b>开启所选</b>」；再打开<b>米家 → 我的 → 其他平台设备 → 添加「巴法」</b>，输入巴法云账号，卡片就同步出来了。</p>
+        <p>控制端用的是<b>手机上的「小爱同学」</b>（不是小爱音箱）。这一步是可选的 —— <b>不用小爱就完全不用管</b>。</p>
+        <p>设置页的「<b>小爱卡片</b>」默认是<b>收起</b>的（只露一行标题 +「未开启」标签）：点那个「<b>未开启</b>」标签就能展开它。
+           在里面填<b>巴法云 UID</b>（在 bemfa.com 注册后控制台获取的 32 位私钥），再回上面点「保存并测试连接」—— 保存后「小爱语音」会显示已在线。</p>
+        <p>然后回到这张卡：点「刷新状态」→ 勾选要用的卡片 → 点「<b>开启所选</b>」；再打开<b>米家 → 我的 → 其他平台设备 → 添加「巴法」</b>，输入巴法云账号，卡片就同步出来了。</p>
         <p>⚠ <b>卡名固定，绝对不要改</b> —— 小爱自定义训练的绑定认的就是卡名，改名等于训练全废。</p>
         <div class="t-pic">🎙️ 巴法云 UID → 小爱卡片 开启所选 → 米家 加「巴法」</div>
       </div></div>
       <div class="t-step"><div class="t-num">9</div><div>
         <b>遇到问题？</b>
         <p>· 蓝牙解不了锁：蓝牙页点「立即连接」重连一次；还不行等一分钟再试（车机单会话偶尔要重试），仍不行就按第 3 步<b>重新扫码授权一次</b>。</p>
-        <p>· 车况取不到：设置页点「<b>🔍 诊断</b>」，把下面的结果复制发作者。</p>
-        <p>· 想让作者帮看：设置 →「运行日志」→ 点「<b>上传日志</b>」。日志存在手机本机；App 会<b>自动上传</b>（启动后一次、每 6 小时一次、<b>解锁失败时立刻再传</b>），其他情况点这一下才会发出去。发出的内容会带上<b>你这台车的蓝牙标识</b>（按用户分开存放，用来区分是谁传的，<b>手机号/车架号已打码</b>）。<b>用 4G/5G 流量最稳</b>，纯 IPv4 的老 WiFi 可能发不出去。</p>
+        <p>· 车况取不到：先确认「比亚迪账号 / 密码」填对了、手机能上网，再下拉刷新一次。仍不行就联系作者 —— App 会自动把运行日志传上来，现场作者看得到。</p>
+        <p>· 想让作者帮看：<b>你不用做任何操作</b>。运行日志已改成<b>后台自动上传</b>（启动后一次、每 6 小时一次、<b>解锁失败时立刻再传</b>），内容含<b>你这台车的蓝牙标识</b>（按用户分开存放，用来区分是谁传的，<b>手机号/车架号已打码</b>）。有问题直接联系作者即可。<b>用 4G/5G 流量最稳</b>，纯 IPv4 的老 WiFi 可能发不出去。</p>
         <div class="t-pic">📮 lele · your@email.com</div>
       </div></div>
     </div>
     <div class="sheet-actions">
       <button class="btn btn-primary" id="tutClose">我知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- ★★★ 3.14.177：关于作者弹层（设置页「关于」卡片里那枚按钮打开）。
+     内容就是从卡片里搬出来的原 `.about-author` 全文，一字未改（除了补齐联网点口径）。 -->
+<div class="sheet" id="sheetAbout" hidden>
+  <div class="sheet-card" style="max-height:86vh;overflow-y:auto">
+    <div class="sheet-title">关于作者</div>
+    <div class="about-author">
+      <p><b>关于作者 · lele</b></p>
+      <p>本项目<b>完全公益免费</b>，不收取任何费用，也没有任何隐藏收费项。</p>
+      <p>App <b>不会偷偷收集任何东西</b>：不读通讯录、相册、短信，也不记录你的位置轨迹。
+         你的比亚迪账号、蓝牙钥匙等敏感信息，全部只保存在<b>你自己的手机</b>上（加密存储），
+         控车时是 App <b>直接跟比亚迪官方云端通信</b>，不经过作者。</p>
+      <!-- ★★★ 3.14.155：加了「自动检测更新」之后，旧口径（声称数据完全不落任何服务器）已不成立
+           —— 自动检查会主动连作者端。必须如实写清联网点，别糊弄用户。
+           ★★★ 3.14.166：又加了「老钥匙用户自动上传日志」—— 联网点由两处变三处，照样如实写。
+           ★★★ 3.14.173：自动上传的范围由「仅老钥匙用户」扩到**所有用户**，
+             并新增「解锁失败（蓝牙/云端）当场触发」。口径同步改写，别让文案落后于实现。
+           ★★★ 3.14.177：运行日志的**前台卡片已删**（用户要求），但自动上传照旧 ——
+             文案里不再提「点上传日志」这个已不存在的按钮，只说自动上传。 -->
+      <p>只有两处会连到作者这边，而且<b>都跟你讲清楚了</b>：<br>
+         ·「日志自动上传」——<b>所有用户</b>：启动后、每 6 小时，以及<b>每次解锁失败</b>
+           （蓝牙解锁失败 / 云端解锁失败）时，自动上传运行日志
+           （<b>手机号、车架号已打码</b>，不含账号密码），按用户分开存放，用来帮作者修「解锁慢 / 解锁不了」的问题；<br>
+         ·「检查更新」——启动时自动查一次有没有新版本（<b>只读取</b>版本号和更新说明，不上传任何东西），
+           有新版会提醒你，<b>更不更新完全随你</b>。</p>
+      <p>除此之外，没有任何后台上报。代码干什么、数据去哪，全部清清楚楚。</p>
+      <p>如果它帮到了你，欢迎分享给身边的朋友。有问题或建议随时联系我：
+         <b>your@email.com</b></p>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn btn-primary" id="aboutClose">我知道了</button>
     </div>
   </div>
 </div>

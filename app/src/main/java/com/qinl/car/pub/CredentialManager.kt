@@ -111,6 +111,15 @@ object CredentialManager {
     const val CAR_BT_MAC = "car_bt_mac"
     const val CAR_BT_NAME = "car_bt_name"
 
+    /**
+     * ★★★ 3.14.180（用户 2026-10-08：「车型 长按3秒后就能自定义」）：
+     * 顶栏车型名的**用户自定义值**（长按顶栏车型名 3 秒设置）。
+     *
+     * 空串 = 未自定义 ⇒ 显示云端下发的车型名（经 cleanModelName 净化）。
+     * 只影响**显示层**，不参与任何协议/判定 —— 改错了随时改回来，零风险。
+     */
+    const val CAR_NAME_OVERRIDE = "car_name_override"
+
     // ★★★ 3.14.150（用户 2026-10-06：「把上锁4联动做个开关 用户可以自由选择。
     //   如果打开 那么上锁指令，蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」）
     //
@@ -121,7 +130,25 @@ object CredentialManager {
     //   关：只发一条上锁指令，不关空调 / 不熄火 / 不关窗
     //
     //   值语义："1" / 空 = 开；"0" = 关。默认开 = 保持既有行为，老用户升级后体感不变。
+    //
+    //   ★★★ 3.14.177（用户 2026-10-08：「锁车四联动。必须要保证蓝牙云端小爱这三个控制指令
+    //   都是这个按钮控制。并且这个按钮不要做成简单的开启和关闭。要做成多选项 ——
+    //   锁车是必选项，剩下的三个按钮是多选项。」）：
+    //   **这个键退居"兼容老用户"用**，新的权威是下面的 [LOCK_STEPS]。
+    //   没写过 LOCK_STEPS 时，[lockSteps] 会把本键翻译成"三个全选 / 一个不选"。
     const val LOCK_CHAIN = "lock_chain"
+
+    // ★★★ 3.14.177：**锁车联动步骤**（逗号分隔的 action 名，取值只能从 [LOCK_STEP_ALL] 里挑）。
+    //
+    //   "ac_off" = 关空调 · "off" = 熄火 · "windows" = 关车窗
+    //   · **"lock"（锁车）恒执行、不入库** —— 它是必选项，不存在"不锁车"这种配置；
+    //   · **空串 = 只锁车**（等价于旧开关的"关"）。
+    //
+    //   ★ 三条控制通道**共用这一份配置**（3.14.177 前小爱那条是硬编码三步、完全不读配置）：
+    //     · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]
+    //     · 云端 —— [CloudLockChain.chain]
+    //     · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
+    const val LOCK_STEPS = "lock_steps"
 
     // ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
     //   锁车「失败持续告警」的**铃声**开关。默认开 = 保持既有行为，老用户升级后体感不变。
@@ -221,15 +248,47 @@ object CredentialManager {
     }
 
     /**
-     * ★ 3.14.150：锁车四联动是否开启（默认开）。
+     * ★★★ 3.14.177：锁车联动里**可选**的步骤（**不含**必选的 lock）。
      *
-     * 两条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain]）**共用**本判据，
-     * 保证界面那一个开关同时决定两边的行为，不会一边四联动一边单锁。
-     *
-     * 只有显式存过 "0" 才算关；空串 / 读不到（加密存储降级）一律按**开**处理 ——
-     * 与 [get] 的默认值语义一致，且避免存储故障让功能静默退化。
+     * 数组顺序 = 执行顺序，是固定的：`关空调 → 熄火 → 关车窗`。
+     * ⚠ 顺序**不能改**：云端「关车窗」有前置校验（车必须已熄火，否则固定回 code=283），
+     *   所以熄火必须排在关窗之前；关空调排在最前（先关电器再熄火）。
+     * 用户勾选的先后顺序**不影响**这里 —— [lockSteps] 一律按本数组的次序输出。
      */
-    fun lockChainEnabled(): Boolean = get(LOCK_CHAIN, "1") != "0"
+    val LOCK_STEP_ALL = listOf("ac_off", "off", "windows")
+
+    /**
+     * ★★★ 3.14.177：当前生效的锁车联动步骤（**不含** lock，lock 恒执行）。
+     *
+     * ── 兼容老用户（关键）──
+     * 从没写过新键 [LOCK_STEPS] 时，**回落到 3.14.150 那个旧布尔开关** [LOCK_CHAIN]：
+     *   · 旧开关没关过（空串 / "1"）→ 三个步骤全选（= 原来「四联动：开」）
+     *   · 旧开关显式关过（"0"）    → 空集（= 原来「只锁车」）
+     * 这样老用户升级后**体感完全不变**，第一次进新界面看到的就是自己原来那一档。
+     *
+     * ⚠ 一旦用户在新界面勾过一次（写了 LOCK_STEPS），旧键就彻底让位 —— 不会再被读。
+     */
+    fun lockSteps(): List<String> {
+        val pr = p()
+        val raw: String = if (pr != null && pr.contains(LOCK_STEPS)) {
+            pr.getString(LOCK_STEPS, "").orEmpty()
+        } else {
+            if (get(LOCK_CHAIN, "1") != "0") "ac_off,off,windows" else ""
+        }
+        val picked = raw.split(',').map { it.trim() }.toHashSet()
+        // ★ 按 LOCK_STEP_ALL 的固定顺序输出：勾选次序 / 脏值（多写、写错）都不会污染执行序
+        return LOCK_STEP_ALL.filter { picked.contains(it) }
+    }
+
+    /**
+     * ★ 3.14.150（3.14.177 起改由 [lockSteps] 推导）：锁车**联动**是否开启。
+     *
+     * 语义 = 「上锁时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
+     * 三条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain] /
+     * [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006）共用本判据，
+     * 保证界面那一份设置同时决定三边的行为，不会一边联动一边单锁。
+     */
+    fun lockChainEnabled(): Boolean = lockSteps().isNotEmpty()
 
     /**
      * ★ 3.14.152：锁车失败「持续告警铃声」是否允许（默认开）。
