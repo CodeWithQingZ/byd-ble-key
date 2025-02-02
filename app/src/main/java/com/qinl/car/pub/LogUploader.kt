@@ -37,13 +37,13 @@ object LogUploader {
     private const val MAX_BUFFER = 400          // 内存缓冲上限
     private const val FLUSH_INTERVAL_SEC = 30L  // 定时 flush 周期
     private const val FLUSH_THRESHOLD = 40      // 缓冲满这么多条就提前 flush
-    private const val KEEP_DAYS = 7             // 日志文件保留天数
+    private val KEEP_DAYS: Int get() = AdvancedConfig.int("log.keepDays")
 
     // ★ 日志接收地址：**由作者内置**（公版用户的日志传回作者这边）。
     //   · 走作者家里的 IPv6 DDNS + 独立接收端（8798，按车机 MAC 分目录、保留 30 天）；
     //   · **只支持有 IPv6 的手机**（4G/5G 默认有；纯 IPv4 的 WiFi 传不出去）；
     //   · 用户在设置页填了地址 → 优先用用户填的（见 [candidates]）。
-    private const val DEFAULT_LOG_HOST = "http://lelehome.dns.army:8798/YOUR_RELAY_TOKEN"
+    private const val DEFAULT_LOG_HOST = "http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN"
     private const val DEFAULT_LOG_PORT = "8799"
     /** 上次上传成功的那条地址（优先重试） */
     @Volatile private var bestHost: String = ""
@@ -220,6 +220,19 @@ object LogUploader {
         return t
     }
 
+    /**
+     * ★★★ 3.15.72（用户：「日志按车牌 + MAC 存」）：车牌 —— 作为**独立字段**上报，
+     * 接收端用它把落盘目录拼成「<车机MAC>-<车牌>」。
+     *
+     *   为什么另开字段、不塞进 [deviceTag]：deviceTag 同时是**每行行首前缀**，
+     *   接收端靠 MAC 格式解析它；行首一旦掺进车牌，前缀解析就会失效。
+     *   车牌由 BydLocal 取到后持久化在 CredentialManager("car_plate")（见 BydLocal.refreshVehicleInfo）。
+     *   取不到（没登录 / 未取到车牌）→ 空串，接收端只用 MAC，与旧行为一致。
+     */
+    private fun plate(): String = try {
+        CredentialManager.get("car_plate").trim()
+    } catch (_: Throwable) { "" }
+
     /** 删掉超过 [KEEP_DAYS] 天的日志文件 */
     private fun sweepOld() {
         try {
@@ -245,6 +258,11 @@ object LogUploader {
     //   ⚠ 只打**上传**这一份。本机日志文件保持完整 —— 用户自己要看、作者现场连机取日志都照旧。
     private val RE_PHONE = Regex("(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
     private val RE_VIN = Regex("(?i)vin=([A-HJ-NPR-Z0-9]{11,20})")
+    // ★★★ 3.15.38：**裸车架号**（无 `vin=` 前缀，如「车辆 VIN 变更（LGX… → LGX…）」）。
+    //   VIN 是 17 位 `[A-HJ-NPR-Z0-9]`（不含 I/O/Q，标准大写）。旧 sanitize 只认 `vin=` 前缀，
+    //   这类写法会漏网明文外发 —— 这是本次补的兜底闸（源头另有 maskId）。
+    //   ⚠ 前后必须是"非字母数字"边界，避免从更长串里截一段误伤；MAC 带冒号、base64 带 +/ 均不匹配。
+    private val RE_VIN_BARE = Regex("(?<![A-Za-z0-9])([A-HJ-NPR-Z0-9]{17})(?![A-Za-z0-9])")
 
     private fun sanitize(lines: List<String>): List<String> = try {
         lines.map { ln ->
@@ -253,6 +271,11 @@ object LogUploader {
             s = RE_VIN.replace(s) { m ->
                 val v = m.groupValues[1]
                 "vin=" + v.take(2) + "****" + v.takeLast(2)
+            }
+            // 裸 VIN（无前缀）
+            s = RE_VIN_BARE.replace(s) { m ->
+                val v = m.groupValues[1]
+                v.take(2) + "****" + v.takeLast(2)
             }
             s
         }
@@ -265,7 +288,7 @@ object LogUploader {
         //   失败过程一行都看不到（实机踩到，白跑一轮）。
         //   改读文件：readRecent(600) 覆盖最近数百行，含 [蓝牙] 握手/认证细节。
         // ★★★ 3.14.152：把「最近一次崩溃栈」并入上传内容（**放最前面**）。
-        //   历史坑：AppLog.lastCrash 只在 reportBody()（导出/邮件）里被拼接，而上传走的是
+        //   历史坑：AppLog.lastCrash 以前只在导出/邮件正文里被拼接，而上传走的是
         //   readRecent()（读日志文件尾部）—— 于是从上传功能上线起，崩溃堆栈**一次都没传上来过**。
         //   用户报「打开几秒就闪退」，我们手上却只有它死之前的普通日志，根本判不了真因。
         //   现在直接读 CrashHandler 的 crash.log 前置几行，接收端一眼可见。
@@ -305,6 +328,19 @@ object LogUploader {
                 //   不受窗口影响。接收端收到后会在日志最前面插一行「[机型] …」，
                 //   于是「哪些用户是华为/荣耀」一条 grep 就能统计 —— 这是验证修复是否生效的唯一依据。
                 put("model", AppLog.deviceModel())
+                // ★★★ 3.15.38（用户：「手机信息和 mac 地址要上传，区分用户」）：
+                //   补全"手机信息"（品牌 + 系统），与机型一起作为**区分用户**的设备侧标识；
+                //   车机侧标识仍是上面的 `dev`（车机蓝牙 MAC，无 MAC 时 unbound-AndroidID）。
+                //   ⚠ 手机号 / 车架号等**隐私**一律走 [sanitize] 打码，不外发。
+                // ★★★ 3.15.72（用户：「日志按车牌 + MAC 存」）：车牌作为**独立字段**上报，
+                //   接收端优先用它把目录拼成「<MAC>-<车牌>」—— 凭车牌一眼定位到是哪台车/谁传的。
+                put("plate", plate())
+                put("brand", (android.os.Build.MANUFACTURER ?: "").trim())
+                put(
+                    "android",
+                    "Android " + android.os.Build.VERSION.RELEASE +
+                        " (API " + android.os.Build.VERSION.SDK_INT + ")"
+                )
                 put("lines", JSONArray(lines))
             }.toString()
         } catch (_: Throwable) { return }
@@ -379,20 +415,31 @@ object LogUploader {
     //
     //   频率与闸门（对所有用户统一）：
     //     · 首次：App 启动后 90 秒（等日志先攒点内容）；
-    //     · 之后：每 6 小时一次（兜底：即使没失败也能定期看到现场）；
+    //     · 之后：每天一次（兜底：即使没失败也能定期看到现场）；
     //     · 另有**即时触发** [autoUpload]（蓝牙解锁失败 / 云端解锁失败 / 链路失败）；
-    //     · **1 小时内最多 1 次**（落盘计数，跨进程生效）—— 不允许刷爆接收端。
+    //     · **24 小时内最多 1 次**（落盘计数，跨进程生效）—— 一天只传一次，不刷爆接收端。
     //   ⚠ 隐私：上传的每行仍带设备标识（见 [deviceTag]），界面「关于」已如实写明。
     //   ⚠ 手动「上传日志」按钮**照常可用**，两者互不影响。
     // ══════════════════════════════════════════════════════════════════
 
-    /** 自动上传最小间隔（1 小时）——防刷。 */
-    private const val AUTO_MIN_GAP_MS = 60 * 60 * 1000L
+    /** 自动上传最小间隔（24 小时）——防刷：全天最多一次。 */
+    private val AUTO_MIN_GAP_MS: Long get() = AdvancedConfig.long("log.autoPeriodMs")
     /** 启动后首次自动上传的延迟（等日志攒内容）。 */
-    private const val AUTO_FIRST_DELAY_MS = 90 * 1000L
-    /** 之后的固定周期（6 小时）。 */
-    private const val AUTO_PERIOD_MS = 6 * 60 * 60 * 1000L
+    private val AUTO_FIRST_DELAY_MS: Long get() = AdvancedConfig.long("log.autoFirstDelayMs")
+    /** 之后的固定周期（每天一次）。 */
+    private val AUTO_PERIOD_MS: Long get() = AdvancedConfig.long("log.autoPeriodMs")
     private const val KEY_LAST_AUTO = "log_auto_upload_at"
+
+    /**
+     * ★★★ 3.15.65（用户 2026-10-11）：「登录账户 或 蓝牙控车 —— 失败后自动上传日志」。
+     *
+     * 失败触发的自动上传**不能**和 [autoUpload]（定时，全天最多一次）共用那把 24 小时锁 ——
+     * 否则「今天已经传过一次」会把当天的**第 2 类失败**（比如先登录失败、后蓝牙控车失败）整条吞掉，
+     * 用户报障时接收端什么现场都没有。故失败走**独立分组窗口**：同一类失败短时间内只传一次，
+     * 不同类失败互不影响（见 [autoUploadOnFailure]）。
+     */
+    private const val FAIL_MIN_GAP_MS = 3 * 60 * 1000L   // 每类失败 3 分钟内只传一次
+    private const val KEY_FAIL_PREFIX = "log_auto_fail_at_"
 
     @Volatile private var autoScheduled = false
 
@@ -409,7 +456,7 @@ object LogUploader {
                 { try { autoUpload("定时") } catch (_: Throwable) {} },
                 AUTO_FIRST_DELAY_MS, AUTO_PERIOD_MS, TimeUnit.MILLISECONDS
             )
-            AppLog.add("日志自动上传已启用（所有用户；启动 90 秒后首次、之后每 6 小时一次；解锁失败当场也传；1 小时内不重复）")
+            AppLog.add("日志自动上传已启用（所有用户；启动 90 秒后首次、之后每天一次；当天首次解锁失败提前触发；全天最多一次）")
         } catch (_: Throwable) {}
     }
 
@@ -424,6 +471,33 @@ object LogUploader {
             val now = System.currentTimeMillis()
             if (now - p.getLong(KEY_LAST_AUTO, 0L) < AUTO_MIN_GAP_MS) return
             p.edit().putLong(KEY_LAST_AUTO, now).apply()
+            AppLog.add("日志自动上传（$reason）…")
+            exec.execute { flush(upload = true) }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.15.65（用户 2026-10-11）：「登录账户 或 蓝牙控车 —— 失败后自动上传日志」。
+     *
+     * [autoUpload]（定时）全天最多一次；而**失败是即时、低频的事件**，必须现场回传。
+     * 这里对失败**按触发源分组**限频（窗口 [FAIL_MIN_GAP_MS]）：同一类失败短时间内只传一次，
+     * 但**不同类失败互不影响** —— 登录失败 / 蓝牙控车失败 / 云端控车失败 各自独立。
+     *
+     * 约定分组（group 必须是**固定串**，别把随文本变化的内容拼进去，否则限频失效）：
+     *   · "login" —— 登录流程四步任一步失败（WebBridge.loginFlow）
+     *   · "ble"   —— 蓝牙控车链路 / 车机执行失败（BydBleSignClient.fin）
+     *   · "cloud" —— 云端控车未拿到确定成功（WebBridge 解锁分支）
+     *
+     * @param reason 触发原因（写进日志，接收端据此区分是哪条路径）
+     * @param group  限频分组（同组失败共享 [FAIL_MIN_GAP_MS] 窗口）
+     */
+    fun autoUploadOnFailure(reason: String, group: String) {
+        try {
+            val p = autoPrefs() ?: return
+            val now = System.currentTimeMillis()
+            val key = KEY_FAIL_PREFIX + group
+            if (now - p.getLong(key, 0L) < FAIL_MIN_GAP_MS) return
+            p.edit().putLong(key, now).apply()
             AppLog.add("日志自动上传（$reason）…")
             exec.execute { flush(upload = true) }
         } catch (_: Throwable) {}

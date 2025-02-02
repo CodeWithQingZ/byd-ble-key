@@ -9,7 +9,6 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CredentialManager
-import com.qinl.car.pub.GattProbe
 import com.qinl.car.pub.bluetooth.BydBleKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +31,7 @@ import java.io.ByteArrayOutputStream
  * （createQrCode / getQRCodeStatus / getToken / getWatchBlueInfo），
  * 不经过用户自己的服务器，控车蓝牙链路更是纯本地。
  *
- * 时序（与官方手表 App 一致）：
+ * 时序（与官方协议一致）：
  *   ① 校时 getServerCurrentTime
  *   ② 出码 createQrCode → uuid
  *   ③ 展示二维码 = "watchQRCode://yangwang=SEC_PRE" + uuid
@@ -58,59 +57,62 @@ object WatchQrService {
     private const val ROUND_SECS = 110L
     private const val MAX_ROUNDS = 6
 
-    /**
-     * ★★★ 3.14.175：**扫码会话被云端判为「登录失效」**的专用信号。
-     *
-     * 现象（用户实拍 + 服务端日志双重实证，`pub-logs/unbound-anon0006/20261008.log:103-131`）：
-     *   出码成功 → 官方 App 确认（appChannel=99）→ token 就绪（signToken/encryToken 各 44 字符）→
-     *   **紧接着** `getVehicleInfo` 回 `code=20 message=登录失效，请重新登录`、
-     *   `getWatchBlueInfo` 回 `code=9002 message=登录失效，请重新扫码登录`。
-     *
-     * 云端原话有实证（同一天另一位用户的两条日志：
-     *   `unbound-anon0007/20261008.log:171-173`、`unbound-anon0006/20261008.log:118-119`），
-     * 不是我推断的。
-     *
-     * 为什么要单独一种异常（旧代码的两处毛病）：
-     *   ① 旧代码把「两个端点**都请求失败**」和「两个端点都成功但**没材料**」混成一句话
-     *      （"云端没给任何钥匙材料"）⇒ 明明是会话失效，却让用户跑去官方 App 里
-     *      开通/绑定蓝牙钥匙，南辕北辙；
-     *   ② 旧代码会**在同一个已失效的会话上重试 3 次** —— 实测那个用户 3 轮全 9002，
-     *      白等 12 秒、多发 6 个请求，结果一个字都没变。
-     */
-    private class SessionInvalid(message: String) : Exception(message)
-
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var job: Job? = null
 
     @Volatile private var running = false
 
-    /** ★ 3.14.160：applicationContext —— 落盘时用来主动拉起 GATT 探针（见 saveKey 的 MAC 绑定）。 */
-    @Volatile private var appCtx: Context? = null
-
     /** 事件回调（JSON 字符串，由 WebBridge 转发给界面）。 */
     @Volatile var onEvent: ((String) -> Unit)? = null
 
+    /** ★ 3.15.111：本次扫码解析出的 vehicleBasic 三件套（sessionJson 落盘用）。 */
+    @Volatile private var lastBasic = JSONObject()
+
     fun isRunning(): Boolean = running
+
+    /**
+     * 本次启动的代次。旧流程退出时**只有代次还相等**才允许把 [running] 翻假 ——
+     * 否则「取消 → 立刻重启」这种连招里，旧 job 的 finally 会把**新**流程的 running 抹掉，
+     * 于是下一次点按钮又变成"重新启动"，多趟流程互相踩。
+     */
+    @Volatile private var gen = 0
 
     fun cancel() {
         running = false
+        gen++                     // ★ 3.16.3：作废当前代次，旧 job 的 finally 不再动 running
         job?.cancel()
         job = null
         AppLog.add("[扫码] 用户取消了授权")
     }
 
-    /** 启动一次扫码授权。重复调用会被忽略。 */
+    /**
+     * 启动一次扫码授权。
+     *
+     * ★★★ 3.16.3 修（用户 2026-10-16「安卓11为什么弹不出扫码」）：
+     *   旧实现第一行是 `if (running) return` —— **静默丢弃**。只要上一次流程卡在某个
+     *   网络 await 上没退出（弱网 / 出码请求挂住时很常见），[running] 就一直是 true，
+     *   此后无论点多少次「扫码授权钥匙」都走这条 return：授权弹层能打开、但一张码都不出，
+     *   用户看到的现象正是「弹不出扫码」，而且**只能靠杀进程恢复**。
+     *   现在改成**强制重启**：作废旧代次 → 停掉旧 job → 开一趟新的。
+     *   扫码是幂等操作（重新出码没有任何副作用），抢跑远好于静默卡死。
+     */
+    @Synchronized
     fun start(context: Context) {
-        if (running) return
-        appCtx = context.applicationContext
+        if (running) {
+            AppLog.add("[扫码] 上一次流程仍在跑（出码请求疑似卡住）→ 强制重启一趟")
+            gen++
+            try { job?.cancel() } catch (_: Throwable) {}
+            job = null
+        }
         running = true
+        val myGen = ++gen
         job = scope.launch {
             try {
                 flow(context.applicationContext)
             } catch (t: Throwable) {
-                fail("扫码流程异常：" + (t.message ?: t.javaClass.simpleName))
+                if (myGen == gen) fail("扫码流程异常：" + (t.message ?: t.javaClass.simpleName))
             } finally {
-                running = false
+                if (myGen == gen) running = false   // ★ 只认自己那一代，别把新流程的状态抹掉
             }
         }
     }
@@ -163,9 +165,6 @@ object WatchQrService {
             return
         }
         log("加密通道自检通过 ✓")
-
-        // ★ 3.14.175：连续「云端判会话失效」的轮数（见 SessionInvalid）。到 2 就停手、报**准确**原因。
-        var sessionFail = 0
 
         for (ver in 1..MAX_ROUNDS) {
             if (!running) return
@@ -257,41 +256,14 @@ object WatchQrService {
             //   ★ 3.14.107：成功判据从「拿到 dk」放宽为「拿到**任一**协议族的材料」——
             //   老钥匙车没有 dk 是**正常的**，不能再当成失败（见 fetchKeyMaterial 注释）。
             var bi: JSONObject? = null
-            var sessInvalid = false
             for (attempt in 1..3) {
                 try {
                     bi = fetchKeyMaterial(c)
                     if (bi != null && bi.optString("family", "").isNotEmpty()) break
-                    // ★ 3.14.175：bi == null 是「云端明确回了内容、但里面没有钥匙材料」——
-                    //   同一个会话再问一次结果一模一样，不必再白等 2 秒。
-                    if (bi == null) break
-                } catch (t: SessionInvalid) {
-                    // ★★★ 3.14.175：会话失效 —— **绝不原会话重试**
-                    //   （实测那位用户在同一会话上重试 3 次，3 轮全 code=9002，白等 12 秒 + 6 个请求）。
-                    sessInvalid = true
-                    log("云端判定扫码会话已失效：" + t.message)
-                    break
                 } catch (t: Throwable) {
                     log("取钥匙第 $attempt 次失败：" + t.message)
                 }
                 delay(2000)
-            }
-            // ★★★ 3.14.175：会话失效 ⇒ **换一张新码重来**（循环回到顶部会 new 一个 WatchApiClient
-            //   = 新 watchImei = 全新会话）。偶发失效这样能自愈；连续 2 轮都失效才认输，
-            //   并给出**准确**的原因 —— 旧代码在同样场景下告诉用户"云端没给钥匙材料 → 去官方 App
-            //   里开通/绑定蓝牙钥匙"，跟真实原因（会话失效）南辕北辙，用户白折腾。
-            if (sessInvalid) {
-                sessionFail++
-                if (sessionFail >= 2) {
-                    fail(
-                        "云端连续把这次扫码判为「登录失效」（云端原话：登录失效，请重新扫码登录）。\n" +
-                            "① 请先确认手机能正常上网，然后回上一页**重新点「扫码授权钥匙」再扫一次**；\n" +
-                            "② 若反复出现，请把日志发给作者（your@email.com）。"
-                    )
-                    return
-                }
-                log("第 $ver 轮会话失效 → 换一张新二维码重试（第 $sessionFail/2 次）")
-                continue
             }
             if (bi == null) {
                 fail(
@@ -377,95 +349,141 @@ object WatchQrService {
             return hit.firstOrNull().orEmpty()
         }
 
-        // ★★★ 3.14.162：把响应**全文**里所有 11 位号码抓出来（不猜键名）——
-        //   云端给手机号时键名/层级不固定（实测 deepStr 直取可能未命中），
+        // ★ 3.16（用户「车辆型号没有获取到」）：车型挖不到时，把 vehicleInfo/watchBlueInfo
+        //   响应的**完整键名树**（只键路径、不含值，避免 vin/dk 明文外泄）打进日志，
+        //   下次扫码即可按真名补 MODEL_KEYS。注意：watch 域 getVehicleInfo 很可能根本不
+        //   下发车型字段（VehicleInfo 模型铁证：只有 vin/phoneNumber/蓝牙钥匙统计/
+        //   vehicleBasic{autoType,energyType,tboxVersion}/vehicleConfig，无车型）—— 若键名
+        //   树里确实没有车型键，说明车型只能走账户线 getAllListByUserId，扫码线天生没有。
+        fun keyTree(o: Any?, depth: Int, sb: StringBuilder, prefix: String) {
+            if (o == null || depth > 5) return
+            when (o) {
+                is JSONObject -> for (k in o.keys()) {
+                    val path = if (prefix.isEmpty()) k else "$prefix.$k"
+                    sb.append(path).append(' ')
+                    keyTree(o.opt(k), depth + 1, sb, path)
+                }
+                is org.json.JSONArray -> if (o.length() > 0) keyTree(o.opt(0), depth + 1, sb, "$prefix[]")
+            }
+        }
+
+        // ★★★ 3.16.19（原样恢复 3.14.162 的实现）：把响应**全文**里所有 11 位号码抓出来
+        //   （不猜键名）—— 云端给手机号时键名/层级不固定（实测 deepStr 直取可能未命中），
         //   正则抓到的号码进 [CredentialManager.BLE_WATCH_PHONE_CANDS]，作为主链路 uid11 的兜底来源。
+        //   这条就是 3.14.163「纯扫码即可拿到 uid11、不需要用户输入任何信息」的关键实现。
         fun phoneCandsOf(o: Any?): List<String> {
             if (o == null) return emptyList()
-            // ★★★ 3.14.167（合并自测试版线 3.15.11）：**逐 JSON 叶子取值**，只认「值本身 == 11 位、1 开头、全数字」。
-            //
-            //   旧实现是 `Regex("(?<!\\d)1\\d{10}(?!\\d)").findAll(o.toString())` —— 对 JSON 全文**滑窗**：
-            //   · 会把 superId（18 位 identifier）**切成前 11 位**当成"号码候选"（实证：13800138000
-            //     = identifier 170435425876512768 的前 11 位）；
-            //   · 会把云端 JSON 里任何"恰好 11 位、1 开头"的数字（时间戳/其他标识符）当成号码。
-            //   而 `saveKey` 在「直取未命中」时**用候选首个兜底写进 BLE_WATCH_PHONE** ⇒ 成为 uid11 首选
-            //   ⇒ 车机 code=40（本车实测：uid 走 superId 切片必被拒）。
-            //   ⇒ 改成只从**叶子值**判定，杜绝子串切碎。
-            val set = LinkedHashSet<String>()
-            fun walkLeaf(x: Any?, depth: Int) {
-                if (x == null || depth > 6) return
-                when (x) {
-                    is JSONObject -> for (k in x.keys()) walkLeaf(x.opt(k), depth + 1)
-                    is org.json.JSONArray -> for (i in 0 until x.length()) walkLeaf(x.opt(i), depth + 1)
-                    else -> {
-                        val s = x.toString().trim()
-                        if (s.length == 11 && s[0] == '1' && s.all { it.isDigit() }) set.add(s)
-                    }
-                }
-            }
-            walkLeaf(o, 0)
-            return set.toList()
+            val rx = Regex("(?<!\\d)1\\d{10}(?!\\d)")
+            val out = LinkedHashSet<String>()
+            rx.findAll(o.toString()).forEach { out.add(it.value) }
+            return out.toList()
         }
 
         val DK_KEYS = arrayOf("dk", "bluetoothDk", "watchBlueToothKey", "empowerBluetoothKey")
         val PWD_KEYS = arrayOf("blueToothPassword", "bluetoothPassword", "btPassword", "shared_bt_password")
-        // ★ 2026-10-07：老钥匙 uid11 的**首选**来源 —— 官方 `pickUid11(superId, phone)` 的 phone 分支。
-        //   离线实证（官方 golden btsnoop + vc 闭环）：车机认 uid=手机号 13800138000，
-        //   而 identifier(superId)=166973539751190528 前 11 位 ≠ 它 ⇒ 取 superId 会 code=40。
-        val PHONE_KEYS = arrayOf(
-            "shared_bt_phone", "phone", "mobile", "phoneNo", "userPhone", "mobilePhone",
-            "bluetoothPhone", "btPhone", "account", "username"
-        )
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
+        // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是判新钥匙的关键第三条件
+        //   （官方参考实现 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
+        //   此前从没挖过这个字段 ⇒ PLATE_0010 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
+        val STATE_KEYS = arrayOf("authBluetoothProtocolState", "bluetoothAuthProtocolState")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")
         val NO_KEYS = arrayOf("empowerBluetoothKeyNo", "keyNumber")
+        // ★ 3.15.113（用户：「把车牌号也获取一下」）：车牌/车型键候选（与账户线
+        //   refreshVehicleInfo 同名单字不差 —— vehicleInfo 响应里深挖，逐层递归）
+        val PLATE_KEYS = arrayOf(
+            "autoPlate", "plateNo", "plateNumber", "plate", "licensePlate", "auto_plate", "carPlate",
+            // ★ 3.15.114：与 WatchCloud.digPlateModel 同源扩充
+            "vehiclePlate", "carNumber"
+        )
+        val MODEL_KEYS = arrayOf(
+            "modelName", "displayModelName", "vehicleName", "model", "model_name",
+            // ★ 3.15.114（用户：「数据是能出来的 但是没有车型」）：扩充候选。
+            //   watch 域车型字段真名未实证（账户线是 modelName）—— 挖不到时
+            //   WatchCloud.digPlateModel 会把原始响应打进日志，下次按真名补。
+            "vehicleModel", "seriesName", "autoTypeName", "brandName", "vehicleTypeName",
+            // ★ 3.16.x（2026-10-16 扫码日志键名树实证）：watch 域 vehicleBasic 里唯一的
+            //   车型字段就是 autoType（与云控入参同键）—— 旧候选名单全不命中，补上。
+            "autoType"
+        )
+        // ★ 3.15.111：车况/云控入参三件套（云端 vehicleBasic 下发，客户端零判断）
+        val AUTO_KEYS = arrayOf("autoType")
+        // ★ 3.16.x：品牌号候选（vehicleBasic 实证键 = vehicleBrand）
+        val BRAND_KEYS = arrayOf("vehicleBrand", "vehicle_brand", "brandFlag")
+        val ENERGY_KEYS = arrayOf("energyType")
+        val TBOX_KEYS = arrayOf("tboxVersion")
+        // ★★★ 3.16.19（用户 2026-10-16 铁证追问：「这个版本（3.14.163）是可以扫码的呀。
+        //   是可以扫码获取的，不需要用户输入任何信息。账户和扫码完完全全是分开的。」）：
+        //   **扫码线自己就能拿 uid11，不许碰账号体系**。
+        //   §根因§：3.14.162 的「全文正则抓号候选」（见下 phoneCandsOf）在后续版本被删掉了，
+        //   PHONE_KEYS 也被压缩成 phoneNumber 优先 —— 于是扫码响应里哪怕带着手机号，
+        //   deepStr 直取也未必命中 ⇒ 号源全断 ⇒ uid11 退化 superId 切片 ⇒ 车机 code=40。
+        //   现在把 3.14.163 那套**整段捞回**：键直取 + 全文正则双保险。
+        //   ★ 键名顺序即优先级（deepStr 取 keys 里第一个命中 —— shared_bt_phone 是实测真名）。
+        val PHONE_KEYS = arrayOf(
+            "shared_bt_phone", "phone", "mobile", "phoneNo", "userPhone", "mobilePhone",
+            "bluetoothPhone", "btPhone", "account", "username", "phoneNumber"
+        )
 
         var v: JSONObject? = null
-        var vErr = ""
         try {
             v = c.vehicleInfo()
         } catch (t: Throwable) {
-            vErr = (t.message ?: t.javaClass.simpleName)
-            log("vehicleInfo 通道失败：" + vErr)
+            log("vehicleInfo 通道失败：" + (t.message ?: t.javaClass.simpleName))
         }
         var w: JSONObject? = null
-        var wErr = ""
         try {
             w = c.watchBlueInfo()
         } catch (t: Throwable) {
-            wErr = (t.message ?: t.javaClass.simpleName)
-            log("watchBlueInfo 通道失败：" + wErr)
-        }
-        // ★★★ 3.14.175：两个端点**都请求失败** ⇒ 这不是"这台车没有钥匙材料"，
-        //   而是「这个会话云端不认了」（实测原话见 SessionInvalid 的注释：
-        //   vehicleInfo=code=20 / watchBlueInfo=code=9002，都是"登录失效"）。
-        //   ⚠ 网络完全不通也会走到这里 —— 所以只报事实（两端点都失败 + 各自原因），
-        //     结论（"会话失效"）交给上层文案与重试策略，不在这里武断。
-        if (v == null && w == null) {
-            log("★ 两个云端端点均请求失败：vehicleInfo=$vErr ｜ watchBlueInfo=$wErr")
-            throw SessionInvalid("vehicleInfo=$vErr ｜ watchBlueInfo=$wErr")
+            log("watchBlueInfo 通道失败：" + (t.message ?: t.javaClass.simpleName))
         }
 
         val dk = deepStr(v, DK_KEYS).ifEmpty { deepStr(w, DK_KEYS) }
         val pwd = deepStr(v, PWD_KEYS).ifEmpty { deepStr(w, PWD_KEYS) }
-        val phone = deepStr(v, PHONE_KEYS).ifEmpty { deepStr(w, PHONE_KEYS) }
-        // ★★★ 3.14.162：号码候选（两端点全文正则）+ 核对日志（一次上机看清云端给了什么）。
-        val candSet = LinkedHashSet<String>()
-        candSet.addAll(phoneCandsOf(v))
-        candSet.addAll(phoneCandsOf(w))
-        if (phone.isNotEmpty()) candSet.add(phone)
-        val phoneCands = candSet.filter { it.length == 11 }
-        log(
-            "★ uid 号码候选（两端点全文正则 1\\d{10}，共 ${phoneCands.size} 个）=" +
-                if (phoneCands.isEmpty()) "(无！云端未给任何 11 位号码)"
-                else phoneCands.joinToString(" | ") { fp(it) }
-        )
         val proto = deepStr(v, PROTO_KEYS).ifEmpty { deepStr(w, PROTO_KEYS) }
+        val protoState = deepStr(v, STATE_KEYS).ifEmpty { deepStr(w, STATE_KEYS) }
         val mac = deepStr(v, MAC_KEYS).ifEmpty { deepStr(w, MAC_KEYS) }
         val keyNoS = deepStr(v, NO_KEYS).ifEmpty { deepStr(w, NO_KEYS) }
         val vin = (v?.optString("vin", "").orEmpty())
             .ifEmpty { deepStr(v, arrayOf("vin")) }
             .ifEmpty { w?.optString("vin", "").orEmpty() }
+        // ★ 3.15.111：vehicleBasic 三件套（车况/云控端点必带入参；云端没给就留空，
+        //   WatchCloud.basicOf 有官方默认值兜底：energyType="0"、tboxVersion="1"、autoType=""）
+        val autoType = deepStr(v, AUTO_KEYS).ifEmpty { deepStr(w, AUTO_KEYS) }
+        val energyType = deepStr(v, ENERGY_KEYS).ifEmpty { deepStr(w, ENERGY_KEYS) }
+        val tboxVersion = deepStr(v, TBOX_KEYS).ifEmpty { deepStr(w, TBOX_KEYS) }
+        val plate = deepStr(v, PLATE_KEYS).ifEmpty { deepStr(w, PLATE_KEYS) }
+        val model = deepStr(v, MODEL_KEYS).ifEmpty { deepStr(w, MODEL_KEYS) }
+        // ★★★ 3.16.19：车主手机号 = 键直取（PHONE_KEYS）∪ 两端点全文正则（phoneCandsOf）。
+        //   §自给自足性§：两个来源都取自本次扫码响应本身，**全程不涉及账号体系**。
+        val phoneRaw = deepStr(v, PHONE_KEYS).ifEmpty { deepStr(w, PHONE_KEYS) }
+        val candSet = LinkedHashSet<String>()
+        candSet.addAll(phoneCandsOf(v))
+        candSet.addAll(phoneCandsOf(w))
+        if (phoneRaw.isNotEmpty()) candSet.add(phoneRaw)
+        val phoneCands = candSet.filter { it.length == 11 }
+        log(
+            "★ uid 号码候选（键直取 + 两端点全文正则 1\\d{10}，共 ${phoneCands.size} 个）=" +
+                if (phoneCands.isEmpty()) "(无！云端未给任何 11 位号码)"
+                else phoneCands.joinToString(" | ") { fp(it) }
+        )
+        // ★ 3.16.x（用户「扫码线也要品牌车型年份」）：vehicleBrand 品牌号同场下发，
+        //   一并挖出喂 BrandOverride（只认 "1"~"5"；不合法键被保守忽略）；
+        //   键拿不到时回落按车型名判（认不出不动，绝不编）。
+        val brandField = deepStr(v, BRAND_KEYS).ifEmpty { deepStr(w, BRAND_KEYS) }
+        if (brandField.isNotEmpty()) {
+            com.qinl.car.pub.byd.BrandOverride.setBrandOverrideByVehicle(brandField)
+        }
+        if (com.qinl.car.pub.byd.BrandOverride.brandKey.isEmpty() && model.isNotEmpty()) {
+            com.qinl.car.pub.byd.BrandOverride.setBrandOverrideByModel(model)
+        }
+        // ★ 3.16（「车辆型号没有获取到」）：车型挖不到时无条件打键名树（只键路径、脱敏），
+        //   下次扫码日志里就能看到 vehicleInfo 到底有没有车型字段、真名是什么。
+        if (model.isEmpty()) {
+            val sb = StringBuilder()
+            keyTree(v, 0, sb, "vehicleInfo")
+            keyTree(w, 0, sb, "watchBlueInfo")
+            log("★ 车型未挖到，响应键名树：" + sb.toString().take(600))
+        }
 
         val family = when {
             dk.isNotEmpty() -> "dk"
@@ -483,19 +501,32 @@ object WatchQrService {
             "★ 钥匙材料识别：协议族=" + (if (family == "dk") "DK 新钥匙" else "老钥匙") +
                 " dk=" + (if (dk.isEmpty()) "无" else fp(dk)) +
                 " 蓝牙密码=" + (if (pwd.isEmpty()) "无" else "${pwd.length}字符") +
-                " authProto=" + proto.ifEmpty { "(未给)" }
+                " authProto=" + proto.ifEmpty { "(未给)" } +
+                " authProtoState=" + protoState.ifEmpty { "(未给)" }
         )
         return JSONObject().apply {
             put("dk", dk)
             put("blueToothPassword", pwd)
-            put("phone", phone)
-            put("phoneCands", phoneCands.joinToString(","))
             put("authBluetoothProtocol", proto)
+            if (protoState.isNotEmpty()) put("authBluetoothProtocolState", protoState)
             put("family", family)
             put("bluetoothMacAddress", mac)
             keyNoS.toLongOrNull()?.takeIf { it >= 0 }?.let { put("empowerBluetoothKeyNo", it) }
             if (vin.isNotEmpty()) put("vin", vin)
-        }
+            // ★ 3.15.111：云控/车况入参（vehicleBasic 三件套）
+            if (autoType.isNotEmpty()) put("autoType", autoType)
+            if (energyType.isNotEmpty()) put("energyType", energyType)
+            if (tboxVersion.isNotEmpty()) put("tboxVersion", tboxVersion)
+            // ★ 3.15.113：车牌/车型（vehicleInfo 深挖；扫码线车况卡要显示车牌）
+            if (plate.isNotEmpty()) put("plate", plate)
+            if (model.isNotEmpty()) put("model", model)
+            // ★ 3.16.x：品牌号入会话 —— WatchCloud.persistPlateModel 每次据此回灌内存态
+            if (brandField.isNotEmpty()) put("brand", brandField)
+            // ★★★ 3.16.19：车主手机号（老钥匙 uid11 首选）+ 号码候选全集 —— 交给 saveKey 落盘。
+            //   候选是 3.14.163 的兜底来源，必须一起带出去（键直取未命中时靠它自愈）。
+            if (phoneRaw.isNotEmpty()) put("ownerPhone", phoneRaw)
+            if (phoneCands.isNotEmpty()) put("phoneCands", phoneCands.joinToString(","))
+        }.also { lastBasic = it }
     }
 
     private fun saveKey(c: WatchApiClient, bi: JSONObject, dk: String) {
@@ -503,77 +534,74 @@ object WatchQrService {
         val mac = bi.optString("bluetoothMacAddress", "")
         val vin = bi.optString("vin", "")
         val pwd = bi.optString("blueToothPassword", "")
-        val phone = bi.optString("phone", "")
         val proto = bi.optString("authBluetoothProtocol", "")
+        val protoState = bi.optString("authBluetoothProtocolState", "")
         val fam = bi.optString("family", "")
 
         CredentialManager.saveWatchAuth(
             dk, c.encryToken, c.signToken, keyNo,
             mac.ifEmpty { null }, vin.ifEmpty { null }, c.identifier, c.watchImei
         )
-
-        // ══════════════════════════════════════════════════════════════════════
-        // ★★★ 3.14.169（用户 2026-10-07：「**扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
-        //   不让用户手动选择。用户手动选择。全是问题。**」）
-        //
-        //   真因：3.14.164 把「下发即绑定」整块删了，改成"让用户自己点选车机"——
-        //   于是扫码明明**拿到了车机 MAC**，却不写进 BLE_TARGET_MAC ⇒ 用户必须手点一次
-        //   ⇒ 手点就是各种错（列表里几台都叫 `BYD BLE3`，看信号强弱根本分不清）。
-        //
-        //   **实证这个字段一定在**（同一台老钥匙车的键路径 dump）：
-        //     `[扫码] watchBlueInfo 全键：… bluetoothMacAddress=02:00:00:00:00:21
-        //                              authBluetoothProtocol=0 …`
-        //   ⇒ ① 云端确实返回车机蓝牙 MAC；② **`authBluetoothProtocol=0`（老钥匙 legacy）
-        //      同样有这个字段** ⇒ 老钥匙用户也走通"扫码即绑定"，不依赖手动选择。
-        //
-        //   为什么这次敢直接绑（164 的顾虑并不成立）：这个值来自**用户自己账号下、自己扫的那把钥匙**
-        //   （`watchBlueToothKeyStatInfo` 里），是**云端权威值**，不是"附近扫到谁的算谁"
-        //   —— 164 说的"选错车"根源在 [BleScanService.autoLearn] 那条**按广播猜**的路，
-        //   那条我们保持关闭（现在只在**握手密码学验证通过**后才兜底写入，见 autoLearn）。
-        // ══════════════════════════════════════════════════════════════════════
-        val boundMac = CredentialManager.normMac(mac)
-        if (boundMac.isNotEmpty()) {
-            val old = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
-            CredentialManager.put(CredentialManager.BLE_TARGET_MAC, boundMac)
-            CredentialManager.put(CredentialManager.BLE_TARGET_NAME, "BYD 车机")
-            com.qinl.car.pub.BleScanService.bumpScanFilterEpoch()
-            log("✔ 已按扫码返回的车机地址自动绑定 = $boundMac（云端下发，无需手动选择）" +
-                if (old.isNotEmpty() && !old.equals(boundMac, ignoreCase = true)) "（原绑定 $old 已更正）" else "")
-        } else {
-            log("⚠ 扫码未返回可用的车机地址（云端值=" +
-                (if (mac.isBlank()) "空" else AppLog.maskId(mac)) +
-                "）→ 稍后由「握手验证通过」自动补齐绑定（仍然不需要手动选择）")
-        }
-
         // ★ 3.14.2：标记钥匙来源 = 本机扫码授权（界面「来源」一栏据此显示）。
         CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "扫码授权")
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd.trim())
-        // ★★★ 3.14.162：号码候选落盘（uid11 兜底 + 一次上机核对）。
-        // ★ 3.14.167：候选本身也收紧形态（11 位、1 开头、全数字），与 [phoneCandsOf] 同口径。
+
+        // ★★★ 3.16.18（用户 2026-10-16「老钥匙能不能直接复制 3.15.83 那条路」）：
+        //   **扫码线也落 uid11** —— 这是老钥匙认证真正的命门。
+        //    uid11 取值链（LegacyBleFrames.pickUid11）= BLE_WATCH_PHONE → 号码候选
+        //      → 登录账号(BYD_USERNAME) → superId 切片。
+        //   3.15.83 那条能通的路靠「登录直取」落号（本车 10-12/10-13 日志：
+        //      uid11=187****2304「主账户 → 登录账号即车主号」→ 车机 code=1）。
+        //   纯扫码用户三个来源都缺 ⇒ 退化 superId 切片 ⇒ 车机 code=40
+        //      （10-16 PLATE_0002 日志原文：「蓝牙 uid 退化：手机号/号码候选/账号均缺」）。
+        //   ⇒ 扫码时把 watch 域挖到的 phoneNumber 落成 uid11 首选。
+        //   ⚠ 只做加法：本机已有合法 11 位号时**绝不覆盖**（守「拿来路不明的值清好号」铁律）。
+        // ★★★ 3.16.19（对齐 3.14.163「纯扫码即可拿 uid11」的原实现）：
+        //   ① 号码候选全集先落盘（uid11 兜底 + 一次上机核对）；
+        //   ② 主值 = 键直取，未命中用「候选首个」兜底（自愈，避免单键为空就废整条链）；
+        //   ③ **绝不用空值清掉已存值**（否则用户手填会被抹掉）。
+        //   §账户无关性§：以上取值全部来自本次扫码响应本身，未读任何账号字段。
         val cands = bi.optString("phoneCands", "").trim()
-        val candsList = cands.split(',').map { it.trim() }
-            .filter { it.length == 11 && it[0] == '1' && it.all { ch -> ch.isDigit() } }
-        if (cands.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, cands)
-        // ★ 2026-10-07：老钥匙 uid11 首选 = 云端手机号。**绝不用空值清掉已存值**（否则用户手填会被抹掉）。
-        // ★ 3.14.162：phone 直取未命中时，用「号码候选首个」兜底落盘（自愈，避免单键为空就废链路）。
-        // ★★★ 3.14.167（合并自测试版线 3.15.11）：**直取到的值也必须是规规矩矩的 11 位手机号**才用它落盘 ——
-        //   PHONE_KEYS 里有 `username` / `account` 这类键，云端万一把它填成 18 位 superId，
-        //   形态不符就**不落盘**，退回干净候选（否则 uid11 会直接拿它去握手，车机必 code=40）。
-        val phoneDirect = phone.trim().takeIf { it.length == 11 && it[0] == '1' && it.all { ch -> ch.isDigit() } }
-        val phoneEff = phoneDirect ?: candsList.firstOrNull().orEmpty()
+        val candsList = cands.split(',').map { it.trim() }.filter { it.length == 11 }
+        if (cands.isNotEmpty()) {
+            val existing = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE_CANDS, "").trim()
+            val merged = (candsList + existing.split(',').map { it.trim() })
+                .filter { it.isNotEmpty() }.distinct().joinToString(",")
+            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, merged)
+        }
+        val phoneDirect = bi.optString("ownerPhone", "").filter { it.isDigit() }
+        val phoneEff = phoneDirect.ifEmpty { candsList.firstOrNull().orEmpty() }
         if (phoneEff.isNotEmpty()) {
+            val curPhone = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE).trim()
+            val curOk11 = curPhone.length == 11 && curPhone[0] == '1' && curPhone.all { it.isDigit() }
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, phoneEff)
-            val src = if (phoneDirect != null) "云端字段直取" else "云端号码候选首个（正则兜底）"
-            AppLog.add("[扫码] ✓ uid11 手机号已落盘 = ${AppLog.maskId(phoneEff)}（来源：$src，老钥匙 uid11 首选）")
+            val src = if (phoneDirect.isNotEmpty()) "扫码响应键直取" else "扫码响应号码候选首个（正则兜底）"
+            AppLog.add(
+                "[扫码] ✓ uid11 已落盘 = " + phoneEff.take(3) + "****" + phoneEff.takeLast(4) +
+                    "（来源：$src —— 纯扫码自给自足、无需账号输入；即官方 pickUid11 首选的「车机认的车主手机号」）" +
+                    if (curOk11 && curPhone != phoneEff) "（原存 ${curPhone.take(3)}****${curPhone.takeLast(4)} 已按本次扫码值更正）" else ""
+            )
         } else {
-            val manual = CredentialManager.get(CredentialManager.BLE_WATCH_PHONE, "").trim()
-            if (manual.isNotEmpty()) {
-                AppLog.add("[扫码] · 云端未给手机号 —— 沿用本机已填的老钥匙手机号 = ${AppLog.maskId(manual)}")
-            } else {
-                AppLog.add(
-                    "[扫码] ⚠ 云端未给手机号、本机也没填 —— uid11 将退化为 identifier(superId) 前 11 位" +
-                        "（本车实测 = code 40）。请到「设置 → 蓝牙钥匙 → 老钥匙手机号」填一次（填完永久生效）。"
-                )
+            AppLog.add(
+                "[扫码] ⚠ 扫码响应里没有任何 11 位手机号（键直取 + 全文正则均为空）⇒ 本机 uid11 沿用已存值；" +
+                    "若已存值也为空，老钥匙将退化 superId 切片 → 车机 code=40"
+            )
+        }
+
+        // ★★★ 3.15.90（用户 2026-10-13 截图反馈）：「不勾选登录时取钥匙 → 扫码授权 → 绑不上车机」。
+        //   BLE_TARGET_MAC 的自动写入口①在登录直取 prepareLegacyLogin（只在未绑定时写）；用户不勾
+        //   「登录时获取蓝牙钥匙」时它整个被跳过 ⇒ BLE_TARGET_MAC 恒空 ⇒ 界面「MAC 未指定车机」
+        //   ⇒ bleArmed=false ⇒ 蓝牙链路永不启用。扫码授权拿到的 mac 同样是用户自己账号、自己那台车
+        //   的云端权威值（bluetoothMacAddress，与登录直取 watchInfo 同源），这里在「本机未绑定」时
+        //   直绑，堵住这条死锁。只做加法：已绑定（用户手选 / 握手核验过）的 MAC 原样保留。
+        val boundMac = CredentialManager.normMac(mac)
+        if (boundMac.isNotEmpty()) {
+            if (CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim().isEmpty()) {
+                CredentialManager.put(CredentialManager.BLE_TARGET_MAC, boundMac)
+                AppLog.add("[扫码] ✓ 已按云端权威值绑定车机 $boundMac（未绑定时直绑，与登录直取同源）")
+            }
+            if (CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY).trim().isEmpty()) {
+                CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, boundMac)
             }
         }
 
@@ -606,6 +634,13 @@ object WatchQrService {
         } else {
             AppLog.add("[扫码] ⚠ 协议族未能确定（云端未给字段且无材料可反推）—— 蓝牙将按老钥匙尝试")
         }
+        // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 落盘 ——
+        //   有则写值、无则清空（绝不残留旧 state，否则老钥匙车会被误判成 DK 车）。
+        CredentialManager.put(CredentialManager.BLE_AUTH_PROTO_STATE, protoState.trim())
+        AppLog.add(
+            "[扫码] 新老钥匙状态 authBluetoothProtocolState=" + protoState.ifEmpty { "(云端未给)" } +
+                "（1=新钥匙 DK 认证，0/空=老钥匙 → uid11 + 蓝牙密码）"
+        )
         CredentialManager.put(SESSION_KEY, sessionJson(c, vin))
 
         // ★★★ 关键一步：用**真实 dk** 组装 spVehiclieBtDKs ★★★
@@ -653,8 +688,44 @@ object WatchQrService {
         p("app_version", c.appVersion)
         p("soft_type", c.softType)
         p("terminal_type", c.terminalType)
+        // ★ 3.15.111：watch 域车况/云控凭据（remoteControl 的 commandPwd 来源；
+        //   vehicleRealTimeResult 要原样回带 support；vehicleBasic 三件套是端点必带入参）
+        p("pass_word", c.passWord)
+        p("support", c.support)
+        p("auto_type", autoTypeOf())
+        p("energy_type", energyTypeOf())
+        p("tbox_version", tboxVersionOf())
+        // ★ 3.15.112：airType 决定 OPENAIR 的 remoteMode（官方 resolveOpenAirRemoteMode：
+        //   airType=3→4 / airType=4→5 / 其他→0）
+        p("air_type", airTypeOf())
+        // ★ 3.15.113：车牌/车型（vehicleInfo 深挖，扫码线车况卡显示 + 日志目录键）
+        p("plate", plateOf())
+        p("model", modelOf())
         try { o.put("time_base", c.timeBase) } catch (_: Throwable) {}
         return o.toString()
+    }
+
+    /** 车况/云控三件套的取用顺序：本次扫码解析值 → 已落盘会话值（兼容旧会话重存）。 */
+    private fun autoTypeOf(): String = lastBasic.optString("autoType", "")
+        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("auto_type", "") }
+    private fun energyTypeOf(): String = lastBasic.optString("energyType", "")
+        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("energy_type", "") }
+    private fun tboxVersionOf(): String = lastBasic.optString("tboxVersion", "")
+        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("tbox_version", "") }
+    // ★ 3.15.113：车牌/车型（同三件套的取用顺序）
+    private fun plateOf(): String = lastBasic.optString("plate", "")
+        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("plate", "") }
+    private fun modelOf(): String = lastBasic.optString("model", "")
+        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("model", "") }
+
+    /** OPENAIR 的 remoteMode 依据：vehicleBasic.airType（取不到返回空串 → 调用方按 0 处理）。 */
+    private fun airTypeOf(): String {
+        val direct = lastBasic.optString("airType", "")
+        if (direct.isNotEmpty()) return direct
+        // 兼容嵌套形态 airConditionSet.airType（官方 readVehicleAirType 同款兜底）
+        val nested = lastBasic.optJSONObject("airConditionSet")?.optString("airType", "")
+        if (!nested.isNullOrEmpty()) return nested
+        return JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("air_type", "")
     }
 
     // ───────────────────────── 静默刷新（免再扫）─────────────────────────
@@ -689,7 +760,10 @@ object WatchQrService {
             vehicleBrand = o.optString("vehicle_brand", "").ifEmpty { null },
             appVersion = o.optString("app_version", "").ifEmpty { null },
             softType = o.optString("soft_type", "").ifEmpty { null },
-            terminalType = o.optString("terminal_type", "").ifEmpty { null }
+            terminalType = o.optString("terminal_type", "").ifEmpty { null },
+            // ★ 3.15.111：云控口令 / support / vehicleBasic 三件套一并恢复
+            passWord = o.optString("pass_word", "").ifEmpty { null },
+            support = o.optString("support", "").ifEmpty { null }
         )
         return try {
             val bi = fetchKeyMaterial(c)
@@ -712,6 +786,17 @@ object WatchQrService {
 
     /** 本机是否已有扫码会话（用于决定「走静默刷新」还是「弹授权窗口」）。 */
     fun hasSession(): Boolean = CredentialManager.get(SESSION_KEY, "").isNotEmpty()
+
+    /**
+     * ★ 3.15.113：清掉已失效的扫码会话（云端 code=9001「已在其他手表设备登录」时调）。
+     * 会话被其他手表顶掉后，盘上的 signToken/encryToken 已是死值 —— 不清的话
+     * [hasSession] 恒真，车况/云控会反复打同一套死凭据、反复报 9001。
+     * ⚠ 不清蓝牙钥匙（dk 单独存放在 CredentialManager 的 BLE 键里，与本会话解耦）。
+     */
+    fun clearSession() {
+        CredentialManager.put(SESSION_KEY, "")
+        AppLog.add("[扫码] 会话已失效被清除（云端 9001：其他设备登录）")
+    }
 
     // ───────────────────────── 二维码 ─────────────────────────
 

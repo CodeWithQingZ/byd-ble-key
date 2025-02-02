@@ -10,7 +10,7 @@ import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
-import com.qinl.car.pub.AcBookingStore
+import com.qinl.car.pub.AdvancedConfig
 import com.qinl.car.pub.ActionFeedback
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CloudCmdQueue
@@ -20,6 +20,7 @@ import com.qinl.car.pub.FriendlyError
 import com.qinl.car.pub.KeepAliveHelper
 import com.qinl.car.pub.LogUploader
 import com.qinl.car.pub.OccupancyCache
+import com.qinl.car.pub.bluetooth.BleDirectSession
 import com.qinl.car.pub.bluetooth.BydBleSignClient
 import com.qinl.car.pub.bluetooth.BydBleKeyManager
 import com.qinl.car.pub.bluetooth.BydNativeBtBridge
@@ -28,7 +29,9 @@ import com.qinl.car.pub.byd.BydLocal
 import com.qinl.car.pub.cloud.BemfaCards
 import com.qinl.car.pub.cloud.BemfaMqtt
 import com.qinl.car.pub.cloud.WatchChan
+import com.qinl.car.pub.cloud.WatchCloud
 import com.qinl.car.pub.cloud.WatchQrService
+import com.qinl.car.pub.byd.BydLoginKeyFetch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +39,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -52,12 +56,18 @@ import org.json.JSONObject
  */
 class WebBridge(private val act: Activity, private val web: WebView) {
 
+    // ★ 3.15.111：watch 域加密通道 / 扫码云控要 applicationContext —— 构造时就位，
+    //   早于任何 status / 控车 / 扫码调用（WatchCloud.prep 里 WatchChan.init 要用）。
+    init {
+        WatchCloud.attach(act.applicationContext)
+    }
+
     companion object {
         /**
          * ★ 3.14.6 修正：这里就是 watchkit §2.7 的**车控码本体**（控制帧 DATA=e5‖cmd‖…），
          *   直接透传给 BydBleSignClient。旧值 0x01/0x03 是"车机回执的 action 码"，
-         *   被底层 `if (cmdCode == 5) 0x05 else 0x07` 一 mapped，解锁实际发的是 0x07（上锁）。
-         *   真机已标定：0x05 解锁 / 0x07 上锁 / 0x1a 开尾箱 / 0x18 关尾箱（watchkit 导出）；
+         *   被底层 `if (cmdCode == 5) 0x05 else 0x07` 一 mapped，解锁实际发的是 0x07（锁车）。
+         *   真机已标定：0x05 解锁 / 0x07 锁车 / 0x1a 开尾箱 / 0x18 关尾箱（watchkit 导出）；
          *   0x0a 闪灯鸣笛（协议导出推断，未实车验证，失败自动走远程兜底）。
          */
         private const val BLE_CMD_UNLOCK = 0x05
@@ -80,6 +90,17 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             } catch (_: Throwable) {
                 null
             }
+
+        /**
+         * ★★★ 3.16.90 三修（用户 2026-10-23「蓝牙图标一闪一闪的」）：
+         *   `connected` 的**保持窗口**。判据本身要求「这一轮真的读到 RSSI」，
+         *   而 readRemoteRssi 每 500ms 一次、偶发一次失败（或正被重连/让路打断）就会翻假，
+         *   下一次又真 —— 界面角标跟着 500ms 抖成闪烁。
+         *   现在：读到过就记时刻，**1 秒内**即使本轮采样失败也保持「已连接」；
+         *   适配器关 / 服务停依旧立刻 false（不掩盖真断开）。
+         */
+        @Volatile private var connSeenAt: Long = 0L
+        private const val CONN_HOLD_MS = 1_000L
     }
 
     private val ui = Handler(Looper.getMainLooper())
@@ -145,12 +166,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @Volatile private var imgResult: String? = null
 
     /**
-     * 启动系统图片选择器 → 等比缩到 400×280 内 → JPEG 78% → 返回 data URL。
+     * 启动系统图片选择器 → 按「显示所需」重编码 → 返回 data URL。
+     *
      * ★ 3.14.19 新增（修「长按车图没弹出选图窗口」）：
      *   此前原生**没有**这个方法，WebView 也没实现 onShowFileChooser，
      *   而 JS 又用 typeof call('pickImage')==='function' 误判 ⇒ 两条路全哑。
      * ⚠ 本方法跑在 JavaBridge 线程，用 latch 阻塞等结果，不会卡 UI 线程。
      *   返回：data URL；用户取消 / 失败 → 空串。
+     *
+     * ★★★ 3.14.198（用户 2026-10-09：「自定义背景图后你会把他的图片压缩的很虚。
+     *   咱能不能就说不压缩？人家上传的什么清晰度，我们就用什么清晰度」）：
+     *   **本方法的尺寸口径整体重定 —— 旧值 400×280 / JPEG 78% 就是"糊"的元凶。**
+     *   400×280 是 3.14.19 给「右上角 150×110 小图」定的；3.14.21 已把用途改成
+     *   「**铺满整张 hero 卡片**」，**原生这一步却没跟着改** —— 4000×3000 的照片被砍到
+     *   400×267（面积缩 112 倍），前端再放大到 1280 也是糊的。
      */
     @JavascriptInterface
     fun pickImage(tag: String): String {
@@ -181,38 +210,132 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /** MainActivity.onActivityResult 转发到这里；true = 已消费 */
     fun onActivityResult(req: Int, res: Int, data: Intent?): Boolean {
-        if (req != REQ_PICK_IMAGE) return false
-        imgResult = try {
-            val uri = data?.data
-            if (res == Activity.RESULT_OK && uri != null) readImageDataUrl(uri) else ""
-        } catch (_: Throwable) { "" }
-        imgLatch?.countDown()
-        return true
+        when (req) {
+            REQ_PICK_IMAGE -> {
+                imgResult = try {
+                    val uri = data?.data
+                    if (res == Activity.RESULT_OK && uri != null) readImageDataUrl(uri) else ""
+                } catch (_: Throwable) { "" }
+                imgLatch?.countDown()
+                return true
+            }
+            REQ_PICK_SOUND -> {
+                sndResult = try {
+                    val uri = data?.data
+                    if (res == Activity.RESULT_OK && uri != null) copySound(uri) else ""
+                } catch (_: Throwable) { "" }
+                sndLatch?.countDown()
+                return true
+            }
+            else -> return false
+        }
     }
 
-    /** Uri → 等比缩放到 400×280 内 → JPEG(78%) → data URL */
+    /** 把选中的音频拷到私有目录（新覆盖旧），返回原文件名（展示用）；失败 → 空串 */
+    private fun copySound(uri: android.net.Uri): String = try {
+        val name = try {
+            act.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (c.moveToFirst() && idx >= 0) c.getString(idx) else null
+            }
+        } catch (_: Throwable) { null } ?: "custom_sound"
+        act.contentResolver.openInputStream(uri)?.use { ins ->
+            customSoundFile().outputStream().use { outs -> ins.copyTo(outs) }
+        }
+        if (customSoundFile().length() > 0L) name else ""
+    } catch (_: Throwable) { "" }
+
+    /**
+     * ★★★ 3.14.198：背景图的最长边目标（**只在超过它时才缩**）。
+     *
+     *   2560 是怎么定的：卡片在 2x DPR 屏上最多用到 ~1500px 宽，
+     *   2560 已**远超显示所需** ⇒ 再高的分辨率在屏幕上看不出差别，
+     *   只是白白占满 localStorage 配额。
+     */
+    private val IMG_MAX_EDGE = 2560
+
+    /**
+     * ★★★ 3.14.198：单张图的**字节预算**。
+     *
+     *   前端把它存进 WebView 的 localStorage（配额约 5MB，且**两张主题图共享**），
+     *   超了会直接抛 QuotaExceededError ⇒ 用户看到"存储空间不足"，那比糊更糟。
+     *   ⇒ 编出来超预算就**逐档降**（见 [readImageDataUrl] 的三档 plan）。
+     */
+    private val IMG_BUDGET_BYTES = 1_600_000
+
+    /**
+     * Uri → 按「能保多清楚就保多清楚」重编码 → data URL。
+     *
+     * 与前一代（400×280 / 78%）的差别，逐条都是为"不再发虚"：
+     *   · 长边目标 **2560**（不是 400），JPEG **quality 95**（不是 78）；
+     *   · **原图比目标小 ⇒ 绝不放大**（尺寸上限 1x）；
+     *   · 用 `inSampleSize` **先降采样再解码** —— 旧写法直接 `decodeStream` 一张
+     *     4000×3000 要一次性吃 **48MB**（12M 像素 × 4B），低端机上真会 OOM；
+     *   · **自适应预算**：2560/95 → 2048/88 → 1600/85，第一档落进预算就用它。
+     */
     private fun readImageDataUrl(uri: Uri): String {
         return try {
-            val ins = act.contentResolver.openInputStream(uri) ?: return ""
-            val raw = android.graphics.BitmapFactory.decodeStream(ins)
-            try { ins.close() } catch (_: Throwable) {}
-            if (raw == null) return ""
-            val s = minOf(400f / raw.width, 280f / raw.height, 1f)
-            val w = maxOf(1, (raw.width * s).toInt())
-            val h = maxOf(1, (raw.height * s).toInt())
-            val bmp = if (w != raw.width || h != raw.height)
-                android.graphics.Bitmap.createScaledBitmap(raw, w, h, true) else raw
-            val bo = java.io.ByteArrayOutputStream()
-            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 78, bo)
-            "data:image/jpeg;base64," +
-                android.util.Base64.encodeToString(bo.toByteArray(), android.util.Base64.NO_WRAP)
-        } catch (_: Throwable) { "" }
+            // ① 只读尺寸，不分配像素内存
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            act.contentResolver.openInputStream(uri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+            }
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return ""
+
+            var out = ""
+            for ((maxEdge, q) in listOf(IMG_MAX_EDGE to 95, 2048 to 88, 1600 to 85)) {
+                val bmp = decodeScaled(uri, srcW, srcH, maxEdge) ?: continue
+                val bo = java.io.ByteArrayOutputStream()
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, bo)
+                bmp.recycle()
+                val bytes = bo.toByteArray()
+                out = "data:image/jpeg;base64," +
+                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                nativeLog("背景图：${srcW}×${srcH} → ${maxEdge}档/q$q → ${bytes.size / 1024}KB")
+                if (bytes.size <= IMG_BUDGET_BYTES) break   // 落进预算，就用这一档
+            }
+            out
+        } catch (t: Throwable) {
+            nativeLog("读图失败：" + (t.message ?: t.javaClass.simpleName))
+            ""
+        }
+    }
+
+    /**
+     * ★★★ 3.14.198：按最长边 [maxEdge] 解码 —— **先用 `inSampleSize` 降到最近的一档，再精确缩放**。
+     *
+     *   为什么不直接 `decodeStream` 出全图再 `createScaledBitmap`：
+     *   4000×3000 全解码 = 48MB，那是"低端机打开选图就闪退"级别的开销。
+     *   `inSampleSize` 在**解码阶段**就按 2 的幂降采样，内存直接降到 1/4、1/16…
+     *
+     *   ⚠ 循环条件用**严格大于**（`longest / sample > maxEdge`）而不是 `>=`：
+     *     图正好等于 maxEdge（如 2560）时不该再降一半。
+     *     效果：4000×3000 的照片落到 sample=2（**解出 2000×1500，12MB**），
+     *     而不是因为"4000/2=2000 已小于 2560"就停在 sample=1 去解满血的 48MB。
+     */
+    private fun decodeScaled(uri: Uri, srcW: Int, srcH: Int, maxEdge: Int): android.graphics.Bitmap? {
+        val longest = maxOf(srcW, srcH)
+        var sample = 1
+        while (longest / sample > maxEdge) sample *= 2
+        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = act.contentResolver.openInputStream(uri)?.use {
+            android.graphics.BitmapFactory.decodeStream(it, null, opts)
+        } ?: return null
+        val l = maxOf(bmp.width, bmp.height)
+        // 小图不放大；大图精确缩到目标（这一步时内存已经很小了）
+        if (l <= maxEdge) return bmp
+        val s = maxEdge.toFloat() / l
+        val w = maxOf(1, (bmp.width * s).toInt())
+        val h = maxOf(1, (bmp.height * s).toInt())
+        val out = android.graphics.Bitmap.createScaledBitmap(bmp, w, h, true)
+        if (out !== bmp) bmp.recycle()
+        return out
     }
 
     // ───────────────────────── 应用信息 ─────────────────────────
 
-    @JavascriptInterface
-    fun ready(): String = "1"
 
     @JavascriptInterface
     fun version(): String {
@@ -230,6 +353,43 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 put("name", "未知")
                 put("code", 0L)
             }.toString()
+        }
+    }
+
+    /**
+     * ★★★ 3.15.14（用户 2026-10-09）：「账户登录按钮旁边添加一个退出账户 ——
+     *   退出账户只清除账户凭据，不清楚蓝牙钥匙数据。」
+     *
+     * 「账户凭据」= 比亚迪账号 / 密码 / 账号级记忆（identifierType2 档 + 品牌覆盖）/ 云会话。
+     *
+     * 「蓝牙钥匙数据」= **一个字节都不动**：
+     *   · DK 钥匙：`BLE_DK_*` / `BLE_KA_KEY`
+     *   · 车机 MAC：`BLE_TARGET_MAC`
+     *   · 老钥匙：`BLE_WATCH_USER_ID` / `BLE_WATCH_PHONE(_CANDS)` / `BLE_WATCH_PWD` / `BLE_AUTH_PROTO`
+     * ⇒ 退出后**蓝牙控车照常可用** —— 这正是本按钮与「清蓝牙钥匙」的区别所在。
+     *   下次登录新账号时，`saveConfig` 的自动准备会重新挖号并覆盖这些值，不会串号。
+     */
+    @JavascriptInterface
+    fun logoutAccount(): String {
+        return try {
+            CredentialManager.put(CredentialManager.BYD_USERNAME, "")
+            CredentialManager.put(CredentialManager.BYD_PASSWORD, "")
+            // ★★★ 2026-10-11（用户规格）：退出登录 ⇒ 清「四步全绿」标记
+            //   （按钮回到「保存账户并测试」，下次登录必须重新走完四步）
+            CredentialManager.put(CredentialManager.LOGIN_READY, "")
+            // 账号级记忆：identifierType2 档 + 品牌覆盖（BrandOverride.reset 在里边）
+            com.qinl.car.pub.byd.BydCloud.resetAccountScopedState()
+            // 云会话 + 车牌 / 车型缓存（clearSession 自带，见其注释）
+            BydLocal.clearSession()
+            // ★★★ 3.15.35（用户 2026-10-10）：退出账户 = 不自动联网 → 主动断开小爱语音 MQTT 长连接。
+            //   （BemfaMqtt.start 亦带登录门控；这里是"立即断"，不必等下一次 start 才生效。）
+            try { com.qinl.car.pub.cloud.BemfaMqtt.stop() } catch (_: Throwable) {}
+            AppLog.add("退出账户：已清除账号凭据 + 断开网络（蓝牙钥匙数据保持不动）")
+            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            JSONObject().put("ok", true).put("msg", "已退出账户（蓝牙钥匙已保留）").toString()
+        } catch (t: Throwable) {
+            JSONObject().put("ok", false)
+                .put("msg", "退出失败：" + (t.message ?: t.javaClass.simpleName)).toString()
         }
     }
 
@@ -272,7 +432,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // 巴法云私钥 UID（小爱语音链路，App 自己连 MQTT）：等同密钥，本机加密存
             put("bemfa", CredentialManager.get(CredentialManager.BEMFA_UID))
             put("mqtt_on", if (com.qinl.car.pub.cloud.BemfaMqtt.isConnected()) "1" else "0")
-            put("cloud_on", if (BydLocal.hasSession()) "1" else "0")
+            // ★★★ 2026-10-11（用户规格）：**四步全绿才算"已登录"** —— 判据改用 loginFlow 写的
+            //   LOGIN_READY（①登录 ②账户身份 ③VIN ④蓝牙钥匙），不再只看"有云会话"。
+            put("cloud_on", if (CredentialManager.get(CredentialManager.LOGIN_READY) == "1") "1" else "0")
+            // ★★★ 3.15.111：扫码会话状态（无账户登录时的备援主线）。
+            //   前端据此：① 轮询定时器照起（扫码用户车况也要自动刷新）；
+            //   ② 账户页「钥匙授权」卡显示「已授权」而不是干巴巴的「扫码即用」。
+            put("watch_on", if (WatchQrService.hasSession()) "1" else "0")
             // ★ 3.14.101（用户：「巴法云控制延迟好高」）：把**控车队列**的真实状态摆到界面上。
             //   以前队列排成什么样界面完全看不见 —— 用户只知道"慢"，不知道在等前面 5 条。
             put("queue_wait", CloudCmdQueue.waitingCount().toString())
@@ -280,6 +446,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★ 公版：日志接收地址（默认空 = 不上传）+ 最近一次上传结果
             // ★★★ 3.14.167：老钥匙手机号（uid11 首选来源）—— 云端不给 `shared_bt_phone` 时，用户可手填兜底。
             put("ble_phone", CredentialManager.get(CredentialManager.BLE_WATCH_PHONE))
+            // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」勾选态（空 / 其它 = 勾选）。
+            put("login_get_key", CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY))
             put("log_host", LogUploader.logHost())
             put("log_port", LogUploader.logPort())
             put("log_note", LogUploader.lastNote())
@@ -298,6 +466,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             var accountChanged = false
             // ★★★ 2026-09-29 本地化：host / port / key / master 四项不再保存（服务器已移除）
             if (o.has("bemfa")) CredentialManager.put(CredentialManager.BEMFA_UID, o.optString("bemfa").trim())
+            // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」勾选态 ——
+            //   '1' = 勾选（默认，登录后自动取钥匙）；'0' = 取消（只登录账户，钥匙改走「扫码授权」）。
+            if (o.has("get_key")) {
+                CredentialManager.put(
+                    CredentialManager.LOGIN_GET_BLE_KEY,
+                    if (o.optString("get_key").trim() == "1") "1" else "0"
+                )
+            }
             // ★★★ 3.14.69：**只有真正换账号**才清「本账号走 identifierType=2」的记忆。
             //   不同账号的车主认证权限不同 —— 车主账号若被硬锁成 2 会直接卡死，
             //   所以换账号必须清；但改日志地址 / 改 PIN / 重填同一个账号都**不该**清
@@ -309,6 +485,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 if (newUser.isNotEmpty() && newUser != oldUser) {
                     accountChanged = true
                     com.qinl.car.pub.byd.BydCloud.resetAccountScopedState()
+                    // ★★★ 2026-10-11（用户规格）：换账号 ⇒ 旧的「四步全绿」标记作废
+                    CredentialManager.put(CredentialManager.LOGIN_READY, "")
                     // ★★★ 2026-10-01（F2 修复）：换账号必须**连车况缓存一起清**。
                     //   原来只清了身份档记忆（identifierType）和会话，没动车况缓存 ——
                     //   而 status() 是"先回缓存、缓存新鲜就一次云都不打"，
@@ -329,7 +507,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         // ★ 3.14.159：账号是**手机号**，进日志前必须脱敏 —— 此前这里写的是明文
                         //   `$oldUser → $newUser`，换过账号的用户手机会随「上传日志」明文发到作者端。
                         //   AppLog.maskId() 就是干这个的（保留首尾、中间打星），别再直接拼。
-                        AppLog.add("比亚迪账号变更（${AppLog.maskId(oldUser)} → ${AppLog.maskId(newUser)}）→ 已重置身份档记忆 + 清空车况缓存 + 作废旧蓝牙钥匙（登录后自动下发新钥匙）")
+                        AppLog.add("比亚迪账号变更（${AppLog.maskId(oldUser)} → ${AppLog.maskId(newUser)}）→ 已重置身份档记忆 + 清空车况缓存 + 作废本机蓝牙钥匙（登录后自动重建）")
                     } else {
                         AppLog.add("首次填写比亚迪账号 → 已重置身份档记忆 + 清空车况缓存（本机现有蓝牙钥匙保留）")
                     }
@@ -340,6 +518,22 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★ 3.14.159：改过账号 / 密码 ⇒ 立刻解除登录熔断 —— 他很可能刚去官方 App 解锁或换了密码，
             //   应该马上给一次机会，不该让他再干等 30 分钟（见 noteLoginFailure 的说明）。
             if (o.has("byd_user") || o.has("byd_pass")) clearLoginBlock()
+            // ★★★ 3.15.13（交接文档 §5「必须做的第一件事」）：**保存账号/密码后自动准备蓝牙直连**。
+            //   为什么必须自动：不自动挖号 ⇒ **授权账户**的自动走近解锁照样 code=40
+            //   （实机 19:38:37 那次就是；19:38:43 手动挖到 empowerMobile 后立刻 21E2 code=1）。
+            //   「手动能通」≠「真能用」—— 用户装完 App 走近车机，必须自己就能连上。
+            //   性质：成功只落日志、失败不打扰用户、每次保存都会重试（force=true 跳过节流）。
+            // ★★★ 2026-10-12（用户要求）：**只有勾选了「登录时获取蓝牙钥匙」才自动备料**；
+            //   取消勾选的用户走扫码授权，这条自动链一个字节都不该动钥匙。
+            val autoGetKey = CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY, "").trim() != "0"
+            if ((o.has("byd_user") || o.has("byd_pass")) && autoGetKey) {
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { BydLoginKeyFetch.autoPrepareThrottled(force = true) }
+                    } catch (_: Throwable) {}
+                    try { push("onBleState", bleState()) } catch (_: Throwable) {}
+                }
+            }
             // ★★★ 3.14.189：**换账号这一轮，不认"跟库里存着的那条一模一样"的 PIN。**
             //
             //   防的是这么一个真实缺陷（跟"清数据"是两条不同的路）：
@@ -375,7 +569,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     resetVehicleCache()
                     // 换车 ⇒ 钥匙和车机 MAC 都属于上一辆车，一起作废，等登录后按新 VIN 重新下发
                     clearBleKeyMaterial(clearMac = true)
-                    AppLog.add("车辆 VIN 变更（$oldVin → $newVin）→ 已清空上一辆车的车况缓存 + 作废旧蓝牙钥匙/车机 MAC（登录后自动下发）")
+                    AppLog.add("车辆 VIN 变更（${AppLog.maskId(oldVin)} → ${AppLog.maskId(newVin)}）→ 已清空上一辆车的车况缓存 + 作废旧蓝牙钥匙/车机 MAC（登录后自动下发）")
                 } else if (oldVin.isEmpty() && newVin.isNotEmpty()) {
                     resetVehicleCache()
                     AppLog.add("首次填写车辆 VIN → 已清空车况缓存（本机现有蓝牙钥匙保留）")
@@ -390,9 +584,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 val bp = o.optString("ble_phone").trim()
                 if (bp.length == 11 && bp[0] == '1' && bp.all { it.isDigit() }) {
                     CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, bp)
-                    AppLog.add("老钥匙手机号已手填保存 = ${AppLog.maskId(bp)}（uid11 首选，立即生效）")
+                    AppLog.add("蓝牙手机号已手填保存 = ${AppLog.maskId(bp)}（uid11 首选，立即生效）")
                 } else if (bp.isEmpty()) {
-                    AppLog.add("老钥匙手机号：留空保存 → 未改动本机已存号码")
+                    AppLog.add("蓝牙手机号：留空保存 → 未改动本机已存号码")
                 }
             }
             if (o.has("log_host")) CredentialManager.put(CredentialManager.LOG_HOST, o.optString("log_host").trim())
@@ -441,56 +635,54 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ───────────────────────── 凭据上传 / 自检 ─────────────────────────
 
+
     /**
-     * ★★★ 2026-09-29 本地化重写：「保存并测试连接」。
+     * ★★★ 2026-10-11（用户规格）：「登录」= **四步全过才算数** ——
+     *   ① 登录（账号/密码/控制密码）→ ② 账户身份（主/授权）→ ③ 车辆 VIN → ④ 蓝牙钥匙。
      *
-     *   旧版语义：把凭据上传到**服务器**，再让服务器登录比亚迪云自检。
-     *   现在服务器整条砍掉了 —— 凭据只存在本机加密存储里，App 自己直连比亚迪云。
-     *   所以这里要验的是：**本机这份账号/密码/VIN 能不能真的登录并读到车况**。
-     *
-     * 强制重登（[BydLocal.session]`forceRelogin=true`）是故意的：用户刚改完密码，
-     * 不重登的话会命中旧会话，界面显示"能用"，但那其实是改密码之前的旧令牌。
+     *   逐步 `push("onLoginStep", {index,name,ok,msg})`，界面据此把四步一条条点亮；
+     *   全部跑完 `push("onLoginDone", {ok,msg})`。
+     *   只有四步全绿才把 [CredentialManager.LOGIN_READY] 置 "1" —— 界面据此把按钮
+     *   从「保存账户并测试」切成「退出登录」（见 config() 的 cloud_on）。
      */
     @JavascriptInterface
-    fun syncNow() {
+    fun loginFlow() {
         scope.launch {
-            if (!BydLocal.isConfigured()) {
-                push("onSync", JSONObject().put("ok", false)
-                    .put("msg", "还没填比亚迪账号 / 密码").toString()); return@launch
-            }
-            val r = withContext(Dispatchers.IO) {
-                runCatching {
-                    BydLocal.clearSession()
-                    BydLocal.session(forceRelogin = true)
-                    // ★ 3.14.78：登录是**用户主动**要数据，允许绕开唤醒节流（否则登录后
-                    //   界面就停在这一次结果上，直到 5 分钟节流过期 —— 用户的「假数据」）。
-                    //   同时把节流计时归零：刚登录完就该能立刻再刷。
-                    BydLocal.resetAwakeThrottle()
-                    BydLocal.brief(force = true)
+            val steps = try {
+                withContext(Dispatchers.IO) {
+                    com.qinl.car.pub.byd.BydLoginKeyFetch.runLoginFlow { s ->
+                        push("onLoginStep", JSONObject()
+                            .put("index", s.index).put("name", s.name)
+                            .put("ok", s.ok).put("msg", s.msg).toString())
+                    }
                 }
+            } catch (t: Throwable) {
+                AppLog.add("登录流程异常：" + (t.message ?: t.javaClass.simpleName))
+                listOf<com.qinl.car.pub.byd.BydLoginKeyFetch.LoginStep>()
             }
-            val out = JSONObject().put("uploaded", true)
-            val brief = r.getOrNull()
-            if (brief != null) {
-                val plate = (brief["plate"] as? String)?.trim().orEmpty()
-                val bat = brief["battery"]?.toString()?.trim().orEmpty()
-                out.put("ok", true).put("msg", "本机凭据可用，已直连比亚迪云" +
-                    (if (plate.isNotEmpty()) "（$plate）" else "") +
-                    (if (bat.isNotEmpty()) "，当前电量 $bat" else "") + "，车况已读到")
-                AppLog.add("凭据自检通过（本机直连比亚迪云）")
-                // ★ 3.14.159：登录成功 ⇒ 解除登录熔断（说明锁已解 / 密码已对）
-                if (loginBlockUntil > 0L) { loginBlockUntil = 0L; loginBlockReason = "" }
-            } else {
-                val m = bydFriendly(r.exceptionOrNull() ?: IllegalStateException("未知原因"))
-                // ★ 3.14.159：自检失败若是登录类（code=1/14）→ 立刻开熔断，
-                //   拦住后面「保存后自动刷车况 → 失败重试」那一串自动登录。
-                noteLoginFailure((r.exceptionOrNull() as? BydException)?.code, m)
-                out.put("ok", false).put("msg", "登录比亚迪云失败：" + m)
-                AppLog.add("凭据自检失败：" + m)
+            val allOk = steps.size == 4 && steps.all { it.ok }
+            CredentialManager.put(CredentialManager.LOGIN_READY, if (allOk) "1" else "")
+            // ★★★ 3.15.65（用户 2026-10-11）：「登录账户失败 → 自动上传日志」。
+            //   ① 先把失败步骤落进 AppLog —— 登录流程只在界面逐步渲染，失败原因**不进日志**的话，
+            //      上传上去也只有一条"上传"记录、看不到卡在哪一步（这是关键，不是顺手）。
+            //   ② 再触发**失败分类**即时上传（group=login；3 分钟内同类只传一次，见 LogUploader）。
+            if (!allOk) {
+                val failed = steps.firstOrNull { !it.ok }
+                AppLog.add(
+                    "登录失败：" + (
+                        if (failed != null) "第${failed.index}步「${failed.name}」→ ${failed.msg}"
+                        else "未产生步骤（异常中断）"
+                    )
+                )
+                try {
+                    com.qinl.car.pub.LogUploader.autoUploadOnFailure("登录失败", "login")
+                } catch (_: Throwable) {}
             }
-            push("onSync", out.toString())
-            // ★★★ 2026-10-03：登录成功后**不再**自动下发蓝牙钥匙 —— 登录直下发整条链路已删。
-            //   蓝牙钥匙唯一来源 = 扫码授权（WatchQrService），与是否登录无关。
+            val msg = if (allOk) "登录完成，四步全部就绪" else "登录未完成：请按提示处理失败项"
+            push("onLoginDone", JSONObject().put("ok", allOk).put("msg", msg).toString())
+            // 兼容旧前端事件（沿用原「保存并测试」的回执名）
+            push("onSync", JSONObject().put("ok", allOk).put("msg", msg).toString())
+            try { push("onBleState", bleState()) } catch (_: Throwable) {}
         }
     }
 
@@ -535,6 +727,36 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun statusResume() { doStatus(fresh = true, force = true) }
 
     private fun doStatus(fresh: Boolean, force: Boolean = false) {
+        // ★★★ 3.16.70（用户：「车况获取，如果蓝牙是连接的，优先蓝牙」）：
+        //   **第一步就问蓝牙**。蓝牙在线（已认证）就立刻把蓝牙车况推给界面 ——
+        //   不受网络、云端风控、登录状态影响，车库/地下停车场照样有数。
+        //   注意这里**不 return**：云端若拿得到会随后再推一次覆盖（那时才有 speed 等
+        //   蓝牙帧里没有的项）。云端拿不到的各条出口才用 blePushed 兜住，绝不回退成旧缓存。
+        val blePushed = pushBleStatus()
+
+        // ★★★ 3.15.36（用户 2026-10-10）：「云端功能默认全部禁止…禁止 = 不参加任何耗电活动」。
+        //   未配置比亚迪账号（默认态）时，云端车况这条线**整条不走**：不读盘、不切线程、不打网络、不写日志。
+        //   直接回一条"未登录"给界面（界面显示占位即可）。
+        //   ⚠ 这也是堵日志风暴：旧逻辑下未登录时每轮 brief→NotConfigured→catch 会写 3 条日志
+        //     （含完整堆栈），纯耗电、还把日志窗口灌满（历史实测一天 355 次）。
+        if (!BydLocal.isConfigured()) {
+            // ★★★ 3.15.111（用户 2026-10-14：「扫码登录账户之后，获取不到车辆信息…
+            //   为什么还要登录账户？」）：没有账户但有**扫码会话**时，车况走 watch 域
+            //   （WatchCloud → vehicleRealTimeRequest/Result），与账户线互为备援。
+            //   两边都没有 → 如实说明两条可行路径（不再甩「未登录账户」一句了事）。
+            if (WatchCloud.hasSession()) {
+                doStatusWatch(fresh, force, blePushed)
+                return
+            }
+            // ★★★ 3.16.70：蓝牙车况已经推上去了（数据是真的、是现在）——
+            //   再补一条"尚未授权"的红字只是噪音，还可能被前端当成取数失败去清空卡片。
+            if (bleAlreadyServed(blePushed, "未登录账户 / 无扫码会话")) return
+            push("onStatus", JSONObject().apply {
+                put("ok", false)
+                put("err", "尚未授权：请先扫码授权（账户页 → 钥匙授权），或用比亚迪账户登录")
+            }.toString())
+            return
+        }
         // ★★★ 2026-09-29 本地化：车况**不再经过服务器**，App 直连比亚迪云。
         //
         //   ⚠⚠ 这里最大的风险是**请求放大**：界面有 1 秒一次的静默轮询，
@@ -563,10 +785,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         val nowGate = System.currentTimeMillis()
         val minGap = if (fresh) MIN_REFRESH_MS else STATUS_CACHE_MS
         if (lastBriefJson.isNotBlank() && lastFetchAt > 0 && nowGate - lastFetchAt < minGap) {
+            if (bleAlreadyServed(blePushed, "落在缓存窗内（${minGap / 1000}s）")) return
             pushCached(true)
             return
         }
-        if (statusRunning) { pushCached(false); return }
+        if (statusRunning) {
+            if (bleAlreadyServed(blePushed, "已有云请求在飞")) return
+            pushCached(false); return
+        }
 
         // ★★ 3.14.62 熔断检查：云端繁忙期间**一个云请求都不发**。
         //   有缓存就回缓存（标 stale），没缓存就如实说明还剩几秒 —— 不再闷头重试把限流拖长。
@@ -585,6 +811,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         //     挡住他反而像"App 坏了"；界面会同时告诉他账号被锁、还剩多久。
         val loginRemain = loginBlockRemainSec()
         if (!force && loginRemain > 0) {
+            // ★★★ 3.16.70：蓝牙车况已经推上去了 → 别用「登录已暂停」+ 旧缓存把它顶掉。
+            if (bleAlreadyServed(blePushed, "登录熔断中（还剩 ${(loginRemain + 59) / 60} 分钟）")) return
             if (pushCached(true)) return
             push("onStatus", JSONObject().apply {
                 put("ok", false)
@@ -605,6 +833,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             emptyBackoffMs = 0L
         } else if (nowPre < gateUntil) {
             val remain = ((gateUntil - nowPre) / 1000).toInt() + 1
+            if (bleAlreadyServed(blePushed, "熔断/退避中（还剩 ${remain}s）")) return
             if (pushCached(true)) return
             push("onStatus", JSONObject().apply {
                 put("ok", false)
@@ -617,6 +846,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             statusRunning = true
             lastFetchAt = System.currentTimeMillis()   // ★ 3.14.63：真抓取配额，供最小间隔闸判定
             val out = JSONObject()
+            // ★★★ 3.16.70：本轮界面已由**蓝牙车况**顶上 ⇒ 这一发云端结果**不许**再推出去
+            //   （空壳会刷成 0、失败会盖成旧缓存）。置 true 即抑制最后的 push。
+            var bleHandled = false
             try {
                 // ★★★ 2026-09-30 真凶修复（用户：「车况刷新失败，原因不明」）：
                 //   这里原来**直接在 Dispatchers.Main 上跑网络** ——
@@ -681,8 +913,30 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     emptyBackoffUntil = 0L
                     lastBriefJson = brief.toString()
                     lastBriefAt = System.currentTimeMillis()
+                    // ★★★ 3.16.70：记下"云端刚成功" —— 此后 2 分钟内以云端为准，
+                    //   不让蓝牙快照把它顶掉（否则车速会在数字与 "--" 之间跳）。
+                    cloudBriefOkAt = lastBriefAt
                     saveBrief(lastBriefJson)  // ★ 落盘：下次冷启动先顶上，界面不会一片 "--"
+                    // ★★★ 3.15.29（用户 2026-10-10）：登记给控车前门控用 —— 只有**真刷新成功**
+                    //   的车况才登记（冷启动 loadBrief() 读回的旧数据不登记，免得拿几小时前的
+                    //   状态去判"要不要控车"）。判据见 CarStateGate。
+                    try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, lastBriefAt) } catch (_: Throwable) {}
                 } else {
+                    // ★★★ 3.16.70：云端回的是**空壳**（全 0、onlineStatus=-1，没载荷），
+                    //   而本轮蓝牙车况已经推上去了 ⇒ **不要把界面刷成空壳**。
+                    //   否则界面会从"蓝牙刚给的 78% 电量"跳成"电量 0 / 里程 0"，
+                    //   看起来像车没了 —— 这正是"蓝牙连着但数字还是不对"的一种形态。
+                    if (blePushed) {
+                        bleHandled = true   // 抑制最后那次 push
+                        AppLog.add("车况：云端回空壳 → 界面保留本轮蓝牙车况（不刷空壳）")
+                    } else if (bleTakeOverNow()) {
+                        // ★★★ 3.16.70：上一轮云端成功过 ⇒ 本轮开头 pushBleStatus() 落在
+                        //   「云端优先」窗里直接 return false（没推）；现在云端回的是空壳，
+                        //   说明它拿不到数据 ⇒ **让出窗口、立刻用蓝牙顶上**。
+                        //   否则界面会被刷成"电量 0 / 里程 0"（看起来像车没了）。
+                        bleHandled = true
+                        AppLog.add("车况：云端回空壳 → 让出优先窗，改用蓝牙车况顶上（不刷空壳）")
+                    }
                     // ★★★ 3.14.80：**空壳/无载荷也要退避**（这是 3.14.62 漏掉的另一半）。
                     //
                     //   3.14.62 的退避只认「抛出 224/2 异常」；而实测 2026-10-01 18:10:28–18:24:13
@@ -728,7 +982,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 lastStatusError = "刷新失败 · " + e.javaClass.simpleName + "：" +
                     (e.message ?: human)
                 // 有缓存先顶上，界面不清空；⚠ 标 stale=true —— 这份数据有多旧用户必须看得见
-                val cached = pushCached(true)
+                // ★★★ 3.16.70：云端刚失败 ⇒ **让出「云端优先」窗口**，下一轮立刻改用蓝牙车况。
+                //   断网/车库没信号就是靠这一行在 1~2 秒内切过去，不用干等窗口自然过期。
+                cloudBriefOkAt = 0L
+                // ★★★ 3.16.70：本轮蓝牙车况已推上去 → **不许**用旧云端缓存（还带 stale=true）盖它。
+                //   本轮没推（上一轮云端成功、落在优先窗里）而云端现在**失败**了 ⇒
+                //   让出窗口、立刻补推蓝牙（断网/车库没信号时界面 1 秒内就有真数据，不等下一轮）。
+                val cached = if (blePushed || bleTakeOverNow()) { bleHandled = true; true } else pushCached(true)
                 if (!cached) {
                     out.put("ok", false)
                     out.put("err", human)
@@ -736,12 +996,110 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             } finally {
                 statusRunning = false
             }
-            if (out.length() > 0) push("onStatus", out.toString())
+            if (!bleHandled && out.length() > 0) push("onStatus", out.toString())
         }
     }
 
-    /** 车况缓存的有效期（静默轮询在这段时间内一律回缓存，不打云） */
-    private val STATUS_CACHE_MS = 20_000L
+    /**
+     * ★★★ 3.15.111 —— **扫码会话版车况**（无账户登录时的备援主线）。
+     *
+     * 走 watch 域 vehicleRealTimeRequest/Result（[WatchCloud]），产出与账户线
+     * **完全同构**的 brief（同一只 [BydLocal.toAppBrief] 映射，字段名/口径一致），
+     * 所以界面零改动；节流也复用账户线那三道闸（缓存窗 / 最小间隔 / 单飞），
+     * 不会把 watch 链路打成请求放大。
+     *
+     * ⚠ 与账户线的已知差异（3.15.113 起如实记录）：watch realtime 不上报 onlineStatus
+     *   —— 界面对应项显示「未上报」。空调/车牌已对齐账户线（hvac=statusNow、plate=vehicleInfo 深挖）。
+     */
+    private fun doStatusWatch(fresh: Boolean, force: Boolean, blePushed: Boolean = false) {
+        val nowGate = System.currentTimeMillis()
+        val minGap = if (fresh) MIN_REFRESH_MS else STATUS_CACHE_MS
+        if (lastBriefJson.isNotBlank() && lastFetchAt > 0 && nowGate - lastFetchAt < minGap) {
+            if (bleAlreadyServed(blePushed, "落在缓存窗内（${minGap / 1000}s）")) return
+            pushCached(true)
+            return
+        }
+        if (statusRunning) {
+            if (bleAlreadyServed(blePushed, "已有云请求在飞")) return
+            pushCached(false); return
+        }
+        scope.launch {
+            statusRunning = true
+            lastFetchAt = System.currentTimeMillis()
+            val out = JSONObject()
+            // ★★★ 3.16.70：同上 —— 蓝牙车况已顶上时抑制这一发的推送
+            var bleHandled = false
+            try {
+                WatchCloud.attach(act.applicationContext)
+                val b = withContext(Dispatchers.IO) { WatchCloud.brief() }
+                val brief = JSONObject()
+                for ((k, v) in b) putAny(brief, k, v)
+                val shell = isEmptyShell(brief)
+                brief.put("stale", shell)
+                if (shell) brief.put("empty", true)      // 前端据此显示"云端暂未上报"
+                OccupancyCache.updateFromBrief(brief)
+                out.put("ok", true)
+                out.put("brief", brief)
+                lastStatusError = ""
+                if (!shell) {
+                    lastBriefJson = brief.toString()
+                    lastBriefAt = System.currentTimeMillis()
+                    // ★★★ 3.16.70：记下"云端刚成功" —— 此后 2 分钟内以云端为准，
+                    //   不让蓝牙快照把它顶掉（否则车速会在数字与 "--" 之间跳）。
+                    cloudBriefOkAt = lastBriefAt
+                    saveBrief(lastBriefJson)  // 落盘：下次冷启动先顶上
+                    try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, lastBriefAt) } catch (_: Throwable) {}
+                } else if (blePushed) {
+                    // ★★★ 3.16.70：扫码线也回空壳 → 保留本轮蓝牙车况，不刷空壳
+                    bleHandled = true
+                    AppLog.add("车况（扫码线）：云端回空壳 → 界面保留本轮蓝牙车况")
+                } else if (bleTakeOverNow()) {
+                    // 上一轮云端成功过 ⇒ 本轮开头被「云端优先」窗挡住没推；现在回空壳 ⇒ 让蓝牙顶上
+                    bleHandled = true
+                    AppLog.add("车况（扫码线）：云端回空壳 → 让出优先窗，改用蓝牙车况顶上")
+                }
+            } catch (e: Throwable) {
+                val raw = e.message ?: e.javaClass.simpleName
+                AppLog.add("❌ 车况（扫码线）失败：$raw")
+                AppLog.add("↳ 堆栈：" + FriendlyError.detail(e))
+                lastStatusError = "刷新失败 · $raw"
+                // ★★★ 3.16.70：云端刚失败 ⇒ **让出「云端优先」窗口**，下一轮立刻改用蓝牙车况。
+                //   断网/车库没信号就是靠这一行在 1~2 秒内切过去，不用干等窗口自然过期。
+                cloudBriefOkAt = 0L
+                // ★★★ 3.16.70：本轮蓝牙车况已推上去 → **不许**用旧云端缓存（还带 stale=true）盖它。
+                //   本轮没推（上一轮云端成功、落在优先窗里）而云端现在**失败**了 ⇒
+                //   让出窗口、立刻补推蓝牙（断网/车库没信号时界面 1 秒内就有真数据，不等下一轮）。
+                val cached = if (blePushed || bleTakeOverNow()) { bleHandled = true; true } else pushCached(true)
+                if (!cached) {
+                    out.put("ok", false)
+                    out.put("err", raw)
+                    // ★★★ 3.15.113（用户截图：车况刷新失败 code=9001「已在其他手表设备登录」）：
+                    //   扫码会话被其他手表顶掉 → 盘上凭据已是死值。清掉会话（否则 hasSession
+                    //   恒真、反复报 9001），并给界面打 need_rescan 让前端直接调出扫码窗
+                    //   （用户原话：「应该让用户重新扫码的，但是我们无法调出二维码」）。
+                    if (raw.contains("code=9001")) {
+                        WatchQrService.clearSession()
+                        out.put("need_rescan", true)
+                    }
+                }
+            } finally {
+                statusRunning = false
+            }
+            if (!bleHandled && out.length() > 0) push("onStatus", out.toString())
+        }
+    }
+
+    /**
+     * 车况缓存的有效期（静默轮询在这段时间内一律回缓存，不打云）。
+     *
+     * ★★★ 3.15.51（用户 2026-10-11「界面的车况自动刷新，变成 5 秒一次」）：
+     *   20 秒 → **5 秒**。前端静默轮询本来就是 5 秒一发，但原 20 秒缓存窗口把它压成
+     *   "最多 20 秒才真拉一次"，界面看着就是刷新很慢。现在缓存窗口与轮询同频（5 秒），
+     *   用户 5 秒就能拿到新数。
+     *   ⚠ 请求放大由 [statusRunning] 去重兜底：真抓一趟最长 ~20 秒，期间并发请求一律吃缓存
+     *     （同一时刻只有一发在飞），所以 5 秒窗口**不会**把云请求打成一秒一发。
+     */
+    private val STATUS_CACHE_MS = 5_000L
 
     /**
      * ★ 3.14.63：**真抓取最小间隔**（手动刷新也守）。
@@ -879,6 +1237,113 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         } catch (_: Throwable) { false }
     }
 
+    /**
+     * ★★★ 3.16.70（用户 2026-10-21：「**车况获取，如果蓝牙是连接的，优先蓝牙**」）
+     * —— 把直连会话解出的**蓝牙车况**推给界面。
+     *
+     * ## 为什么必须有这条
+     *   改之前车况只有**云端**一条源（`BydLocal.brief`）：手机没网 / 车库没信号 / 云端风控
+     *   ⇒ 拉不到 ⇒ 界面停在几小时前的缓存、门控判"过期"放行。
+     *   而车明明就在旁边、蓝牙连着、24 个字段全都拿得到 —— 断网时等于白瞎。
+     *
+     * ## 语义
+     *   · 只在 `BleDirectSession.isLive()`（已认证）时推 —— 未认证的连接拿不到车况帧；
+     *   · 读数超过 [BLE_BRIEF_FRESH_MS] 就不推（不拿陈旧读数冒充"现在"）；
+     *   · 推出去时带 `src="ble"`，前端可据此标注数据来源；
+     *   · **不 return 调用方的云端流程** —— 蓝牙先给一份让界面立刻有数，
+     *     云端拿到后再推一次覆盖（那时才有 `speed` 等蓝牙给不了的项）。
+     *
+     * @return true = 确实推了一份蓝牙车况
+     */
+    private fun pushBleStatus(): Boolean {
+        return try {
+            val j = BleDirectSession.latestBriefJson ?: return false
+            val at = BleDirectSession.lastCarConditionAt
+            val now = System.currentTimeMillis()
+            if (at <= 0L || now - at > BLE_BRIEF_FRESH_MS) return false
+            // ★★★ 3.16.88（A 方案）：**不再要求 `isLive()`**。
+            //   手动控车走的是「新建连接」那条路（车机只服务一条连接 ⇒ 长连接必被踢掉），
+            //   控车后车机推的 0x3D 是真值，也才刚落库；这时 `isLive()` 还是 false，
+            //   旧判据会让界面整整一轮拿不到这份读数、退回云端旧缓存。
+            //   判据只留「读数在新鲜窗内」—— 而 0x3D 只可能在**认证通过之后**才收得到
+            //   （两条路都在认证期间把帧喂给认证会话并 return），所以任一条路写进
+            //   latestBriefJson 的都是已验证链路上的真读数，不是猜的。
+            if (!BleDirectSession.isLive()) {
+                AppLog.add("[车况] 蓝牙读数来自刚结束的新建连接会话（长连接未 LIVE）→ 照推界面")
+            }
+            // ★★★ 3.16.70（防"两源打架"）：云端**刚成功过**就轮不到蓝牙 —— 云端 brief 多了
+            //   `speed` 等蓝牙帧里没有的项，用蓝牙覆盖会让「车速」在 "--" 和数字之间反复跳。
+            //   窗口内 return false（= 本轮没推蓝牙），调用方照常走云端/缓存，缓存也正是刚拿到的云端值。
+            if (now - cloudBriefOkAt < BLE_CLOUD_PRIORITY_MS) return false
+            // 同一份读数在去重窗内不重复推（前端虽按指纹跳过重绘，但每秒一次 JSON 过桥没必要）；
+            // ⚠ 仍返回 **true** —— 语义是"界面此刻展示的就是这份蓝牙车况"，
+            //   调用方据此不许再拿云端旧缓存盖它。
+            if (j == lastBlePushJson && now - lastBlePushAt < BLE_PUSH_DEDUP_MS) return true
+            lastBlePushJson = j
+            lastBlePushAt = now
+            val b = JSONObject(j)
+            b.put("src", "ble")
+            push("onStatus", JSONObject().apply { put("ok", true); put("brief", b) }.toString())
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 蓝牙车况的可用新鲜窗（超过就不往界面推）。 */
+    private val BLE_BRIEF_FRESH_MS = 30_000L
+
+    /** 云端最近一次**成功**推送车况的时刻（0 = 本进程还没成功过）。 */
+    @Volatile private var cloudBriefOkAt = 0L
+
+    /** 云端成功后的「云端优先」窗：这段时间内不再用蓝牙覆盖界面（云端更全，含 speed）。 */
+    private val BLE_CLOUD_PRIORITY_MS = 60_000L
+
+    /** 同一份蓝牙车况的最小重复推送间隔。 */
+    private val BLE_PUSH_DEDUP_MS = 5_000L
+
+    private var lastBlePushJson: String = ""
+    private var lastBlePushAt: Long = 0L
+
+    /**
+     * ★★★ 3.16.70 —— 「优先蓝牙」的收口闸：本轮界面已经拿到**蓝牙车况**了，
+     * 就**不要**再拿云端缓存（可能是几小时前的）去覆盖它。
+     *
+     * 为什么必须收这个口：
+     *   [doStatus] 有五六条"拿不到云端数据"的出口（缓存窗内 / 请求在飞 / 熔断 /
+     *   登录熔断 / 无网失败），**每条都会 `pushCached(true)` 推一份旧云端缓存**。
+     *   蓝牙车况刚推上去、界面刚变成"现在"，下一秒这些出口又把三小时前的缓存盖回去
+     *   ⇒ 用户看到的就是"蓝牙明明连着，数字还是老的"，等于白做。
+     *
+     *   ⚠ 反过来也不能省：云端**真拿到**数据时仍要覆盖蓝牙那份 —— 蓝牙帧里没有
+     *     `speed`，运行中判定只能靠云端。
+     *
+     * @return true = 已经由蓝牙顶上，调用方**直接 return** 即可（别再推缓存）
+     */
+    private fun bleAlreadyServed(blePushed: Boolean, why: String): Boolean {
+        if (!blePushed) return false
+        AppLog.add("车况：$why —— 本轮已推蓝牙车况，保持蓝牙（不回退云端旧缓存）")
+        return true
+    }
+
+    /**
+     * ★★★ 3.16.70 —— 云端**本轮没给数据**（空壳 / 抛出异常）时的补救：
+     * 先把「云端优先」窗清零，再补推一次蓝牙车况。
+     *
+     * 为什么需要它：pushBleStatus() 在 doStatus 开头就调了，那时还不知道云端这一轮行不行 ——
+     * 若上一轮云端成功过（60s 内），它会被优先窗挡住直接 return false。等到真发现云端
+     * 回空壳/失败时，本轮就没有蓝牙车况可用了：
+     *   · 空壳分支 → 界面被刷成"电量 0 / 里程 0"（看起来像车没了）；
+     *   · 异常分支 → 只能推几小时前的旧缓存（stale=true），断网时数字一直不动。
+     * 在这里补推一次，界面 1 秒内就切到"蓝牙现在"。
+     *
+     * @return true = 蓝牙已顶上（调用方别再推空壳 / 旧缓存）
+     */
+    private fun bleTakeOverNow(): Boolean {
+        cloudBriefOkAt = 0L
+        return try { pushBleStatus() } catch (_: Throwable) { false }
+    }
+
     /** Map → JSONObject（null 要写成 JSON null，不能丢键，否则界面显示不出来"未上报"） */
     private fun putAny(o: JSONObject, k: String, v: Any?) {
         when (v) {
@@ -986,6 +1451,29 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @Volatile
     private var lastBriefJson: String = ""
 
+    // ★ 3.16.x：顶栏「品牌 · 车型（年份）」的 model/year 缓存（bleState 心跳每秒都推，
+    //   不缓存就会每秒重 parse 一遍 lastBriefJson）。carTitleAt 初始 -1 保证冷启动
+    //   loadBrief() 读回的旧 brief 也能立即解析一次。
+    private var carTitleAt = -1L
+    private var carTitleModel = ""
+    private var carTitleYear = ""
+
+    /** ★ 3.16.x：VIN 第 10 位 = 年款码（ISO 3779，2010 起 A–Y 跳过 I/O/Q/U/Z）。
+     *  扫码线 VIN 落在 BLE_WATCH_VIN、账户线落在 BYD_VIN，两键都试；解不出返回 ""。 */
+    private fun vinYearOf(): String {
+        val vin = CredentialManager.get(CredentialManager.BLE_WATCH_VIN).trim()
+            .ifEmpty { CredentialManager.get(CredentialManager.BYD_VIN).trim() }
+            .uppercase()
+        if (vin.length < 10) return ""
+        val y = mapOf(
+            'A' to 2010, 'B' to 2011, 'C' to 2012, 'D' to 2013, 'E' to 2014,
+            'F' to 2015, 'G' to 2016, 'H' to 2017, 'J' to 2018, 'K' to 2019,
+            'L' to 2020, 'M' to 2021, 'N' to 2022, 'P' to 2023, 'R' to 2024,
+            'S' to 2025, 'T' to 2026, 'V' to 2027, 'W' to 2028, 'X' to 2029, 'Y' to 2030
+        )[vin[9]] ?: return ""
+        return y.toString()
+    }
+
     /**
      * ★ 2026-09-30：最近一次车况刷新**失败的原因**（单行）。
      * 为什么要单独存：界面上只闪一下就没了，用户复制不到；诊断里带上它，
@@ -1001,6 +1489,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     private fun saveBrief(json: String) {
         try { briefPrefs().edit().putString("last_brief", json).putLong("last_brief_at", System.currentTimeMillis()).apply() }
         catch (_: Throwable) {}
+        // ★★★ 2026-10-16（用户「再搞一个安卓卡片」）：桌面小组件与本界面**车况同源** ——
+        //   App 每刷到一次车况，顺手推一次小组件重渲染（只读缓存 + RemoteViews，不联网；
+        //   没有 widget 实例时内部直接返回，零开销）。
+        try {
+            com.qinl.car.pub.widget.CarWidgetProvider.updateAll(act.applicationContext)
+        } catch (_: Throwable) {}
     }
 
     private fun loadBrief(): String {
@@ -1029,6 +1523,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     private fun resetVehicleCache() {
         lastBriefJson = ""
         lastBriefAt = 0L
+        // ★ 3.15.29：控车前门控的缓存与车况缓存同寿 —— 换账号/换车必须一起清，
+        //   否则会拿"上一辆车"的状态去判"这一辆车要不要控"。
+        try { com.qinl.car.pub.CarStateGate.clear() } catch (_: Throwable) {}
         lastFetchAt = 0L
         lastStatusError = ""
         statusBackoffMs = 0L
@@ -1040,11 +1537,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * 作废本机的蓝牙钥匙材料（换账号 / 换 VIN 时清掉旧的扫码钥匙）。
+     * 作废本机的蓝牙钥匙材料（换账号 / 换 VIN 时清掉旧的钥匙材料）。
      *
      * 什么时候用：**换账号**或**换 VIN** 时。蓝牙 dk（密钥）是账号+车辆绑定的 ——
      * 留着上一把只会让新账号的蓝牙默默连不上，而界面看不出原因（"有钥匙"其实连不动车）。
-     * 清掉之后需要**重新扫码授权**一次（蓝牙钥匙唯一来源）。
+     * 清掉之后由「登录后自动准备」按新账号重新备料（见 [BydLoginKeyFetch]）——
+     * 用户什么都不用做；只有在没网等情况下才需要手动点一次「蓝牙直连 · 一键准备」。
      *
      * ⚠ 反复清空是安全的：清完的那一刻蓝牙通道只是"未就绪"，云端控车不受任何影响。
      *
@@ -1057,6 +1555,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             CredentialManager.put(CredentialManager.BLE_DK_KEY, "")
             CredentialManager.put(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "")
             CredentialManager.put(BleRuntime.KEY_SRC, "")
+            // ★★★ 3.15.13（交接文档 §6.2）：**uid11 首选键也要清** —— 它是「挖号」挖来的，
+            //   属于**上一账号 + 上一辆车**。不清的话换到号不同的车会拿旧号去握手（跨账号脏值）。
+            //   清掉后由「登录后自动准备」按新账号重新挖（见 saveConfig 的自动准备调用）。
+            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, "")
+            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, "")
             if (clearMac) CredentialManager.put(CredentialManager.BLE_TARGET_MAC, "")
         } catch (_: Throwable) {}
     }
@@ -1082,214 +1585,64 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         } catch (_: Throwable) { null }
     }
 
-    /**
-     * ★★★ 3.14.37 问题1 修复：把空调面板的真实值合并进车况 brief。
-     *
-     * 用户报的三项里，有两项的根因是「**数据源选错了**」：
-     *   · 座舱温度 —— brief.in_car_temp 取自 realtime，而车端对 realtime 不推空调字段
-     *                 → 恒 null → 界面永远「未上报」；真实值在 /ac/panel 的 temp_in_car。
-     *   · 空调风量 —— brief 里压根没有风量字段 → 界面只能拿"本机最近一次下发值"冒充；
-     *                 真实值在 firstWind。
-     * 这里一次性补齐。拿不到就保持原样，**绝不写假数据**。
-     *
-     * 字段名做多候选容错：8789 调试台可能回比亚迪原始名（firstWind / temp_in_car），
-     * 也可能回归一化名（first_wind / tempInCar），两种都试。
-     */
-    private fun mergeAcPanel(brief: JSONObject, panel: JSONObject?) {
-        if (panel == null || panel.length() == 0) return
 
-        // ① 座舱温度：只在 brief 没有有效值时才覆盖（≤ -100 视作哨兵 null）
-        val cur = brief.opt("in_car_temp")
-        val curOk = cur is Number && cur.toDouble() > -100
-        if (!curOk) {
-            pickNum(panel, "temp_in_car", "tempInCar", "in_car_temp", "inCarTemp")?.let {
-                brief.put("in_car_temp", it)
-                brief.put("in_car_temp_src", "hvac")   // 界面据此标注来源，不冒充车机回读
-            }
-        }
-
-        // ② 空调风量（1~7 档）—— brief 原本没有这个字段，直接补真实值
-        pickNum(panel, "firstWind", "first_wind", "windPosition", "wind_position")?.let {
-            brief.put("ac_wind", it)
-        }
-
-        // ③ 空调开关：brief.air_on 为 null 时才用面板的 ac_switch 补
-        val airOn = brief.opt("air_on")
-        if (airOn == null || airOn == JSONObject.NULL) {
-            pickNum(panel, "ac_switch", "acSwitch")?.let { brief.put("air_on", it != 0.0) }
-        }
-
-        // ④ 设定温度：brief 没值时用面板的精确摄氏度（main_setting_temp_new 优先）
-        val setT = brief.opt("ac_set_temp")
-        if (setT == null || setT == JSONObject.NULL) {
-            pickNum(panel, "main_setting_temp_new", "mainSettingTempNew",
-                "main_setting_temp", "mainSettingTemp")?.let { brief.put("ac_set_temp", it) }
-        }
-
-        // ⑤ 车外温度（界面 acLive 已有槽位，此前同样因 realtime 不推而恒空）
-        val outT = brief.opt("out_car_temp")
-        if (outT == null || outT == JSONObject.NULL) {
-            pickNum(panel, "temp_out_car", "tempOutCar", "out_car_temp", "outCarTemp")?.let {
-                brief.put("out_car_temp", it)
-            }
-        }
-    }
-
-    /** 按候选键名取第一个有效数字；都没取到返回 null（不做任何兜底猜测） */
-    private fun pickNum(o: JSONObject, vararg keys: String): Double? {
-        for (k in keys) {
-            if (!o.has(k)) continue
-            val d = when (val v = o.opt(k)) {
-                is Number -> v.toDouble()
-                is String -> v.toDoubleOrNull()
-                else -> null
-            }
-            if (d != null && !d.isNaN()) return d
-        }
-        return null
-    }
-
-    // ═══════════ 3.14.39：空调/座舱字段的 8787 异步兜底 ═══════════
-
-    /** 8787 brief 缓存（只用它，绝不在车况链路里等网络） */
-    @Volatile private var acFallback: JSONObject? = null
-    @Volatile private var acFallbackAt = 0L
-    @Volatile private var acFetching = false
-
-    /** 缓存 TTL：5 分钟。比车况缓存(120s)长，避免每轮刷新都去打 8787 的重接口。 */
-    private val AC_FALLBACK_TTL = 5 * 60 * 1000L
 
     /**
-     * ★★★ 3.14.39：把 8787（byd_service）非 full `/status` 的真实空调/座舱值补进车况 brief。
+     * 车辆能耗（电耗 / 油耗）→ 前端 `window.Q.onEnergy`。
      *
-     * ── 为什么要这一路 ──
-     *   · 8788 的 brief 里 `air_on`/`in_car_temp`/`ac_set_temp` **恒 null、`ac_wind` 无此键** ——
-     *     因为 `car_hub.car_status()` 取的是 realtime，而**车端对 realtime 不推空调字段**；
-     *   · `/ac/panel` 走 8789（car_test.py 网页调试台）—— **不在部署包里**，多数机器上不存在；
-     *   · 8787 的非 full `/status` 内部调了 `do_hvac()`，是**不需要改服务器**就能拿到的稳定源。
+     * ★ 3.15.17（#226「充电记录 / 加油记录」）：数据源见 [BydLocal.energy]
+     *   （`/vehicleInfo/vehicle/getEnergyConsumption`）。
      *
-     * ── 为什么必须异步 ──
-     *   8787 非 full `/status` 会跑一遍 `do_status()`（最长 20 秒 realtime 轮询）+ `do_hvac()`。
-     *   串在 `doStatus` 里等它 = 每次刷新车况都可能多卡 20 秒。
-     *   ⇒ 本轮只用**已有缓存**；缓存过期就在后台拉一次，**下一轮刷新自动生效**。
-     *   第一轮界面可能还是空，第二轮（约 20 秒后）就有值了 —— 比一直空着好，也不拖慢刷新。
-     */
-    private fun applyAcFallback(brief: JSONObject) {
-        val needWind = pickNum(brief, "ac_wind") == null
-        val needTemp = pickNum(brief, "in_car_temp") == null
-        val needOut = pickNum(brief, "out_car_temp") == null
-        val needSet = pickNum(brief, "ac_set_temp") == null
-        val needAir = brief.opt("air_on") == null || brief.opt("air_on") == JSONObject.NULL
-        if (!needWind && !needTemp && !needOut && !needSet && !needAir) return
-
-        val cache = acFallback
-        if (cache != null && cache.length() > 0 &&
-            System.currentTimeMillis() - acFallbackAt < AC_FALLBACK_TTL
-        ) {
-            mergeFrom8787(brief, cache)
-            brief.put("ac_src", "8787")
-            return
-        }
-        // 缓存没有/已过期 → 后台拉一次；本次不补（绝不阻塞）
-        // ★ 本地化：原来是 8787 的 hvacLegacy()，现在同源 —— 直接问 BydLocal 再取一次空调。
-        if (!acFetching) {
-            acFetching = true
-            scope.launch {
-                try {
-                    val m = withContext(Dispatchers.IO) { runCatching { BydLocal.hvacBrief() }.getOrNull() }
-                    val b = JSONObject()
-                    m?.forEach { (k, v) -> if (v != null) b.put(k, v) }
-                    if (b.length() > 0) {
-                        acFallback = b
-                        acFallbackAt = System.currentTimeMillis()
-                        nativeLog("空调兜底：已取到 " + b.length() + " 个字段（下轮车况生效）")
-                    } else {
-                        // 失败也更新时间戳，避免每轮都重试（退避效果 = TTL）
-                        acFallbackAt = System.currentTimeMillis()
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    acFetching = false
-                }
-            }
-        }
-    }
-
-    /**
-     * 把 8787 brief 并进车况 brief。
+     * ★★★ 3.15.19（#226，用户 2026-10-10：「…这个近7天趋势。报错的。」）：
+     *   **该端点实测回 HTTP 404（路径不存在）** —— 官方 dex 里 `/vehicleInfo/vehicle/` 下也没有能耗路径。
+     *   ⇒ 策略改为：探到一次 404 就置 [CredentialManager.ENERGY_UNSUPPORTED]，
+     *     **此后一个请求都不再发**，回 `unsupported:true` 让前端把整块卡片隐藏（不留报错）。
+     *   与「不猜端点」一致：不去试别的路径，直接承认拿不到。
      *
-     * ⚠ **字段名与 `/ac/panel`(8789) 不同，别混用**：
-     *   /ac/panel(8789) → temp_in_car / firstWind / ac_switch / main_setting_temp_new
-     *   8787 brief      → temp_in_car+in_car_temp / **ac_wind** / air_on(布尔) / ac_set_temp
-     * 之前只按 8789 的键名去取，即便拿到 8787 的表也匹配不上 —— 这是"接了却还是没值"的隐藏原因。
-     */
-    private fun mergeFrom8787(brief: JSONObject, b: JSONObject) {
-        if (b.length() == 0) return
-
-        fun hasNum(o: JSONObject, k: String): Boolean {
-            val v = o.opt(k)
-            return v is Number && !v.toDouble().isNaN() && v.toDouble() > -100
-        }
-
-        if (!hasNum(brief, "in_car_temp")) {
-            pickNum(b, "in_car_temp", "temp_in_car")?.let {
-                if (it > -100) {
-                    brief.put("in_car_temp", it)
-                    brief.put("in_car_temp_src", "8787")
-                }
-            }
-        }
-        if (!hasNum(brief, "out_car_temp")) {
-            pickNum(b, "out_car_temp", "temp_out_car")?.let { if (it > -100) brief.put("out_car_temp", it) }
-        }
-        if (pickNum(brief, "ac_wind") == null) {
-            pickNum(b, "ac_wind", "firstWind", "wind_position")?.let { brief.put("ac_wind", it) }
-        }
-        if (brief.opt("air_on") == null || brief.opt("air_on") == JSONObject.NULL) {
-            when (val a = b.opt("air_on")) {
-                is Boolean -> brief.put("air_on", a)
-                is Number -> brief.put("air_on", a.toDouble() != 0.0)
-                else -> {}
-            }
-        }
-        if (!hasNum(brief, "ac_set_temp")) {
-            pickNum(b, "ac_set_temp", "main_setting_temp_new")?.let { if (it > -100) brief.put("ac_set_temp", it) }
-        }
-    }
-
-    /**
-     * 探活 —— 本地化后探的是**比亚迪云直连**，不再是自家服务器端口。
+     * 三件必须守住的：
+     *   ① **异步 + push** —— `@JavascriptInterface` 里同步 `runBlocking` 会卡死 WebView 的 JS 线程；
+     *   ② **失败要说清** —— 接口层把"该车型不支持 / 没登录 / 网络失败"分开报，别让用户面对空白；
+     *   ③ **不进轮询** —— 这是新增的云端请求，只在用户主动进「行程」页时按需拉一次。
      *
-     * 分两级给结论，界面上就能分清「没填配置」和「填了但连不上」：
-     *   · 没配齐 → 直接说缺什么（不联网）
-     *   · 配齐了 → 真登录一次（有会话就复用）并读车况，成功才算通
+     * @param powerType "0"=纯电视图 / "1"=燃油视图 / "2"=混动合并；空则按 "2"（最通用）
      */
     @JavascriptInterface
-    fun health() {
+    fun energy(powerType: String?) {
         scope.launch {
+            val pt = powerType?.trim().orEmpty().ifEmpty { "2" }
             val out = JSONObject()
-            if (!BydLocal.isConfigured()) {
-                val miss = ArrayList<String>()
-                if (CredentialManager.get(CredentialManager.BYD_USERNAME).isBlank()) miss.add("账号")
-                if (CredentialManager.get(CredentialManager.BYD_PASSWORD).isBlank()) miss.add("密码")
-                // ★ 3.14.72：VIN 不再手填（登录后云端自动下发），失败清单里不再列它
-                out.put("ok", false)
-                    .put("msg", "还差：" + miss.joinToString("、") + " —— 填好后 App 直连比亚迪云，不需要服务器")
-            } else {
-                val r = withContext(Dispatchers.IO) {
-                    runCatching { BydLocal.session(); BydLocal.brief(force = true) }
-                }
-                if (r.isSuccess) {
-                    val b = r.getOrNull()
-                    val bat = b?.get("battery")?.toString()?.trim().orEmpty()
-                    out.put("ok", true).put("msg", "比亚迪云直连正常" +
-                        (if (bat.isNotEmpty()) "（电量 $bat）" else ""))
+            // ★★★ 3.15.19（#226）：本机已确认该端点不存在（404）⇒ 连请求都不发。
+            if (CredentialManager.get(CredentialManager.ENERGY_UNSUPPORTED) == "1") {
+                out.put("ok", false).put("unsupported", true).put("powerType", pt)
+                push("onEnergy", out.toString())
+                return@launch
+            }
+            try {
+                val m = withContext(Dispatchers.IO) { BydLocal.energy(pt) }
+                if (m.isNullOrEmpty()) {
+                    out.put("ok", false).put("msg", "云端没有返回能耗数据（该车型可能不支持）")
+                    AppLog.add("[能耗] 空响应（powerType=$pt）")
                 } else {
-                    out.put("ok", false).put("msg", bydFriendly(r.exceptionOrNull() ?: IllegalStateException("未知原因")))
+                    // 原始字段名进运行日志：云端键名若与预期不同，靠这一行就能核对出来（量小）
+                    AppLog.add("[能耗] powerType=$pt 字段=" + m.keys.sorted().joinToString(","))
+                    out.put("ok", true).put("data", JSONObject(m))
+                }
+            } catch (e: Throwable) {
+                val msg = bydFriendly(e)
+                out.put("ok", false).put("msg", msg)
+                // ★★★ 3.15.19（#226）：404 = 路径不存在（不是"暂时失败"）⇒ 记住并停用，
+                //   否则每次刷新都会把那条 404 报错糊到用户脸上。
+                val gone = (e is BydException && e.code == "404") || msg.contains("HTTP 404")
+                if (gone) {
+                    CredentialManager.put(CredentialManager.ENERGY_UNSUPPORTED, "1")
+                    out.put("unsupported", true)
+                    AppLog.add("[能耗] 端点不存在（HTTP 404）⇒ 已停用本功能、此后不再请求（清数据可重试）")
+                } else {
+                    AppLog.add("[能耗] 取失败（powerType=$pt）：" + msg.take(80))
                 }
             }
-            push("onHealth", out.toString())
-            nativeLog("探活 " + (if (out.optBoolean("ok")) "成功" else "失败") + "：" + out.optString("msg"))
+            out.put("powerType", pt)
+            push("onEnergy", out.toString())
         }
     }
 
@@ -1298,6 +1651,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *
      * ★ 本地化：日志落在 App 私有目录；默认**完全不出手机**，
      *   只有用户在设置页点「上传日志」时才发出去一次（见 [logUploadNow]）。
+     * ★ 后端能力预留：界面入口已删（app.js 有说明），勿删。
      */
     @JavascriptInterface
     fun logs(maxLines: String): String = try {
@@ -1311,7 +1665,31 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      * ★ 3.14.158（用户：「运行日志加清空按钮」）：清空本机运行日志。
      *   内存 + 落盘文件 + 待上传队列一起清 —— 见 [com.qinl.car.pub.LogUploader.clearLocal]。
      *   ⚠ 只清**本机**；已经上传到作者端的历史日志不受影响。
+     *   ★ 后端能力预留：界面入口已删（app.js 有说明），勿删。
      */
+    /**
+     * ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮。导出日志的时候，
+     *   顺便把示波器真实的渲染图也导出一张…日志文件要把用户自定义设置也搭配上。
+     *   并且附上这个配置有什么用。」
+     *
+     * @param scopePng  前端 `canvas.toDataURL(...)` 的原文（`data:image/png;base64,...`）；
+     *                  空串 = 示波器还没画过，包里只放文本
+     * @param scopeMeta 视窗元数据 JSON（跨度 / 起止 / 纵轴 / 阈值 / 点数 / 断档数 / 画布尺寸）
+     * @return JSON `{ok:1, dir, txt, png, zip, kb}` 或 `{ok:0, err}`
+     *
+     * ⚠ 生成完会弹一个选择框让用户挑「发图片 / 发日志 / 发 zip」——
+     *   车机上没有好用的文件管理器，直接分享是最短路径。
+     */
+    @JavascriptInterface
+    fun exportDiag(scopePng: String?, scopeMeta: String?): String = try {
+        com.qinl.car.pub.DiagExport.export(act, scopePng, scopeMeta)
+    } catch (t: Throwable) {
+        JSONObject().apply {
+            put("ok", 0)
+            put("err", t.message ?: t.javaClass.simpleName)
+        }.toString()
+    }
+
     @JavascriptInterface
     fun clearLogs() {
         try { com.qinl.car.pub.LogUploader.clearLocal() } catch (_: Throwable) {}
@@ -1329,35 +1707,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try { com.qinl.car.pub.LogUploader.uploadNow() } catch (_: Throwable) {}
     }
 
-    /**
-     * ★★ 一键诊断：把「为什么车况取不到」的**真实链路数据**摊开给用户看。
-     *
-     * 本地化之后服务器没了，再也没有地方能翻日志 —— 界面上只显示"获取失败"四个字时，
-     * 根本分不清是没填 VIN、登录被拒、车机没上报，还是字段归一化对不上。
-     * 这个方法把五步（配置 / 登录 / 实时车况 / 空调 / 归一化）的真实返回拼成文本，
-     * 推给界面显示，用户点「复制」发出来，一眼就能定位。
-     *
-     * ⚠ 死命令三：账号/密码/PIN **不打明文**，只报"填了没 + 几位"。
-     */
-    @JavascriptInterface
-    fun diag() {
-        scope.launch {
-            val text = withContext(Dispatchers.IO) {
-                runCatching { BydLocal.diag(pollTimes = 3) }
-                    .getOrElse { "诊断本身跑挂了：" + (it.message ?: it.javaClass.simpleName) }
-            }
-            // ★ 2026-09-30：把「界面刷新为什么失败」顶在最前面 ——
-            //   诊断自己走的是另一条调用路径，可能一路顺利，而界面那条挂了。
-            //   不把界面侧的失败原因放进来，就会出现"诊断全绿、界面报错"的罗生门。
-            val head = if (lastStatusError.isNotBlank())
-                "⚠ 界面上最近一次车况刷新：$lastStatusError\n" +
-                "（下面的诊断是另一条调用路径，它成功不代表界面那条也成功）\n\n"
-            else "✅ 界面上最近一次车况刷新：没有失败记录\n\n"
-            val full = head + text
-            AppLog.add("诊断：\n" + full)
-            push("onDiag", JSONObject().put("text", full).toString())
-        }
-    }
+    // ★ 2026-10-09 废弃清理：原「双闪测试」桥方法 `hazBle()`（3.15.0 临时物）已删除。
+    //   结论留档：双闪状态全链路不可得 —— 云端 hazardLightStatus 恒为 0，
+    //   蓝牙 3d00 帧开双闪前后逐字节相同（原本就是"开双闪前后各抓一帧 diff"这条测试的结论）。
+
 
     @JavascriptInterface
     fun cmd(action: String, argsJson: String) {
@@ -1371,29 +1724,72 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }
         } catch (_: Throwable) {}
 
-        // ★ 2026-09-29（用户：「添加空调预约记录」）：
-        //   每次下发「预约开启」都记一条台账，界面可翻、可撤销、可删除。
-        //   ⚠ 只记**真的有预约时刻**的那次（bookingTime>0）；"立即开启"不进台账。
-        if (action == "booking_air") {
-            val at = args["bookingTime"]?.trim()?.toLongOrNull() ?: 0L
-            if (at > 0L) {
-                AcBookingStore.add(act, AcBookingStore.Item(
-                    id = AcBookingStore.nextId(act),
-                    createdAt = System.currentTimeMillis(),
-                    runAtSec = at,
-                    temp = args["temp"] ?: "",
-                    wind = args["wind"] ?: "",
-                    minutes = args["min"] ?: "",
-                    status = AcBookingStore.PENDING,
-                    via = "云端",
-                ))
-                push("onAcBook", AcBookingStore.toJsonArray(act))
-                nativeLog("空调预约已记录：${fmtClock(at)} · ${args["temp"] ?: "-"}℃ · ${args["min"] ?: "-"} 分")
-            }
-        }
 
         val tStart = System.currentTimeMillis()
         scope.launch {
+            // ★★★ 3.15.29（用户 2026-10-10）——**控车前车况门控**（三条判据，见 CarStateGate）：
+            //   ① 车辆**行驶中**（speed>0；3.15.42 起上电不算）→ 一律拒绝任何远程控制；
+            //      ②/③ 解锁/锁车目标状态已达成 → 跳过；
+            //   判不出（缓存过期/没有）→ 默认执行。**放在最前面** ⇒ 蓝牙与云端两条链路**都**受它管。
+            val gateRes = try { com.qinl.car.pub.CarStateGate.gate(action) } catch (_: Throwable) { null }
+            var gateBlockWhy: String? = null
+            when (gateRes) {
+                is com.qinl.car.pub.CarStateGate.Decision.Block -> gateBlockWhy = gateRes.why
+                is com.qinl.car.pub.CarStateGate.Decision.Done -> {
+                    nativeLog("控车 $action → 跳过：${gateRes.why}")
+                    push("onCmd", JSONObject().apply {
+                        put("action", action); put("ok", true); put("note", gateRes.why)
+                    }.toString())
+                    return@launch
+                }
+                else -> {}
+            }
+            if (gateBlockWhy != null) {
+                // ★★★ 3.16.82（用户 2026-10-22「B」）：**后备箱拦截 → 先现拉一次车况再定夺**。
+                //
+                //   门控里的「后备箱开着」读的是独立长记忆（默认 15 分钟窗，3.16.82 起降到 2 分钟），
+                //   只由车况刷新更新 ⇒ 用户在车尾把箱关好、回头锁车，常常仍被判「开着」而拒绝，
+                //   体感就是「延时」。这里在**真被后备箱挡住**时现拉一次：新读数说已关 ⇒ 放行。
+                //   · 拉不到（无网/无扫码会话）/ 拉回来仍说开着 ⇒ 维持拦截
+                //   · 只有在「明确读到 trunk_open == false」时才放行，绝不靠猜
+                val bw = gateBlockWhy ?: ""
+                if (action == "lock" && bw.contains("后备箱")) {
+                    nativeLog("控车 lock → 门控说后备箱开着 → 现拉一次车况确认…")
+                    val fresh = try {
+                        withTimeoutOrNull(8_000L) { com.qinl.car.pub.cloud.WatchCloud.brief() }
+                    } catch (_: Throwable) { null }
+                    if (fresh != null && fresh.isNotEmpty() && fresh["stale"] != true) {
+                        val at = System.currentTimeMillis()
+                        try {
+                            val jo = JSONObject()
+                            for ((k, v) in fresh) runCatching { jo.put(k, v) }
+                            lastBriefJson = jo.toString()
+                            lastBriefAt = at
+                            com.qinl.car.pub.CarStateGate.record(lastBriefJson, at)
+                        } catch (_: Throwable) {}
+                        val stillOpen = when {
+                            fresh["trunk_open"] != null -> fresh["trunk_open"] == true
+                            else -> try { com.qinl.car.pub.CarStateGate.trunkOpenKnown() } catch (_: Throwable) { null } == true
+                        }
+                        if (!stillOpen) {
+                            nativeLog("控车 lock → 现拉车况显示后备箱**已关** → 解除拦截，继续锁车")
+                            gateBlockWhy = null
+                        } else {
+                            gateBlockWhy = "后备箱开启中 → 不执行锁车（刚现拉车况确认仍开着，请先关好后备箱）"
+                        }
+                    } else {
+                        nativeLog("控车 lock → 现拉车况失败（无网/无授权）→ 维持拦截")
+                    }
+                }
+            }
+            if (gateBlockWhy != null) {
+                val why = gateBlockWhy ?: ""
+                nativeLog("控车 $action → 已阻止：$why")
+                push("onCmd", JSONObject().apply {
+                    put("action", action); put("ok", false); put("detail", why)
+                }.toString())
+                return@launch
+            }
             // ★★★ 3.14.38（用户：「主界面的所有功能优先蓝牙控制你也没有做的啊」
             //             「蓝牙不需要云端那么久的延时，不牵扯风控」）：
             //   本段相对 3.14.7 的三处改动 ——
@@ -1410,12 +1806,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //      现在只要「有 MAC + 钥匙就绪」就直接走蓝牙，失败再回落云端。
             //
             //   ③ **锁车走联动链**：熄火 → 关窗 → 锁车（与服务器 qinl_actions 同序），
-            //      不再是单发一个 0x07。用户问「为什么我的只是上锁」就是这里。见 BleLinkage。
+            //      不再是单发一个 0x07。用户问「为什么我的只是锁车」就是这里。见 BleLinkage。
             //
-            //   ⚠ trunk_close（关尾箱）云端无对应指令 → 纯蓝牙，失败如实报（保持原逻辑）。
+            //   ⚠ ★ 3.15.69 更正：关尾箱**云端有 CLOSETRUNK**（见 BydCar.CMDS 注释），
+            //     不再"只能蓝牙"——蓝牙失败照常回落云端。
             val bleCode: Int? = when (action) {
-                "unlock" -> BLE_CMD_UNLOCK                    // 0x05 已真机标定
-                "lock" -> BLE_CMD_LOCK                        // 0x07 已真机标定
+                // ★★★ 3.16.74（用户 2026-10-21：「解锁熄火上电都测试了啊，只有锁车不行」）：
+                //   闪灯这条**实测能行**的路径用的是官方 so 的 getCtrlCodeFlashLight()，真码 **0x16**；
+                //   而本表原来写的是 0x0a（协议导出表里的「闪灯鸣笛」推断值）—— 说明这张手工标定表本身就有错项。
+                //   同一张表里的「0x07 锁车」因此同样不可信（实车表现：解锁/熄火/上电/闪灯全过，唯独锁车永远只回 0x2b、不回 0x24）。
+                //   ⇒ 锁车与解锁改成**官方 so 优先**（与已经验证成功的闪灯同一套取码方式），
+                //     so 取不到（未加载 / 返回 ≤0）才回落老的硬编码值，保证不断功能。
+                "unlock" -> nativeCode("UNLOCK_FOUR_DOORS") ?: BLE_CMD_UNLOCK
+                "lock" -> nativeCode("LOCK") ?: BLE_CMD_LOCK
                 "trunk_open" -> BLE_CMD_TRUNK_OPEN            // 0x1a 已真机标定
                 "trunk_close" -> BLE_CMD_TRUNK_CLOSE          // 0x18 已真机标定
                 "find" -> BLE_CMD_LOCATE                      // 0x0a 闪灯鸣笛=寻车
@@ -1424,33 +1827,29 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 "windows" -> nativeCode("RISE_AUTO_WINDOW")   // 关车窗
                 "start" -> nativeCode("START_ENGINE")         // 启动
                 "off" -> nativeCode("STALL_VEHICLE")          // 熄火
-                // ★★★ 2026-10-01（F1 修复）：**空调强制走云端，不许走蓝牙**。
-                //   两个理由，任一条单独成立就够：
+                // ★★★ 2026-10-11（用户：「空调控制 开启空调和关闭空调都需要蓝牙能控制。
+                //   现在只能是云端，显示的蓝牙标志，但是它蓝牙控不了」）：
+                //   **空调改回蓝牙优先** —— 码值取自官方 so（getCtrlTurnOnAC / getCtrlTurnOffAC，
+                //   见 BydNativeBtBridge.getCommandCodes 的 TURN_ON_AC / TURN_OFF_AC）。
+                //   so 是比亚迪自己的实现，返回值就是车端认的码，且已并入车控码白名单
+                //   （BydBleSignClient.isSupportedCtrlCode = 标定5码 ∪ so 码）。
                 //
-                //   ① **BLE 控制帧没有参数位**。帧格式是 `DATA = e5 ‖ cmd ‖ counter(BE16) ‖ ff×8`
-                //      （见 bluetooth/BydBleSignClient.kt sendCtrlFrame 与
-                //      WatchBleCrypto.buildCtrlFrame）—— 整个 DATA 段只有**一个指令字节**，
-                //      物理上没地方放温度 / 风量 / 时长。
-                //      而前端每次点「开启空调」都必带 `temp` + `min`，拖过风量还带 `wind`
-                //      （assets/ui/app.js btnAcOn 的 sendCmd('ac_on', {...})）。
-                //      唯一能吃这三个参数的是云端
-                //      （BydLocal.command → BydCar.CommandOptions 的 tempC / minutes / wind）。
-                //      ⇒ 走蓝牙 = 参数被**静默丢弃**，车按自己的旧设定开，界面却报"蓝牙直控完成"。
-                //
-                //   ② **蓝牙空调码未实车标定**。nativeCode("TURN_ON_AC") 取的是官方 so 的码，
-                //      但本仓库自己的注释把空调/熄火那几个码标成「【推断】未实车验证」
-                //      （BydBleSignClient.kt CALIBRATED_CODES 上方说明）。
-                //      未标定的码打给车机，可能被理解成**别的动作** —— 风险远大于省下的几秒。
-                //
-                //   ⇒ 这里直接 null：bleCode==null 且 action!="lock" ⇒ bleTryable=false
-                //     ⇒ 一步都不试蓝牙，直接进下面的云端链路（参数完整）。
-                //   ⚠ 不要再改回 nativeCode(...)。要恢复蓝牙空调，前提是先做到两件事：
-                //     让 BLE 帧支持参数、并把码值在实车上标定。
-                "ac_on" -> null
-                "ac_off" -> null
+                //   ⚠ 参数限制（如实告知，不再作阻断理由）：BLE 控制帧 DATA = e5 ‖ cmd ‖
+                //     counter(BE16) ‖ ff×8，只有**一个指令字节**，放不下 temp / min / wind。
+                //     ⇒ 蓝牙开空调按**车机上次设定**开；精切的温度 / 时长只在云端链路生效。
+                //     蓝牙失败仍回落云端（bleFallback = action != "trunk_close"），参数完整。
+                "ac_on" -> nativeCode("TURN_ON_AC")
+                "ac_off" -> nativeCode("TURN_OFF_AC")
                 else -> null
             }
-            val bleFallback = action != "trunk_close"   // 关尾箱没有远程通道
+            // ★ 3.16.74：把官方 so 车控码表打进日志（每进程一次），并记录本次动作实际用的码 ——
+            //   一次实车就能看出「锁车」到底该是几号。
+            BydNativeBtBridge.dumpCodesOnce("界面控车 action=$action")
+            if (bleCode != null) nativeLog("$action → 蓝牙码 0x%02x".format(bleCode))
+            // ★★★ 3.15.69：官方云端确有 CLOSETRUNK（官方 RemoteCommand 枚举 + autokey 互证）
+            //   ⇒ 关尾箱不再"只能蓝牙"，**所有动作**蓝牙失败后都允许回落云端
+            //   （下面 `if (!bleFallback)` 那段"无远程通道"分支随之不再触发，保留仅作历史注释）。
+            val bleFallback = true
 
             val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
             val keyOk = try {
@@ -1470,11 +1869,52 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   现在加上**物理连接**门控：只有本机真的扫到广播 / GATT 握手通过，
             //   才允许走蓝牙；否则直接落到下面的云端链路（少一次无谓等待 + 少一次失败日志）。
             //   ⚠ 判据与界面角标 [bleState.connected] / 通道标签同源，别各写各的。
-            val bleLive = com.qinl.car.pub.BleScanService.isRunning &&
-                (com.qinl.car.pub.BleScanService.lastFound ||
-                    com.qinl.car.pub.BleScanService.handshakeVerified)
+            // ★ 3.15.113：加适配器判据（与 bleState.connected 同源）—— 手机蓝牙关掉时
+            //   lastFound 会卡在最后的值，这里必须独立识破，否则「没连蓝牙也先试一次蓝牙」回归。
+            // ★★★ 3.16.78（用户 2026-10-21：「第一次蓝牙锁车 100% 可以、特别快，后面就强制走云端了」）
+            //
+            //   根因就在下面这两行。原来读 `lastFound || handshakeVerified`，而这两个字段
+            //   只是**当轮 `bleValid` 的复制**（BleScanService：`lastFound = bleValid`），
+            //   而 `bleValid = probeFresh || advFresh`，且**已绑定 MAC 时广播扫描已被停掉**
+            //   ⇒ `advFresh` 恒 false ⇒ 只剩 `probeFresh` = 「直连在 3 秒内给过 RSSI」。
+            //   ⇒ 这道门实际语义退化成 **"那条长连接此刻在不在线"**，而不是"车机在不在附近"。
+            //
+            //   后果（实测）：车机只接受一条连接，任何一次新建连接都会把长连接收走
+            //   ⇒ 3 秒后 `lastFound=false` ⇒ 之后所有手动控车**直接跳云端、连一次蓝牙都不试**，
+            //   而且不会自愈（广播扫描停了，`advFresh` 永远 false）。
+            //   第一次之所以又快又成，是因为那一刻长连接恰好 LIVE ⇒ 走了复用。
+            //
+            //   现在改成**时间窗**：最近 BLE_GATE_FRESH_MS 内确认过车机在附近，就允许试蓝牙。
+            //   判据取四源最新：lastSeenAt（扫到广播/控车结束刷）、lastAliveAt（RSSI 心跳）、
+            //   lastConnectedAt（刚连上）、lastDropAt（刚断开 —— 刚断说明车就在旁边）。
+            //   真走远（几小时没见）⇒ 窗过期 ⇒ 照旧走云端，不会白等 45s。
+            val gateFreshMs = 90_000L
+            val nowBle = System.currentTimeMillis()
+            val seenAt = try {
+                maxOf(
+                    com.qinl.car.pub.BleScanService.lastSeenAt,
+                    com.qinl.car.pub.bluetooth.BleDirectSession.lastAliveAt,
+                    com.qinl.car.pub.bluetooth.BleDirectSession.lastConnectedAt,
+                    com.qinl.car.pub.bluetooth.BleDirectSession.lastDropAt
+                )
+            } catch (_: Throwable) { 0L }
+            val bleNear = seenAt > 0L && nowBle - seenAt <= gateFreshMs
+            val bleLive = btAdapterOn() && com.qinl.car.pub.BleScanService.isRunning &&
+                (com.qinl.car.pub.bluetooth.BleDirectSession.isLive() || bleNear)
             val bleTryable = mac.isNotEmpty() && keyOk && bleLive &&
-                (bleCode != null || action == "lock")
+                (bleCode != null || action == "lock") &&
+                // ★★★ 3.16（用户「空调温度滑动条没生效」）：开空调**不走蓝牙优先**。
+                //   温度是开空调的核心诉求，而 BLE 控制帧 DATA = e5‖cmd‖counter‖ff×8
+                //   只有一个指令字节、放不下温度 ⇒ 蓝牙开空调只能按车机上次设定，温度无效。
+                //   云端（扫码 WatchCloud / 账户 BydLocal）都能带 temp（OPENAIR airParams）⇒
+                //   ac_on 直接走云端让温度生效；ac_off（关空调）无参数诉求，保持蓝牙优先。
+                action != "ac_on"
+            // ★★★ 3.15.3（2026-10-09，用户「Ab」）：**蓝牙失败的原因要带到云端兜底的文案里**。
+            //   否则真因会被云端的错误盖掉 —— 实测（2026-10-09 15:30，控车日志原文）：
+            //     蓝牙那步真因 = "车机不认这把蓝牙钥匙"（认证被拒）
+            //     云端那步原因 = "还没填比亚迪账号 / 密码"
+            //   界面只显示后者 ⇒ 用户以为"就是没填账号"，完全看不到钥匙被车机拒了。
+            var bleFailReason: String? = null
             if (bleTryable) {
                 nativeLog("控车 $action → 优先蓝牙直控…")
                 // ★★ 3.14.29：GATT 直控期间**挂起靠近判定** —— 手动控车（尤其解锁）
@@ -1485,18 +1925,22 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 com.qinl.car.pub.BleScanService.beginAction()
                 try {
                     if (action == "lock") {
-                        // ── 蓝牙锁车 = 上锁链：开关开 = 关空调 → 熄火 → 关车窗 → 锁车；关 = 只锁车 ──
-                        // ★ 3.14.150：文案 / 台账标签随「锁车四联动」开关走（关掉时不能再叫"联动"）。
-                        val chainOn = CredentialManager.lockChainEnabled()
-                        val viaLabel = if (chainOn) "蓝牙联动" else "蓝牙锁车"
-                        val oc = com.qinl.car.pub.bluetooth.BleLinkage.runLockChain(act, mac) { m ->
-                            nativeLog("锁车：" + m)
-                        }
+                        // ── 蓝牙锁车 ──
+                        // ★★★ 3.16.52（用户 2026-10-18：「手动只锁车 自动保持联动」——
+                        //   3.16.44 那轮只改了云端腿（CloudLockChain manual=true），
+                        //   **蓝牙优先这条腿漏了**：这里原来照走 runLockChain 默认链，
+                        //   把 LOCK_STEPS 勾选的熄火/关车窗一起发 ⇒ 蓝牙通道下手动锁车仍联动。
+                        //   现在 manual=true ⇒ 单发 0x07（与官方 APP、云端手动路径同一口径）。
+                        //   联动语义只保留在自动路径（BleScanService 的离开锁车链）。
+                        val viaLabel = "蓝牙锁车"
+                        val oc = com.qinl.car.pub.bluetooth.BleLinkage.runLockChain(
+                            act, mac, onStep = { m -> nativeLog("锁车：" + m) }, manual = true
+                        )
                         if (oc.keyOk) {
                             push("onCmd", JSONObject().apply {
                                 put("action", action)
                                 put("ok", true)
-                                put("note", if (chainOn) "蓝牙联动完成" else "蓝牙已锁车")
+                                put("note", "蓝牙已锁车")
                                 put("detail", oc.detail)
                             }.toString())
                             nativeLog("控车 lock → $viaLabel 成功（${oc.okCount}/${oc.total}）：${oc.detail}")
@@ -1510,18 +1954,28 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                                 phone = CmdLogStore.phoneState(act)))
                             return@launch
                         }
+                        bleFailReason = oc.detail
                         nativeLog("控车 lock → $viaLabel 未锁上（${oc.detail}），自动转远程")
                     } else {
                         val ble = BydBleSignClient.getInstance(act).executeSignedCommand(mac, bleCode!!)
                         val bleOk = ble.isSuccess && ble.getOrNull()?.isNotBlank() == true
                         if (bleOk) {
+                            // ★ 2026-10-11：空调走蓝牙时如实注明参数限制（帧无参数位，温度/时长不入蓝牙）。
+                            val okNote = if (action == "ac_on")
+                                "蓝牙直控完成（按车机上次设定开空调；温度/时长仅云端生效）"
+                            else "蓝牙直控完成"
                             push("onCmd", JSONObject().apply {
                                 put("action", action)
                                 put("ok", true)
-                                put("note", "蓝牙直控完成")
+                                put("note", okNote)
                                 put("detail", ble.getOrNull() ?: "")
                             }.toString())
                             nativeLog("控车 $action → 蓝牙直控成功")
+                            // ★ 3.16.54：手动解锁成功 ⇒ 上一次锁车的防重复冷却作废
+                            //   （用户解锁拿完东西再离开，是全新的锁车意向，不许被"还剩 XXs"挡）
+                            if (action == "unlock") {
+                                com.qinl.car.pub.BleScanService.clearAutoLockCooldown()
+                            }
                             // ★ 3.14.14（用户指令）：每次操作完都要通知 + 音效；
                             //   蓝牙成功就到此为止，绝不走云端（见 return@launch）。
                             ActionFeedback.report(act, action, true, "蓝牙直控", "")
@@ -1541,6 +1995,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         //     · 其余（连不上 / 认证不通 / 码被拒）= 真失败，照旧报「失败」。
                         val bleMsg = ble.getOrNull() ?: ble.exceptionOrNull()?.message ?: "未知"
                         val bleNoAck = bleMsg.contains("未回执行结果")
+                        // ★ 3.15.3：记下蓝牙真因（如"车机不认这把蓝牙钥匙"），供下面云端失败的文案组合
+                        bleFailReason = bleMsg
                         // ★★★ 3.14.191（2026-10-08，用户「蓝牙启动和熄火控制失败」）：
                         //   **「未回执」对「熄火 / 启动」这两个动作就地收口，不再转云端。**
                         //   为什么：车机对这两个动作是**状态相关幂等静默** —— 实测（同一天、同为 legacy）：
@@ -1560,31 +2016,36 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         if (bleNoAck && (action == "off" || action == "start")) {
                             val cn = ActionFeedback.cn(action)
                             if (action == "off") {
-                                val note = "车机未回执（车已熄火时不回执，视为已熄火）"
-                                nativeLog("控车 off → $note（不再转云端兜底）")
+                                // ★★★ 3.16.37（用户 2026-10-18：「失败就是失败，成功就是成功。
+                                //   你这个含糊不清的是啥意思？」）：
+                                //   **去掉「未确认」这一档**。没拿到车端执行结果帧 ⇒ 就记**失败**，
+                                //   并在说明里写清"指令已发出、车机没回执"。不再用"未确认"含糊过去。
+                                val note = "蓝牙指令已发出，但车机没回执行结果（3 秒无回执）⇒ 按失败记；请以车况/仪表为准"
+                                nativeLog("控车 off → 失败：$note（不转云端兜底）")
                                 push("onCmd", JSONObject().apply {
-                                    put("action", action); put("ok", true); put("note", note)
-                                    put("detail", note)
+                                    put("action", action); put("ok", false)
+                                    put("note", note); put("detail", note)
                                 }.toString())
-                                ActionFeedback.report(act, action, true, "蓝牙直控", note)
+                                ActionFeedback.report(act, action, false, "蓝牙直控", note)
                                 CmdLogStore.add(act, CmdLogStore.Item(
                                     ts = System.currentTimeMillis(), action = action, cn = cn,
-                                    via = "蓝牙直控·未回执", ok = true, detail = note,
+                                    via = "蓝牙直控", ok = false, detail = note,
                                     costMs = System.currentTimeMillis() - tStart,
                                     trigger = "手动", rssi = logRssi(),
                                     phone = CmdLogStore.phoneState(act)))
                             } else {
-                                val detail = "蓝牙指令已发出、车机未回执 —— 远程启动要求车辆处于「已锁车、已熄火」状态；" +
-                                    "车机在其它状态下不回执（不是蓝牙坏了）。请确认车辆状态，必要时先锁车再启动。"
-                                nativeLog("控车 start → 车机未回执（幂等静默，不再转云端兜底）")
+                                val detail = "蓝牙指令已发出，但车机没回执行结果（3 秒无回执）⇒ 按失败记。" +
+                                    "远程启动要求车辆处于「已锁车、已熄火」状态；请确认车辆状态，必要时先锁车再启动。"
+                                nativeLog("控车 start → 失败：车机未回执（不转云端兜底）")
                                 push("onCmd", JSONObject().apply {
-                                    put("action", action); put("ok", false); put("uncertain", true)
+                                    put("action", action); put("ok", false)
                                     put("detail", detail)
                                 }.toString())
-                                ActionFeedback.report(act, action, false, "蓝牙直控·未回执", "")
+                                ActionFeedback.report(act, action, false, "蓝牙直控", "")
                                 CmdLogStore.add(act, CmdLogStore.Item(
                                     ts = System.currentTimeMillis(), action = action, cn = cn,
-                                    via = "蓝牙直控·未回执", ok = false, detail = detail,
+                                    via = "蓝牙直控", ok = false,
+                                    detail = detail,
                                     costMs = System.currentTimeMillis() - tStart,
                                     trigger = "手动", rssi = logRssi(),
                                     phone = CmdLogStore.phoneState(act)))
@@ -1657,6 +2118,19 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     //   单独一档：界面能看、台账不混进"成功"、日志不写"远程成功"
                     //   （3.14.92 之前一律写成功，是假成功；3.14.92 又把受理当失败，两种都不可信）。
                     val settled = good && !note.contains("未收到车端执行确认")
+                    // ★★★ 3.15.3（2026-10-09，用户「Ab」）：失败文案 = **蓝牙真因 + 云端原因**（两条都要说）。
+                    //   只报云端那句（如"还没填比亚迪账号 / 密码"）会把蓝牙的真因
+                    //   （如"车机不认这把蓝牙钥匙"）盖掉 —— 用户从控制日志看不出到底哪一环坏了。
+                    //   这正是 2026-10-09 15:30 那次的现象（台账详情只显示"还没填账号"）。
+                    val why = when {
+                        cancelled -> "已取消：30 秒没等到结果"
+                        ok -> note.ifBlank { "成功" }
+                        else -> {
+                            val cloudWhy = detail.ifBlank { "未返回原因" }
+                            if (bleFailReason.isNullOrBlank()) cloudWhy
+                            else "蓝牙：$bleFailReason ｜ 云端：$cloudWhy"
+                        }
+                    }
                     val out = JSONObject().apply {
                         put("action", action)
                         put("ok", good)
@@ -1665,7 +2139,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         put("detail", when {
                             cancelled -> detail
                             ok -> note.ifBlank { "已下发" }
-                            else -> detail
+                            else -> why
                         })
                         put("cancelled", cancelled)
                         put("costMs", costMs)
@@ -1674,20 +2148,30 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     push("onCmd", out.toString())
                     // ★ 3.14.14：云端通道的结果同样通知 + 音效（音效已换成比亚迪官方原声）
                     ActionFeedback.report(act, action, good, bleTag,
-                        if (good) note.ifBlank { detail } else detail)
+                        if (good) note.ifBlank { detail } else why)
+                    // ★ 3.16.54：手动云端解锁成功 ⇒ 上一次锁车的防重复冷却作废（同蓝牙直控）
+                    if (good && action == "unlock") {
+                        try { com.qinl.car.pub.BleScanService.clearAutoLockCooldown() } catch (_: Throwable) {}
+                    }
 
                     // ★ 2026-09-29：控制日志（用户要求）—— 每一条都进台账，界面能翻
-                    val why = when {
-                        cancelled -> "已取消：30 秒没等到结果"
-                        ok -> note.ifBlank { "成功" }
-                        else -> detail.ifBlank { "未返回原因" }
-                    }
+                    //   ★ 3.15.3：`why` 已在上面算好（含蓝牙真因 + 云端原因），这里不再重算。
                     CmdLogStore.add(act, CmdLogStore.Item(
                         ts = System.currentTimeMillis(),
                         action = action,
                         cn = ActionFeedback.cn(action),
                         via = if (bleTryable) "蓝牙失败→云端" else "云端",
-                        ok = settled,          // ★ 2026-10-02：未确认执行不许记成成功
+                        // ★★★ 3.15.26（用户 2026-10-10「云端返回的操作值全是未确认」）：
+                        //   **云端受理成功即记成功**。实测（pub-logs EEF6…20261010）：
+                        //   `/control/remoteControl`（触发）与 `/control/remoteControlResult`（轮询）
+                        //   **两条都回 `code=0` 空载荷**（32 字符密文解密后为空）⇒ 车端从不回
+                        //   `controlState/res` 终态 ⇒ pollControlResult 必然 unconfirmed ⇒
+                        //   之前**每一次**云端操作都被记成黄色「未确认」（当日 46 条实录）。
+                        //   比亚迪云端不下发执行终态是**链路的客观现状**（官方 pybyd 同样拿不到），
+                        //   再标「未确认」= 所有云端操作都无信息量地变黄。⇒ 受理成功（good）即成功。
+                        //   ⚠「车端是否真回执」仍记在 `confirmed` 字段（上面 put），可随时区分。
+                        ok = good,
+                        uncertain = false,
                         detail = why,
                         costMs = costMs,
                         // ★ 3.14.113：手动通道的触发类型 / 信号值 / 手机状态
@@ -1706,10 +2190,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     //   · 判据用 `!settled`：`settled` 已经把「已下发但未收到车端执行确认」排除掉了，
                     //     那种"没确认"正是最需要现场的时候，必须传。
                     //   · 1 小时内已传过 → [LogUploader.autoUpload] 内部直接 return，这里多调无妨。
+                    //   ★ 3.15.65：改走**失败分类**即时上传（group=cloud）—— 与"每天一次"的定时上传解耦，
+                    //     当天已传过一次也不影响这条失败现场回传（见 LogUploader.autoUploadOnFailure）。
                     if (!settled && action == "unlock") {
                         try {
-                            com.qinl.car.pub.LogUploader.autoUpload(
-                                if (cancelled) "云端解锁取消（30 秒无结果）" else "云端解锁失败"
+                            com.qinl.car.pub.LogUploader.autoUploadOnFailure(
+                                if (cancelled) "云端解锁取消（30 秒无结果）" else "云端解锁失败",
+                                "cloud"
                             )
                         } catch (_: Throwable) {}
                     }
@@ -1728,25 +2215,33 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //     关窗前先看车况，车还启动着 → **排一条熄火**，等它真的返回成功再排关窗；
             //     熄火那步失败/超时 → 关窗直接中止并把原因说清楚，绝不谎报成功。
             if (action == "lock") {
-                // ★★★ 3.14.116（用户 2026-10-04 定案「关空调 → 熄火 → 关窗 → 锁车 四联动」）：
-                //   云端锁车不再是单条 LOCKDOOR —— 串行跑四联动链（见 CloudLockChain）。
+                // ★★★ 3.14.116（用户 2026-10-04 定案「熄火 → 关窗 → 锁车 联动」；
+                //   ★3.14.194 起去掉关空调 ⇒ 三联动）：
+                //   云端锁车不再是单条 LOCKDOOR —— 串行跑联动链（见 CloudLockChain）。
                 //   每一步都等云端回执（车端执行确认）才发下一步，中间不加任何 sleep。
                 // ★ 3.14.150 / 3.14.177：这个分支的文案要跟着**锁车动作配置**走 ——
-                //   只勾「锁车」时 CloudLockChain.chain() 只返回一条 lock（单上锁），
+                //   只勾「锁车」时 CloudLockChain.chain() 只返回一条 lock（单锁车），
                 //   再报"联动完成"就是假消息，通知/台账都会误导用户。
                 //   ⚠ 3.14.177 起不再叫"四联动"：步骤是**多选**的，可能只有一两步。
                 //     文案统一成"联动 / 锁车"两态，与蓝牙侧 BleScanService 的
                 //     "蓝牙联动 / 蓝牙锁车" 保持同一个口径。
-                val chainOn = CredentialManager.lockChainEnabled()
-                val viaLabel = if (chainOn) "云端联动" else "云端锁车"
-                val oc = com.qinl.car.pub.CloudLockChain.run { m -> nativeLog("锁车联动：" + m) }
+                // ★★★ 3.16.44（用户 2026-10-18：「手动只锁车 自动保持联动」）：
+                //   手动点「锁车」= 单条 LOCKDOOR（与官方一致），不再带熄火/关车窗联动；
+                //   联动语义只保留在自动路径（BleScanService）。viaLabel 相应固定为「云端锁车」。
+                val viaLabel = "云端锁车"
+                // ★★★ 3.16.34（用户：「手动控制为什么要报错，不是取消拦截了吗」）：
+                //   手动路径传 guarded=false —— 手动点按钮绝不被自动路径的风控/频控拦截。
+                val oc = com.qinl.car.pub.CloudLockChain.run(
+                    onStep = { m -> nativeLog("锁车联动：" + m) },
+                    guarded = false,
+                    manual = true
+                )
                 val good = oc.keyOk
                 push("onCmd", JSONObject().apply {
                     put("action", "lock")
                     put("ok", good)
                     put("confirmed", good)
                     put("note", when {
-                        good && chainOn -> "云端联动完成"
                         good -> "已锁车"
                         else -> "未锁上"
                     })
@@ -1760,8 +2255,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     detail = oc.detail, costMs = System.currentTimeMillis() - tStart,
                     trigger = "手动", rssi = logRssi(),
                     phone = CmdLogStore.phoneState(act)))
-                nativeLog("控车 lock → $viaLabel（${oc.okCount}/${oc.total}）：${oc.detail}")
-            } else if (action == "windows" && briefBool("engine_on") == true) {
+                nativeLog("控车 lock → $viaLabel（${oc.okCount}/${oc.total}）：${oc.detail}")            } else if (action == "windows" && briefBool("engine_on") == true) {
                 nativeLog("关窗：车况显示车辆已启动 → 先排一条「熄火」，完成后再关窗")
                 push("onCmdChain", JSONObject().apply {
                     put("action", "off"); put("next", "windows")
@@ -1812,158 +2306,48 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         nativeLog("控制日志已清空")
     }
 
-    /** 空调预约台账（含"到点自动标已执行"的清扫） */
-    @JavascriptInterface
-    fun acBookList(): String = AcBookingStore.toJsonArray(act)
+
+
 
     /**
-     * 撤销一条空调预约。
+     * ★ 3.15.113：手机蓝牙适配器是否开着。
      *
-     * ⚠ 说清楚能力边界：云端**真撤销**要 `getBookingList` 拿 bookingId 再
-     *   remoteMode=3 下发，那条链路得等本 App 直连比亚迪云（BydCar）接上才有。
-     *   在那之前，撤销 = 标记已撤销 + **立刻下发一次关空调**（预约若已到点启动就能关掉），
-     *   界面文案如实写，不假装"已从云端删除"。
+     * 为什么需要它（用户 2026-10-14：「蓝牙断开的时候，示波器还是有曲线…
+     * 并且界面它不会切换到云端，还是蓝牙」）：断开蓝牙（用户在系统设置里关蓝牙 /
+     * 车走远超过广播新鲜期）时，[com.qinl.car.pub.BleScanService.lastFound] 在
+     * 「适配器被整个关掉」这条路径上会**卡在最后的值不变**（扫描协程不再产样本，
+     * 没有任何东西去翻它）⇒ connected / channel / cmd() 的 bleLive 全部停在「蓝牙」。
+     * 适配器关 = 物理上不可能连着车机，通道结论必须立刻翻「云端」。
+     *
+     * ⚠ 读数异常时保守返回 true —— 不改变原有口径，宁可慢半拍也不误判。
      */
-    @JavascriptInterface
-    fun acBookCancel(id: Long) {
-        AcBookingStore.setStatus(act, id, AcBookingStore.CANCELLED)
-        nativeLog("空调预约 #$id 已撤销（并下发关空调）")
-        CloudCmdQueue.submit("ac_off", emptyMap(), object : CloudCmdQueue.Callback {
-            override fun onQueued(i: Int, ahead: Int) {}
-            override fun onRunning(i: Int) {}
-            override fun onDone(i: Int, ok: Boolean, note: String, detail: String, cancelled: Boolean, costMs: Long) {
-                val good = ok && !cancelled
-                ActionFeedback.report(act, "ac_off", good, "云端", if (good) "预约已撤销" else detail)
-                CmdLogStore.add(act, CmdLogStore.Item(
-                    ts = System.currentTimeMillis(), action = "ac_off",
-                    cn = "撤销空调预约", via = "云端", ok = good,
-                    detail = if (good) "撤销预约 #$id 后关空调" else detail, costMs = costMs,
-                    trigger = "手动", rssi = logRssi(),
-                    phone = CmdLogStore.phoneState(act)))
-                push("onAcBook", AcBookingStore.toJsonArray(act))
-            }
-        })
-        push("onAcBook", AcBookingStore.toJsonArray(act))
-    }
-
-    /** 只删本地记录，不下发任何指令 */
-    @JavascriptInterface
-    fun acBookDelete(id: Long) {
-        AcBookingStore.remove(act, id)
-        nativeLog("空调预约记录 #$id 已删除（未下发指令）")
-        push("onAcBook", AcBookingStore.toJsonArray(act))
-    }
+    private fun btAdapterOn(): Boolean = try {
+        val am = act.getSystemService(android.content.Context.BLUETOOTH_SERVICE)
+            as? android.bluetooth.BluetoothManager
+        am?.adapter?.isEnabled == true
+    } catch (_: Throwable) { true }
 
     // ───────────────────────── 蓝牙 ─────────────────────────
 
-    // ══════════════════════════════════════════════════════════════════
-    // ★★★ 3.14.164 手动选择车机
-    //   （用户 2026-10-07：「能不能出一个手动选择蓝牙？新老用户都不自动绑定。手动选择。
-    //     好多用户反馈。选错车了。」）
+    // ★★★ 2026-10-12（用户要求「不让用户手动选择蓝牙地址，跟老版本一样自动选」）：
+    //   原 3.14.164 的「扫描附近车机 → 用户点选 → bleBind 核验」三个桥方法
+    //   （bleDiscover / bleCars / bleBind）**整体删除** —— 车机地址改由蓝牙钥匙自动带下来：
+    //     · 登录直取 ⇒ 云端返回的 bluetoothMacAddress（见 BydLoginKeyFetch.prepareLegacyLogin）；
+    //     · 扫码授权 ⇒ 扫码返回的车机地址（见 WatchQrService）；
+    //     · 都无 ⇒ BleScanService.autoLearn 扫到 + 握手验证通过即自动绑定。
+    //   用户不再需要、也无法手动选车机。
+
+    // ★★★ 2026-10-12（用户要求）：原 bleUnbind()（界面「解绑车机」）一并删除 —— 前端无入口，
+    //   车机绑定由蓝牙钥匙全自动管理，不提供手动解绑。
+
+    // ★★★ 2026-10-03 建 / 3.15.13 改：原「登录直下发」整条链路已删除 ——
+    //   doSyncBleKey / syncBleKey / keySync / BleKeyServerSync / BydLocal.bleKey 全部移除。
+    //   理由：那条路给的 dk 车机一律回 2bd8 0x60 拒（10-01 全天实测），还会覆盖掉好钥匙。
     //
-    //   旧行为：autoLearn 扫到「信号最强的疑似 BYD 车机」→ 握手通过就**自动写死** MAC。
-    //           附近常有别的 BYD 车（广播 UUID 通用、名字也叫 BYD BLE3）⇒ 先扫到谁就绑谁
-    //           ⇒ 用户报「选错车了」「连不到蓝牙」。
-    //   新行为：扫描列出附近**所有** BYD 车机（界面按信号排序），**由用户点选**要绑哪台。
-    //           已绑定的老用户**保留原 MAC 不动** —— 这次改动只做加法，不制造"永不可用"。
-    // ══════════════════════════════════════════════════════════════════
-
-    /** 点「扫描附近车机」：清空发现表并确保扫描在跑（界面随后轮询 [bleCars]）。 */
-    @JavascriptInterface
-    fun bleDiscover() {
-        com.qinl.car.pub.BleScanService.startCarDiscovery(act)
-        nativeLog("开始扫描附近车机…")
-    }
-
-    /** 取「附近车机」列表 JSON（界面每 1.5 秒轮询一次，直到用户选定或超时）。 */
-    @JavascriptInterface
-    fun bleCars(): String = com.qinl.car.pub.BleScanService.carDiscoveryJson()
-
-    /**
-     * 用户点选了某台车机 → **绑定它，并在后台核验"是不是本车"**（★ 3.14.169）。
-     *
-     * 用户 2026-10-07：「点重新连接的时候，让用户再选一次呀。**并且 mac 地址要和用户的车辆一样**。」
-     * ⇒ 手动选择保留（点圆环即扫描），但**选了不等于绑上** —— 必须过"钥匙 ↔ 车机握手"这道核验。
-     *
-     * ⚠ 核验为什么必须异步：`verifyVehicleHandshake` 要建 GATT 连接 + 走完整握手（几秒）。
-     *   在 `@JavascriptInterface` 里同步 `runBlocking` 会**卡死 WebView 的 JS 线程**
-     *   ⇒ 整个界面转不动。所以采用「**先绑（用户立刻可用）+ 后台线程核验 + 不是本车就自动撤销**」：
-     *   结果通过 `onCarBindResult` 推回界面。
-     */
-    @JavascriptInterface
-    fun bleBind(mac: String, name: String) {
-        val m = CredentialManager.normMac(mac)
-        if (m.isEmpty()) {
-            nativeLog("⚠ 车机地址不合法，已忽略：$mac")
-            return
-        }
-        val prevMac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
-        val prevName = CredentialManager.get(CredentialManager.BLE_TARGET_NAME).trim()
-        com.qinl.car.pub.BleScanService.bindCar(m, name)
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-
-        // ★★★ 3.14.169：**没有钥匙材料就别做核验** —— 核验要靠"钥匙 ↔ 车机握手"，
-        //   没扫码授权时必然失败 ⇒ 会把这个选择**撤销掉**，还会弹出"不是你的车"
-        //   （正好是用户最反感的误报）⇒ 用户"选不了车"。
-        //   规则（同 [feedback-missing-precondition]）：**缺前置条件不要"不干活"** ——
-        //   绑定照常生效，只是如实告诉用户"暂时无法核验"，并给出恢复路径（扫码）。
-        val keyMgr = com.qinl.car.pub.bluetooth.BydBleKeyManager.getInstance(act)
-        val canVerify = try {
-            keyMgr.isKeyReady || com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!canVerify) {
-            nativeLog("已选定车机：${name.ifBlank { "BYD 车机" }}（$m）—— 尚未扫码授权钥匙，暂时无法核验")
-            AppLog.add("车机绑定：尚无钥匙材料 → **跳过核验**（绑定已生效，但无法确认是不是你的车；扫一次「授权蓝牙钥匙」后即可自动核验）")
-            try {
-                push("onCarBindResult", "{\"ok\":true,\"verified\":false,\"mac\":\"$m\"}")
-            } catch (_: Throwable) {}
-            return
-        }
-
-        nativeLog("已选定车机：${name.ifBlank { "BYD 车机" }}（$m）→ 正在核验是不是你的车…")
-        Thread({
-            val ok = try {
-                kotlinx.coroutines.runBlocking {
-                    com.qinl.car.pub.bluetooth.BydBleSignClient.getInstance(act)
-                        .verifyVehicleHandshake(m)
-                }.getOrDefault(false)
-            } catch (_: Throwable) {
-                false
-            }
-            if (ok) {
-                AppLog.add("✔ 车机核验通过：$m 就是本车钥匙能开的车机")
-                try { push("onCarBindResult", "{\"ok\":true,\"mac\":\"$m\"}") } catch (_: Throwable) {}
-            } else {
-                // ★ 不是本车 ⇒ **撤销这次选择**，恢复到选之前的绑定（原来是空的就回到「未绑定」）。
-                if (prevMac.isEmpty()) {
-                    com.qinl.car.pub.BleScanService.unbindCar()
-                } else {
-                    com.qinl.car.pub.BleScanService.bindCar(prevMac, prevName)
-                }
-                AppLog.add(
-                    "✗ 车机核验未通过：$m 不是本车（钥匙握手失败）→ 已撤销这次选择" +
-                        if (prevMac.isEmpty()) "（回到未绑定）" else "（恢复原绑定 $prevMac）"
-                )
-                try { push("onCarBindResult", "{\"ok\":false,\"mac\":\"$m\"}") } catch (_: Throwable) {}
-            }
-        }, "car-bind-verify").start()
-    }
-
-    /** 解绑当前车机（只清目标 MAC，不动钥匙材料 —— 钥匙只由扫码/换账号管）。 */
-    @JavascriptInterface
-    fun bleUnbind() {
-        com.qinl.car.pub.BleScanService.unbindCar()
-        nativeLog("已解绑车机 —— 请重新点选你的车")
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-    }
-
-    // ★★★ 2026-10-03（用户：「登录账号就不用直接下发，我们直接扫码就行了」）：
-    //   原「登录直下发」整条链路已删除 —— doSyncBleKey / syncBleKey / keySync /
-    //   BleKeyServerSync / BydLocal.bleKey 全部移除。
-    //   理由：登录直查主域给的 dk 车机一律回 2bd8 0x60 拒（10-01 全天实测），
-    //   还会覆盖掉扫码那把好钥匙。**蓝牙钥匙的唯一来源 = 扫码授权（WatchQrService）**。
+    //   ★ 3.15.13（用户 2026-10-09：「去掉扫码授权这个按钮，包括出二维码的这个功能」）：
+    //   **蓝牙钥匙的唯一来源现在 = 登录直连**（[BydLoginKeyFetch.prepareLegacyLogin]）——
+    //   账号登录 → 挖车主手机号（`empowerMobile`）+ 云端取 `blueToothPassword` → legacy 直控。
+    //   不扫码、不出码、不碰 dk。（依据：2026-10-09 交接文档 §1~§5，已实机跑通 + 飞行模式验证。）
 
     @JavascriptInterface
     fun bleState(): String = try {
@@ -1971,16 +2355,22 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         JSONObject().apply {
             put("running", com.qinl.car.pub.BleScanService.isRunning)
             put("state", com.qinl.car.pub.BleScanService.proximityState)
+            // ★ 3.15.9x：示波器「息屏取样本」诊断开关状态（回显给开关）。
+            put("diagMode", com.qinl.car.pub.BleScanService.diagMode)
             put("rssi", com.qinl.car.pub.BleScanService.lastRssi)
             // ★ 3.14.26（用户：「信号值要极为稳定」）：把**去极值平均**后的 RSSI 也给出去。
             //   瞬时 rssi 抖动大，界面动画直接吃它就会一闪一灭；平均值稳得多。
             //   rssiAvg = null（JSON null）表示当前窗内没有有效样本 → 界面显示「--」。
             val _avg = com.qinl.car.pub.BleScanService.lastRssiAvg
             put("rssiAvg", if (_avg.isNaN()) JSONObject.NULL else _avg)
+            // ★★★ 3.15.104（用户：「自动控车判断为什么用的不是处理后的曲线值？」）：
+            //   把**判定实际用的净化值（judged）**一并下发 —— 示波器「判定曲线」实时那段
+            //   原来取的是 rssiAvg（功率域平均窗 med，不参与判定）⇒ 曲线和判决依据对不上
+            //   （只有从原生历史读回的那段才是 judged）。现在曲线 = 判定值，同源。
+            //   null = 本轮没有有效样本，曲线断开。
+            val _jd = com.qinl.car.pub.BleScanService.lastJudged
+            put("rssiFilt", if (_jd == Int.MIN_VALUE) JSONObject.NULL else _jd)
             put("found", com.qinl.car.pub.BleScanService.lastFound)
-            // ★ 3.14.28：是否处在「中间段」（exit < 强度 < enter）—— 该段判定上不做任何动作，
-            //   界面标出来，方便对照用户定的迟滞语义。
-            put("hysteresis", com.qinl.car.pub.BleScanService.inHysteresis)
             // ★★ 3.14.27（用户：「我连了蓝牙，那个『立即连接』是不是该显示『已连接』」）：
             //   界面按钮此前拿 proximityState=='near' 当"已连接"，可「靠近判定」是另一回事 ——
             //   手机与车钥匙的 BLE 已经扫到/握手通过，就该显示「已连接」，与远近无关。
@@ -1991,13 +2381,23 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   ⇒ **只要这一秒 RSSI 没读到 / 弱于 -95，它就翻假**，哪怕 BLE 链路明明连着：
             //   界面圆环会从「已连接」闪回「守护中 / 重新连接」——
             //   用户看到的就是「后台连上了、前端没显示」。
-            //   现在**以 GATT 连接态为准**（与 3.14.143 起的判定源同源）：
-            //   BLE 链路连着 = 就是「已连接」；「信号弱」交给 RSSI 数字去表达，不该否定连接事实。
-            put("connected",
-                com.qinl.car.pub.BleScanService.isRunning &&
-                    (com.qinl.car.pub.GattProbe.isConnected() ||
-                        com.qinl.car.pub.BleScanService.lastFound ||
-                        com.qinl.car.pub.BleScanService.handshakeVerified))
+            //   ★ 3.15.92 纯广播模式：以「扫到过本车（判定样本有效）」为准 ——
+            //   最近扫到 = 车在收得到的范围内；「信号弱」交给 RSSI 数字去表达。
+            // ★ 3.15.113（用户 2026-10-14「蓝牙断开的时候，界面还是蓝牙」）：
+            //   加**适配器级**判据 —— 手机蓝牙被整个关掉时扫描协程不再产样本，
+            //   lastFound/handshakeVerified 会卡在最后的值不变 ⇒ 标签永远停在「蓝牙优先」。
+            //   适配器关 = 物理上不可能连着车机，通道结论必须立刻翻「云端」。
+            //   ⚠ 读数异常时保守返回 true（不改变原有口径，宁可慢不可错）。
+            // ★ 3.16.90 三修：采样抖动不许把角标打成闪烁 —— 读到过就保持 [CONN_HOLD_MS]。
+            val _adapterOn = btAdapterOn()
+            val _svcOn = com.qinl.car.pub.BleScanService.isRunning
+            val _rawConn = _adapterOn && _svcOn &&
+                (com.qinl.car.pub.BleScanService.lastFound ||
+                    com.qinl.car.pub.BleScanService.handshakeVerified)
+            if (_rawConn) connSeenAt = System.currentTimeMillis()
+            val _connHold = _rawConn ||
+                (connSeenAt > 0L && System.currentTimeMillis() - connSeenAt <= CONN_HOLD_MS)
+            put("connected", _adapterOn && _svcOn && _connHold)
             // ★ 2026-09-26：GATT 加签握手是否通过。界面靠它区分「真扫到的 RSSI」
             //   和「没扫到广播、只是握手通了」的兜底估值，不把估值冒充实测值。
             put("handshake", com.qinl.car.pub.BleScanService.handshakeVerified)
@@ -2016,7 +2416,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()
             // ★ 3.14.66：加 isRunning —— 与 cmd() 的 bleLive 门控**逐字同源**，
             //   否则会出现"标签说走蓝牙、实际却走云端"的错位。
-            val _bleUsable = _hasMac && _keyOk && com.qinl.car.pub.BleScanService.isRunning &&
+            // ★ 3.15.113：与 connected 同源加适配器判据（手机蓝牙关掉 → 通道立刻翻云端）。
+            val _bleUsable = btAdapterOn() && _hasMac && _keyOk && com.qinl.car.pub.BleScanService.isRunning &&
                 (com.qinl.car.pub.BleScanService.lastFound || com.qinl.car.pub.BleScanService.handshakeVerified)
             put("channel", if (_bleUsable) "ble" else "cloud")
             put("channelText", if (_bleUsable) "蓝牙" else "云端")
@@ -2026,33 +2427,89 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   所以"控制卡片上那枚蓝牙角标"必须跟它同源，
             //   否则会出现「点了确实走蓝牙，角标却不亮」的错位（用户报的"没有蓝牙标签"）。
             put("bleArmed", _hasMac && _keyOk)
-            // ★ 3.14.110：没有 dk 但老钥匙可用时，来源如实写（扫码授权 / 手填账号密码），而不是「未授权」。
+            // ★ 3.14.110 建 / ★ 3.15.13 改：没有 dk 但老钥匙可用时，来源如实写，而不是「未授权」。
+            //   ⚠ 3.15.13：原「老钥匙·扫码授权」分支已删 —— 扫码链路整个移除（2026-10-09 用户），
+            //     现在 legacy 就绪**只可能**来自「登录直连」（账号 + 挖到的车主号 + 蓝牙密码）。
             put("keySrc", CredentialManager.get(BleRuntime.KEY_SRC).ifBlank {
-                if (com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady())
-                    if (CredentialManager.get(CredentialManager.BYD_USERNAME).isNotBlank()) "老钥匙·账号密码"
-                    else "老钥匙·扫码授权"
+                if (com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()) "账号直连"
                 else "未授权"
             })
-            // ★★★ 3.14.107：**本车协议族**（车端 authBluetoothProtocol）—— 扫码授权时自动识别并落盘。
+            // ★★★ 3.14.107 建 / 3.15.13 改：**本车协议族**（车端 authBluetoothProtocol）——
+            //   登录直连取 watchInfo 时自动识别并落盘。
             //   界面据此显示「老钥匙 / DK 新钥匙」并告诉用户走哪种方案；
-            //   空串 = 还没判别过 → 界面引导用户扫一次码。
+            //   空串 = 还没判别过 → 界面引导用户去填账号保存（保存即自动识别）。
             put("btFamily", CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim())
+            // ★★★ 3.16.x（用户「品牌获取之后还要获取车型和年份」）：顶栏「品牌 · 车型（年份）」三件套。
+            //   · brand = BrandOverride 品牌键→中文名（1=王朝网…5=方程豹，官方口径）；
+            //     未识别（键空）→ 英文名兜底 → 也空 → 空串，前端按「无品牌」处理，绝不编。
+            //   · model = 车况 brief 缓存里的 model（= 车辆列表 modelName 的净化值，账户线）；
+            //     brief 还没跑过就回落 CredentialManager("car_model")（扫码线落盘值）；再没有 → 空串。
+            //   · year = 车型名里「XXXX款」提取的年份数字。云端**没有**独立年款字段（全库 grep 零命中），
+            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal）；没有 → 空串。
+            //   ⚠ bleState 心跳每秒都推 —— model/year 按 lastBriefAt 缓存，别每秒重 parse 一遍 114 字段。
+            put("brand", com.qinl.car.pub.byd.BrandOverride.brandCn(
+                com.qinl.car.pub.byd.BrandOverride.brandKey)
+                ?: com.qinl.car.pub.byd.BrandOverride.brandName)
+            if (carTitleAt != lastBriefAt) {
+                carTitleAt = lastBriefAt
+                carTitleModel = runCatching {
+                    JSONObject(lastBriefJson).optString("model", "").trim()
+                }.getOrDefault("").ifEmpty { CredentialManager.get("car_model").trim() }
+                carTitleYear = Regex("(\\d{4})款").find(carTitleModel)?.groupValues?.get(1).orEmpty()
+                // ★ 3.16.x：车型名不带「XXXX款」时从 VIN 第 10 位年款码解；
+                //   解不出保持空串，前端不显示年份（绝不编造）。
+                if (carTitleYear.isEmpty()) carTitleYear = vinYearOf()
+            }
+            put("model", carTitleModel)
+            put("year", carTitleYear)
             put("rssiEnter", CredentialManager.getInt(CredentialManager.RSSI_ENTER, -70))
             put("rssiExit", CredentialManager.getInt(CredentialManager.RSSI_EXIT, -80))
-            put("debounce", CredentialManager.getInt(CredentialManager.DEBOUNCE_COUNT, 3))
+            // ★★★ 3.16.12（用户「只保留媒体蓝牙抑制开关 / 删除关于媒体蓝牙在示波器界面的所有描述」）：
+            //   媒体侧下发字段**只留开关 + 绑定 + 连接态**三个（供设置页那一行回显）：
+            //   · mediaSuppress = 抑制开关（设置页开关状态）
+            //   · mediaBound    = 绑定的车机媒体蓝牙经典 MAC（空 = 未绑定）
+            //   · mediaBoundName= 绑定设备名（展示用）
+            //   · mediaLinked   = 手机此刻是否已连着绑定的车机媒体蓝牙（A2DP/HFP）
+            //   ★ 已删除：mediaRssi（信号值）/ mediaOn / mediaSeen / mediaInCar / rssiMedia（阈值）——
+            //     3.16.12 起不再做任何媒体信号检测，示波器上也没有媒体那条线/阈值线。
+            put("mediaSuppress", com.qinl.car.pub.MediaBtProbe.enabled())
+            put("mediaLinked", com.qinl.car.pub.MediaBtProbe.a2dpConnected())
+            put("mediaBound", com.qinl.car.pub.MediaBtProbe.carMac())
+            put("mediaBoundName", com.qinl.car.pub.MediaBtProbe.boundName())
+            // ★ 3.15.103：`debounceCount` 字段已删除（去抖次数/确认轮数整体移除，前端 #inDeb 输入框同删）。
             // ★ 3.14.14：音效开关（主页右上角 🔊/🔇）
             put("sound", com.qinl.car.pub.ActionFeedback.soundEnabled(act))
             put("autoNear", rt.getBoolean(BleRuntime.AUTO_NEAR, true))
             put("autoFar", rt.getBoolean(BleRuntime.AUTO_FAR, true))
+            // ★★★ 3.16.22（用户 2026-10-16）：「趋势解锁」开关 + 趋势跨度。
+            //   开 = 解锁方向改用「**趋势 + 曲率**」判定（不看绝对信号强度）、示波器隐藏解锁阈值线、
+            //        设置页放出「趋势跨度」输入框；关 = 回到纯阈值判定（默认）。
+            //   为什么要开关而不是内置：用户原话「好多人是可以用的呀，只是有部分人出现了这个问题，
+            //   你不能一刀直接切」—— 只让「揣兜/遮挡罚站」的用户自己开。
+            put("nearTrend", BleRuntime.nearTrend(act))
+            put("nearTrendWinMs", BleRuntime.nearTrendWinMs(act))
+            // ★★★ 3.16.70（用户「改成纯直连模式，不给用户选择权利」）：
+            //   `alwaysConn` 恒 true；`gattProbeStatus` 原本回显的是**已废弃的探针**（恒"未运行"），
+            //   排查时会让人以为「连接没工作」—— 现在改为直连会话的真实状态。
+            //   `gattProbeStatus` 这个键名保留（老前端/诊断脚本可能仍在读），值同直连状态。
+            put("alwaysConn", true)
+            put("bleDirectStatus", try { BleDirectSession.statusText() } catch (_: Throwable) { "未启动" })
+            put("gattProbeStatus", try { BleDirectSession.statusText() } catch (_: Throwable) { "未启动" })
+            // ★ 3.15.114「临时下车」：勾选后暂停走近解锁/离开锁车（不熄火）
+            put("tempPark", rt.getBoolean(BleRuntime.TEMP_PARK, false))
             // ★ 3.14.150 / 3.14.177：锁车联动配置（界面「自动化」卡片回显用）。
             //   `lockChain`（布尔）保留 —— 老版本前端还在读它，语义 = 有没有联动步骤；
             //   `lockSteps`（逗号分隔字符串）是 3.14.177 起的新字段，多选界面按它回显。
             //   两者**同源**（都由 CredentialManager.lockSteps() 推导），不会互相打架。
             put("lockChain", CredentialManager.lockChainEnabled())
             put("lockSteps", CredentialManager.lockSteps().joinToString(","))
-            // ★ 3.14.152：锁车失败告警音开关（界面「自动化」卡片回显用）。
-            //   只影响那声**循环告警铃**；该响不响由 ActionFeedback + CredentialManager 共同判定。
-            put("lockAlarmSound", CredentialManager.lockAlarmSoundEnabled())
+            // ★★★ 3.15.88（用户）：通知「媒体形态」开关回显（字段 media_style，'1'=开，默认关）。
+            put("media_style", if (AdvancedConfig.bool("notify.mediaStyle")) "1" else "0")
+            // ★★★ 3.16.86（用户）：保活卡「低频扫描保活」开关回显（字段 low_scan，'1'=开，默认关）。
+            put("low_scan", if (AdvancedConfig.bool("keepalive.lowScan")) "1" else "0")
+            // ★★★ 3.15.91（用户）：示波器触发标注（判定达成的解锁/锁车时刻）—— 前端画竖线用。
+            put("triggers", JSONArray(com.qinl.car.pub.BleScanService.scopeTriggersJson()))
+            // ★ 3.15.17（#228）：原界面回显字段 lockAlarmSound 已删除（锁车告警整条链路移除）。
         }.toString()
     } catch (_: Throwable) {
         // ★ JavaBridge 线程抛异常 = 进程崩溃（JS 启动必调本方法），失败给安全空状态
@@ -2082,13 +2539,103 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         } catch (_: Throwable) {}
     }
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.15.82（用户 2026-10-11：「整一个高级设置。把所有能调的参数放出来，
+    //   并且附上说明。连点关于 5 次才能调出。」）
+    //
+    //   全 App 里那些原本写死在代码里的可调参数（扫描窗口 / 超时 / 重试 / 周期 / 阈值 …）
+    //   的集中读写口。参数表与读写逻辑都在 [com.qinl.car.pub.AdvancedConfig]；
+    //   这里只做「导给前端 / 收前端的改」两件事。
+    //   前端入口 = 设置页「关于」卡片标题**连点 5 次**（见 app.js initAdvEntry）。
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 把所有参数（分组 + 每项的当前值/默认值/范围/说明）导给前端。
+     * 前端每次打开面板、每次改动后都会重新拉一次（保证回显与原生一致）。
+     */
     @JavascriptInterface
-    fun setProximity(enter: String, exit: String, debounce: String) {
-        enter.trim().toIntOrNull()?.let { CredentialManager.putInt(CredentialManager.RSSI_ENTER, it) }
-        exit.trim().toIntOrNull()?.let { CredentialManager.putInt(CredentialManager.RSSI_EXIT, it) }
-        debounce.trim().toIntOrNull()?.let { CredentialManager.putInt(CredentialManager.DEBOUNCE_COUNT, it) }
-        nativeLog("阈值已更新")
+    fun advParams() {
+        try {
+            push("onAdvParams", com.qinl.car.pub.AdvancedConfig.dump())
+        } catch (t: Throwable) {
+            push("onAdvParams", "{\"error\":\"" + (t.message ?: "dump failed") + "\"}")
+        }
     }
+
+    /** 改一个参数并回推最新全量（越界的数值由原生按表里的 min/max 夹取）。 */
+    @JavascriptInterface
+    fun advSet(key: String, value: String) {
+        val ok = com.qinl.car.pub.AdvancedConfig.set(key, value)
+        nativeLog(if (ok) "高级设置：$key = $value" else "高级设置：拒绝写入 $key = $value（未知键或非法值）")
+        advParams()
+    }
+
+
+
+    /** ★ 3.15.21（#231）：阈值方案 —— **进入阈值**（RSSI，dBm，范围 -90~-30，默认 -70）。 */
+    @JavascriptInterface
+    fun setRssiEnter(v: String) {
+        v.trim().toIntOrNull()?.let {
+            CredentialManager.putInt(CredentialManager.RSSI_ENTER, it.coerceIn(-90, -30))
+        }
+        nativeLog("进入阈值已更新")
+    }
+
+    /** ★ 3.15.21（#231）：阈值方案 —— **离开阈值**（RSSI，dBm，范围 -100~-40，默认 -80）。 */
+    @JavascriptInterface
+    fun setRssiExit(v: String) {
+        v.trim().toIntOrNull()?.let {
+            CredentialManager.putInt(CredentialManager.RSSI_EXIT, it.coerceIn(-100, -40))
+        }
+        nativeLog("离开阈值已更新")
+    }
+
+    // ═══════════════ ★★★ 3.16.12（用户 2026-10-16）：媒体蓝牙抑制 ═══════════════
+    //   用户原话：「只保留媒体蓝牙抑制开关。**如果媒体蓝牙已连接，就不执行自动解锁**，
+    //              这样不就好了吗？」
+    //   ⇒ 信号检测 / 抑制阈值（setRssiMediaSuppress）/ 示波器媒体曲线**全部删除**；
+    //     下面只剩两个入口：开关（setCarBtSuppress）、绑定（carBtBind / carBtClear）；
+    //     状态回显走 `bleState()`（见其 mediaSuppress / mediaBound / mediaLinked 三个字段），
+    //     原来那个独立的 `carBtState()` 已于 3.16.72 删除（前端从未调用）。
+    //     抑制判据 = 媒体蓝牙（A2DP/HFP）连接态，落在 autoAction 的**自动解锁**分支。
+
+    /** 媒体蓝牙抑制总开关（"1"=开）。开 = 生效（判据 = 媒体蓝牙连接态，不看信号、不新增扫描）。 */
+    @JavascriptInterface
+    fun setCarBtSuppress(v: String) {
+        val on = v.trim() == "1"
+        CredentialManager.putInt(CredentialManager.CAR_BT_SUPPRESS, if (on) 1 else 0)
+        com.qinl.car.pub.MediaBtProbe.syncState()
+        nativeLog(if (on) "媒体蓝牙抑制：已开启" else "媒体蓝牙抑制：已关闭")
+    }
+
+    // ★★★ 3.16.72（用户 2026-10-21「看一下还有什么功能是没有用的？也去掉」）：
+    //   `carBtState()` 桥方法**删除** —— 它是 3.16.12 之前媒体蓝牙行的回显接口，
+    //   后来前端改成直接读 `bleState()` 里的 mediaSuppress / mediaBound / mediaLinked
+    //   （见 WebBridge 组装 bleState 的那段），全仓 grep `call('carBtState')` 为 0 处。
+    //   留着只是一条永远没人调的 JSON 组装（每次还白查一遍 A2DP 连接态）。
+
+    /** 已配对的经典蓝牙设备列表（给「绑定车机媒体蓝牙」用）。 */
+    @JavascriptInterface
+    fun carBtPaired(): String = com.qinl.car.pub.MediaBtProbe.pairedDevicesJson()
+
+    /** 绑定车机媒体蓝牙。mac 为空 = 解绑。绑完立即按新 MAC 重建探测。 */
+    @JavascriptInterface
+    fun carBtBind(mac: String?, name: String?) {
+        // ⚠ 参数声明为可空：JS 桥传 null 时不走 Kotlin 非空校验（那会直接抛到 JNI 层崩进程）。
+        val m = mac?.trim().orEmpty()
+        com.qinl.car.pub.MediaBtProbe.bind(m, name?.trim().orEmpty())
+        nativeLog("车机媒体蓝牙绑定：" + (if (m.isEmpty()) "已清除" else m))
+    }
+
+    /** 清除车机媒体蓝牙绑定。 */
+    @JavascriptInterface
+    fun carBtClear() {
+        com.qinl.car.pub.MediaBtProbe.bind("", "")
+        nativeLog("车机媒体蓝牙绑定已清除")
+    }
+
+    // ★ 3.15.103：原 setDebounceCount（去抖次数，写 CredentialManager.DEBOUNCE_COUNT_V2）已删除 ——
+    //   用户指令「去掉解锁和锁车防抖和轮数」，判定改为单帧命中即触发（见 BleScanService 判定链）。
 
     @JavascriptInterface
     fun setAutoNear(v: String) {
@@ -2103,54 +2650,254 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★ 3.14.150：锁车四联动开关。
+     * ★★★ 3.16.22（用户 2026-10-16）：**趋势解锁**开关。
      *
-     * 用户 2026-10-06 原话：「把上锁4联动做个开关 用户可以自由选择。如果打开 那么上锁指令，
-     *   蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」
-     *
-     * 落点：写 [CredentialManager.LOCK_CHAIN]，由
-     *   · [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]（蓝牙通道）
-     *   · [com.qinl.car.pub.CloudLockChain.chain]（云端通道）
-     * 共同读取 —— 所以一个开关同时管两条通道，不会一边四联动一边单锁。
+     *  开 = 解锁方向改用「**趋势 + 曲率**」判定：
+     *    · 判据从「绝对信号强度上穿进入阈值」换成「[趋势跨度] 内信号提升了多少」；
+     *      ⇒ 手机**揣兜 / 被身体遮挡**（同一位置整体弱 10~15dB）也能正常解锁，不再罚站；
+     *    · 示波器上的**解锁阈值线（绿线）隐藏**（趋势判定不用它），图例同步隐藏；
+     *    · 离开（锁车）方向**完全不受影响** —— 仍然走阈值 + 持续确认，防误锁一点没松。
+     *  关 = 回到纯阈值判定（**默认**，不动存量用户行为）。
      */
     @JavascriptInterface
-    fun setLockChainEnabled(v: String) {
-        // ★ 3.14.177：新界面改用 [setLockSteps]（多选）。本接口**保留** —— 老前端还在调它，
-        //   语义映射：开 = 三个全勾，关 = 只锁车。写入老键，且**清掉新键**，
-        //   否则新键一旦存在会覆盖掉这次设置（见 CredentialManager.lockSteps 的优先级）。
-        CredentialManager.put(CredentialManager.LOCK_CHAIN, if (v == "1") "1" else "0")
-        CredentialManager.put(CredentialManager.LOCK_STEPS,
-            if (v == "1") CredentialManager.LOCK_STEP_ALL.joinToString(",") else "")
+    fun setNearTrend(v: String) {
+        val on = v == "1"
+        BleRuntime.setNearTrend(act, on)
         nativeLog(
-            if (v == "1") "锁车四联动已开启（关空调 → 熄火 → 关车窗 → 锁车）"
-            else "锁车四联动已关闭（上锁只发一条锁车指令）"
+            if (on) "趋势解锁：已开启（解锁改用「趋势+曲率」判定，解锁阈值线隐藏；离开锁车不受影响）"
+            else "趋势解锁：已关闭（解锁回到阈值判定）"
         )
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
     }
+
+    /**
+     * ★★★ 3.16.22（用户）：**趋势跨度**（单位：秒，5~300，**默认 10**，2026-10-16 定）。
+     *  含义 = 往回看多久内的最低净化值，作为算「提升量」的基准。
+     *  调大 = 更容易触发（窗口更长，基准更容易取到远处的低值）；调小 = 更严。
+     */
+    @JavascriptInterface
+    fun setNearTrendWinMs(v: String) {
+        val sec = v.trim().toIntOrNull() ?: return
+        BleRuntime.setNearTrendWinMs(act, sec * 1000L)
+        val real = BleRuntime.nearTrendWinMs(act) / 1000L
+        nativeLog("趋势跨度已更新：${real} 秒")
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+    }
+
+    // ★★★ 3.16.72（用户 2026-10-21「不用区分直连和公用了」）：
+    //   `setAlwaysConn(v)` 桥方法**删除** —— 它是 3.16.28「广播模式 / 常连模式」二选一的入口，
+    //   3.16.70 起已固定纯直连（接口保留只为兼容旧前端），现在前端也没人调它了（全仓 grep 0 处），
+    //   留着就是一条"传什么都无所谓"的死接口。旧缓存页面若调它只会得到 undefined，
+    //   调用点本来就包在 try 里，不会崩。
+
+    /**
+     * ★ 3.15.114「临时下车」开关：勾选后**暂停**走近自动解锁 / 离开自动锁车。
+     * 语义（用户 2026-10-14 原话：「车辆在不熄火的情况下，不进行自动控制」）：
+     *   · 不动 autoNear / autoFar 两个原开关 —— 取消勾选即恢复用户原有自动化行为；
+     *   · 手动控车（解锁/锁车/空调…）完全不受影响，只是「自动」那一侧暂停；
+     *   · 与熄火无关（本选项不熄火；要熄火请用控制卡「熄火」按钮，其指令已统一为关空调）。
+     */
+    @JavascriptInterface
+    fun setTempPark(v: String) {
+        BleRuntime.setTempPark(act, v == "1")
+        // ★ 3.16.31：文案纠正 —— 3.16.21 起临时下车**只暂停锁车**，解锁方向完全不受管辖
+        //   （用户原话「临时下车不应该只拦截锁车，解锁功能不能被拦截吧」）。
+        //   旧文案「暂停自动解锁/自动锁车」会让人以为走近也不解，站门外罚站时更困惑。
+        nativeLog("临时下车：" + (if (v == "1") "已勾选（暂停自动锁车；走近仍会正常解锁）" else "已取消（恢复自动控制）"))
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.15.88（用户 2026-10-12：「部分用户后台保活不下来，让他们可选去测试」）：
+     *   通知「媒体形态」开关 —— 开启后常驻通知变成媒体控制卡片（锁屏大按钮 + MediaSession
+     *   多一层 Doze 豁免）。落点 [AdvancedConfig.notify.mediaStyle]，由 BleScanService.buildNotification
+     *   读取；切完立即让前台服务刷一次通知（渠道/样式当场生效）。
+     */
+    @JavascriptInterface
+    fun setMediaStyle(v: String) {
+        AdvancedConfig.set("notify.mediaStyle", if (v == "1") "1" else "0")
+        nativeLog("通知媒体形态：" + (if (v == "1") "开" else "关"))
+        try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★★★ 3.16.90（用户 2026-10-23）：卡片中心 —— 锁屏媒体卡片通知四钮自定义。
+     *   ★ 修订（用户）：桌面卡片的一切设置**撤出 App**（卡片是用户自己添加的，开关/显示项
+     *   无意义；4 个按钮功能的设置在卡片自己的设置页 WidgetSettingsActivity）；
+     *   媒体会话播放/暂停/上一首/下一首也不单独配置，一律映射通知四钮。
+     *   前端 loadConfig 时调 [cardCfg]（push onCardCfg），改动逐键调 [setCardCfg]。
+     *   存储全走 [AdvancedConfig]（"card" 组）；按钮动作合法性由
+     *   [MediaCardCfg.action] 兜底校验（非法 id 自动回落默认）。
+     */
+    @JavascriptInterface
+    fun cardCfg() {
+        try {
+            val o = org.json.JSONObject()
+            val media = org.json.JSONObject()
+            val labels = org.json.JSONObject()
+            for (k in com.qinl.car.pub.MediaCardCfg.KEYS) {
+                val id = com.qinl.car.pub.MediaCardCfg.action(k)
+                media.put(k, id)
+                labels.put(id, com.qinl.car.pub.MediaCardCfg.labelOf(id))
+            }
+            o.put("media", media)
+            // ★ 3.16.90 二修（用户「手动控制所有选项。包括临时锁车 靠近解锁是否生效的选项」）：
+            //   目录 = MediaCardCfg.MEDIA_CATALOG —— 10 项控车 + 临时下车 / 自动化 /
+            //   走近解锁开关 / 离开锁车开关，共 14 项。不含 smart_lock/smart_ac（媒体卡无智能态）。
+            val catalog = org.json.JSONObject()
+            com.qinl.car.pub.MediaCardCfg.MEDIA_CATALOG.forEach { id ->
+                catalog.put(id, com.qinl.car.pub.MediaCardCfg.labelOf(id))
+            }
+            o.put("catalog", catalog)
+            o.put("labels", labels)
+            push("onCardCfg", o.toString())
+        } catch (t: Throwable) {
+            push("onCardCfg", "{\"error\":\"" + (t.message ?: "dump failed") + "\"}")
+        }
+    }
+
+    /** 改一个媒体卡片配置键并立即生效（刷通知）。 */
+    @JavascriptInterface
+    fun setCardCfg(key: String, value: String) {
+        val ok = AdvancedConfig.set(key, value)
+        nativeLog(if (ok) "媒体卡片：$key = $value" else "媒体卡片：拒绝写入 $key（未知键）")
+        if (!ok) return
+        if (key.startsWith("media.")) {
+            try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
+        }
+    }
+
+    // ─────────────────── 控制按钮自定义音效（3.16.90 修订版）───────────────────
+    //   用户：「音效只分为默认和自定义。自定义点了之后用户可以自定义他想要的。
+    //   我们不内置任何自定义音效，我们只有默认音效。」
+    //   · 默认 = 内置 WebAudio 合成「叮」（app.js）；自定义 = 用户从手机里挑一段音频，
+    //     原生拷到私有目录持久保存，播放走原生 MediaPlayer（WebView 播不了本地文件）。
+
+    /** 音频选择请求码（与 [REQ_PICK_IMAGE] 互斥，均由 MainActivity.onActivityResult 转发） */
+    private val REQ_PICK_SOUND = 0x9E22
+    private var sndLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile private var sndResult: String? = null
+
+    /** 自定义音效落盘文件（固定名：新选的覆盖旧的，只保留一份） */
+    private fun customSoundFile(): java.io.File =
+        java.io.File(act.filesDir, "btn_custom_sound")
+
+    /**
+     * 打开系统音频选择器 → 拷贝到私有目录 → 返回原文件名（展示用）。
+     * 跑在 JavaBridge 线程，latch 阻塞等结果（同 [pickImage]）；取消 / 失败 → 空串。
+     */
+    @JavascriptInterface
+    fun pickSound(): String {
+        nativeLog("打开音效选择器")
+        val latch = java.util.concurrent.CountDownLatch(1)
+        sndResult = null
+        sndLatch = latch
+        ui.post {
+            try {
+                val pick = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "audio/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+                act.startActivityForResult(Intent.createChooser(pick, "选择自定义音效"), REQ_PICK_SOUND)
+            } catch (_: Throwable) {
+                sndResult = ""
+                latch.countDown()
+            }
+        }
+        val ok = try { latch.await(120, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) { false }
+        sndLatch = null
+        val r = if (ok) (sndResult ?: "") else ""
+        sndResult = null
+        return r
+    }
+
+    /**
+     * 播放自定义音效（音量 0-100 由 JS 传）。
+     * 返回："ok" = 已播放；"miss" = 没有自定义音效文件（前端回落默认音）。
+     */
+    @JavascriptInterface
+    fun playBtnSound(vol: String): String {
+        val f = customSoundFile()
+        if (!f.isFile || f.length() <= 0L) return "miss"
+        val v = (vol.toFloatOrNull() ?: 70f).coerceIn(0f, 100f) / 100f
+        try {
+            java.util.concurrent.Executors.newSingleThreadExecutor().execute {
+                var mp: android.media.MediaPlayer? = null
+                try {
+                    mp = android.media.MediaPlayer()
+                    mp.setDataSource(f.absolutePath)
+                    mp.setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    mp.setVolume(v, v)
+                    mp.prepare()
+                    mp.start()
+                } catch (_: Throwable) {
+                } finally {
+                    try { Thread.sleep(3000) } catch (_: Throwable) {}
+                    try { mp?.release() } catch (_: Throwable) {}
+                }
+            }
+            return "ok"
+        } catch (_: Throwable) {
+            return "miss"
+        }
+    }
+
+
+    /**
+     * ★★★ 3.16.86（用户 2026-10-22「低频扫描 做成保活设置里可选项」）：
+     *   保活卡里的「低频扫描保活」开关。
+     *
+     * 落点 [AdvancedConfig] 的 `keepalive.lowScan`（默认关），由 [BleScanService] 的主循环
+     * **每轮现读** ⇒ 写入后 0.5 秒内即生效，无需重启：
+     *   · 开 = 已绑定车机时仍挂一路 BALANCED 广播扫描（只当喂活源，不做判定主源）；
+     *   · 关 = 恢复 3.16.70 的行为（已绑定 ⇒ 广播扫描整条停掉）。
+     * ⚠ 这里**不直接 startScan / stopScan** —— 注册的起停永远只有主循环一处入口，
+     *   否则会与主循环的状态标记（continuous / continuousIdle）打架。
+     */
+    @JavascriptInterface
+    fun setLowScan(v: String) {
+        val on = v == "1"
+        AdvancedConfig.set("keepalive.lowScan", if (on) "1" else "0")
+        nativeLog(
+            if (on) "保活低频扫描：开 —— 已绑定车机仍保留一路 BALANCED 广播扫描（只喂活进程，不改判定源），0.5 秒内生效"
+            else "保活低频扫描：关 —— 已绑定车机时广播扫描整条停掉（判定/控车/车况全走直连），0.5 秒内生效"
+        )
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+    }
+
 
     /**
      * ★★★ 3.14.177（用户 2026-10-08：「这个按钮不要做成简单的开启和关闭。要做成多选项 ——
      *   锁车是必选项，剩下的三个按钮是多选项」）：**锁车动作多选**。
      *
-     * @param v 逗号分隔的已选步骤（只能来自 [CredentialManager.LOCK_STEP_ALL]），
-     *          例如 `"ac_off,windows"`；**空串 = 只锁车**。"lock" 不接受（它恒执行）。
+     * @param v 逗号分隔的已选步骤（只能来自 [CredentialManager.LOCK_STEP_ALL]，3.14.194 起
+     *          为 `off` / `windows`），例如 `"windows"`；**空串 = 只锁车**。"lock" 不接受（它恒执行）。
      *
-     * 落点 [CredentialManager.LOCK_STEPS]，三条上锁通道**共同读取**：
+     * 落点 [CredentialManager.LOCK_STEPS]，三条锁车通道**共同读取**：
      *   · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]
      *   · 云端 —— [com.qinl.car.pub.CloudLockChain.chain]
      *   · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
      * ⇒ 界面上这一份设置，三边行为必然一致。
      *
      * ⚠ 白名单过滤：只认 LOCK_STEP_ALL 里的值（顺带把勾选次序 normalize 成固定执行序），
-     *   防止前端脏值/手改把不认识的动作塞进上锁链。
+     *   防止前端脏值/手改把不认识的动作塞进锁车链。
      */
     @JavascriptInterface
     fun setLockSteps(v: String) {
         val picked = v.split(',').map { it.trim() }.toHashSet()
+        // ★★★ 3.16.15：「熄火」与「熄火候选」互斥 —— 前端若同时递来，只留「熄火」，
+        //   与 [CredentialManager.lockSteps] 的清洗保持一致（双保险）。
+        if (picked.contains("off") && picked.contains("ac_off")) picked.remove("ac_off")
         val clean = CredentialManager.LOCK_STEP_ALL.filter { picked.contains(it) }
         CredentialManager.put(CredentialManager.LOCK_STEPS, clean.joinToString(","))
         // 同步旧键：老前端 / 老判据（若有残留调用）读到的语义不能与多选相矛盾。
         CredentialManager.put(CredentialManager.LOCK_CHAIN, if (clean.isEmpty()) "0" else "1")
-        val cn = mapOf("ac_off" to "关空调", "off" to "熄火", "windows" to "关车窗")
+        val cn = mapOf("off" to "熄火", "ac_off" to "熄火候选", "windows" to "关车窗")
         nativeLog(
             if (clean.isEmpty()) "锁车动作已更新：只锁车"
             else "锁车动作已更新：" + clean.map { cn[it] ?: it }.joinToString(" → ") + " → 锁车"
@@ -2164,23 +2911,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         nativeLog("操作音效 " + (if (v == "1") "开" else "关"))
     }
 
-    /**
-     * ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）。
-     *
-     * 「锁车失败告警音」开关 —— **只作用于那声循环告警铃**：
-     *   · 关：`startLockAlarm()` 不再起 MediaPlayer（见 BleScanService.lockAlarmSoundAllowed）；
-     *   · 通知栏那条「⚠ 车没锁上」（带「停止告警」按钮）**照常显示** ——
-     *     静音 ≠ 不提醒，车没锁上这件事用户必须知道。
-     * 与主页 🔊 的关系：两者**都为开**时才响铃（🔇 一键静音对全部声音生效）。
-     */
-    @JavascriptInterface
-    fun setLockAlarmSoundEnabled(v: String) {
-        CredentialManager.put(CredentialManager.LOCK_ALARM_SOUND, if (v == "1") "1" else "0")
-        nativeLog(
-            if (v == "1") "锁车失败告警音已开启（没锁上时循环响铃 + 通知）"
-            else "锁车失败告警音已关闭（只留通知，不再循环响铃）"
-        )
-    }
+    /* ★ 3.15.17（#228）：原 setLockAlarmSoundEnabled() 桥方法已删除 ——
+       「锁车失败告警音」开关连同整条锁车告警链路（60 秒云端复核 + 循环铃 + 告警通知）一起移除。 */
 
     /**
      * ★★★ 3.14.155（用户 2026-10-07：「加入自动检测更新 每次版本更新需要我通过
@@ -2202,6 +2934,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /** 自动检查（启动后 / 回到前台）—— 内部 24 小时节流；不满足条件时**不会有任何回调** */
     fun autoCheckUpdate() {
+        // ★★★ 3.15.35（用户 2026-10-10）：未登录账户 → 不自动联网。自动更新检查 = 一次出网请求，跳过。
+        //   （设置页「检查更新」走 checkUpdateNow，是用户主动动作，不受此门控。）
+        if (!BydLocal.isConfigured()) return
         com.qinl.car.pub.UpdateChecker.check(act, false) { res -> push("onUpdate", res.toString()) }
     }
 
@@ -2264,7 +2999,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
     }
 
-    private fun bleCommand(code: Int, label: String) {
+    private fun bleCommand(code: Int, label: String, kind: String? = null) {
         scope.launch {
             val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim()
             val out = JSONObject()
@@ -2272,14 +3007,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 out.put("ok", false)
                 out.put("msg", "还没发现车钥匙。请确认手机蓝牙已开、车在附近，然后点「立即连接」")
             } else {
-                val r = BydBleSignClient.getInstance(act).executeSignedCommand(mac, code)
+                // ★★★ 3.16.69（用户 2026-10-21）：优先复用直连活连接 —— 不建连、不重跑认证，
+                //   控车结果只看蓝牙回执（parseCtrlCmdResult==1），不等云端车况（云端慢 3~6s）。
+                val r = if (runCatching { BleDirectSession.isLive() }.getOrDefault(false)) {
+                    BleDirectSession.sendCommand(code)
+                } else {
+                    BydBleSignClient.getInstance(act).executeSignedCommand(mac, code)
+                }
                 out.put("ok", r.isSuccess && r.getOrNull()?.isNotBlank() == true)
                 out.put("msg", r.getOrNull() ?: (FriendlyError.fromException(r.exceptionOrNull())))
             }
             push("onBle", out.toString())
-            // ★ 3.14.14：手动蓝牙解锁/上锁也要通知 + 音效
+            // ★ 3.14.14：手动蓝牙解锁/锁车也要通知 + 音效
             ActionFeedback.report(
-                act, if (code == BLE_CMD_UNLOCK) "unlock" else "lock",
+                act, kind ?: if (code == BLE_CMD_UNLOCK) "unlock" else "lock",
                 out.optBoolean("ok"), "蓝牙直控", out.optString("msg")
             )
             // ★ 2026-09-26：失败必须带原因。原来只打「失败」两个字，
@@ -2293,10 +3034,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     @JavascriptInterface
-    fun bleUnlock() = bleCommand(BLE_CMD_UNLOCK, "解锁")
+    fun bleUnlock() = bleCommand(nativeCode("UNLOCK_FOUR_DOORS") ?: BLE_CMD_UNLOCK, "解锁", "unlock")
 
     @JavascriptInterface
-    fun bleLock() = bleCommand(BLE_CMD_LOCK, "上锁")
+    fun bleLock() = bleCommand(nativeCode("LOCK") ?: BLE_CMD_LOCK, "锁车", "lock")
 
     // ★ 3.14.82：原「蓝牙车控码表自检」（bleCodeTable()）已删除 —— 用户 2026-10-01：
     //   「蓝牙码表相关的代码删了吧，没用。」（前端按钮 btnBleCodes / 面板 bleCodes 同步移除）
@@ -2305,6 +3046,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     // ★★★ 扫码授权（App 内闭环，全本地跑，只跟比亚迪官方云端通信）★★★
     //   用户 2026-09-26：「搭载到 apk 里面。用户点开始连接的时候会出一个授权的窗口
     //   让用户自己授权。整个蓝牙数据不走云端。」—— 这里就是那个窗口的后端。
+    //   ★ 2026-10-11（用户要求「恢复扫码入口」）：3.15.13 删掉的扫码链路已整体恢复
+    //     （后端 `WatchQrService` / `WatchApiClient` + 前端 `openWatchQr` 弹层 + 本类下面
+    //     6 个桥方法）。它是「登录直取」之外的**第二条拿钥匙路径** ——
+    //     DK 车 / 登录直取挖不到车主号时的兜底。
     // ═══════════════════════════════════════════════════════════════════════
 
     /** 点「开始连接」→ 拉起授权窗口 + 开始出码轮询。 */
@@ -2328,9 +3073,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try { WatchQrService.cancel() } catch (_: Throwable) {}
     }
 
-    /** 授权流程是否在跑（界面重进时恢复状态用）。 */
-    @JavascriptInterface
-    fun watchQrBusy(): String = jbool(WatchQrService.isRunning())
 
     /** 本机是否已有扫码会话（有 → 可以静默刷新，不必再弹窗）。 */
     @JavascriptInterface
@@ -2339,55 +3081,70 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /** 静默刷新钥匙（用已托管会话直接拉 dk，不弹窗、不扫码）。 */
     @JavascriptInterface
     fun watchKeyRefresh() {
+        WatchCloud.attach(act.applicationContext)
         scope.launch {
             val out = JSONObject()
-            var ok = false
             try {
                 val r = WatchQrService.refreshSilently(act.applicationContext)
-                ok = r.first
-                out.put("ok", ok)
+                out.put("ok", r.first)
                 out.put("msg", r.second)
                 out.put("silent", true)
-                if (ok) out.put("dkFp", "-")
+                if (r.first) out.put("dkFp", "-")
             } catch (t: Throwable) {
                 out.put("ok", false)
                 out.put("msg", FriendlyError.fromException(t))
                 out.put("silent", true)
             }
             push("onWatchQr", out.toString())
-
-            // ★★★ 3.14.180（用户 2026-10-08 截图 + 「点击下面的扫码要能重新出码，
-            //   不然用户得清除数据再去扫码，麻烦得很」）：
-            //   **静默刷新失败 ⇒ 自动转入出码**，而不是只回一句错误。
-            //
-            //   原来的坑：本地还留着旧会话（SESSION_KEY 非空）⇒ 点「扫码授权钥匙」只走
-            //   静默刷新、**不弹码**；而刷新失败时错误被写进**已经 hidden 的授权弹层**
-            //   ⇒ 界面毫无反应 ⇒ 用户以为坏了，只能清 App 数据再扫。
-            //   现在两条保险同时生效：① 这里失败即出码；② 前端收到 silent 失败也会弹层。
-            //   （若出码流程已在跑，start() 内部 `if (running) return` 直接吞掉，不会出两张码。）
-            if (!ok) {
-                try {
-                    // onEvent 必须先挂 —— 用户若还没点过扫码按钮，这个回调还是上一次的（甚至 null）。
-                    WatchQrService.onEvent = { json -> push("onWatchQr", json) }
-                    WatchQrService.start(act.applicationContext)
-                } catch (_: Throwable) {}
-            }
         }
     }
 
-    /** 加密通道自检（诊断用；返回 "OK" 表示与服务器实测向量逐字一致）。 */
+
+    /* ★★★ 3.15.114（用户：「去掉『开始探测』这个按钮以及相对应的功能 这个是测试功能」）：
+       watchProbe 桥方法 + WatchCloud.probe() + 界面探测框/回显整体移除。
+       实测结论（watch 云端指令与账户域同全集、熄火统一走 CLOSEAIR）已固化进
+       WatchCloud.CMD_TYPE 注释，探测工具不再需要留在 App 内。 */
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // ★★★ 登录直连蓝牙控车（**不扫码**）★★★
+    //   （原 2026-10-09 删除说明；2026-10-11 上文扫码入口已恢复，两条路径并存。）
+    //   本路径 = `BydLoginKeyFetch.prepareLegacyLogin()`（见下）：
+    //     账号登录 → 挖车主手机号（车辆列表 empowerMobile）+ 云端取 blueToothPassword
+    //     → 走 legacy 直控。**不扫码、不碰 dk**。
+    //   （依据：2026-10-09 交接文档 §1~§5；实机飞行模式纯蓝牙解锁 571ms 成功，
+    //     即控车与云端彻底解耦。）
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /**
+     * 「蓝牙直连 · 一键准备」（不扫码）：登录后挖号 + 取蓝牙密码 + 落盘；失败不抛。
+     * ⚠ 必须 `withContext(Dispatchers.IO)` —— `BydHttpUrlConnection` 同步阻塞，
+     *   而本类 `scope` 是 `Dispatchers.Main`（见 BydLocal.assertNotMainThread 的说明）。
+     */
     @JavascriptInterface
-    fun chanSelftest(): String = try {
-        WatchChan.init(act.applicationContext)
-        val e = WatchChan.selftest(act.applicationContext)
-        if (e.isEmpty()) "OK" else e
-    } catch (t: Throwable) {
-        "异常：" + (t.message ?: t.javaClass.simpleName)
+    fun legacyPrepare() {
+        // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」**未勾选** ⇒ 本自动兜底准备
+        //   **静默跳过**（否则用户每次点「立即连接」都会被弹一条取钥匙提示）。钥匙改由用户在
+        //   「蓝牙」页点「扫码授权钥匙」获取。
+        if (CredentialManager.get(CredentialManager.LOGIN_GET_BLE_KEY, "").trim() == "0") {
+            AppLog.add("[蓝牙直连] 已关闭「登录时获取蓝牙钥匙」→ 跳过自动准备（钥匙请用「扫码授权钥匙」获取）")
+            return
+        }
+        scope.launch {
+            val msg = try {
+                withContext(Dispatchers.IO) { BydLoginKeyFetch.prepareLegacyLogin() }
+            } catch (t: Throwable) {
+                "✗ 准备失败：" + (t.message ?: t.javaClass.simpleName)
+            }
+            try {
+                push(
+                    "onLegacyPrepare",
+                    JSONObject().put("ok", !msg.startsWith("✗")).put("msg", msg).toString()
+                )
+            } catch (_: Throwable) {}
+            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        }
     }
 
-    /** 本机是否已有「真实钥匙组装」的 spVehiclieBtDKs（决定激活用真实件还是内置过期件）。 */
-    @JavascriptInterface
-    fun realBleKeyReady(): String = jbool(BydBleKeyManager.hasRealSpVehicleBtDks())
 
     // ───────────────────── 车型名自定义（★ 3.14.180）─────────────────────
     //   用户 2026-10-08：「车型 长按3秒后就能自定义」。长按顶栏车型名 → 输入框 →
@@ -2427,17 +3184,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     //     ① 给出**分厂商的开启步骤**让人照着做（autoStartSteps）；
     //     ② 用「本次开机后有没有收到 BOOT_COMPLETED」**反推**（autoStartState，间接判定）。
 
-    /** 厂商中文名（"华为" / "小米"…）—— 界面用来写人话。 */
-    @JavascriptInterface
-    fun vendorName(): String = try { KeepAliveHelper.vendorName() } catch (_: Throwable) { "本机" }
 
     /** 该厂商「怎么开自启动」的步骤（`\n` 分隔、含 `<b>` 标记；前端负责转义 + 换行）。 */
     @JavascriptInterface
     fun autoStartSteps(): String = try { KeepAliveHelper.autoStartSteps() } catch (_: Throwable) { "" }
 
-    /** 自启动真实状态三态：`on` / `unknown` / `off`（间接判定，判据见 KeepAliveHelper）。 */
-    @JavascriptInterface
-    fun autoStartState(): String = try { KeepAliveHelper.autoStartState(act) } catch (_: Throwable) { "unknown" }
 
     /** 是否华为 / 荣耀系 —— 界面据此把那套三开关引导提到最显眼处。 */
     @JavascriptInterface
@@ -2513,29 +3264,113 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
     }
 
+    /**
+     * ★★★ 3.14.196（用户 2026-10-09：「**可以在 APP 里面让用户授予权限**」）：
+     *   权限状态一览 —— 设置页「保活」区用它显示读数、并决定按钮文案。
+     *
+     *   · `postNotif` 缺 ⇒ Android 13+ 会把解锁/锁车通知**静默丢弃** ⇒ 息屏/锁屏看不到结果；
+     *   · `bgLocation` / `ble` 与原有保活项口径一致，一起给出来省得界面多次过桥。
+     */
     @JavascriptInterface
-    fun log(msg: String) = nativeLog(msg)
-
-    @JavascriptInterface
-    fun toast(msg: String) {
-        ui.post { Toast.makeText(act, msg, Toast.LENGTH_SHORT).show() }
+    fun permState(): String = try {
+        val b = JSONObject()
+        fun granted(p: String): Boolean =
+            act.checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val notifOk = if (Build.VERSION.SDK_INT < 33) true
+                      else granted(android.Manifest.permission.POST_NOTIFICATIONS)
+        b.put("postNotif", notifOk)
+        b.put("bgLocation", com.qinl.car.pub.BleScanService.hasBackgroundLocation(act))
+        b.put("ble", com.qinl.car.pub.BleScanService.hasPermissions(act))
+        b.toString()
+    } catch (_: Throwable) {
+        "{}"
     }
 
+    /**
+     * ★★★ 3.15.9x（用户）：示波器「息屏取样本」开关。
+     *   开 = 持 PARTIAL_WAKE_LOCK + 跳过运动门控恒扫，息屏也持续采 RSSI；
+     *   关 = 释放锁、恢复省电逻辑。只采样、不发任何控制指令。
+     */
     @JavascriptInterface
-    fun openUrl(url: String) {
-        // ★ 3.14.73（安全审计 run-1 加固项）：加 scheme 白名单。
-        //   原来对任意字符串直接 ACTION_VIEW —— 当前界面里没有任何地方调它，
-        //   但一旦以后有别的字符串流进来，file:// / content:// / intent:// 都可能被拉起。
-        val u = url.trim()
-        val low = u.lowercase()
-        if (!(low.startsWith("http://") || low.startsWith("https://") || low.startsWith("mailto:"))) {
-            AppLog.add("openUrl 已拦截非 http(s)/mailto 链接：" + u.take(40))
-            return
-        }
+    fun scopeKeepAwake(on: String) {
+        val enable = on == "1" || on.equals("true", ignoreCase = true)
+        com.qinl.car.pub.BleScanService.diagMode = enable
+        nativeLog(if (enable) "诊断取样已开启：息屏也持续采样" else "诊断取样已关闭")
+    }
+
+    /**
+     * ★★★ 3.15.91（用户）：示波器波形历史 + 触发标注拉取。
+     *   返回 {"buf":[{t,raw,filt}...], "triggers":[{t,action}...]} —— 原生侧持久化，
+     *   划掉后台也不丢；前端打开示波器时一次性拉回，再叠加实时采样。
+     */
+    @JavascriptInterface
+    fun scopeHistory(): String = com.qinl.car.pub.BleScanService.scopeHistoryJson()
+
+    /**
+     * ★★★ 3.14.196：统一的手动授权入口（`kind` = `"notif"`）。
+     *   转发到 [com.qinl.car.pub.MainActivity.requestNotifPermissions]。
+     *
+     *   ⚠ 必须 post 到主线程：权限申请要在 Activity 上下文、且不能在 JS 桥线程弹框。
+     */
+    @JavascriptInterface
+    fun requestPerm(kind: String) {
         ui.post {
-            try { act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (_: Throwable) {}
+            try {
+                val a = act
+                if (a !is com.qinl.car.pub.MainActivity) return@post
+                when (kind) {
+                    "notif" -> a.requestNotifPermissions()
+                }
+            } catch (_: Throwable) {}
         }
     }
+
+    /**
+     * ★★★ 3.14.197（用户 2026-10-09 二次澄清：「**我们不是去检测权限有没有给到，
+     *   还是检测我们 APP 是否在后台运行**，如果不能就让用户自己去做后台保活」）：
+     *   **后台运行体检**（设置页读数用；通知栏那边读的是同一份 [KeepAliveHelper.runtime]，
+     *   保证两处说的话永远是同一句）。
+     *
+     *   · `stable`     后台是否保住了（★3.16.71 主判据 = **24h 内被系统清掉后自愈的次数**）
+     *   · `kills`      24h 内「被系统清掉、又靠自愈通道爬回来」的次数（判据与文案都用它）
+     *   · `launches`   24h 内服务被重建总次数（含开机 / 覆盖安装 / 用户自己划掉；只作读数）
+     *   · `uptimeText` 当前连续运行时长（人类可读）
+     *   · `muted`      提醒是否已静音（用户点过「不再提醒」）
+     *   · `fixes`      判定没保住时建议去做的项（"未加入电池白名单、未允许自启动"），可能为空
+     *   · `threshold`  判定阈值（暴露出去，免得前端又写死一个数）
+     */
+    @JavascriptInterface
+    fun runtimeState(): String = try {
+        val b = JSONObject()
+        val r = KeepAliveHelper.runtime(act, com.qinl.car.pub.BleScanService.serviceUptimeMs())
+        b.put("stable", r.stable)
+        b.put("kills", r.kills)
+        b.put("launches", r.launches)
+        b.put("uptime", r.uptimeMs)
+        b.put("uptimeText", KeepAliveHelper.humanDuration(r.uptimeMs))
+        b.put("muted", KeepAliveHelper.keepAliveMuted(act))
+        b.put("fixes", r.fixes.joinToString("、") { it.label })
+        b.put("threshold", KeepAliveHelper.unstableThreshold())
+        b.toString()
+    } catch (_: Throwable) {
+        "{}"
+    }
+
+
+    /**
+     * ★★★ 3.14.197：App 内的「去修保活」——
+     * 跳到**最该先修的那一项**的系统设置页（顺序见 [KeepAliveHelper.openFixSettings]）。
+     * 与通知栏那颗「去设置保活」走的是**同一个函数**，所以两边跳到的地方必然一致。
+     */
+    @JavascriptInterface
+    fun openKeepAliveFix() {
+        ui.post {
+            try { KeepAliveHelper.openFixSettings(act) } catch (_: Throwable) {}
+        }
+    }
+
+
+
 
     // ★ 3.14.2：`keyHexOnce()` 已删除。
     //   它原本返回的是**内置假密钥**（builtinKeyHex），无任何调用者，
@@ -2569,6 +3404,46 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 csv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
             )
         } catch (_: Throwable) {}
+    }
+
+    // ── 自定义卡片（3.16.30）─────────────────────────────────────────────
+    //
+    //  用户 2026-10-17：「开启巴法云自定义卡片。可以自定义名称和执行命令。
+    //  名称做成输入框，执行命令做成选择框。」
+    //
+    //  ⚠ 这三个方法**只写本机配置**（prefs），不碰云端 —— 建卡/删卡仍走
+    //    cardsEnable / cardsDisable，这样「点开启才真的动云端」这条用户预期不变。
+    //  ⚠ 全部同步返回 JSON：都是本机 prefs 读写，微秒级，不需要工作线程。
+
+    /** 新增自定义卡：name = 用户输入的名称，optId = 下拉里选的命令 id。 */
+    @JavascriptInterface
+    fun cardsCustomAdd(name: String, optId: String): String = try {
+        val (ok, msg) = BemfaCards.addCustom(act, name, optId)
+        JSONObject().put("ok", ok).put("msg", msg).toString()
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false).put("msg", "添加失败：" + (t.message ?: t.javaClass.simpleName)).toString()
+    }
+
+    /** 删除自定义卡（只删本机；云端那张要「关闭（删除）」才会真的删掉）。 */
+    @JavascriptInterface
+    fun cardsCustomDel(topic: String): String = try {
+        val ok = BemfaCards.removeCustom(act, topic)
+        // ★ 3.16.30：订阅表变了 ⇒ 必须重连一次，否则 MQTT 还挂在这条已删的 topic 上
+        //   （sock 里 SUBSCRIBE 过的主题不会自动消失；重建订阅表才是唯一可靠办法）。
+        if (ok) try { BemfaMqtt.restart(act) } catch (_: Throwable) {}
+        JSONObject().put("ok", ok)
+            .put("msg", if (ok) "已删除" else "找不到这张卡").toString()
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false).put("msg", "删除失败：" + (t.message ?: t.javaClass.simpleName)).toString()
+    }
+
+    /** 改名（只改本机；云端卡名是建卡时写死的，需重建才对云端生效）。 */
+    @JavascriptInterface
+    fun cardsCustomRename(topic: String, name: String): String = try {
+        val (ok, msg) = BemfaCards.renameCustom(act, topic, name)
+        JSONObject().put("ok", ok).put("msg", msg).toString()
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false).put("msg", "改名失败：" + (t.message ?: t.javaClass.simpleName)).toString()
     }
 
     /** 拉云端已有卡 → push onCards{phase:"state"}，界面据此标「已开启 / 未建立」。 */
@@ -2622,7 +3497,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 )
             }
             val allOk = try {
-                if (on) BemfaCards.enable(uid, want, step) else BemfaCards.disable(uid, want, step)
+                if (on) BemfaCards.enable(act, uid, want, step)
+                else BemfaCards.disable(act, uid, want, step)
             } catch (t: Throwable) {
                 AppLog.add("小爱卡片：执行异常 ${t.message ?: ""}")
                 false

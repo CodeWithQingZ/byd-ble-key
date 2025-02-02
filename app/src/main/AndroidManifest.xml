@@ -29,6 +29,17 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- ★★★ 3.14.196（用户 2026-10-09：「**运动检测要灵敏**」）：
+         **活动识别**权限 —— Android 10(API 29) 起，计步器（TYPE_STEP_DETECTOR）归
+         ACTIVITY_RECOGNITION 管辖，没它拿不到任何步数事件（Android 9 及以下视为已有）。
+
+         它是「运动检测灵敏度」的关键：显著运动（TYPE_SIGNIFICANT_MOTION）要"走好几步 /
+         明显位移"才触发，而计步器**每走一步**报一次 ⇒ 一动就能立刻把扫描拉起来。
+         ⚠ 没给也不影响功能：自动退回显著运动兜底（见 MotionGate 的双源设计）。
+         授予入口：★ 3.16.86 起由 MainActivity.autoGrantAutoUnlockPermissions() 在启动时
+         与蓝牙/定位权限**一起批量申请**（不再需要用户自己去设置页点）。
+         历史上写的「设置 → 保活 → 运动识别」入口在 3.16.x 的界面重构里已不存在。 -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- ★★★ 2026-10-01（F3 修复）：震动反馈权限。
          前端 app.js 从很早就调 call('haptic', ...)（切页/按下/解锁锁车），
          但原生侧既没有 haptic 方法、清单里也没有 VIBRATE —— 两处都缺，
@@ -46,27 +57,24 @@
          ★ 这是"息屏也能解锁上锁"的硬前提，缺它后面所有保活都白做。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- ★★★ 3.14.141（用户 2026-10-05：「做一版 CDM 和 GATT 的版本」）★★★
-         恢复 3.14.44 引入、3.14.132 瘦身时删掉的 CDM 三件套权限。
+    <!-- ★★★ 3.16.71（用户 2026-10-21「CDM 不需要就去掉」）★★★
+         **CDM（配套设备关联）整条链路已删除**。三件套权限本来是为了换
+         「Android 12+ 从后台启动前台服务的官方豁免」，但实测从头到尾没生效：
 
-         为什么必须有（官方《Restrictions on starting a foreground service from the background》
-         豁免清单原文）：
-           "Your app uses the Companion Device Manager and declares the
-            REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND permission or the
-            REQUEST_COMPANION_RUN_IN_BACKGROUND permission.
-            Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND."
-         ⇒ 这是 Android 12+ **唯一官方允许**的「从后台启动前台服务」通道；
-           缺了它，后台 startForegroundService 一律抛 ForegroundServiceStartNotAllowedException。
+           · `onDeviceAppeared`（车机进 BLE 范围）**一次都没触发过** —— 车机一直
+             在范围内，没有"出现"这个状态跳变（3.14.149 抓日志实证：划掉后台后
+             全程 0 条 CDM 回调）；
+           · 它唯一还成立的价值是「系统 bind 进程时把 oom_adj 抬一下」，但 bind 本身
+             就依赖"设备出现" ⇒ 触发不到 ⇒ 这条收益也是空的；
+           · 副作用却是实打实的：多一个设置面板、多一行通知、多 3 条敏感权限
+             （关联权限在部分 ROM 会额外弹隐私提示），还让人误以为后台多一层保障。
 
-         REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE：允许调 startObservingDevicePresence，
-           让**系统自己去盯**车机 MAC —— 车机一进范围就把 App 唤醒（我们进程死没死都不影响）。
-           这就是「CDM」和「自己扫广播」的本质区别：**干活的人从我们换成了系统**。
-
-         ⚠ 本版是纯探针：CDM 只用来观测 + 唤醒，不参与任何判定。
-         实现见 CarCompanion.kt（关联 + 观察）与 CarCompanionService.kt（被系统唤醒）。 -->
-    <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
-    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
-    <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+         ⇒ 现在保活只靠：前台服务 + START_STICKY + 心跳闹钟（60s~5min 自适应）
+           + 开机自启 + 电池优化白名单 + 可选的通知媒体形态。
+           不再声明 REQUEST_COMPANION_RUN_IN_BACKGROUND /
+           REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND /
+           REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE，也不再声明
+           android.software.companion_device_setup 这个 feature。 -->
 
 
     <!-- ★ 电池优化白名单（用户 2026-09-18：从最近任务划掉 App 后，靠近解锁不能失效）。
@@ -85,9 +93,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-    <!-- ★ 3.14.141：告诉系统「本应用要设置配套设备」—— 官方《配套设备配对》要求声明此 feature，
-         否则系统的「允许 BYD 控车访问 BYD BLE3 吗」关联对话框不会出现。 -->
-    <uses-feature android:name="android.software.companion_device_setup" />
+    <!-- ★ 3.16.71：`android.software.companion_device_setup` 已删（CDM 整条链路移除，见上方说明）。 -->
 
     <application
         android:name=".QinlApp"
@@ -126,6 +132,20 @@
         <!-- ★ 2026-09-25 删除：BLE 信号侦察页（BleScanActivity）与蓝牙调试页（BleDebugActivity）——
              车机广播带比亚迪私有 UUID，BleScanService 自动认车，无需扫描选设备页。 -->
 
+        <!-- ★★★ 3.14.197（用户 2026-10-09：「APP 结束后台后，通知栏，强制通知 APP 保活状态。
+             如果说他的保活没做到位，就提醒他自己去做保活」）：
+             通知栏「去设置保活」按钮的落点 —— **透明无界面**，只负责跳到系统设置页就立刻结束。
+             · exported=false：只由本 App 的通知 PendingIntent 拉起（不对外开放）；
+             · noHistory/excludeFromRecents：用完即走，不进任务栈、不进最近任务；
+             · 主题用系统自带的 Translucent.NoTitleBar ⇒ 完全不画界面，用户看到的就是
+               "点完直接到了系统设置页"，中间不闪自家画面。 -->
+        <activity
+            android:name=".KeepAliveFixActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- ★ android:stopWithTask="false" 是"划掉后台还能用"的关键。
              默认值是 true —— 用户从最近任务把 App 划掉时，系统会顺手 stopService，
              蓝牙扫描当场停摆，靠近解锁自然失效。改成 false 后服务与任务栈解绑，
@@ -136,42 +156,19 @@
             android:stopWithTask="false"
             android:exported="false" />
 
-        <!-- ★★★ 3.14.160：老钥匙「凭据校验」的**独立进程**入口（官方 BydAutoKey 的
-             NativeProbeService 同款做法，android:process=":probe"）。
+        <!-- ★ 2026-10-09 废弃清理：此处原注册 `.bluetooth.LegacyProbeService`
+             （3.14.160 老钥匙凭据校验的 :probe 独立进程入口）。
+             ★ 该类在工程里**已不存在**，且触发点也已不在（全工程零引用）——
+             属于删代码时漏删的 Manifest 声明。已删除本条注册。
+             ── 原设计留档（如需恢复）：libJniBtLib.so 是进程级全局有状态的黑盒，
+             checkIkeyValid / setSocG2 / createKaFrame 都会写跨握手持久的会话态，
+             在主握手进程里跑它 = 污染下一轮（3.14.151 因此停用进程内诊断）；
+             故原做法是放到 android:process=":probe" 里跑。
+             完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。 -->
 
-             为什么必须独立进程：libJniBtLib.so 是**进程级全局有状态**的黑盒 ——
-             checkIkeyValid / setSocG2 / createKaFrame 都会写跨握手持久的会话态。
-             在主握手进程里跑它 = 污染下一轮（3.14.151 已因此停用进程内诊断）。
-             放到 :probe 里跑，既拿到「本机 uid/pwd 形式到底对不对」的硬结论，
-             又碰不到主进程的 so 会话态。
-
-             主进程握手发出 User/Pwd 帧时触发一次；探测结果直接追加进当天日志文件
-             （filesDir/logs/app-yyyyMMdd.txt），随「上传日志」一并回传。 -->
-        <service
-            android:name=".bluetooth.LegacyProbeService"
-            android:process=":probe"
-            android:exported="false" />
-
-        <!-- ★★★ 3.14.141：配套设备服务（CompanionDeviceService，Android 12+）。
-             声明这个 action 与 BIND_COMPANION_DEVICE_SERVICE 权限是系统强制要求
-             （AOSP CompanionDeviceService 类注释指定，缺一 system_server 就不 bind）。
-
-             它换来的能力：
-               · 车机进入 BLE 范围时，**系统**直接 bind 本服务并把 App 唤醒
-                 （App 已被划掉、进程不在，照样被唤醒）；
-               · 被 bind 期间进程优先级提升，低内存杀手不优先杀；
-               · 凭 Manifest 里 REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND
-                 的豁免，可以在后台合法启动 BleScanService 前台服务。
-
-             ⚠ exported 必须为 true —— 调用方是系统（system_server），不是本应用。 -->
-        <service
-            android:name=".CarCompanionService"
-            android:exported="true"
-            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
-            <intent-filter>
-                <action android:name="android.companion.CompanionDeviceService" />
-            </intent-filter>
-        </service>
+        <!-- ★★★ 3.16.71：`.CarCompanionService` 注册已删除（CDM 整条链路移除）。
+             原设计（留档）：配套设备服务，车机进 BLE 范围时由 system_server bind 并唤醒 App。
+             删除理由见上方 CDM 权限那段说明（onDeviceAppeared 实测一次都没触发 ⇒ 收益为空）。 -->
 
         <!-- ★★★ 3.14.149：心跳看门狗（从 git 历史恢复）。
              3.14.125「方案二瘦身」把它连同调用点一起删了，注释说改由「托管扫描」兜底，
@@ -206,6 +203,81 @@
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+
+        <!-- 锁屏 / 通知栏控车按钮的落点。
+             exported=false 足够：PendingIntent 由本应用自己创建（显式指向本类），
+             不需要对任何外部应用开放。 -->
+        <receiver
+            android:name=".CarActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.qinl.car.pub.CAR_ACTION" />
+            </intent-filter>
+        </receiver>
+
+        <!-- ★★★ 3.16.x（用户定案「托管扫描」）：**offloaded 托管扫描结果接收器**。
+             托管扫描（startScan(filters, settings, PendingIntent)）的注册归系统、匹配由蓝牙芯片
+             执行 ⇒ 熄屏 / Doze / 进程被杀仍持续投递（这是"熄屏不掉线"的唯一支点）。
+             结果由系统按本 PendingIntent 广播过来（显式 Intent）——
+             exported=false 足够：投递方是系统，且 Intent 由本应用自己创建、显式指向本类。 -->
+        <receiver
+            android:name=".BleOffloadReceiver"
+            android:exported="false" />
+
+        <!-- ★★★ 2026-10-16（用户：「再搞一个安卓卡片，卡片背景要能自定义替换」）：
+             **桌面小组件**（4×2，小米 HyperOS / 原生启动器通用 AppWidget）。
+             行1：车型+年份款+车牌 ／ 刷新钮 ／「更新时间：HH:mm」／ 设置钮；
+             行2：车况四格（电量 / 续航 / 总里程 / 充电·能耗）+ 车模；
+             行3：控车按钮区（4 个固定键位，设置页里各自选功能）。
+             数据策略（用户定稿）：只有点刷新钮 / 点控车钮才从云端拉取，其余时间读 App 缓存
+             （`qinl_runtime/last_brief`）。逻辑见 widget/CarWidgetProvider.kt，
+             元数据见 res/xml/car_widget_info.xml，背景自定义见 widget/WidgetCfg.kt。
+
+             exported=false 是**安全关键**：小组件按钮走本应用广播（com.qinl.car.pub.widget.CMD）
+             触发云端控车 —— 一旦对外暴露，任意 App 伪造广播即可遥控本车。
+             广播由 App 自己的 PendingIntent 投递（same-uid），exported=false 不影响；
+             系统的 APPWIDGET_UPDATE 由 system uid 投递，同样不受限。 -->
+        <receiver
+            android:name=".widget.CarWidgetProvider"
+            android:label="BYD 控车"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.qinl.car.pub.widget.REFRESH" />
+                <action android:name="com.qinl.car.pub.widget.CMD" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/car_widget_info" />
+        </receiver>
+
+        <!-- ★★★ 2026-10-16：小组件设置页（背景图 / 不透明度 / 车控功能 1..4）——
+             由小组件右上角设置钮（PendingIntent）拉起，App 主体不必在运行。
+             逻辑见 widget/WidgetSettingsActivity.kt，布局 activity_widget_settings.xml。
+
+             exported=false：只有本 App 自己的 PendingIntent 会启动它（不对外开放）。 -->
+        <activity
+            android:name=".widget.WidgetSettingsActivity"
+            android:exported="false"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:label="小组件设置" />
+
+        <!-- ══════════════════════════════════════════════════════════════════
+             ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮…用户可以直接
+             把图和日志文件给 ai」。诊断包要能分享给微信/邮件/文件管理器 ——
+             走 FileProvider 授权单个 URI，不用任何存储权限。
+             路径白名单见 res/xml/diag_paths.xml（只放 diag/ 一个目录，不外扩）。
+             ⚠ authority 带包名后缀，与 DiagExport.AUTHORITY_SUFFIX 必须一致。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.diagfile"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/diag_paths" />
+        </provider>
 
     </application>
 </manifest>

@@ -38,7 +38,6 @@ class BydException(
      *   只有后者才会抛本异常（见 postTokenJson），所以这里加 22 是安全的。
      */
     val isSessionExpired: Boolean get() = code in SESSION_EXPIRED_CODES
-    val isAuthFailed: Boolean get() = code == "3008"
 
     companion object {
         private val SESSION_EXPIRED_CODES = setOf("1002", "1005", "1010", "22")
@@ -94,7 +93,20 @@ internal object BydCloud {
     const val EP_POWER_OFF = "/control/vehicleCommon/remotePowerOff"
     const val EP_REALTIME_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
     const val EP_REALTIME_RESULT = "/vehicleInfo/vehicle/vehicleRealTimeResult"
+
+    // ★★★ 3.15.62 建 / 3.15.84 修正：车辆「最新功能配置表」—— 拿 functionNo 列表判车型能力
+    //   （如 **10020003 = trunk**，用于判「是否支持电动尾门」）。
+    //
+    //   ⚠ 3.15.84 修正（2026-10-12 官方 APK 实证）：旧值 `/vehicle/vehicleswitch/getLatestConfig`
+    //     来自 pybyd 参考实现，**官方 App 里没有这个路径** —— 本机官方 `_byd.apk` 的 dex 中，
+    //     `getLatestConfig` 只出现在 **`app/config/getLatestConfig`**（retrofit 注解路径）
+    //     与 `VehicleRequest$finishGetVehicle$3$getLatestConfig$1`（取车流程里的调用点）。
+    //     旧路径实测（00603768508A / v3.15.72）**15 次调用 0 次成功**，
+    //     异常被静默吞掉 ⇒ 能力永远判不出 ⇒ 「闪灯」永远不变「关后备箱」。
+    const val EP_LATEST_CONFIG = "/app/config/getLatestConfig"
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
+    /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
+    const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"
 
     // ★ 2026-09-30：国内车辆列表（含 empower* 权限字段）。用来核对「填的 VIN 到底在不在
     //   这个账号名下」—— VIN 填错时云端既不报错也不给数，只回一份全 0 空壳，最难排查。
@@ -206,10 +218,24 @@ internal object BydCloud {
         if (config.isChinaRegion) {
             headers["version"] = config.cnAppInnerVersion
             headers["platform"] = "ANDROID"
-            headers["BrandFlag"] = config.brandFlag
+            // ★ 3.15.14（品牌通道自适应）：BrandFlag 头是品牌的 3 个落点之一，
+            //   登录后要跟随服务端下发的品牌键 —— 见 [BrandOverride]。
+            //   ⚠ 登录请求不会走到"有覆盖"的状态：[login] 开头已 reset()。
+            headers["BrandFlag"] = BrandOverride.brandFlag(config)
         }
 
-        val text = http.post(config.baseUrl + endpoint, body, headers)
+        // ★★★ 3.15.84（2026-10-12 实机定案）：**请求层失败以前完全不留痕**。
+        //   这里是 HTTP 非 200 / 网络异常的抛出点；上层（如 `BydLocal.ensureCapabilities`）
+        //   用 `runCatching{}.getOrNull() ?: return` 一吞，日志里就只剩一条
+        //   `[云] → getLatestConfig`，之后什么都没有 —— 实机 15 次调用 0 条响应、
+        //   0 条错误，排查彻底无门。现在先记一条（含 HTTP 状态与云端响应片段）再抛。
+        val text = try {
+            http.post(config.baseUrl + endpoint, body, headers)
+        } catch (e: Throwable) {
+            AppLog.add("[云] ⛔ ${endpoint.substringAfterLast('/')} 请求层失败：" +
+                e.javaClass.simpleName + "：" + (e.message ?: "(无 message)"))
+            throw e
+        }
 
         val root = BydJson.parse(text) as? Map<*, *>
             ?: throw BydException("bad_json", endpoint, "响应不是 JSON 对象：${text.take(120)}")
@@ -277,6 +303,9 @@ internal object BydCloud {
         signFields["identifier"] = config.username
         signFields["loginType"] = 0
         signFields["reqTimestamp"] = reqTimestamp
+        // ★ 3.15.14（品牌通道自适应）：**登录请求故意用本地配置品牌**（"1"/王朝网）——
+        //   读接口不受品牌影响，用任何品牌都能登进来；品牌覆盖只作用于**登录之后**的请求。
+        //   （本函数里两处 targetBrand 都是这个口径，别顺手改成 BrandOverride。）
         signFields["targetBrand"] = config.targetBrand
         val sign = BydCrypto.sha1Mixed(
             BydCrypto.buildCnSignString(signFields, BydCrypto.md5Hex(config.password))
@@ -330,9 +359,19 @@ internal object BydCloud {
         val encryToken = BydJson.str(token, "encryToken").ifEmpty { BydJson.str(token, "encryptToken") }
         val superId = BydJson.str(token, "superId")
 
+        // ★★★ 3.15.14（品牌通道自适应，来源：外部《BYD_品牌通道自适应补丁》）：
+        //   `superBindRelationDtoMap` 的 **key 就是品牌数字键**。原来硬用本地配置的
+        //   `targetBrand`（默认 "1" = 王朝网）去取 ⇒ **非王朝网的账号取不到自己那行**
+        //   ⇒ userId 回落 superId ⇒ 控车被云端以 `246 云服务未开通` 拒（症状=能看不能控）。
+        //   现在交给 [BrandOverride.pickBrandValue]：挑出该账号实际所属的品牌键
+        //   （优先 "1"，否则第一个非空键），并**顺带把品牌覆盖生效**，
+        //   使随后的 targetBrand / vehicleBrand / BrandFlag 三处保持一致。
         var brandUserId = ""
         val rel = token["superBindRelationDtoMap"] as? Map<*, *>
-        val entry = rel?.get(targetBrand) as? Map<*, *>
+        val entry = BrandOverride.pickBrandValue(rel) as? Map<*, *>
+        if (entry == null) {
+            AppLog.add("[品牌诊断] 绑定表无可用品牌键 ⇒ 回落本地品牌 targetBrand=$targetBrand")
+        }
         val relUserId = entry?.get("userId")
         if (relUserId != null) brandUserId = relUserId.toString()
 
@@ -355,6 +394,15 @@ internal object BydCloud {
         randomHex: String = randomHex(),
         serviceTimeMs: Long = nowMs,
     ): BydSession {
+        // ★ 3.15.14（品牌通道自适应）：**登录请求一律用本地配置品牌**。
+        //   为什么必须先 reset：品牌覆盖是进程级静态值，上一轮登录（可能是另一个账号 /
+        //   另一辆车）设下的覆盖会残留 ⇒ 登录请求会拿着别人的品牌去签名、打 BrandFlag 头。
+        //   而**读接口只认「账号 + VIN」，不受品牌影响** ⇒ 用本地默认品牌登录总是可行的；
+        //   真正的品牌自适应在**登录响应解析出来之后**才生效（见 [parseCnLoginResponse]）。
+        //   ★ 3.15.90：改为「**账号变了才清**」。原来无条件 reset ⇒ 每次会话重建
+        //     品牌都归零 ⇒ pickBrandValue 的 rel 表初始值（王朝）再次生效 ⇒ 把
+        //     车辆维度校正好的品牌覆盖回王朝 ⇒ 钛3/U8/腾势控车 246（见 BrandOverride）。
+        BrandOverride.resetIfAccountChanged(config.username)
         val outer = buildCnLoginRequest(config, nowMs, randomHex, serviceTimeMs)
         val response = postSecure(http, config, EP_LOGIN, outer)
         return parseCnLoginResponse(response, config.password, config.targetBrand)
@@ -418,8 +466,10 @@ internal object BydCloud {
         signFields["identifierType"] = idType
         signFields["imeiMD5"] = d.imeiMd5
         signFields["reqTimestamp"] = reqTimestamp
-        signFields["targetBrand"] = config.targetBrand
-        signFields["vehicleBrand"] = config.vehicleBrand
+        // ★ 3.15.14（品牌通道自适应）：**登录后**的请求，三个品牌落点跟随服务端下发的品牌键
+        //   （见 [BrandOverride]）。`vehicleBrand` 在**签名串**里，必须与请求体同源，否则签名对不上。
+        signFields["targetBrand"] = BrandOverride.targetBrand(config)
+        signFields["vehicleBrand"] = BrandOverride.vehicleBrand(config)
         if (hasVin) signFields["objective"] = vin
 
         val sign = BydCrypto.sha1Mixed(BydCrypto.buildCnSignString(signFields, signKey))
@@ -437,8 +487,8 @@ internal object BydCloud {
             "reqTimestamp" to reqTimestamp,
             "sign" to sign,
             "softType" to null,
-            "targetBrand" to config.targetBrand,
-            "vehicleBrand" to config.vehicleBrand,
+            "targetBrand" to BrandOverride.targetBrand(config),
+            "vehicleBrand" to BrandOverride.vehicleBrand(config),
             "version" to null,
         )
         outer["ostype"] = d.ostype
@@ -521,7 +571,7 @@ internal object BydCloud {
         tr("→ $endpoint")
         tr("   请求：serial=$ser ts=$nowMs random=${inner["random"]} identifierType=${idtUsed ?: "默认(有VIN→0)"}")
         AppLog.add("[云] → ${endpoint.substringAfterLast('/')} serial=${ser.take(8)} idt=${idtUsed ?: "-"}" +
-            if (controlPath) "（控车·官方口径）" else "")
+            if (controlPath) "（控车）" else "")
 
         // ★★ 3.14.62 请求量减半（用户「界面从来没能取到过车况」的治理之一）：
         //   原实现每次都是「先发默认 identifierType → 被 240 拒 → 再发一次 2」，
@@ -558,9 +608,9 @@ internal object BydCloud {
         // ★★★ 3.14.188（2026-10-08 深夜）：但**必须让控车链路也能回落到 2** —— 185 只做了前一半。
         //
         //   铁证（`unbound-anon0004`，同一台手机、同一套代码，一天里换过 4 个账号）：
-        //     · 15:28  账号 → 车 PLATE_0001 / 秦L DM-i（imeiMd5 前6 **HASH_C**）
+        //     · 15:28  账号 → 车 秦L DM-i（imeiMd5 前6 **HASH_C**）
         //              `idt=-` → verify **`code=0 msg=success`** → remoteControl `code=0`   ✅ **一次就通**
-        //     · 20:42  换成 PLATE_1003 / 秦PLUS EV（imeiMd5 前6 **HASH_B**）
+        //     · 20:42  换成 秦PLUS EV（imeiMd5 前6 **HASH_B**）
         //              `idt=2` → `code=16 操作密码错误` → `code=3 还有3次`
         //              185 把控车改成 `idt=0` 后 → **`code=240 该功能需要车主认证`**（verify + remoteControl 两端都 240）
         //   ⇒ **这台设备用前一个账号是能控的** ⇒ 不是我们的代码不行；
@@ -664,7 +714,14 @@ internal object BydCloud {
             )
         }
 
-        val data = decodeRespondData(response, pair.second)
+        // ★ 3.15.84：载荷解密/解析异常也必须留痕 —— 以前直接冒泡，上层 runCatching 一吞就没了。
+        val data = try {
+            decodeRespondData(response, pair.second)
+        } catch (e: Throwable) {
+            AppLog.add("[云] ❌ ${endpoint.substringAfterLast('/')} 载荷解密/解析失败：" +
+                e.javaClass.simpleName + "：" + (e.message ?: "(无 message)"))
+            throw e
+        }
         when (data) {
             is Map<*, *> -> {
                 val n = data.size
@@ -828,6 +885,9 @@ internal object BydCloud {
     /** 登出 / 换账号时清掉账号级记忆（内存 + 磁盘一起清）。 */
     fun resetAccountScopedState() {
         setIdt2Preference(false)
+        // ★ 3.15.14（品牌通道自适应）：品牌覆盖也要清 —— 它是**上一账号 / 上一辆车**带来的，
+        //   留着会让新账号第一次登录就带着别人的品牌（见 [BrandOverride]）。
+        BrandOverride.reset()
     }
 
     /** 写一行流水（只有诊断期间挂了 [trace] 才有输出，平时零开销） */

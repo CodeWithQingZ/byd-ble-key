@@ -7,7 +7,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
-import com.byd.ble.channel.param.BtcBlueToothKeyStatInfo
+import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp
+import com.byd.ble.channel.CarConditionStatus
 import com.qinl.car.pub.CredentialManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -20,7 +21,7 @@ import kotlin.coroutines.resume
 /**
  * 原厂数字签名蓝牙通信与验证客户端
  *
- * 握手时序（对齐手表 app / libJniBtLib.so 真实协议）：
+ * 握手时序（对齐官方车机协议）：
  *   connectGatt(TRANSPORT_LE) -> discoverServices
  *   -> setCharacteristicNotification(recv) + writeDescriptor(2902 使能 notify)
  *   -> 【必须等 onDescriptorWrite 回调成功后再】 writeCharacteristic(AppRnd)
@@ -39,23 +40,119 @@ class BydBleSignClient private constructor(private val context: Context) {
         private const val TAG = "BydBleSignClient"
 
         /**
-         * ★★★ 3.14.151：老钥匙「进程内逐步诊断」总开关。**出厂一律 false。**
-         *
-         *   libJniBtLib.so 是进程级全局有状态的黑盒（createKaFrame 覆写会话 G_dh，
-         *   setSocG2/checkIkeyValid 改会话态），而这些态**跨握手持久** ⇒ 诊断一旦跑过，
-         *   后续握手会连环失败（10-04 真机：跑过诊断的 134 次挂 130 次，没跑过的 34 次过 33 次）。
-         *   官方 BydAutoKey 把同类自检放进 `:probe` 独立进程（NativeProbeService）正是这个原因。
-         *   ⇒ 只在**专门排查**时把它改成 true，并务必用独立进程跑；生产构建永远 false。
+         * ★★★ 3.16.78：新建连接前「等长连接就绪」的上限。
+         *   长连接正在握手/认证时不要打断它（认证完直接复用是几十毫秒，重来一遍要 1.5~3s）。
+         *   等不到才走新建连接 —— 不设上限会在车机拒凭据时白卡住。
          */
-        private const val LEGACY_INPROC_DIAG = false
+        private const val DIRECT_READY_WAIT_MS = 4_000L
+
+        // ═══════════════════════════════════════════════════════════════════
+        // ★ 3.16.x：收帧判定 / 车况复核 / 失败分类 —— 全部交回官方 so，
+        //   软件侧不再按字节偏移手写解析（此前手写偏移只对本车型凑巧成立）。
+        // ═══════════════════════════════════════════════════════════════════
+
+        /** 响应类型码 0x24（控车指令响应）—— 运行时从官方 so 动态取。 */
+        private val CODE_CTRL_CMD: Int by lazy {
+            try { BtJniUtils.getBtResponseCodeCtrlCmd().toInt() and 0xFF } catch (_: Throwable) { 0x24 }
+        }
+
+        /** 响应类型码 0x3D（车况状态）—— 运行时从官方 so 动态取。 */
+        private val CODE_CAR_CONDITION: Int by lazy {
+            try { BtJniUtils.getBtResponseCodeCarConditionStatus().toInt() and 0xFF } catch (_: Throwable) { 0x3D }
+        }
+
+        /** 让 so 解析下行 payload 的响应类型码（异常时 -1）。 */
+        private fun respTypeOf(payload: ByteArray): Int =
+            try { BtJniUtils.parseRespTypeCodeResult(payload).toInt() and 0xFF } catch (_: Throwable) { -1 }
+
+        /** 取 so 的 byte 返回值（异常时 -1），避免 JNI 未就绪时崩。 */
+        private fun soByte(block: () -> Byte): Int =
+            try { block().toInt() and 0xFF } catch (_: Throwable) { -1 }
+
+        /** 控车成功文案（锁车时附「门未关」提示；门位低 6 位 = 左前/右前/左后/右后/后备箱/前盖）。 */
+        private fun ctrlOkText(echo: Int, doors: Int): String =
+            "车机执行成功（回显=0x%02x 结果=1）".format(echo) +
+                if (doors != 0) "；注意：门位=0x%02x（有门未关）".format(doors) else ""
+
+        /** 失败分类（对齐官方 VehicleControlExecutor.tryBleCommand）。 */
+        private fun ctrlFailText(result: Int, doors: Int): String {
+            val gearCode = soByte { BtJniUtils.getTroubleGearNotOFF() }
+            return when {
+                gearCode in 0..255 && result == gearCode -> "车机拒绝：挡位未在 P 档"
+                result == 0x41 -> "车机拒绝：车端操作失败(0x41)"
+                result == 0x42 -> "车机拒绝：多设备蓝牙冲突(0x42)"
+                else -> "车机拒绝执行，code=$result" + if (doors != 0) "（门位=0x%02x）".format(doors) else ""
+            }
+        }
+
+        // ★ 2026-10-09 废弃清理：原「双闪测试」用的 `lastHazFrame` / `lastHazFrameAt`
+        //   （3.15.0 临时物，过测即撤）已删除。
+        //   ── 结论留档：**双闪状态全链路不可得** —— 云端 hazardLightStatus 实测恒为 0，
+        //   蓝牙 3d00 车况帧开双闪前后逐字节相同，公开资料亦无线索。
+
+        // ★ 2026-10-09 废弃清理：原 `LEGACY_INPROC_DIAG` 开关（3.14.151 起恒为 false、
+        //   从未执行）与 `LegacyBleDiag` 诊断类已整块删除。
+        //   ── 原设计留档：libJniBtLib.so 是进程级全局有状态的黑盒（createKaFrame 覆写
+        //   会话 G_dh，setSocG2/checkIkeyValid 改会话态），这些态**跨握手持久** ⇒ 诊断一旦
+        //   跑过，后续握手会连环失败（10-04 实测：跑过诊断 134 次挂 130 次，没跑过 34 次过 33 次）。
+        //   官方 BydAutoKey 用 `:probe` 独立进程（NativeProbeService）隔离正是这个原因。
+        //   完整实现见 本地备份 qinl-car-pub-bak-20261009-174243。
 
         // ★ 3.8.5：20s → 45s。前置序列本身就是 3 帧×2 遍 = 6 次写，
-        //   其中 WakeUp 两遍都不应答、各要等满 FRAME_WAIT_MS(3s)，最坏 18s；
+        //   其中 WakeUp 两遍都不应答、各要等满 3s，最坏 18s；
         //   之后还有 AppRnd(最多两遍) → AuthKa → authResult → 控制帧。
         private const val TIMEOUT_MS = 45000L
 
-        /** ★ 3.8.1：候选帧枚举 / 前置序列里，每一帧最多等多久（没响应就推进到下一帧） */
-        private const val FRAME_WAIT_MS = 3000L
+        /**
+         * ★★★ 3.16.56（2026-10-19 实测根因）：**收到执行回显后保持连接 800ms 再断开。**
+         *
+         * 现场（PLATE_0010，22:33:49 自动解锁）：
+         *   GATT 连接 ✓ → MTU 247 ✓ → DK 认证 ✓ → 控制帧 0x05 发出 ✓
+         *   → 车机回 `0x24 回显=0x05 结果=1` ✓（1469ms）
+         *   → App 立即 finishOnce + 断开
+         *   → **5 秒后实时云端车况 locked 仍为 true，车根本没解锁**，被迫走云端兜底。
+         *
+         * 判读：`0x24 result=1` 只代表**车机受理了这条指令**，不代表车身控制器已执行。
+         *   受理后车机还要把它下发到 BCM/门锁模块，这段通常数百毫秒。
+         *   原实现在拿到回显的同一帧里就 disconnect，等于**在执行途中把链路抽掉** ——
+         *   车机执行快就成功、执行慢就被打断，表现正是「有时候蓝牙解锁失败」。
+         *
+         * ⇒ 拿到 result=1 后不再立即收尾：保活 [CTRL_HOLD_MS] 让车机把指令下发完再断开。
+         *   · 期间若车机主动断开，视为正常收尾（见 onConnectionStateChange 的 gotConfirm 分支）；
+         *   · 期间到达的 0x3d 车况帧照常解析记录，可看到锁位真实变化；
+         *   · 800ms 为用户 2026-10-19 指定值。
+         */
+        private const val CTRL_HOLD_MS = 800L
+
+        /**
+         * ★★★ 3.16.68（PLATE_0001 现场 2026-10-21 01:32:48）：**MTU 与 discoverServices 必须串行**。
+         *
+         * 现场（锁车联动 windows → lock，息屏）：
+         *   `01:32:42 >> 请求 MTU=247（结果 true）`
+         *   `01:32:42 gatt.discoverServices()`          ← 背靠背，没等 MTU 回调
+         *   `01:32:48 << MTU 协商结果: 23（status=133）` ← GATT_ERROR
+         *   `01:32:48 === 车机 GATT 服务/特征 ===` 后面**一条 SVC 都没列**（服务表空）
+         *   → `✗ 未找到任何可用车控服务` → 关车窗失败
+         *   → 联动链判链路级失败短路 ⇒ 锁车重试成功，**关车窗永久丢失**（10171ms，`关车窗✗ → 锁车✓`）
+         *
+         * 根因：Android 的 GATT **同一时刻只允许一个 pending 操作**。requestMtu() 是异步的，
+         *   它还没回调就调 discoverServices()，后者被丢弃 / 回到空表，MTU 也跟着 133。
+         *   同一份日志 1 秒后的第 2 次连接：MTU 247(status=0) → 服务命中 → 握手通过 ——
+         *   差别只是那次时序碰巧错开了。
+         *
+         * ⇒ 改串行：CONNECTED 时只 requestMtu，**服务发现挪到 onMtuChanged 里**；
+         *   MTU 回调不来（部分机型不回调）由 [DISC_TIMEOUT_MS] 兜底强拉。
+         *   **不新增任何连接**，只是把原来的并发改成串行。
+         */
+        private const val DISC_TIMEOUT_MS = 1200L
+
+        /**
+         * ★★★ 3.16.68：服务表为空时的**原地重拉**次数（不重连，只再 discoverServices 一次）。
+         *   串行化之后若仍拿到空表，说明车机 ATT 表还没编织好，隔 [DISC_RETRY_DELAY_MS]
+         *   再拉一次即可 —— 复用同一条 GATT 连接，**不产生新的连接会话、不碰扫描配额**。
+         */
+        private const val DISC_RETRY_MAX = 2
+        private const val DISC_RETRY_DELAY_MS = 350L
 
         /**
          * ★★★ 3.14.37：GATT 会话 WakeLock 持有时长。
@@ -97,20 +194,11 @@ class BydBleSignClient private constructor(private val context: Context) {
                 IntArray(0)
             }
             nativeCodesCache = a
-            Log.i(TAG, "车控码白名单 = 标定5码 + 官方so码(" + a.size + " 个)" +
+            Log.i(TAG, "车控码白名单 = 标定5码 + 内置码(" + a.size + " 个)" +
                 (if (a.isEmpty()) "" else "：" + a.joinToString(" ") { "0x%02x".format(it) }))
             return a
         }
 
-        /** 该车控码是否允许下发（标定码 ∪ 官方 so 码）。 */
-        fun isSupportedCtrlCode(code: Int): Boolean {
-            if (CALIBRATED_CODES.contains(code)) return true
-            return nativeCtrlCodes().contains(code)
-        }
-
-        /** 白名单快照（诊断用）。 */
-        fun supportedCtrlCodes(): IntArray =
-            (CALIBRATED_CODES.toSet() + nativeCtrlCodes().toSet()).toIntArray()
 
         private val CLIENT_CONFIG_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
@@ -121,7 +209,7 @@ class BydBleSignClient private constructor(private val context: Context) {
          *                        （前 8 字节 = ASCII "BYD AUTO" 42 59 44 20 41 55 54 4F）
          *   - 厂商数据 ID     : 0x3494（比亚迪私有 Company ID）
          *
-         * ★ 这就是"手表 app 扫描为什么合理"的核心：它按此**精确过滤**发现车机，
+         * ★ 这就是"官方手表 App 扫描为什么合理"的核心：它按此**精确过滤**发现车机，
          *   而不是 startScan(null) 扫全部设备再逐个 connectGatt 试握手。
          */
         val BYD_CAR_SERVICE_UUID: UUID = UUID.fromString("42594420-4155-544F-E0A9-E50E24DCCA9E")
@@ -132,6 +220,20 @@ class BydBleSignClient private constructor(private val context: Context) {
         val BYD_SEND_CHAR_UUID: UUID = UUID.fromString("42590002-4155-544F-E0A9-E50E24DCCA9E")
         val BYD_RECV_CHAR_UUID: UUID = UUID.fromString("42590003-4155-544F-E0A9-E50E24DCCA9E")
         const val BYD_MANUFACTURER_ID = 0x3494
+
+        /**
+         * ★★★ 3.15.67（2026-10-11，仰望 U8「扫不到车」）：
+         *   **新车机（U8 等）的第二套服务 UUID** —— 官方 autokey `BydBle` 里写死：
+         *     `SERVICE_UUID    = "00003008-427D-EE7D-6974-7DC1FA381C07"`
+         *     `SERVICE_UUID_16 = "00003008-0000-1000-8000-00805F9B34FB"`
+         *   而它的广播/老协议 UUID（`ADV_SERVICE_UUID`）才是我们原先唯一认识的 `42594420-…`。
+         *
+         *   ⇒ U8 这类车若广播的是 `00003008` 系，**官方认得（classify 命中 "uuid128"/"uuid16"）、我们不认**
+         *     → 进不了「扫描附近车机」列表、也匹配不到 GATT 服务 → 表现就是「蓝牙钥匙有、但找不到车」。
+         *   本版补齐：扫描识别 + 服务通道匹配都认这两套。
+         */
+        val BYD_SERVICE_UUID_NEW: UUID = UUID.fromString("00003008-427D-EE7D-6974-7DC1FA381C07")
+        val BYD_SERVICE_UUID_NEW16: UUID = UUID.fromString("00003008-0000-1000-8000-00805F9B34FB")
 
         // ═══════════════════════════════════════════════════════════════
         // ★★★ 3.9.17 方向纠正 ★★★
@@ -145,7 +247,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         //     createAppRndFrame()             -> 5aa5d6xx…       (20B)
         //     createCtrlCmdFrameWithUserInfo() -> 5bb5xx…        (20B)
         //   车机收到后回 a5 5a 帧：2201 身份 / 2ad6 挑战 / 2bd8 状态 / 24e5 认证 / 3d00 执行确认。
-        //   buildUpFrame() 拼的是 a5 5a（车机格式），已弃用，禁止再用于发送。
+        //   （历史：曾有私有 buildUpFrame() 拼 a5 5a 车机格式，已删除，禁止再发此类帧。）
         // ═══════════════════════════════════════════════════════════════
 
         /** CRC-8，poly=0x07 init=0x00，对 frame[0:17] 计算 */
@@ -166,39 +268,52 @@ class BydBleSignClient private constructor(private val context: Context) {
             else   -> 0xff  // 2ad6 / 2bd8 等默认 0xff
         }
 
-        /**
-         * 手工拼一帧上行帧（机→车）。
-         * @param cmdByte0 命令字第1字节（大端序如 0x22，写在 [2]）
-         * @param cmdByte1 命令字第2字节（大端序如 0x01，写在 [3]）
-         * @param flag 帧标志字节 [4]（0x01 有数据 / 0x00 空 / 0x60 状态）
-         * @param body 负载，写入 [5..15]（最多11字节，不足补 0xff）
-         */
-        private fun buildUpFrame(cmdByte0: Int, cmdByte1: Int, flag: Int, body: ByteArray): ByteArray {
-            val f = ByteArray(20)
-            f[0] = 0xa5.toByte(); f[1] = 0x5a.toByte()
-            f[2] = cmdByte0.toByte(); f[3] = cmdByte1.toByte()
-            f[4] = flag.toByte()
-            for (i in 5..15) f[i] = if (i - 5 < body.size) body[i - 5] else 0x00.toByte()
-            val cmdKey = ((cmdByte0 and 0xff) shl 8) or (cmdByte1 and 0xff)
-            f[16] = b16For(cmdKey).toByte()
-            f[17] = crc8(f, 17).toByte()
-            f[18] = 0xf5.toByte(); f[19] = 0xfa.toByte()
-            return f
-        }
-
-        /** 设备身份帧 2201 的恒定负载（抓包：c68c5319dfa66c32f8bf85，本车已激活钥匙身份） */
-        private val DEVICE_IDENTITY = byteArrayOf(
-            0xc6.toByte(), 0x8c.toByte(), 0x53.toByte(), 0x19.toByte(), 0xdf.toByte(),
-            0xa6.toByte(), 0x6c.toByte(), 0x32.toByte(), 0xf8.toByte(), 0xbf.toByte(), 0x85.toByte()
-        )
-
         /** 依据广播内容判断一台设备是否像比亚迪车机钥匙（服务 UUID / 厂商 ID / 名字 三选一） */
         fun looksLikeBydCar(name: String?, serviceUuids: Collection<UUID>?, mfrIds: Collection<Int>?): Boolean {
             if (serviceUuids?.any { it == BYD_CAR_SERVICE_UUID } == true) return true
+            // ★ 3.15.67：新车机（U8 等）的第二套服务 UUID。
+            if (serviceUuids?.any { it == BYD_SERVICE_UUID_NEW || it == BYD_SERVICE_UUID_NEW16 } == true) return true
             if (mfrIds?.contains(BYD_MANUFACTURER_ID) == true) return true
             val n = (name ?: "").uppercase()
             return n.contains("BYD") || n.contains("BLE3")
         }
+
+        /**
+         * ★★★ 3.15.67（仰望 U8「下发的钥匙 MAC 压根不存在」）：
+         *   **从广播里取车机的「真身」MAC**。
+         *
+         *   实测（U8，2026-10-11 13:32 云端日志 `车机广播采样`）：
+         *     raw = 020106 1106 9ECADC240EE5A9E04F54554120445942 07 FF D3 54 DA 57 FA AD 00…
+         *     即：BYD 广播服务 `42594420-…` + 厂商数据 6 字节 = `D3 54 DA 57 FA AD`。
+         *   Android 会把厂商数据解析成「companyId = 前 2 字节小端（0x54D3）」+「payload = 后 4 字节」，
+         *   所以这里把 keyAt(i) 还原成前 2 字节、再拼上 4 字节 payload，合成 6 字节 MAC。
+         *
+         *   ⇒ 车机的**广播地址**是随机的、每次会变（实测同一真身出现过
+         *     `02:00:00:00:00:26` / `02:00:00:00:00:27` 两个地址），但这段「真身」不变；
+         *     云端下发的 `bluetoothMacAddress` 正是这个真身。
+         *     **以前把它当「连接地址」用 ⇒ 永远找不到车**（用户原话：「压根就不存在」）。
+         *
+         *   只认携带 BYD 广播服务 UUID 的广播，避免误读别家厂商数据。取不到返回 ""。
+         */
+        fun mfrIdentityMac(rec: android.bluetooth.le.ScanRecord?): String {
+            if (rec == null) return ""
+            val hasBydSvc = rec.serviceUuids?.any { it.uuid == BYD_CAR_SERVICE_UUID } == true
+            if (!hasBydSvc) return ""
+            val m = rec.manufacturerSpecificData ?: return ""
+            for (i in 0 until m.size()) {
+                val v = m.valueAt(i) ?: continue
+                if (v.size != 4) continue      // 2(companyId) + 4(payload) = 6 字节 = 一个 MAC
+                val key = m.keyAt(i)
+                val b = byteArrayOf(
+                    (key and 0xFF).toByte(), ((key shr 8) and 0xFF).toByte(),
+                    v[0], v[1], v[2], v[3]
+                )
+                if (b.all { it == 0.toByte() }) continue
+                return b.joinToString(":") { "%02X".format(it) }
+            }
+            return ""
+        }
+
 
         /**
          * ★★★ 2026-09-30（用户：「问题是蓝牙控制也慢的要死」）—— **全局 GATT 互斥**。
@@ -225,6 +340,21 @@ class BydBleSignClient private constructor(private val context: Context) {
          */
         @Volatile
         var gattBusy: Boolean = false
+
+        /**
+         * ★★★ 3.16.54（用户 2026-10-18「不管是哪个模式，控制前必须断开重连」）：
+         * 等**上一条 GATT 会话**真正收尾（[gattBusy] 落回 false）。控车连接「用完即断」
+         * （finish 里 disconnect+close），收尾是异步的 —— 新动作链若抢跑，connectGatt
+         * 会撞上还没断干净的旧连接（与常连探针撞车同机理）。
+         * 200ms 步进轮询，≤timeoutMs 兜底放行（最坏退回旧行为，不会更糟）。
+         * 控车前由 BleScanService.beginAction 统一调用（常连/广播两模式同一入口）。
+         */
+        suspend fun waitForIdle(timeoutMs: Long = 2_000L) {
+            val t0 = System.currentTimeMillis()
+            while (gattBusy && System.currentTimeMillis() - t0 < timeoutMs) {
+                delay(100L)
+            }
+        }
 
         @Volatile
         private var instance: BydBleSignClient? = null
@@ -262,6 +392,30 @@ class BydBleSignClient private constructor(private val context: Context) {
         } catch (_: Throwable) {
         }
         onStep?.invoke(text)
+    }
+
+    /** ★★★ 3.16.x（2026-10-15「授权账户扫码后握手没过」根因）：
+     *   createAppRndFrame(byte) 的入参不是「受理标志」，而是 empowerBluetoothKeyNo（授权蓝牙钥匙号）。
+     *   官方参考实现 keyNoByte()：
+     *     `coerceIn(empowerBluetoothKeyNo, 0, 255).toByte()` 再传给 createAppRndFrame。
+     *   我们此前硬传 0 —— 车端登记的授权钥匙 keyNo≠0 时，AppRnd 帧 keyNo=0 会让车机按
+     *   0 号钥匙上下文派生 carRnd，与后续用授权钥匙 dk 构造的认证帧对不上 ⇒ 2bd8 60 拒。
+     *   现在改为读本机已存的 empowerBluetoothKeyNo（扫码/登录备料时写入 BLE_KEY_NO）。
+     */
+    private fun keyNoByte(): Byte {
+        val cur = CredentialManager.get(CredentialManager.BLE_KEY_NO, "0").trim().toLongOrNull() ?: 0L
+        // ★★★ 3.16.31：keyNo 只能对它被写下的那把钥匙有效。
+        //   指纹对不上（换过车 / 换过钥匙 / 旧版没记指纹的脏值）→ 按 0 起手，
+        //   后面的 keyState=0 自愈重试会再兜一次（BleAuthSession.keyNoCandidates）。
+        val dkNow = CredentialManager.get(CredentialManager.BLE_DK_KEY, "").trim()
+            .ifEmpty { CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim() }
+        val fpAt = CredentialManager.get(CredentialManager.BLE_KEY_NO_FP, "").trim()
+        if (fpAt.isNotEmpty() && dkNow.isNotEmpty() && !dkNow.uppercase().startsWith(fpAt.uppercase())) {
+            val fpNow = dkNow.uppercase().take(8)
+            writeDiag("   · keyNo 指纹不匹配（存=$fpAt 当前=$fpNow）→ 该 keyNo 不属于当前钥匙，本次按 0 起手")
+            return 0
+        }
+        return cur.coerceIn(0L, 255L).toByte()
     }
 
     private fun logServices(gatt: BluetoothGatt) {
@@ -309,9 +463,12 @@ class BydBleSignClient private constructor(private val context: Context) {
         val sdkRecv = normUuid(runCatching { BtJniUtils.getReceiveCharacteristicUUID() }.getOrNull())
             .ifBlank { normUuid(BYD_RECV_CHAR_UUID.toString()) }
         val bydSvc = normUuid(BYD_CAR_SERVICE_UUID.toString())
+        // ★ 3.15.67：新车机（U8 等）的第二套服务 UUID（官方 autokey SERVICE_UUID）。
+        val bydSvcNew = normUuid(BYD_SERVICE_UUID_NEW.toString())
+        val bydSvcNew16 = normUuid(BYD_SERVICE_UUID_NEW16.toString())
         writeDiag("── 通道匹配依据 ──")
         writeDiag("native SVC=${sdkSvc.ifBlank { "<空>" }} SEND=${sdkSend.ifBlank { "<空>" }} RECV=${sdkRecv.ifBlank { "<空>" }}")
-        writeDiag("内置 BYD 广播 SVC=$bydSvc")
+        writeDiag("内置 BYD 广播 SVC=$bydSvc / 新车机 SVC=$bydSvcNew(+$bydSvcNew16)")
 
         fun matchSvc(vararg keys: String): BluetoothGattService? {
             val ks = keys.filter { it.isNotBlank() }
@@ -322,7 +479,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             }
         }
 
-        var service = matchSvc(sdkSvc, bydSvc)
+        var service = matchSvc(sdkSvc, bydSvc, bydSvcNew, bydSvcNew16)
         var how = if (service != null) "UUID 精确匹配" else null
 
         if (service == null) {
@@ -380,117 +537,6 @@ class BydBleSignClient private constructor(private val context: Context) {
     }
 
     /**
-     * ⛔⛔⛔【已停用 · 仅留档 · 主流程不再调用】⛔⛔⛔
-     *
-     * 3.8.6 起本类被移出主流程：它实现的"前置序列"思路已被实测**彻底证伪**——
-     *   裸发 AppRnd / 1 帧 Version / 3 帧各 1 遍 / 3 帧各 2 遍，四种组合**全部失败**
-     *   （车机一律回 a55a2ad600ffff…，标志=00，拿不到 VehicleRnd）；
-     *   而官方 SDK 的注释白纸黑字写着 createAppRndFrame 是"**连接后第一步发出**"，
-     *   且官方 SDK 的 BtJniUtils 里**根本没有** createWakeUpFrame / createVersionFrame /
-     *   createVehicleStatusInquiryFrame —— 那三个是从 so 符号表里自己挖出来拼的，
-     *   不是 JNI 注册接口，调用它们属于未定义行为。
-     *   ⇒ 结论：这条路从一开始就建立在错误前提上。代码保留只为留档，**不要再启用**。
-     *
-     * ── 以下为原 3.8.5 说明 ──
-     * 握手前置序列驱动器
-     *
-     * 完整复刻 3.8.1 枚举里**唯一被证明有效**的顺序与节奏，一次都不许改：
-     *   对 WakeUp / Version / StatusInquiry 三个帧，**每帧各发两次**：
-     *     第 1 次「有响应写」(WRITE_TYPE_DEFAULT)
-     *     第 2 次「无响应写」(WRITE_TYPE_NO_RESPONSE)
-     *   同一帧的两次写**共用同一份字节**（一次生成、发两遍，与 3.8.1 枚举一致）。
-     *   每帧最多等 FRAME_WAIT_MS(3s)；收到车机响应就立即推进。共 6 次写入。
-     *   6 次全部走完后才回调 onAllSent()（此时才允许发 AppRnd）。
-     *
-     * 对照实验（同一台车 / 同一通道 / 帧字节与车机响应已逐项对齐）：
-     *   3.8.1 枚举：前置 **6 次写**（每帧两遍）→ AppRnd 拿到 8B 随机数（响应标志=01）✅
-     *   3.8.4 主流程：前置 **3 次写**（每帧一遍）→ AppRnd 回标志=00、数据全 ff ❌
-     *   （3.8.2 更少，只发 1 帧 Version → 同样失败）
-     *   ⇒ 差异**只有「每帧发两遍」这一处**。所以这里原样照搬：
-     *     **不做减法、不做任何"我觉得没必要"的删减** —— 这是踩过两次的坑。
-     */
-    private inner class HandshakePreSequence(
-        private val handler: Handler,
-        private val isAborted: () -> Boolean,
-        private val genFrame: (Int) -> ByteArray?,
-        private val sendFrame: (frame: ByteArray, noResponse: Boolean) -> Unit,
-        private val onLog: (String) -> Unit,
-        private val onAllSent: () -> Unit
-    ) {
-        private val names = arrayOf("WakeUp", "Version", "StatusInquiry")
-        private val token = Any()
-        private var step = 0          // 0..5 = 3 帧 × 2 遍写
-        private var waiting = false
-        private var cancelled = false
-        private var cached: ByteArray? = null
-
-        fun cancel() {
-            cancelled = true
-            waiting = false
-            handler.removeCallbacksAndMessages(token)
-        }
-
-        fun start() = sendCurrent()
-
-        /** 车机来响应时调用。返回 true = 该响应已被本序列消费掉（调用方不要再当业务帧解析）。 */
-        fun onVehicleResponse(data: ByteArray): Boolean {
-            if (cancelled || isAborted() || !waiting) return false
-            val frameName = names.getOrElse(step / 2) { "?" }
-            val round = if (step % 2 == 1) "无响应写" else "有响应写"
-            onLog("     ⬅ [前置 ${step + 1}/6] $frameName($round) 车机响应 ${data.size}B: " + data.joinToString("") { "%02x".format(it) })
-            waiting = false
-            advance()
-            return true
-        }
-
-        private fun onTimeout() {
-            if (cancelled || isAborted() || !waiting) return
-            val frameName = names.getOrElse(step / 2) { "?" }
-            onLog("     ⏱ [前置 ${step + 1}/6] $frameName 无响应（${FRAME_WAIT_MS}ms 超时），继续下一帧")
-            waiting = false
-            advance()
-        }
-
-        private fun advance() {
-            step++
-            sendCurrent()
-        }
-
-        private fun sendCurrent() {
-            if (cancelled || isAborted()) return
-            if (step >= 6) {
-                onLog("──── 前置序列完成（6 次写全部发出），开始发 AppRnd")
-                onAllSent()
-                return
-            }
-            val frameIdx = step / 2
-            val frameName = names[frameIdx]
-            val noResp = (step % 2 == 1)
-            val roundLabel = if (noResp) "无响应写" else "有响应写"
-            // 同一帧的两遍写共用同一份字节：偶数步（第一遍）时生成一次并缓存
-            if (step % 2 == 0) {
-                cached = try { genFrame(frameIdx) } catch (t: Throwable) {
-                    onLog("     ⚠ $frameName 生成异常(${t.javaClass.simpleName})")
-                    null
-                }
-            }
-            val frame = cached
-            if (frame == null || frame.isEmpty()) {
-                // 该帧生成不出来 → 连同它的第二遍一起跳过（保持序列形状）
-                onLog("     ⚠ $frameName 帧为空，跳过该帧的两遍写")
-                step += 2
-                sendCurrent()
-                return
-            }
-            onLog("──── [前置 ${step + 1}/6] 发送 $frameName($roundLabel) (${frame.size}B): " + frame.joinToString("") { "%02x".format(it) })
-            waiting = true
-            sendFrame(frame, noResp)
-            // 注意参数顺序：postDelayed(Runnable, Object token, long delayMillis)
-            handler.postDelayed({ onTimeout() }, token, FRAME_WAIT_MS)
-        }
-    }
-
-    /**
      * 智能验证并匹配该蓝牙设备是否为真正的BYD车钥匙硬件。
      * 过程：连接GATT -> 发现服务 -> 使能 notify(2902) -> 发送 AppRnd -> 验证车机是否回合法 VehicleRnd。
      * @return Result<Boolean> true 表示匹配验证通过，确认是真车钥匙！
@@ -519,30 +565,18 @@ class BydBleSignClient private constructor(private val context: Context) {
     }
 
     private suspend fun verifyVehicleHandshakeLocked(targetMac: String): Result<Boolean> = withContext(Dispatchers.IO) {
-        // ★ 3.14.79：老钥匙模式下，「握手验证」就用老钥匙握手本身 ——
-        //   车机回 0x21 E2 01（认证通过）即密码学证明"这确实是我的车"，与认车语义完全一致。
-        // ★★★ 3.14.91（2026-10-02 实机日志定位）：这里原来是 `.ifEmpty { "legacy" }` 且**没有**
-        //   车端协议族兜底 ⇒ `BLE_PROTO_MODE` 全项目零写入（恒为空）时，认车**永远**走 legacy。
-        //   而车是 DK（authBluetoothProtocol=1）⇒ 03:27 起 25 次 `模式=legacy`，认车这一关全废。
-        //   改为与控车路径**共用** CredentialManager.wantsDk() 同一判据。
-        val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
+        // 新老钥匙三条件（authBluetoothProtocol==1 && state==1 && dk 非空 ⇒ 新钥匙）
+        val carDkForHandshake = CredentialManager.get(CredentialManager.BLE_KA_KEY).trim()
         val carProtoForHandshake = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
-        // ★★★ 3.14.129（用户 2026-10-04 定案）：**只有「明确是老钥匙车」才走 legacy**
-        //   （判据见 CredentialManager.explicitlyLegacy）。
-        //   旧条件 `!wantsDk()` 在车端协议**未知**时也为 true ⇒ 对 **DK 车**误走 legacy 握手
-        //   ⇒ setBluetoothVersion(1) 污染车机会话 ⇒ 此后 DK 认证帧(2bd8)全被拒。
-        //   实机：19:16 一次误握手 ⇒ 19:17 起认证 40 次 0 成功，**重启 App 无效**，须重扫码恢复。
-        //   协议未知 → 不走 legacy，落到 DK 路径（干净失败，不污染）。
+        val carProtoStateForHandshake = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO_STATE).trim()
         val goLegacy = CredentialManager.explicitlyLegacy()
-        if (!goLegacy) {
-            writeDiag("──── 握手验证：非明确 legacy（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）" +
-                "→ 不走老钥匙握手，改走 DK 路径 ────")
-        }
+        writeDiag("──── 握手验证（纯 so）：authBluetoothProtocol=${carProtoForHandshake.ifEmpty { "(未知)" }} " +
+            "state=${carProtoStateForHandshake.ifEmpty { "(未知)" }} dk=${if (carDkForHandshake.isEmpty()) "无" else "有"} " +
+            "→ ${if (goLegacy) "老钥匙" else "新钥匙"} ────")
         if (goLegacy && LegacyBleFrames.resolveLogin(context) != null) {
-            writeDiag("──── 握手验证：老钥匙(legacy/CRC) 模式=${protoMode.ifEmpty { "auto" }}" +
-                "（车端协议=${carProtoForHandshake.ifEmpty { "(未知)" }}）────")
             return@withContext legacyHandshakeLocked(targetMac)
         }
+
         val adapter = bluetoothAdapter ?: return@withContext Result.failure(Exception("蓝牙不可用"))
         if (!adapter.isEnabled) return@withContext Result.failure(Exception("蓝牙未开启"))
 
@@ -550,21 +584,20 @@ class BydBleSignClient private constructor(private val context: Context) {
             val handler = Handler(Looper.getMainLooper())
             var isResumed = false
             var testGatt: BluetoothGatt? = null
+            var authStarted = false
+            var session: BleAuthSession? = null
+            var rxSink: ((ByteArray) -> Unit)? = null
+            val assembler = BleFrameAssembler()
             var sChar: BluetoothGattCharacteristic? = null
-            var rChar: BluetoothGattCharacteristic? = null
-            // ★★★ 3.8.5：自检路径与解锁路径**共用同一个前置序列驱动器**，
-            //   保证两条路子不会再出现"只改一半"的分叉（3.8.3 就吃过这个亏）。
-            // ★ 3.8.6：前置序列已全部移除（官方流程就是"连接后第一步发 AppRnd"）
 
             fun finish(res: Result<Boolean>) {
-                if (!isResumed) {
-                    isResumed = true
-                    try {
-                        testGatt?.disconnect()
-                        testGatt?.close()
-                    } catch (_: Exception) {}
-                    continuation.resume(res)
-                }
+                if (isResumed) return
+                isResumed = true
+                try { session?.cancel() } catch (_: Throwable) {}
+                try { handler.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
+                try { testGatt?.disconnect() } catch (_: Exception) {}
+                try { testGatt?.close() } catch (_: Exception) {}
+                continuation.resume(res)
             }
 
             val timeoutRunnable = Runnable {
@@ -572,112 +605,51 @@ class BydBleSignClient private constructor(private val context: Context) {
             }
             handler.postDelayed(timeoutRunnable, TIMEOUT_MS)
 
-            /**
-             * 按 3.8.1 枚举的方式写帧：**每次都显式指定 writeType**。
-             * 注意 WRITE_TYPE_NO_RESPONSE 会"粘"在特征对象上，不重设就会污染后续写入。
-             */
-            fun writeFrame(frame: ByteArray, noResponse: Boolean) {
-                val sc = sChar ?: return
-                sc.writeType = if (noResponse) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                               else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                sc.value = frame
-                val ok = testGatt?.writeCharacteristic(sc) ?: false
-                if (!ok) writeDiag("     ⚠ writeCharacteristic 返回 false（上一笔 GATT 操作还没完成？）")
-            }
-
-            /**
-             * ★★★ 3.8.7：把一段字节按 a55a…f5fa 帧边界切成独立的 BLE 写。
-             *   抓包证实：官方对**每一个命令帧单独 writeCharacteristic**（2201/2bd8/2ad6 各一条 20B 写），
-             *   而不是把整串一次性 write。若 createAppRndFrame() 返回多帧，必须切开逐帧发。
-             */
-            fun splitFrames(buf: ByteArray): List<ByteArray> {
-                val out = ArrayList<ByteArray>()
-                var i = 0
-                while (i + 1 < buf.size) {
-                    // 找帧头 a5 5a
-                    if (buf[i] == 0xa5.toByte() && buf[i + 1] == 0x5a.toByte()) {
-                        // 找帧尾 f5 fa
-                        var e = i + 2
-                        var end = -1
-                        while (e + 1 < buf.size) {
-                            if (buf[e] == 0xf5.toByte() && buf[e + 1] == 0xfa.toByte()) { end = e + 2; break }
-                            e++
-                        }
-                        if (end > 0) { out.add(buf.copyOfRange(i, end)); i = end; continue }
+            /** 握手入口：帧全部由 so 生成，原样整条写出（不切帧/不改帧/不重算校验）。 */
+            fun startAuth(g: BluetoothGatt) {
+                if (authStarted) return
+                authStarted = true
+                val io = object : BleAuthIo {
+                    override fun write(frame: ByteArray) {
+                        val sc = sChar ?: return
+                        try {
+                            sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                            sc.value = frame
+                            g.writeCharacteristic(sc)
+                        } catch (_: Throwable) {}
                     }
-                    i++
+                    override fun attachRx(listener: (ByteArray) -> Unit) { rxSink = listener }
+                    override fun detachRx() { rxSink = null }
                 }
-                if (out.isEmpty() && buf.isNotEmpty()) out.add(buf) // 找不到帧边界就整段发
-                return out
+                val sess = BleAuthSession(
+                    io, handler,
+                    { writeDiag("   · $it") },
+                    { ok, detail ->
+                        if (ok) {
+                            writeDiag("   ✓✓ 握手验证通过（$detail）")
+                            finish(Result.success(true))
+                        } else {
+                            finish(Result.failure(Exception("蓝牙握手未通过：$detail")))
+                        }
+                    }
+                )
+                session = sess
+                sess.start(
+                    carDkForHandshake.ifEmpty { null },
+                    carProtoForHandshake.toIntOrNull(),
+                    carProtoStateForHandshake.toIntOrNull(),
+                    (keyNoByte().toLong() and 0xFFL),
+                    null, null
+                )
             }
-
-            /**
-             * ★ 3.9.37（2026-09-23）：AppRnd 帧 [11] 受理开关修正。
-             *
-             * 对 4 个 btsnoop 全量反证，零反例：
-             *   [11]=0x40 → 车机 a55a2ad6 flag=00、body 全 ff（拒绝），17/17
-             *   [11]=0x00 → 车机 a55a2ad6 flag=01 + 8B 有效随机数（受理），24/24
-             * so 的 createAppRndFrame() 固定吐 0x40 —— 这就是历次失败的唯一根因。
-             * btsnoop_hci_260919_131348.log 里自研 App 曾成功 3 次，那 3 次的 [11] 全是 0x00。
-             *
-             * ⛔ 旧注释「so 会自动把 idx11 设成 0」是错的，已作废 —— 必须手动改写并重算 CRC。
-             */
-            fun fixAppRndFlag(frame: ByteArray): ByteArray {
-                if (frame.size < 20) return frame
-                if (frame[0] != 0x5a.toByte() || frame[1] != 0xa5.toByte()) return frame
-                if (frame[2] != 0xd6.toByte()) return frame              // 只处理 AppRnd（cmd = d6xx）
-                if (frame[11] == 0x00.toByte()) {
-                    writeDiag("   ✓ AppRnd[11] 已是 0x00，无需修正")
-                    return frame
-                }
-                writeDiag("   ★ 修正 AppRnd[11] 0x%02x → 0x00，重算 CRC8(frame[0:17])".format(frame[11].toInt() and 0xff))
-                val f = frame.copyOf()
-                f[11] = 0x00
-                f[17] = crc8(f, 17).toByte()
-                writeDiag("     修正前 ${frame.joinToString("") { "%02x".format(it) }}")
-                writeDiag("     修正后 ${f.joinToString("") { "%02x".format(it) }}")
-                return f
-            }
-
-            fun sendAppRnd(gatt: BluetoothGatt) {
-                val sc = sChar
-                if (sc == null) {
-                    finish(Result.failure(Exception("无可用写特征（车控服务匹配失败）")))
-                    return
-                }
-                val appRnd = try {
-                    BtJniUtils.createAppRndFrame(0.toByte())
-                } catch (t: Throwable) {
-                    finish(Result.failure(Exception("createAppRndFrame 异常: ${t.javaClass.simpleName}: ${t.message}")))
-                    return
-                }
-                if (appRnd == null || appRnd.isEmpty()) {
-                    finish(Result.failure(Exception("createAppRndFrame 返回空帧")))
-                    return
-                }
-                writeDiag(">> AppRnd 原始返回 ${appRnd.size} 字节: " + appRnd.joinToString("") { "%02x".format(it) })
-                // ★ 按帧边界切开，逐帧独立写 —— 与官方一致
-                // ★ 3.9.37：每帧过一遍 [11] 修正（AppRnd 必须 [11]=0x00，否则车机必拒）
-                val frames = splitFrames(appRnd).map { fixAppRndFlag(it) }
-                writeDiag("   切出 ${frames.size} 帧，逐帧发送：")
-                frames.forEachIndexed { idx, fr ->
-                    val cmd = if (fr.size >= 4) "%02x%02x".format(fr[2], fr[3]) else "??"
-                    writeDiag("     [$idx] cmd=$cmd ${fr.size}B ${fr.joinToString("") { "%02x".format(it) }}")
-                    writeFrame(fr, noResponse = false)
-                }
-            }
-
-            // ★ 3.8.6：前置序列已删除 —— 官方 SDK 注释明确写 createAppRndFrame 是"连接后第一步发出"，
-            //   而 3.8.1~3.8.5 实测的三种前置组合（1 帧 / 3 帧 / 3 帧×2 遍）**全部失败**，该方向已证伪。
-            //   旧实现（HandshakePreSequence 类）保留仅为留档，主流程不再调用。
 
             try {
                 val dev = adapter.getRemoteDevice(targetMac)
-                // ★ TRANSPORT_LE 强制纯 BLE，绝不调车机免提电话(HFP)
                 testGatt = dev.connectGatt(context, false, object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
                             writeDiag("已连接车机 GATT: ${gatt.device.address}")
+                            try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
                             gatt.discoverServices()
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             writeDiag("车机 GATT 断开 (status=$status)")
@@ -691,101 +663,44 @@ class BydBleSignClient private constructor(private val context: Context) {
                             return
                         }
                         logServices(gatt)
-
                         val ch = pickChannels(gatt)
                         if (ch == null) {
                             finish(Result.failure(Exception("无匹配车控通道（已打印全部 UUID 到诊断）")))
                             return
                         }
                         sChar = ch.send
-                        rChar = ch.recv
-
-                        if (rChar != null) {
-                            gatt.setCharacteristicNotification(rChar, true)
-                            val desc = rChar!!.getDescriptor(CLIENT_CONFIG_UUID)
-                            if (desc != null) {
-                                desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                writeDiag(">> 写 2902 描述符以使能 notify ...")
-                                gatt.writeDescriptor(desc)
-                                // ★ 关键：不在这里发 AppRnd！等 onDescriptorWrite 回调成功后再发
-                            } else {
-                                writeDiag("recv 特征无 2902 描述符，直接走前置序列")
-                                sendAppRnd(gatt)
-                            }
+                        val r = ch.recv
+                        if (r == null) {
+                            writeDiag("无 notify 特征，直接开始握手")
+                            startAuth(gatt)
+                            return
+                        }
+                        gatt.setCharacteristicNotification(r, true)
+                        val desc = r.getDescriptor(CLIENT_CONFIG_UUID)
+                        if (desc == null) {
+                            writeDiag("recv 特征无 2902 描述符，直接开始握手")
+                            startAuth(gatt)
                         } else {
-                            writeDiag("无 notify 特征，直接走前置序列")
-                            sendAppRnd(gatt)
+                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            writeDiag(">> 写 2902 描述符以使能 notify ...")
+                            gatt.writeDescriptor(desc)
                         }
                     }
 
                     override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                        writeDiag("<< 2902 描述符写入结果 status=$status —— 开始自检前置序列（3.8.1 同款：3 帧×2 遍=6 次写）")
-                        // 无论成功与否都尝试（部分车机不严格校验 2902）
-                        sendAppRnd(gatt)
+                        writeDiag("<< 2902 描述符写入结果 status=$status —— 开始握手")
+                        startAuth(gatt)
                     }
 
                     override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
                         val data = characteristic.value ?: return
-                        // ★ 3.8.5：前置序列进行中 → 响应先由驱动器消费，不计入业务解析
-                        // 3.8.6：不再有前置序列，车机响应直接进业务解析
-                        // ★ 3.7.0：补输出缓冲（so 内部是 (in, out) 两个缓冲）+ 先落盘原始帧
                         writeDiag("<< 原始帧 ${data.size}B: " + data.take(64).joinToString("") { "%02x".format(it) } + if (data.size > 64) "…" else "")
-
-                        // ★★★ 2026-09-26 修复（用户报「日志显示握手通过、自动绑定了钥匙，
-                        //   但随后解锁没反应」）：
-                        //   旧代码对**任何**下行帧都喂 parseVehicleRndFrame，只看 so 回填的
-                        //   mCarRandomData 是否非空就判「握手成功」—— 于是
-                        //     · 2bd8 / 3d00 这类**不含 vRnd**的帧被喂进去；若 so 返回非空，
-                        //       就被误判成"拿到 VehicleRnd"；
-                        //     · 更糟的是车机**拒绝**帧（2ad6 data[4]=0x00、数据段全 ff）
-                        //       里的 ff ff … 也可能被当随机数回填 → 把「车机拒绝」误报成
-                        //       「握手通过」，于是把一个**没有验证成功**的 MAC 绑定下来。
-                        //   正解（skill 里的抓包实证：0x40→拒绝 17/17，0x00→受理 24/24）：
-                        //   只有 a5 5a **2a d6** 且 data[4]==0x01 才算「受理」，
-                        //   此时 data[5..12] 才是有效 vRnd。
-                        if (data.size < 5 || data[0] != 0xa5.toByte() || data[1] != 0x5a.toByte()) {
-                            writeDiag("   · 非 a55a 下行帧，忽略")
-                            return
-                        }
-                        if (data[2] != 0x2a.toByte() || data[3] != 0xd6.toByte()) {
-                            val dcmd0 = "%02x%02x".format(data[2], data[3])
-                            val fl = data[4].toInt() and 0xff
-                            val hint = when (dcmd0) {
-                                "2bd8" -> "（状态帧 flag=%02x —— %s）".format(
-                                    fl, if (fl == 0x01) "已进入控车阶段" else "未唤醒/初始化阶段")
-                                "3d00" -> "（执行确认帧，握手阶段不需要）"
-                                "2201" -> "（身份帧）"
-                                "24e5" -> "（认证结果帧）"
-                                else -> ""
-                            }
-                            writeDiag("   · 下行帧 $dcmd0 不是 2ad6 受理帧，不参与握手判定 $hint")
-                            return
-                        }
-                        // ★ 3.9.27：第 1 参改传状态对象 BtcBlueToothKeyStatInfo，第 2 参传帧（去 a55a 头）
-                        val accepted = data[4] == 0x01.toByte()
-                        val statInfo = BtcBlueToothKeyStatInfo()
-                        // ★ 3.9.30：返回类型 byte[] → int（so 返回 w0=1/0 状态码），
-                        //   vRnd 从 statInfo.mCarRandomData 读（so 写进对象的字段）。
-                        val retCode = BtJniUtils.parseVehicleRndFrame(statInfo, data.copyOfRange(2, minOf(18, data.size)))
-                        val carRand = statInfo.mCarRandomData
-                        writeDiag("   parse -> ret=$retCode" +
-                            "  mCarRandomData=" + (carRand?.take(32)?.joinToString("") { "%02x".format(it) } ?: "null") +
-                            "  mKeyState=" + String.format("%02x", statInfo.mKeyState))
-                        writeDiag("   " + (if (accepted)
-                            "✓ 车机受理 2ad6（data[4]=0x01）"
-                        else
-                            "✗ 车机**拒绝**了 AppRnd（data[4]=0x00，数据段全 ff）—— 不是本车，或钥匙材料没激活"))
-                        val vRnd = carRand
-                        // ★★★ 受理 + 有随机数，两个条件都满足才算真握手成功。
-                        if (accepted && vRnd != null && vRnd.isNotEmpty()) {
-                            writeDiag("<< 收到 VehicleRnd (${vRnd.size} 字节) —— 握手第一步成功！")
-                            handler.removeCallbacks(timeoutRunnable)
-                            finish(Result.success(true))
-                        }
+                        // 拼帧 → 16B payload → 整块喂 so（认证会话消费）
+                        val sink = rxSink ?: return
+                        for (p in assembler.feed(data)) sink(p)
                     }
                 }, BluetoothDevice.TRANSPORT_LE)
             } catch (t: Throwable) {
-                handler.removeCallbacks(timeoutRunnable)
                 finish(Result.failure(t))
             }
         }
@@ -802,8 +717,44 @@ class BydBleSignClient private constructor(private val context: Context) {
      *   绝不排队、绝不和这条抢连接 —— 这是「蓝牙控制慢」的根治点。
      */
     @SuppressLint("MissingPermission")
-    suspend fun executeSignedCommand(targetMac: String, cmdCode: Int): Result<String> =
-        gattMutex.withLock {
+    suspend fun executeSignedCommand(targetMac: String, cmdCode: Int): Result<String> {
+        // ★★★ 3.16.78（用户 2026-10-21）——**方向反转：能复用就绝不新建**。
+        //
+        // 用户原话：「不应该让控制指令走正在连接中的路吗？这条路是唯一认证的呀。为什么非要断掉重新连？」
+        //
+        // 3.16.77 曾在这里**无条件** `yieldToExternal()`（主动断长连接 + 暂停重连 12s），方向反了 ——
+        // 那是让「长连接给新建连接让路」。后果三条：
+        //   ① 已认证的快路径（复用，几十毫秒）被主动毁掉；
+        //   ② 让路期 12s 内 BleDirectSession 一律非 LIVE ⇒ WebBridge 的 bleLive 门控判"蓝牙没连"
+        //      ⇒ 之后所有手动控车直接跳云端（用户实测「第一次能锁、后面强制走云端」）；
+        //   ③ 新建连接要 MTU + 服务发现 + 认证 1.5~3s，还吃车机「未认证连接 24s 清理墙」配额。
+        //
+        // 现在三段式：
+        //   ① LIVE        → 直接复用 sendCommand（唯一认证过的快路径）；
+        //   ② 连接/认证中  → 等它就绪（≤ DIRECT_READY_WAIT_MS）再复用，**绝不打断**；
+        //   ③ 压根没在跑   → 才走下面的新建连接。
+        // 复用失败（回执超时 / 假 LIVE）仍落回新建连接重发 —— 兜底不丢，功能不焊死。
+        try {
+            val tag = "[签名] cmd=0x%02x".format(cmdCode and 0xFF)
+            if (!BleDirectSession.isLive() && BleDirectSession.isRunning()) {
+                // 正在连接 / 认证中：等它，不要 stop()、不要抢。认证中的连接是最贵的资产。
+                val until = System.currentTimeMillis() + DIRECT_READY_WAIT_MS
+                while (System.currentTimeMillis() < until && !BleDirectSession.isLive()) {
+                    delay(120L)
+                }
+                if (!BleDirectSession.isLive()) {
+                    com.qinl.car.pub.AppLog.add("$tag 等 ${DIRECT_READY_WAIT_MS}ms 长连接仍未就绪 → 改新建连接")
+                }
+            }
+            if (BleDirectSession.isLive()) {
+                com.qinl.car.pub.AppLog.add("$tag 长连接 LIVE → 复用直连发送（不新建连接）")
+                val r = BleDirectSession.sendCommand(cmdCode)
+                if (r.isSuccess) return r
+                com.qinl.car.pub.AppLog.add("$tag 复用失败（${r.exceptionOrNull()?.message ?: "?"}）→ 回落新建连接重发")
+            }
+        } catch (_: Throwable) {
+        }
+        return gattMutex.withLock {
             gattBusy = true
             try {
                 executeSignedCommandLocked(targetMac, cmdCode)
@@ -811,6 +762,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                 gattBusy = false
             }
         }
+    }
 
     @SuppressLint("MissingPermission")
     private suspend fun executeSignedCommandLocked(targetMac: String, cmdCode: Int): Result<String> = withContext(Dispatchers.IO) {
@@ -832,32 +784,25 @@ class BydBleSignClient private constructor(private val context: Context) {
             writeDiag("   ⚠ 申请 WakeLock 失败：" + t.javaClass.simpleName + ": " + t.message +
                 " —— 息屏后控车可能超时（检查 AndroidManifest 的 WAKE_LOCK 权限）")
         }
-        // ★★★ 3.14.79：**老钥匙（legacy/CRC）链路优先**。
-        //   原由（用户 2026-10-01「官方 App 只登录就能蓝牙解锁，为什么我们非走手表」）：
-        //   官方 BydAutoKey 3.45.7 的 BLE 控车第 3 条优先路 = `ctrlProtocol==1 && crcReady()`
-        //   → `ctrlFrameCrc(cmd, seq, uid11, pwd14)`，**只要手机号+密码**，不要 dk、不要扫码；
-        //   其抓包实证（BleGoldenTranscript SES_A）也确实是老钥匙握手
-        //   （版本帧 → KA 帧 → UserId 帧 → Pwd 帧 → 认证 0x21E2=01）。
-        //   而本机那条 **DK（手表钥匙）路径**依赖的 dk 只有扫码才拿得到，正是死路。
-        //   ⇒ 默认走老钥匙；只有显式把 BLE_PROTO_MODE 设成 "dk" 时才回旧路。
-        // ★★★ 3.14.88：**按车端上报的协议族自动选路**。
-        //   官方 autokey 的判据（BydWatchLogin / BydBle）：
-        //     `isOldKeyProtocol(protocol)` ⇒ 0 = 老钥匙（密码认证），非 0 = **新钥匙 / DK**。
-        //   我们这台车云端 `bt.state` 里的 `authBluetoothProtocol=1` ⇒ 是 DK 车。
-        //   但 3.14.79 起把这条判据丢了，只要"有账号密码"就**永远**走老钥匙 —— 逐条日志证实
-        //   `bluetoothSynState=0`(密钥材料未同步到本机) 且 UserId/Pwd 帧车机**零应答**。
-        //   ⇒ 车端协议族是 DK 时，必须走 DK 链，否则再怎么调老钥匙都是白费。
+        // ★★★ 3.16.x（2026-10-15 定案）：走哪条握手由 explicitlyLegacy() 按**手表端三条件**决定
+        //   （authBluetoothProtocol==1 && authBluetoothProtocolState==1 && dk非空 ⇒ 新钥匙；
+        //     任一不中 ⇒ 老钥匙）。三个字段全部来自云端同一次扫码/登录下发，不猜、不降级。
+        //   实测定性：PLATE_0001 proto=1+state=1+dk ⇒ 新钥匙；PLATE_0010 state 未下发 ⇒ 老钥匙。
         val protoMode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE).trim()
         val carProto = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()
-        val carIsDk = carProto.isNotEmpty() && carProto != "0"
-        // ★ 3.14.91：与认车路径共用判据（原来这里是单独一份）。
+        val carProtoState = CredentialManager.get(CredentialManager.BLE_AUTH_PROTO_STATE).trim()
+        val carDk = CredentialManager.get(CredentialManager.BLE_KA_KEY).trim()
+        // ★★★ 3.16.x：carIsDk = isNewBtKeyAuthMode()（三条件全中），与 legacy 入口严格互斥。
+        val carIsDk = CredentialManager.isNewBtKeyAuthMode()
         // ★★★ 3.14.129：入口从 `!wantsDk()` 改为 `explicitlyLegacy()` —— **协议未知时不再误走 legacy**
         //   （旧条件在协议未知时为 true ⇒ 对 DK 车走 legacy ⇒ setBluetoothVersion(1) 污染车机会话，
         //    后果见认车路径同款注释 / 记忆 qinl-dk-legacy-pollution.md）。
         val goLegacy = CredentialManager.explicitlyLegacy()
-        writeDiag("──── 协议选择：车端 authBluetoothProtocol=${carProto.ifEmpty { "(未知)" }} " +
-            "⇒ ${if (carIsDk) "DK 新钥匙" else if (goLegacy) "老钥匙(legacy/CRC)" else "(未知→按DK走)"}；" +
-            "本机开关=$protoMode → ${if (goLegacy) "legacy" else "DK"} ────")
+        writeDiag("──── 协议选择（新老钥匙三条件）：authBluetoothProtocol=${carProto.ifEmpty { "(未知)" }} " +
+            "authBluetoothProtocolState=${carProtoState.ifEmpty { "(未知)" }} " +
+            "dk=${if (carDk.isEmpty()) "无" else "有"} " +
+            "⇒ 本次走${if (goLegacy) "老钥匙" else "新钥匙"}链路（开关=${if (protoMode.isBlank()) "auto" else "已设置"}）；" +
+            "车端族=${if (carIsDk) "DK 新钥匙" else "老钥匙"} ────")
         if (goLegacy && LegacyBleFrames.resolveLogin(context) != null) {
             return@withContext executeLegacyLocked(targetMac, cmdCode)
         }
@@ -868,16 +813,31 @@ class BydBleSignClient private constructor(private val context: Context) {
             //   只看到「连接 GATT → 2ad6 受理 → 收到 VehicleRnd」循环却始终没有认证帧，
             //   完全看不出是"没钥匙"。现在必须把原因写进日志。
             writeDiag("✗ 本机没有蓝牙钥匙（未扫码授权）→ 不发认证帧、不下控车指令。" +
-                "请先点「扫码授权钥匙」拿到真实 dk。")
-            return@withContext Result.failure(Exception("蓝牙数字钥匙未激活，请先点「扫码授权钥匙」"))
+                "请到设置页填好比亚迪账号密码并保存（App 会自动获取钥匙）。")
+            return@withContext Result.failure(Exception("蓝牙数字钥匙未激活，请到设置页填好比亚迪账号密码并保存（App 会自动获取钥匙）"))
         }
 
-        // ★ 3.14.5：不再调白盒 so 的 activateBleKey/createAuthenticationFrame ——
-        //   认证/车控帧全部改用官方手表端纯软件算法（WatchBleCrypto，照 watchkit §2.6 搬）。
+        // ★ 3.14.5：不再调白盒 so 的 activateBleKey —— 认证/车控帧改按协议族选路
+        //   （3.15.116 修正，见 sendAuthFrame：DK 车走原厂 so，legacy 走软件手表算法）。
         //   3.14.4 日志证明：so 激活全通（428 字符往返自检过、createAuthenticationFrame 出 20B）
-        //   车机仍 2bd8 60 —— 是帧的**算法**不对，不是材料不对。
-        writeDiag("──── 认证/车控改用官方手表端纯软件算法（3.14.5）────")
-        writeDiag("   · 算法自检: " + (WatchBleCrypto.selfTest() ?: "通过"))
+        //   车机仍 2bd8 60 —— 是帧的**算法 + 协议版本**不对，不是材料不对。
+        writeDiag("──── 认证/车控按协议族选路（车端族=${if (carIsDk) "DK 新钥匙" else "标准/legacy"}）────")
+        // ★★★ 3.16.x（2026-10-15，按官方序列重写）：so 协议版本在握手**入口**统一设置，
+        //   与官方握手入口序列逐字同款：
+        //     新钥匙(DK) → setBluetoothVersion(getBleTransitionProtocol())
+        //     老钥匙     → setBluetoothVersion(getBleProtocol())
+        //   紧接着 clearVerifyCode()。so 是进程级全局有状态黑盒，协议版本决定它内部
+        //   造帧走哪套密钥/格式 —— 必须在任何 create*Frame 之前设好。
+        //   ⚠ 历史教训（10-14/10-15 反复）：曾按「软件帧不设协议版本」做过特殊处理，
+        //     那是把单点实证凌驾于官方序列之上的臆断，已废除。
+        try {
+            val ver = if (carIsDk) BtJniUtils.getBleTransitionProtocol() else BtJniUtils.getBleProtocol()
+            val r = BtJniUtils.setBluetoothVersion(ver)
+            BtJniUtils.clearVerifyCode()
+            writeDiag("   · so 协议版本 → $ver（${if (carIsDk) "DK 过渡协议 getBleTransitionProtocol" else "标准协议 getBleProtocol"}，setBluetoothVersion 返回 $r）+ clearVerifyCode ✅")
+        } catch (t: Throwable) {
+            writeDiag("   ⚠ setBluetoothVersion 异常：${t.javaClass.simpleName}: ${t.message}")
+        }
 
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
@@ -894,34 +854,48 @@ class BydBleSignClient private constructor(private val context: Context) {
             var sendChar: BluetoothGattCharacteristic? = null
             var recvChar: BluetoothGattCharacteristic? = null
             var isHandshakeDone = false
+            // ★★★ 3.16.x（2026-10-15，按参考实现接线）：DK 握手改走 BleAuthSession。
+            //   收帧一律先过帧重组器（20B → crc8 校验 → 16B payload），再交给 so 解析；
+            //   软件侧不再切帧/改帧/重算 CRC。
+            val frameAssembler = BleFrameAssembler()
+            var authRxSink: ((ByteArray) -> Unit)? = null
+            var authStarted = false
             // ★ 3.7.1：握手阶段标记 —— 发出 AuthKa 之前只期待 VehicleRnd，之后才期待 authResult。
             //   3.7.0 实测发现：VehicleRnd 解析失败时，同一帧又被当成 authResult 解析了一次
             //   （日志里同一条 hex 出现两遍），既误导判断也可能误触发流程，故显式分阶段。
-            var sentAuthKa = false
-            // ★★★ 3.8.5：★实测确认的握手前置序列（3.8.1 成功配方，逐项对齐后照搬）★
-            //   3.8.1 枚举实验（同一台车、同一通道、同样的帧字节）：
-            //     AppRnd 之前车机先后收到 WakeUp×2 → Version×2 → StatusInquiry×2（共 6 次写入）
-            //     → AppRnd 响应 a55a2ad6【01】ff12cd13c79de9ad01ffffffd2f5fa
-            //       （标志=01，含 8 字节数据；第二轮同位置为 eccac82b6f7ec59c，
-            //        **两轮互不相同** → 确实是车机新生成的随机数 VehicleRnd）
-            //   失败反例（帧字节/车机响应/写方式/间隔都已逐项比对，差异只有"每帧写几遍"）：
-            //     3.8.4 主流程：每帧只写 1 遍（共 3 次写）→ AppRnd 回标志=00、数据全 ff ❌
-            //     3.8.2 主流程：只发 1 帧 Version（共 1 次写）→ 同样标志=00 ❌
-            //   ⇒ 结论：前置序列既要**顺序完整**（3 帧），又要**每帧发两遍**（有响应写+无响应写）。
-            //     一个都不能减 —— 这是踩过两次的坑。
-            var sentAppRnd = false
-            // ★ 3.8.5：前置序列驱动器（与自检路径共用同一个类，避免两条路再次分叉）
-            // ★ 3.8.6：前置序列已全部移除（官方流程就是"连接后第一步发 AppRnd"）
-            // ★ 3.8.5：AppRnd 已发次数。第一遍若仍回标志=00，补发第二遍（3.8.1 枚举里第 7、8 次写双双成功）
-            var appRndRound = 0
-            // ★★★ 3.9.43（破案44，btsnoop 实证）：官方握手 = 「反复发 AppRnd，直到车机回 2ad6 01+8B vRnd」。
-            //   实证 btsnoop_hci_260919_035449：AppRnd→2ad6 00 → AppRnd→2ad6 00 → AppRnd→2ad6 01+vRnd → CTRL→2bd8 01 ✓
-            //   车机前几轮回 00 属正常"未就绪"，必须重试，不能判失败。
-            val MAX_APPRND_RETRY = 8
+
+            // ★★★ 3.16.68（PLATE_0001 01:32:48 现场）：GATT 操作**串行化** —— MTU 与 discoverServices 不许并发。
+            //   Android 的 GATT 同一时刻只允许一个 pending 操作。requestMtu() 还没回调就调
+            //   discoverServices()，后者会被丢弃 / 回到空表，MTU 也跟着 status=133。
+            //   现象链：服务表 0 个服务 → 「未找到车控通道」→ 关车窗失败 → 联动链短路
+            //          → 锁车重试成功、**关车窗永久丢失**（10171ms，`关车窗✗ → 锁车✓`）。
+            //   改法：CONNECTED 只发 requestMtu；服务发现由 onMtuChanged 触发；
+            //        MTU 回调不来（部分机型不回调）由 DISC_TIMEOUT_MS 兜底强拉。
+            //   ★ **全程仍是同一条 GATT 会话 —— 不新增连接、不碰扫描配额。**
+            var discoveryKicked = false
+            var discRetry = 0
+            var discTimeout: Runnable? = null
+            fun kickDiscovery(g: BluetoothGatt, why: String) {
+                if (discoveryKicked) return
+                discoveryKicked = true
+                discTimeout?.let { handler.removeCallbacks(it) }
+                writeDiag(">> 拉服务表（$why）")
+                try {
+                    g.discoverServices()
+                } catch (t: Throwable) {
+                    writeDiag("⚠ discoverServices 异常：${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+            discTimeout = Runnable {
+                currentGatt?.let { kickDiscovery(it, "MTU 回调 ${DISC_TIMEOUT_MS}ms 未到 → 兜底强拉") }
+            }
 
             fun finishOnce(result: Result<String>) {
                 if (!isResumed) {
                     isResumed = true
+                    try {
+                        discTimeout?.let { handler.removeCallbacks(it) }
+                    } catch (_: Throwable) {}
                     try {
                         currentGatt?.disconnect()
                         currentGatt?.close()
@@ -936,24 +910,6 @@ class BydBleSignClient private constructor(private val context: Context) {
             }
             handler.postDelayed(timeoutRunnable, TIMEOUT_MS)
 
-            /** ★ 3.8.7：按 a55a…f5fa 帧边界切段，逐帧独立 write（与官方一致）。 */
-            fun splitFrames(buf: ByteArray): List<ByteArray> {
-                val out = ArrayList<ByteArray>()
-                var i = 0
-                while (i + 1 < buf.size) {
-                    if (buf[i] == 0xa5.toByte() && buf[i + 1] == 0x5a.toByte()) {
-                        var e = i + 2; var end = -1
-                        while (e + 1 < buf.size) {
-                            if (buf[e] == 0xf5.toByte() && buf[e + 1] == 0xfa.toByte()) { end = e + 2; break }
-                            e++
-                        }
-                        if (end > 0) { out.add(buf.copyOfRange(i, end)); i = end; continue }
-                    }
-                    i++
-                }
-                if (out.isEmpty() && buf.isNotEmpty()) out.add(buf)
-                return out
-            }
 
             val sendQueue = java.util.concurrent.ConcurrentLinkedQueue<Pair<ByteArray, String>>()
             var isWriting = false
@@ -992,71 +948,60 @@ class BydBleSignClient private constructor(private val context: Context) {
                 pumpQueue()
             }
 
-            var appRndBytes: ByteArray? = null
             var gotConfirm = false
+            // ★ 3.16.56：收到 result=1 后延迟收尾（CTRL_HOLD_MS）的防重入标记。
+            //   车机可能连发两帧 0x24（重放/订阅重放），只允许调度一次延迟收尾。
+            var exitHoldScheduled = false
             var ctrlSent = false
-            // ★ 2026-09-26：认证步的进度标记与认证帧缓存（见 sendAuthFrame 的说明）
-            var authSent = false
-            var authFrameBytes: ByteArray? = null
-            var downLinkLog = ""
-            // ★★★ 3.9.21：车机 2ad6 帧缓存 —— 官方控制帧(5bb5 密文)每次都不同，
-            //   而我们的永远固定 5bb53950...。根因：so 的 createCtrlCmdFrameWithUserInfo
-            //   内部依赖 VehicleRnd（车机随机数），该值由 parseVehicleRndFrame 喂进 so
-            //   全局状态；我们从未喂过，故 so 走固定/空 vRnd 分支 → 控制帧恒定 → 车机不认。
-            var vehicleRndFrame: ByteArray? = null
-
-            // ★★★ 3.14.5：官方手表端纯软件会话态（照 watchkit §2.6 搬，不再依赖白盒 so）。
-            //   appRandom8 = 本机 AppRnd 帧里的 8 字节随机数（so 生成的帧 [3..11)）；
-            //   carRandom8 = 车机 2ad6 受理帧里的 8 字节随机数（data[5..13)）。
-            //   认证帧/车控帧 = WatchBleCrypto 用 dk + 这两个随机数纯软件构造。
-            var sessionAppRnd: ByteArray? = null
-            var sessionCarRnd: ByteArray? = null
-            var ctrlCounter = 1   // ctrl 帧计数器（BE16 进 DATA；官方车控 DATA=e5‖cmd‖counter‖ff×8）
+            // ★ 3.16.88：控制帧**实际写出**的时刻。只认这之后的 0x3D（见 ingestCarCondition 调用点）
+            var ctrlSentAt = 0L
+            var ctrlCounter = 1                        // 车控帧计数器（DATA 里的 counter，BE16，从 1 起）
+            var dkSess: BleAuthSession? = null         // DK 会话引用（认证后取会话随机数给控制帧）
 
 
             /**
-             * ★★★ 3.14.5 重写：控制帧改为 **官方手表端纯软件构造**（watchkit §2.6/§2.7）。
-             *   DATA = e5 ‖ cmd ‖ counter(BE16) ‖ ff×8；cmd=0x05 解锁 / 0x07 上锁（真机标定）。
-             *   不再走 so 的 createCtrlCmdFrameWithUserInfo —— 那是 DiLink 手机 App 链路，
-             *   而扫码授权拿到的是手表端钥匙，车端期待的是手表端算法的帧。
+             * 控制帧 = so 的 getCmdCtrlCode(functionId) → createCtrlCmdFrameLocal(cmd)。
+             * （与参考实现 OfficialBtKeyUtils.functionId2BtFrameArray 逐字同款）
              */
             fun sendCtrlFrame(tag: String) {
                 if (ctrlSent) return
-                val dkBytes = try { keyMgr.getKaBytes() } catch (t: Throwable) { null }
-                if (dkBytes == null || dkBytes.isEmpty()) {
-                    writeDiag("   ⚠ 本地无 dk（未扫码授权），无法构造控制帧")
-                    finishOnce(Result.failure(Exception("本地无蓝牙钥匙（未扫码授权）")))
+                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：控制帧改回「软件手表算法优先」，
+                //   与认证帧同源 —— 整链照抄 3.15.103 那条唯一被实机验证成功过的链，不做混合链。
+                //   铁证：3.15.103 认证帧+控制帧都用软件手表算法 → 认证 2bd8=[1,255] 通过 +
+                //         控制帧回 24e5 执行结果=1 控车成功；3.16.1 两者都用原厂 so → 认证 2bd8=60 拒绝。
+                //   DATA = e5 ‖ cmd ‖ counter(BE16) ‖ ff×8；cmd 就是上层车控码本体
+                //   （0x05 解锁/0x07 锁车/0x1a 开尾箱/0x18 关尾箱/0x0a 闪灯，与 CALIBRATED_CODES 同域）。
+                //   会话随机数取自本次 DK 会话（BleAuthSession.carRnd8/appRnd8）。
+                //   原厂 so 保留作对照 —— 仅当软件帧造不出来时才用它。
+                val car8 = dkSess?.carRnd8
+                val app8 = dkSess?.appRnd8
+                val dkHex = CredentialManager.get(CredentialManager.BLE_KA_KEY).trim()
+                val swFr = try {
+                    if (car8 != null && app8 != null && dkHex.isNotEmpty())
+                        WatchBleCrypto.buildCtrlFrame(dkHex, car8, app8, cmdCode, ctrlCounter)
+                    else null
+                } catch (t: Throwable) {
+                    writeDiag("   ⚠ 控制帧(软件手表算法) 异常：${t.javaClass.simpleName}: ${t.message}")
+                    null
+                }
+                val nativeFr = try {
+                    val cmdC = BtJniUtils.getCmdCtrlCode(cmdCode)
+                    if (cmdC.toInt() == -1) null else BtJniUtils.createCtrlCmdFrameLocal(cmdC)
+                } catch (_: Throwable) { null }
+                writeDiag("   · 控制帧对照 cmd=0x%02x counter=%d：软件手表算法=".format(cmdCode, ctrlCounter) +
+                    (swFr?.let { "${it.size}B " + it.joinToString("") { b -> "%02x".format(b) } } ?: "(null)") +
+                    " ｜ 原厂 so=" + (nativeFr?.let { "${it.size}B " + it.joinToString("") { b -> "%02x".format(b) } } ?: "(null)"))
+                val fr: ByteArray? = swFr?.takeIf { it.isNotEmpty() } ?: nativeFr
+                if (fr == null || fr.isEmpty()) {
+                    writeDiag("   ✗ 软件与原厂都没产出控制帧（cmd=0x%02x）".format(cmdCode))
+                    finishOnce(Result.failure(Exception("软件与原厂都没产出控制帧（cmd=0x%02x）".format(cmdCode))))
                     return
                 }
-                val car = sessionCarRnd
-                val app = sessionAppRnd
-                if (car == null || app == null) {
-                    writeDiag("   ⚠ 会话随机数不全（car=${car?.size ?: "null"} app=${app?.size ?: "null"}），无法构造控制帧")
-                    finishOnce(Result.failure(Exception("会话随机数缺失，先完成握手")))
-                    return
-                }
-                try {
-                    val dkHex = dkBytes.joinToString("") { "%02X".format(it) }
-                    // ★ 3.14.6：cmdCode 现在就是 watchkit §2.7 的车控码本体（0x05 解锁/0x07 上锁/
-                    //   0x1a 开尾箱/0x18 关尾箱/0x0a 闪灯鸣笛），上层传什么发什么。
-                    //   旧代码 `if (cmdCode == 5) 0x05 else 0x07` 是两值硬编码 —— WebBridge 传
-                    //   0x01/0x03 时解锁实际也发了 0x07（上锁），隐患巨大，已修正。
-                    // ★★★ 3.14.38：白名单改为**动态**（标定码 ∪ 官方 so 返回的全部车控码）——
-                    //   用户要求「主界面的所有功能优先蓝牙控制」，闪灯/关窗/启动/熄火/空调
-                    //   都要走蓝牙，写死 5 个码就把它们全挡在门外了。
-                    //   安全性靠 isSupportedCtrlCode 的 fail-safe 保证：so 取不到码就不放行，
-                    //   由上层回落云端，绝不盲发未知码。
-                    val cmdByte = if (isSupportedCtrlCode(cmdCode)) cmdCode else {
-                        writeDiag("   ✗ 不允许的车控码 0x%02x（不在标定码与官方 so 码表内）".format(cmdCode))
-                        finishOnce(Result.failure(Exception("不支持的车控码 0x%02x".format(cmdCode))))
-                        return
-                    }
-                    val fr = WatchBleCrypto.buildCtrlFrame(dkHex, car, app, cmdByte, ctrlCounter)
-                    writeDiag("   · 控制帧(官方手表算法) cmd=0x%02x counter=%d ${fr.size}B: %s"
-                        .format(cmdByte, ctrlCounter, fr.joinToString("") { "%02x".format(it) }))
-                    ctrlCounter++
-                    ctrlSent = true
-                    writeUp(fr, tag)
+                writeDiag("   · 本次实发控制帧来源 = " + (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
+                ctrlCounter++
+                ctrlSent = true
+                ctrlSentAt = System.currentTimeMillis()
+                writeUp(fr, tag)
                     // ★★★ 3.14.97（用户：「蓝牙解锁到下发云端的中间停留时间太长了」）：
                     //   控制帧发出后**只等 3 秒**要执行结果帧；等不到就立刻收工回落云端。
                     //   实测车机对解锁的执行结果帧在 **100ms 内**就回（13:36:48 同秒），3 秒余量充足。
@@ -1072,197 +1017,48 @@ class BydBleSignClient private constructor(private val context: Context) {
                             finishOnce(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)，已等 3s —— 请确认车辆状态")))
                         }
                     }, 3000)
-                } catch (t: Throwable) {
-                    writeDiag("   ⚠ 构造控制帧(官方) 异常: ${t.javaClass.simpleName}: ${t.message}")
-                }
             }
+
+
+
 
             /**
-             * ★★★ 3.14.5 重写：认证帧 = **官方手表端纯软件构造**（watchkit §2.6，照官方搬）。
-             *
-             * 为什么彻底抛弃 so 路径（这一版的关键决策，用户拍板「人家确定可以就搬过来」）：
-             *   3.14.4 真机日志（12:55:42）证明：扫码 → dk 就位 → spVehiclieBtDKs 428 字符
-             *   往返自检通过 → createAuthenticationFrame 返回 20 字节 —— 材料链路全通，
-             *   但车机仍然 2bd8 flag=60。结论：白盒 so 的 createAuthenticationFrame 是
-             *   DiLink 手机 App 那条链路；而**扫码授权拿到的是手表端钥匙**，车端在等的是
-             *   手表端算法的帧：SK/CK=SHA256(dk‖carRnd‖appRnd)，DATA=d8‖ff×11，
-             *   明文=DATA‖CMAC(CK,DATA)[0:4]，密文=AES-128(SK, IV=carRnd‖appRnd)，5bb5 帧。
-             *   另外两个判据修正：认证成功=payload[1]==1（不是看 3d00）；0x3d 只是车端推车况。
-             *
-             *   本帧不含 CRC；握手帧（wake/AppRnd）沿用已被车机实证受理的现有 so 路径。
+             * ★★★ 3.16.x（2026-10-15，按参考实现接线）：启动 DK 认证会话。
+             *   唤醒帧 / AppRnd / 认证帧全部由 so 生成、**原样整帧写出**（不切帧、不改帧、不重算 CRC）；
+             *   车端帧先过帧重组器（20B → crc8 校验 → 16B payload），再整块喂回 so 解析。
+             *   握手通过 → 发控制帧；失败 → 直接结束并带出原因。
              */
-            fun sendAuthFrame(gatt: BluetoothGatt, ctrlTag: String) {
-                if (authSent || ctrlSent) return
-                authSent = true
-                val dkBytes = try { keyMgr.getKaBytes() } catch (_: Throwable) { null }
-                val car = sessionCarRnd
-                val app = sessionAppRnd
-                if (dkBytes == null || dkBytes.isEmpty()) {
-                    writeDiag("   ✗ 本机没有蓝牙钥匙（未扫码授权）→ 无法构造认证帧。请先点「扫码授权钥匙」。")
-                    sendCtrlFrame(ctrlTag)
-                    return
+            fun startAuth(gatt: BluetoothGatt) {
+                if (authStarted) return
+                authStarted = true
+                val io = object : BleAuthIo {
+                    override fun write(frame: ByteArray) { writeUp(frame, "认证帧(so)") }
+                    override fun attachRx(listener: (ByteArray) -> Unit) { authRxSink = listener }
+                    override fun detachRx() { authRxSink = null }
                 }
-                if (car == null || app == null) {
-                    writeDiag("   ✗ 会话随机数不全（car=${car?.size ?: "null"} app=${app?.size ?: "null"}）→ 无法构造认证帧")
-                    sendCtrlFrame(ctrlTag)
-                    return
-                }
-                try {
-                    val dkHex = dkBytes.joinToString("") { "%02X".format(it) }
-                    // ★★★ 3.14.96：认证帧**改回软件手表算法优先** —— 这是唯一被实机验证成功过的配置。
-                    //
-                    //   铁证（三份日志交叉，同一算法换钥匙则结果反转 ⇒ 变量是钥匙，不是算法）：
-                    //   · 09-30 20:21:55：dk=E58434（**扫码授权**的手表域钥匙）+ 软件手表算法
-                    //       → 车机 2bd8 payload=[1,255] **认证通过** → 控制帧 → 3d00 执行确认 → 成功。
-                    //       当时跑的源码（`src0926` v3.14.20 起）里 `sendAuthFrame` **只有这一条路**：
-                    //       `val fr = WatchBleCrypto.buildAuthFrame(dkHex, car, app)`，没有原厂 so 分支。
-                    //   · 10-01 15:30–16:07：dk=DCBE0D（**登录直查**主域）+ **同一个软件手表算法**
-                    //       → 车机回 2bd8 payload=[96,255]（0x60 拒绝）—— 说明软件帧**能触达车机**。
-                    //   · 10-02 全天 27 次：dk=DCBE0D + **原厂 so** → 2bd8 **零回应/超时**。
-                    //
-                    //   3.14.88 以"登录下发走的是 DiLink 手机链路、不是手表钥匙"为由把原厂 so 提为主路，
-                    //   该判断从无实测支撑，且它恰好把**唯一成功过的那条路**降级成了兜底。
-                    //
-                    //   结论：软件手表算法优先；原厂 so 保留作对照打印（仅当软件帧造不出来时才用它）。
-                    val swFr = try { WatchBleCrypto.buildAuthFrame(dkHex, car, app) } catch (_: Throwable) { null }
-                    val nativeFr = try {
-                        com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
-                            .createAuthenticationFrame(dkHex)
-                    } catch (t: Throwable) {
-                        writeDiag("   ⚠ 原厂 createAuthenticationFrame 异常: ${t.javaClass.simpleName}: ${t.message}")
-                        null
-                    }
-                    writeDiag("   · 认证帧对照（dk指纹=${dkHex.take(6)}…）：" +
-                        "软件手表算法=" + (swFr?.let { "${it.size}B " + it.joinToString("") { b -> "%02x".format(b) } } ?: "(null)") +
-                        " ｜ 原厂 so=" + (nativeFr?.let { "${it.size}B " + it.joinToString("") { b -> "%02x".format(b) } } ?: "(null)"))
-                    val fr = swFr?.takeIf { it.isNotEmpty() } ?: nativeFr
-                    if (fr == null || fr.isEmpty()) {
-                        writeDiag("   ✗ 软件与原厂都没造出认证帧 → 直接发控制帧")
-                        sendCtrlFrame(ctrlTag); return
-                    }
-                    writeDiag("   · 本次实发认证帧来源 = " +
-                        (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
-                    authFrameBytes = fr
-                    writeUp(fr, "认证帧(DK)")
-                    handler.postDelayed({
-                        if (!ctrlSent && !gotConfirm) {
-                            writeDiag("   · 1.5s 内未收到认证结果帧(2bd8)，兜底：直接发控制帧")
-                            sendCtrlFrame(ctrlTag)
-                        }
-                    }, 1500)
-                } catch (t: Throwable) {
-                    writeDiag("   ⚠ 构造认证帧(官方) 异常: ${t.javaClass.simpleName}: ${t.message}")
-                    sendCtrlFrame(ctrlTag)
-                }
-            }
-
-            /**
-             * ★★★ 2026-09-26：认证结果的**广谱识别**。
-             *
-             * 为什么需要它：官方链路里认证响应的「响应类型码」**不是固定值** ——
-             * `b9` 是 `BtJniUtils.getBtResponseCodeNewBtKeyAuth() & 255`（运行时从 so 动态取），
-             * 再由 `a9.java` 注册成等待器；认证结果本身由 `z8.java case 1` 调
-             * `parseAuthResultFrame(payload) == 1` 判定。
-             *
-             * 旧代码把命令码**硬编码成 0x24e5**（是猜的）⇒ 车机真正回的认证帧落进后面的 else
-             * 被静默丢弃（只 writeDiag，而 writeDiag 又不进 AppLog）⇒ 永远等不到认证结果
-             * ⇒ 400ms 兜底照发控制帧 ⇒ 车机回 2bd8 60「未授权」。现象与「认证帧没发」一模一样。
-             *
-             * 现在不再猜命令码：只要认证帧已发出、控制帧还没发，就把**每一个**未知下行帧
-             * 按多候选参数喂给 `parseAuthResultFrame`，返回 1 即认定认证通过。
-             */
-            fun probeAuthResult(data: ByteArray): Int {
-                val cands = ArrayList<Pair<String, ByteArray>>()
-                cands.add("整帧" to data)
-                if (data.size > 6) cands.add("去头(a55a)" to data.copyOfRange(2, data.size))
-                if (data.size > 8) cands.add("去头尾(f5fa)" to data.copyOfRange(2, data.size - 2))
-                var last = -99
-                for ((name, c) in cands) {
-                    val r = try { BtJniUtils.parseAuthResultFrame(c) } catch (_: Throwable) { -97 }
-                    writeDiag("   · parseAuthResultFrame($name ${c.size}B) = $r")
-                    if (r == 1) {
-                        writeDiag("   ✓✓ parseAuthResultFrame($name) == 1 —— 认证通过")
-                        return 1
-                    }
-                    if (r != -97) last = r
-                }
-                return last
-            }
-
-            fun sendAppRnd(gatt: BluetoothGatt) {
-                val sc = sendChar
-                if (sc == null) {
-                    finishOnce(Result.failure(Exception("无可用写特征")))
-                    return
-                }
-                sentAppRnd = true
-                appRndRound++
-
-                // ★★★ 3.9.17 方向纠正：so 生成什么就整帧发什么，一个字都不要改 ★★★
-                //   手机→车机 = 5a a5 / 5b b5 头；车机→手机 = a5 5a 头（抓包方向标志实证）
-                //   旧版手工拼 a5 5a 帧发送 = 用车机的应答格式对车机说话 → 一律被丢弃。
-                // ★★★ 3.9.47（破案47，btsnoop 铁证，**推翻 3.8.6 的「破案26」**）：控车前必须先发唤醒帧！
-                //   证据 = 车机 HCI 全量抓包（76 帧，本机 17:37 导出）逐条对齐，零反例：
-                //     · 6 次「d500 + AppRnd」序列  → 车机一律回 2bd8 **01**（已进入控车阶段）
-                //     · 唯一 1 次「裸 AppRnd（无 d500）」→ 回 2bd8 **60**（未唤醒，仍初始化阶段，拒绝）
-                //     · 唯一收到 3d00 执行确认的完整成功序列，前面同样有 d500
-                //   ⇒ 2bd8 的 flag 直接反映"车机是否被唤醒"：01=可执行 / 60=未唤醒。
-                //   3.8.6 的采样恰好漏看了 d500 帧（只抓了 AppRnd 之后的片段），据此删掉唤醒帧 = 本次失败根因。
-                //   ⚠ 唤醒帧与 AppRnd 必须一前一后进同一条串行队列（pumpQueue 保证顺序）。
-                try {
-                    val wakeFr = try { BtJniUtils.createWakeUpFrame() } catch (_: Throwable) { null }
-                    if (wakeFr != null && wakeFr.isNotEmpty()) {
-                        writeDiag("   · 唤醒帧(so): " + wakeFr.joinToString("") { "%02x".format(it) })
-                        writeUp(wakeFr, "唤醒帧(so)")
-                    } else {
-                        writeDiag("   ⚠ createWakeUpFrame 返回空 —— 无唤醒帧可能被 2bd8(60) 拒")
-                    }
-                    // ★★★ 破案5：官方签名 createAppRndFrame(byte flag)，flag=0 受理。
-                    //   so 会自动把 idx11 设成 0（不再手动改写 + 重算 CRC）。
-                    val rndFr = BtJniUtils.createAppRndFrame(0.toByte())
-                    if (rndFr != null && rndFr.size >= 20) {
-                        writeDiag("   · createAppRndFrame(0) 返回 ${rndFr.size}B：${rndFr.joinToString("") { "%02x".format(it) }}")
-                        appRndBytes = rndFr
-                        // ★ 3.14.5：从帧里提取 appRandom8（5a a5 d6 ‖ rnd8 ‖ …）供官方算法派生会话密钥
-                        if (rndFr[0] == 0x5a.toByte() && rndFr[1] == 0xa5.toByte() && rndFr[2] == 0xd6.toByte()) {
-                            sessionAppRnd = rndFr.copyOfRange(3, 11)
-                            writeDiag("   · appRandom8(本帧)= " + sessionAppRnd!!.joinToString("") { "%02x".format(it) })
-                        }
-                        writeUp(rndFr, "AppRnd帧(so,flag=00)")
-                    } else {
-                        writeDiag("   ⚠ createAppRndFrame 返回 null 或长度异常")
-                    }
-                } catch (t: Throwable) {
-                    writeDiag("   ⚠ createAppRndFrame 异常: ${t.javaClass.simpleName}: ${t.message}")
-                }
-
-                // 车机通常会在 AppRnd 之后回 a5 5a 2a d6（挑战）。
-                // 收到 2ad6 01 → onCharacteristicChanged 里解析并「立刻」下发控制帧；
-                // ★★★ 3.9.43（破案44）：1.2s 内**完全没收到** 2ad6 应答 → 重发 AppRnd，
-                //   绝不能在无 vRnd 的情况下硬发控制帧（那样必被 2bd8 60 拒，与官方失败反例一致）。
-                handler.postDelayed({
-                    if (!ctrlSent && !gotConfirm) {
-                        if (appRndRound < MAX_APPRND_RETRY) {
-                            writeDiag("   · 1.2s 内未收到 2ad6 应答，重发 AppRnd（第 ${appRndRound + 1} 轮）")
-                            sendAppRnd(gatt)
+                val sess = BleAuthSession(
+                    io, handler,
+                    { writeDiag("   · $it") },
+                    { ok, detail ->
+                        if (ok) {
+                            writeDiag("   ✓✓ 蓝牙握手通过（$detail）→ 发控制帧")
+                            handler.postDelayed({ sendCtrlFrame("控制帧(0x%02x)".format(cmdCode)) }, 30)
                         } else {
-                            writeDiag("   · AppRnd 重发 $MAX_APPRND_RETRY 轮仍无 2ad6 应答，终止")
-                            finishOnce(Result.failure(Exception("车机连续 $MAX_APPRND_RETRY 轮无 2ad6 应答（未进入握手）")))
+                            finishOnce(Result.failure(Exception("蓝牙握手未通过：$detail")))
                         }
                     }
-                }, 1200)
-
-                // ★ 3.14.5：成功判定 = 车机回 0x24xx 且 result==1（3d00 分支保留作兼容）。
-                handler.postDelayed({
-                    if (!gotConfirm) {
-                        // ★★★ 3.14.173：同上，措辞中性（关键字「未回执行结果」保留，供 tolerantNoAck 判定）。
-                        finishOnce(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)。本次收到的下行帧 cmd = [$downLinkLog]" +
-                            (if (authSent) "；认证帧已发（官方手表算法）" else "；认证帧未发"))))
-                    }
-                }, 7000)
+                )
+                dkSess = sess   // ★ 3.16.2：保存会话引用，供控制帧取 carRandom8/appRandom8
+                sess.start(
+                    carDk.ifEmpty { null },
+                    carProto.toIntOrNull(),
+                    carProtoState.toIntOrNull(),
+                    (keyNoByte().toLong() and 0xFFL),
+                    null, null
+                )
             }
 
-            // ★ 3.8.6：前置序列整段删除（见类注释里 HandshakePreSequence 的留档说明）。
+            // ★ 3.8.6：前置序列整段删除（旧 HandshakePreSequence 类已于 2026-10-09 清理）。
             //   官方流程：连接 → 订阅 notify → **直接** createAppRndFrame → parseVehicleRndFrame
             //            → createAuthKaFrame(ka,userId,vRnd) → parseAuthResultFrame → 控制帧
 
@@ -1297,16 +1093,31 @@ class BydBleSignClient private constructor(private val context: Context) {
                             //   → 也表现为 2bd8 60，建议显式 requestMtu(247)」。
                             val mtuReq = gatt.requestMtu(247)
                             writeDiag(">> 请求 MTU=247（结果 $mtuReq；默认 23 会截断长控制帧）")
-                            gatt.discoverServices()
+                            // ★★★ 3.16.68：**这里不再紧跟着 discoverServices()**。
+                            //   两个 GATT 操作背靠背并发 ⇒ 系统只受理一个，另一个被丢 / 回空表，
+                            //   现场就是 `MTU status=133 + 服务表 0 个服务`。
+                            //   正常路径：onMtuChanged 里再拉服务表；MTU 回调不来则 DISC_TIMEOUT_MS 兜底。
+                            discTimeout?.let { handler.postDelayed(it, DISC_TIMEOUT_MS) }
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             Log.i(TAG, "车机 GATT 连接断开")
-                            finishOnce(Result.failure(Exception("车机蓝牙连接已断开")))
+                            // ★★★ 3.16.56：保活窗口（CTRL_HOLD_MS）内车机执行完主动断开是**正常收尾**。
+                            //   原实现一律 finishOnce(failure) ⇒ 会把已经成功的结果改判成「连接已断开」，
+                            //   等于白改保活。只有还没拿到执行结果时才算真失败。
+                            if (gotConfirm) {
+                                writeDiag("   · 保活期间车机主动断开 → 按成功收尾（执行结果已拿到）")
+                                finishOnce(Result.success("车机执行成功（已收到执行回显，车机随后断开连接）"))
+                            } else {
+                                finishOnce(Result.failure(Exception("车机蓝牙连接已断开")))
+                            }
                         }
                     }
 
                     override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
                         writeDiag("<< MTU 协商结果: $mtu（status=$status）" +
                                 if (mtu >= 100) "  ✓ 够长帧" else "  ⚠ 偏小，长控制帧仍可能被截断")
+                        // ★★★ 3.16.68：MTU 谈完（无论成/败）才开始拉服务表 —— 串行，不并发。
+                        //   这正是治「服务表空 → 关车窗丢失」的那一刀。
+                        kickDiscovery(gatt, "MTU 已回调 status=$status")
                     }
 
                     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -1318,6 +1129,29 @@ class BydBleSignClient private constructor(private val context: Context) {
 
                         val ch = pickChannels(gatt)
                         if (ch == null) {
+                            val svcN = try { gatt.services?.size ?: 0 } catch (_: Throwable) { 0 }
+                            // ★★★ 3.16.68（PLATE_0001 01:32:48）：服务表**为空** = 车机 ATT 表还没编织好
+                            //   （刚被闹钟/CDM 唤醒）。这时**不重连**，就在这条 GATT 上原地再拉一次 ——
+                            //   复用同一条会话 ⇒ 零新增连接、不碰扫描配额、不打断常连探针的让路时序。
+                            if (svcN == 0 && discRetry < DISC_RETRY_MAX) {
+                                discRetry++
+                                writeDiag("⚠ 服务表为空（0 个服务）→ ${DISC_RETRY_DELAY_MS}ms 后" +
+                                    "原地重拉第 $discRetry/$DISC_RETRY_MAX 次（同一条连接，不重连）")
+                                handler.postDelayed({
+                                    try {
+                                        gatt.discoverServices()
+                                    } catch (t: Throwable) {
+                                        writeDiag("⚠ 重拉 discoverServices 异常：${t.javaClass.simpleName}")
+                                    }
+                                }, DISC_RETRY_DELAY_MS)
+                                return
+                            }
+                            writeDiag(
+                                if (svcN == 0)
+                                    "✗ 服务表为空（0 个服务），原地重拉 $DISC_RETRY_MAX 次仍未拿到 → 本帧放弃"
+                                else
+                                    "✗ 服务表有 $svcN 个服务，但没有可用车控通道（UUID 不匹配，重连无用）"
+                            )
                             finishOnce(Result.failure(Exception("未找到匹配的比亚迪车控通道（已打印全部 UUID）")))
                             return
                         }
@@ -1335,21 +1169,21 @@ class BydBleSignClient private constructor(private val context: Context) {
                                 writeDiag(">> writeDescriptor 提交结果: $okDesc")
                                 if (!okDesc) {
                                     writeDiag("⚠ writeDescriptor 提交失败，延迟 300ms 直接发握手")
-                                    handler.postDelayed({ sendAppRnd(gatt) }, 300)
+                                    handler.postDelayed({ startAuth(gatt) }, 300)
                                 }
                             } else {
                                 writeDiag("recv 特征无 2902 描述符，延迟 300ms 直接发握手")
-                                handler.postDelayed({ sendAppRnd(gatt) }, 300)
+                                handler.postDelayed({ startAuth(gatt) }, 300)
                             }
                         } else {
                             writeDiag("无 notify 特征，直接发握手")
-                            sendAppRnd(gatt)
+                            startAuth(gatt)
                         }
                     }
 
                     override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
                         writeDiag("<< 2902 描述符写入结果 status=$status —— 开始握手")
-                        sendAppRnd(gatt)
+                        startAuth(gatt)
                     }
 
                     override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
@@ -1362,160 +1196,84 @@ class BydBleSignClient private constructor(private val context: Context) {
                         val data = characteristic.value ?: return
                         writeDiag("<< 收到 Notify 原始数据 ${data.size}B: " + data.joinToString("") { "%02x".format(it) })
 
-                        // ★ 3.9.17：车机下行帧头是 a5 5a（抓包方向标志实证），命令码在 [2..3]。
-                        //   旧版这里判的是 5a a5 + data[2]==0xd1 —— 方向和命令码都错了，
-                        //   所以 VehicleRnd 永远解析不出来，握手必然卡死。
-                        if (data.size < 4 || data[0] != 0xa5.toByte() || data[1] != 0x5a.toByte()) {
-                            writeDiag("   · 非 a55a 下行帧，忽略")
+                        // ★ 3.16.x：下行帧一律先过帧重组器（20B → [so 校验 crc8] → 16B payload），
+                        //   再整块交回官方 so 解析；软件侧不再按字节偏移手写解析。
+                        val payloads = frameAssembler.feed(data)
+
+                        // ① 认证期间：payload 整块喂认证会话（帧序/时序由 BleAuthSession 驱动）
+                        val sinkNow = authRxSink
+                        if (sinkNow != null) {
+                            for (p in payloads) {
+                                writeDiag("   → payload16 " + p.joinToString("") { "%02x".format(it) })
+                                sinkNow(p)
+                            }
                             return
                         }
-                        val dcmd = "%02x%02x".format(data[2], data[3])
-                        if (!downLinkLog.contains(dcmd)) downLinkLog = (downLinkLog + " " + dcmd).trim()
 
-                        // ★★★ 2026-09-26：认证结果广谱识别（详见 probeAuthResult 注释）。
-                        //   旧代码只认硬编码的 0x24e5 → 车机真正回的认证帧被静默丢弃 → 永远等不到
-                        //   认证结果。现在对**每一个未知下行帧**都试一次；一旦认证通过立刻发控制帧。
-                        if (authSent && !ctrlSent && !gotConfirm) {
-                            val known = dcmd == "2ad6" || dcmd == "2bd8" || dcmd == "3d00" || dcmd == "24e5"
-                            if (!known) {
-                                if (probeAuthResult(data) == 1) {
-                                    writeDiag("   ✓✓ 认证通过（来自下行帧 $dcmd）→ 立刻发控制帧")
-                                    sendCtrlFrame("控制帧(0x%02x)".format(cmdCode))
+                        // ② 控制阶段：官方 so 判响应类型 → 按类型取字段（不再手写偏移）
+                        for (pl in payloads) {
+                            writeDiag("   → payload16 " + pl.joinToString("") { "%02x".format(it) })
+                            val type = respTypeOf(pl)
+
+                            // 控车指令响应：指令回显 / 结果码 / 门位图 全部由 so 解析
+                            if (type == CODE_CTRL_CMD) {
+                                val echo = soByte { BtJniUtils.parseCmdType(pl) }
+                                val result = soByte { BtJniUtils.parseCtrlCmdResult(pl) }
+                                val doors = soByte { BtJniUtils.parseDoorStates(pl) } and 0x3F
+                                writeDiag("   · 控车响应 0x24：回显=0x%02x 结果=%d 门位=0x%02x".format(echo, result, doors))
+                                if (!ctrlSent) {
+                                    writeDiag("   · 结果帧但本会话尚未发出控制帧 → 仅记录（上一步残留/订阅重放）")
+                                } else if (echo != (cmdCode and 0xFF)) {
+                                    writeDiag("   · 回显 0x%02x ≠ 本次动作 0x%02x → 忽略（防串帧）".format(echo, cmdCode and 0xFF))
+                                } else if (result == 1) {
+                                    gotConfirm = true
+                                    isHandshakeDone = true
+                                    handler.removeCallbacks(timeoutRunnable)
+                                    // ★★★ 3.16.56：**不再立即断开** —— result=1 只是「车机受理」，
+                                    //   车身控制器还没执行完。保活 CTRL_HOLD_MS 再 finishOnce，
+                                    //   否则执行途中抽掉链路 ⇒ 车机回执成功但车不动（见 CTRL_HOLD_MS 注释）。
+                                    if (!exitHoldScheduled) {
+                                        exitHoldScheduled = true
+                                        val okText = ctrlOkText(echo, doors)
+                                        writeDiag(
+                                            "   · 已拿到执行结果（回显=0x%02x 结果=1）→ 保持连接 %dms 再断开（让车机把指令下发完）"
+                                                .format(echo, CTRL_HOLD_MS)
+                                        )
+                                        handler.postDelayed({ finishOnce(Result.success(okText)) }, CTRL_HOLD_MS)
+                                    } else {
+                                        writeDiag("   · 重复的执行结果帧（回显=0x%02x）→ 已在等待收尾，忽略".format(echo))
+                                    }
+                                    return
+                                } else {
+                                    finishOnce(Result.failure(Exception(ctrlFailText(result, doors))))
                                     return
                                 }
-                                writeDiag("   · 下行帧 $dcmd 认证解析未通过，继续等待…")
+                                continue
                             }
-                        }
 
-                        // 车机回 2ad6 = 对本机 AppRnd 的应答。
-                        //   data[4]==0x01 → 受理（数据段是有效随机数）
-                        //   data[4]==0x00 → 拒绝（数据段全 ff），说明 AppRnd 仍未被认可
-                        if (data[2] == 0x2a.toByte() && data[3] == 0xd6.toByte()) {
-                            val accepted = data.size > 4 && data[4] == 0x01.toByte()
-                            writeDiag("   " + (if (accepted) "✓ 车机受理 2ad6（data[4]=0x01）" else "✗ 车机拒绝了 AppRnd（2ad6 data[4]=0x00，数据段全 ff）"))
-
-                            // ★★★ 3.9.22：仅受理时才缓存 2ad6 帧（含有效 vRnd）供 sendCtrlFrame 喂 so。
-                            //   拒绝帧里没有有效 vRnd，喂进去只会得到固定控制帧 → 必被 2bd8(60) 拒。
-                            //   3.9.20 定案：受理后官方直接发控制帧(5bb5)，中间没有任何 AuthKa 帧。
-                            if (accepted) {
-                                vehicleRndFrame = data
-                                // ★ 3.14.5：提取 carRandom8（a5 5a 2a d6 ‖ p0=keyState ‖ rnd8 ‖ …）
-                                //   实测帧 a55a2ad601557ba17a6a48497101…：data[5..13) = 557ba17a6a484971
-                                if (data.size >= 14) {
-                                    sessionCarRnd = data.copyOfRange(5, 13)
-                                    writeDiag("   · carRandom8(本帧)= " + sessionCarRnd!!.joinToString("") { "%02x".format(it) })
-                                }
-                                // ★★ 2026-09-26 改顺序（用户报「死活解不了锁」的根因修复）：
-                                //   原来这里写的是「拿到 2ad6 01 + vRnd 后**立刻**发控制帧，中间不插任何帧」——
-                                //   而这恰恰跳过了官方链路里必做的**认证步**（createAuthenticationFrame），
-                                //   车机会话从未进入「已认证」态 → 控制帧被 2bd8 拒 / 永远等不到 3d00。
-                                //   现在：先发认证帧 → 等车机回认证结果（24e5）→ 再发控制帧。
-                                //   （sendAuthFrame 内部有 400ms 兜底，收不到认证结果也会发控制帧，不会卡死。）
-                                val tag = "控制帧(0x%02x)".format(cmdCode)
-                                sendAuthFrame(gatt, tag)
-                            } else {
-                                // ★★★ 3.9.43（破案44）：data[4]=00 = 车机"本轮未就绪"，不是选错车！
-                                //   官方做法 = 立即重发 AppRnd（换新随机数），直到回 01 才发控制帧。
-                                //   旧版在此直接 finishOnce(failure) 终止 → 永远走不到成功分支，是 2bd8 60 的直接根因。
-                                if (appRndRound < MAX_APPRND_RETRY) {
-                                    writeDiag("   · 第 $appRndRound 轮未受理，150ms 后重发 AppRnd（上限 $MAX_APPRND_RETRY 轮）")
-                                    handler.postDelayed({
-                                        if (!ctrlSent && !gotConfirm) sendAppRnd(gatt)
-                                    }, 150)
-                                } else {
-                                    writeDiag("   · AppRnd 重发 $MAX_APPRND_RETRY 轮仍未被受理，终止（选错车或钥匙不匹配）")
-                                    finishOnce(Result.failure(Exception("车机连续 $MAX_APPRND_RETRY 轮未受理 AppRnd。请确认连接的是自己的车或钥匙凭据是否正确。")))
-                                }
+                            // 车况状态：解进 CarConditionStatus（供车况复核 / 日志）
+                            // ★★★ 3.16.88（A 方案）：**不再丢弃** —— 交回直连单例统一落库，
+                            //   界面/门控/自动复核对「手动操作后的车况」与长连接一视同仁。
+                            //   只认控制帧**写出之后**的帧：订阅使能瞬间车机常会先补推一帧旧状态，
+                            //   那帧若被当成"执行后的真值"，会让自动复核把成功判成失败再补发一次。
+                            if (type == CODE_CAR_CONDITION) {
+                                val st = CarConditionStatus()
+                                val ok = try { BtJniUtils.parseCarConditionStatus(st, pl) } catch (_: Throwable) { false }
+                                if (ok) {
+                                    writeDiag("   · 车况状态：${st.toChineseSummary()}")
+                                    val nowMs = System.currentTimeMillis()
+                                    if (ctrlSentAt > 0L && nowMs >= ctrlSentAt) {
+                                        BleDirectSession.ingestCarCondition(pl)
+                                        writeDiag("   · 车况帧已落库（控车后 +${nowMs - ctrlSentAt}ms）")
+                                    } else {
+                                        writeDiag("   · 车况帧早于本次控制帧 → 只记录不落库（防旧状态误判复核）")
+                                    }
+                                } else writeDiag("   · 车况状态帧解析失败（so 返回 false）")
+                                continue
                             }
-                            return
-                        }
 
-                        // 车机回 3d00 = 执行确认，data[5] 是动作码（解锁 0x01 / 闭锁 0x03）
-                        //
-                        // ★★★ 3.14.144（用户 2026-10-06「自动锁车报成功车没锁」）：
-                        //   **必须等本会话真的发出过控制帧**才认这个确认。
-                        //
-                        //   实测 phone-20261006.log 12:50:10 / 13:43:30：车机在我们刚写完 2902
-                        //   描述符、**握手都还没开始**时，就会先推一个 3d00 过来（上一步的残留，
-                        //   或订阅时的主动上报）。旧代码照单全收当作「执行确认」⇒ finishOnce(success)
-                        //   ⇒ 立刻 disconnect ⇒ onDescriptorWrite 回调被取消 ⇒ sendAppRnd / 认证 /
-                        //   控制帧**一帧都没发出去**，而上层已经记成「完成」。
-                        //   12:50:10 那条链的 熄火 / 关车窗 / 锁车 三步全被这么吃掉（全天只发出 1 帧
-                        //   控制帧 = 关空调 0x08），车根本没锁；13:43:30 又吃掉 熄火 / 关车窗 两步。
-                        //   ⇒ 未发控制帧时只记录、**不结束**，让握手继续走完。
-                        //
-                        //   （**不要**加 action == cmdCode 的校验：10-03 实测熄火发出 0x09、车机回
-                        //     0x0b，两者本来就不相等，硬校验会把本来正常的成功也判死。）
-                        if (data[2] == 0x3d.toByte() && data[3] == 0x00.toByte()) {
-                            val action = if (data.size > 5) data[5].toInt() and 0xff else -1
-                            if (ctrlSent) {
-                                writeDiag("   ★★ 车机执行确认 3d00，action=0x%02x".format(action))
-                                gotConfirm = true
-                                isHandshakeDone = true
-                                handler.removeCallbacks(timeoutRunnable)
-                                finishOnce(Result.success("车机已确认执行，action=0x%02x".format(action)))
-                            } else {
-                                writeDiag("   · 车机推送 3d00（action=0x%02x）但本会话尚未发出控制帧" +
-                                    " → 仅记录，不结束（继续握手）".format(action))
-                            }
-                            return
+                            writeDiag("   · 下行帧 type=0x%02x（本会话不关心，已记录）".format(type))
                         }
-
-                        // ★★★ 3.14.97（用户报「蓝牙解锁完还会下发一次云端、中间停留太久」）：
-                        //   **偏移量读错一位** —— 这是本轮唯一的根因，车其实早就执行成功了。
-                        //
-                        //   实测帧（phone-20261002.log 13:36:48，控制帧 cmd=0x05 发出后车机应答）：
-                        //     a5 5a | 24 e5 | 05 | 01 | 00 c6 8c 53 19 df a6 6c 32 f8 bf d8 | f5 fa
-                        //      头     命令码  回显  结果         16 字节密文                    尾
-                        //     data[4] = 0x05 = 指令回显（正是我们发出的解锁码）
-                        //     data[5] = 0x01 = **执行结果 = 1 = 成功**
-                        //   旧代码却读 data[5] 当回显、data[6] 当结果 ⇒ 结果读到 0x00 ⇒ 判「非成功」
-                        //   ⇒ 不置 gotConfirm ⇒ 死等 7 秒超时 ⇒ 明明车已解锁，却报「蓝牙直控失败」再发一次云端。
-                        //
-                        //   偏移与同一回调里 2bd8 的解析口径对齐（两者 payload 都从 data[4] 起）。
-                        //   0x3d00 分支保留作兼容（部分固件用 3d00 当执行确认）。
-                        if (data[2] == 0x24.toByte()) {
-                            val echo = if (data.size > 4) data[4].toInt() and 0xff else -1
-                            val result = if (data.size > 5) data[5].toInt() and 0xff else -1
-                            writeDiag("   · 车控结果帧 24%02x：指令回显=0x%02x 执行结果=%d（1=成功）"
-                                .format(data[3].toInt() and 0xff, echo, result))
-                            if (result == 1 && !gotConfirm) {
-                                gotConfirm = true
-                                isHandshakeDone = true
-                                handler.removeCallbacks(timeoutRunnable)
-                                finishOnce(Result.success("车机执行成功（0x24xx result=1，指令=0x%02x）".format(echo)))
-                            }
-                            return
-                        }
-
-                        // ★★★ 3.14.5：2bd8 = **认证结果帧**（watchkit §2.6 口径）。
-                        //   payload 对齐（实测帧 a55a2bd860ffff…）：data[4]=payload[0]=结果码（60=拒），
-                        //   data[5]=payload[1]=**认证结果（1=成功）**，data[6..]恒 ff。
-                        //   旧解读「flag=01 已进入控车阶段 / 60 未唤醒」是把结果码当状态位，方向反了。
-                        if (data[2] == 0x2b.toByte() && data[3] == 0xd8.toByte()) {
-                            val p0 = if (data.size > 4) data[4].toInt() and 0xff else -1
-                            val p1 = if (data.size > 5) data[5].toInt() and 0xff else -1
-                            if (authSent && !ctrlSent && !gotConfirm) {
-                                if (p0 == 1 || p1 == 1) {
-                                    writeDiag("   ✓✓ 车机认证通过（2bd8 payload=[$p0,$p1]）→ 立刻发控制帧(官方)")
-                                    sendCtrlFrame("控制帧(0x%02x)".format(cmdCode))
-                                } else {
-                                    writeDiag("   ✗ 车机认证**拒绝**（2bd8 payload=[$p0,$p1]，0x60/0xff=失败）" +
-                                        " —— 官方算法帧被拒 ⇒ 钥匙本身不被车端认（dk 失效/车端未登记该钥匙）。")
-                                    handler.postDelayed({
-                                        if (!ctrlSent && !gotConfirm) {
-                                            writeDiag("   · 兜底：仍发一次控制帧（供日志判读）")
-                                            sendCtrlFrame("控制帧(0x%02x)".format(cmdCode))
-                                        }
-                                    }, 300)
-                                }
-                            } else {
-                                writeDiag("   · 车机 2bd8 payload=[$p0,$p1]（非认证等待阶段，仅记录）")
-                            }
-                            return
-                        }
-
-                        writeDiag("   · 下行帧 $dcmd（已记录）")
                     }
                 }, BluetoothDevice.TRANSPORT_LE)
             } catch (t: Throwable) {
@@ -1526,737 +1284,351 @@ class BydBleSignClient private constructor(private val context: Context) {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    // ★★★ 3.14.79：老钥匙（legacy / CRC）控车链路
+    // 老钥匙（legacy）控车链路 —— 与 DK 路径同一套：帧全部由 so 生成、
+    //   原样整条写出；车端下行帧先过帧重组器（20B → crc8 校验 → 16B payload），
+    //   再整块喂回 so 解析。软件侧不造帧、不切帧、不改字节、不重算校验。
     //
-    //   为什么（用户 2026-10-01，两次质问，他是对的）：
-    //     「比亚迪官方 APP 只需要登录账户密码，就可以蓝牙解锁车辆，为什么我们非要走手表通道？」
-    //   官方 BydAutoKey 3.45.7 的 BLE 控车 4 条优先路里，第 3 条是
-    //     `ctrlProtocol==1 && crcReady()` → `ctrlFrameCrc(cmd, seq, uid11, pwd14)`；
-    //   `crcReady()` 只要「手机号(11位) + md5(密码)[0:14]」—— 与 dk、与扫码、与手表料全都无关。
-    //   官方抓包（BleGoldenTranscript SES_A，btsnoop 实证）走的正是这条的握手：
-    //     版本帧 → 车回 0x22 → KA 帧 → 车回 0x20 → UserId 帧 → Pwd 帧 → 车回 0x21E2 code=01
-    //     → 控制帧 → 车回执行结果。
-    //
-    //   本函数把这条链路原样搬到本机：帧全部来自 [LegacyBleFrames]（纯软件，已用官方 so
-    //   自带的自检向量逐项比对），只有 KA 应答的解析借了一下本机同名原厂库（拿不到也不影响）。
+    //   序列（BleAuthSession 老钥匙链）：
+    //     唤醒① → 唤醒② → 400ms → 版本帧 → [parseVersion==1] → 200ms → KA 帧
+    //     → [parseG2/parseVerifyCode + checkIkeyValid==1 + setSocG2] → 180ms
+    //     → UserId 帧 → 180ms → Pwd 帧 → [isUserInfoAuthPass==1]
+    //     → 控制帧（so: getCmdCtrlCode → createCtrlCmdFrameLocal）→ 等执行结果
     // ══════════════════════════════════════════════════════════════════════════
     @SuppressLint("MissingPermission")
     private suspend fun executeLegacyLocked(targetMac: String, cmdCode: Int): Result<String> =
         legacyRunLocked(targetMac, cmdCode, sendControl = true)
 
-    /**
-     * ★ 3.14.79：只跑握手、不发控制帧 —— 供「发现疑似车钥匙」的密码学验证用。
-     *   老钥匙握手本身就有密码学证明（车机回 0x21E2=01 才算过），拿它当"这确实是我的车"足够了。
-     */
+    /** 只跑握手、不发控制帧 —— 供「发现疑似车钥匙」的密码学验证用。 */
     private suspend fun legacyHandshakeLocked(targetMac: String): Result<Boolean> =
         if (legacyRunLocked(targetMac, 0, sendControl = false).isSuccess) Result.success(true)
-        else Result.failure(Exception("老钥匙握手未通过"))
+        else Result.failure(Exception("蓝牙握手未通过"))
 
     @SuppressLint("MissingPermission")
-    private suspend fun legacyRunLocked(targetMac: String, cmdCode: Int, sendControl: Boolean): Result<String> = withContext(Dispatchers.IO) {
-        val loginC = LegacyBleFrames.resolveLoginCandidates()
-            ?: return@withContext Result.failure(Exception("本机没有蓝牙钥匙材料（未扫码授权，也没手填账号密码），老钥匙链路不可用"))
-        // ★★★ 3.14.162：**uid 候选序列** —— 认证失败时逐个自动换，不再死磕同一个 uid。
-        //   真机复盘（2026-10-07 18:38）：BLE_WATCH_PHONE 为空时 uid11 静默退化成 superId 前 11 位
-        //   ⇒ code=40；而「号码候选(BLE_WATCH_PHONE_CANDS)」里就有正确号（13800138000，17:11 实证 code=1）。
-        //   ⇒ 主链路改为遍历候选（含 CANDS 兜底），一次上机就能自动试出正确 uid。
-        val uidCands = loginC.first
-        val pwd14 = loginC.second
-        var uidIdx = 0
-        var uid11 = uidCands[0]
-        val pwdHex = LegacyBleFrames.hexOf(pwd14)
+    private suspend fun legacyRunLocked(targetMac: String, cmdCode: Int, sendControl: Boolean): Result<String> =
+        withContext(Dispatchers.IO) {
+            val loginC = LegacyBleFrames.resolveLoginCandidates()
+                ?: return@withContext Result.failure(Exception("本机没有蓝牙钥匙材料（未扫码授权，也没手填账号密码），蓝牙链路不可用"))
+            val uidCands = loginC.first
+            val pwd14 = loginC.second
+            val pwdHex = LegacyBleFrames.hexOf(pwd14)
+            val adapter = bluetoothAdapter ?: return@withContext Result.failure(Exception("蓝牙不可用"))
+            if (!adapter.isEnabled) return@withContext Result.failure(Exception("手机蓝牙未开启"))
+            if (targetMac.isEmpty()) return@withContext Result.failure(Exception("未配置目标车机蓝牙 MAC 地址"))
 
-        writeDiag("═══ 老钥匙链路（3.14.110 · 扫码授权即用）═══")
-        writeDiag("   · uid11=$uid11（来源：${LegacyBleFrames.uid11Source()}）")
-        if (uidCands.size > 1) writeDiag("   · uid 候选序列（${uidCands.size} 个，失败自动换）= ${uidCands.joinToString(" | ")}")
-        writeDiag("   · pwd14=${pwdHex.take(6)}…（${pwd14.size}B，来源：${LegacyBleFrames.pwdSource()}）")
-        val st = LegacyBleFrames.selfTest()
-        writeDiag("   · 帧算法自检：" + (st ?: "通过（与官方 so 自检向量逐项一致）"))
-        if (st != null) return@withContext Result.failure(Exception("老钥匙帧算法自检失败：$st"))
+            writeDiag("═══ 老钥匙蓝牙链路（纯 so）═══")
+            writeDiag("   · uid 候选（${uidCands.size} 个，认证被拒自动换）= ${uidCands.joinToString(" | ")}")
+            writeDiag("   · pwd=${pwdHex.take(8)}…（${pwd14.size}B / hex ${pwdHex.length}）")
 
-        val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) return@withContext Result.failure(Exception("手机蓝牙未开启"))
-        if (targetMac.isEmpty()) return@withContext Result.failure(Exception("未配置目标车机蓝牙 MAC 地址"))
-
-        return@withContext suspendCancellableCoroutine { cont ->
-            val h = Handler(Looper.getMainLooper())
-            var gatt: BluetoothGatt? = null
-            var writeCh: BluetoothGattCharacteristic? = null
-            var resumed = false
-            var ctrlSeq = 1
-            var ctrlSends = 0
-            var stage = 0          // 0=等版本应答 1=等 KA 应答 2=等认证应答 3=等执行结果
-            var retry = 0
-            // ★ 3.14.160：认证被拒时「重发 KA 帧取车机新挑战」的次数（见 onDown 的 0x21 分支）。
-            var kaReask = 0
-            // ★ 3.14.160：:probe 独立进程凭据校验只触发一次（重试时不反复起进程）。
-            var probeLaunched = false
-            // ★ 3.14.82：重发节奏收紧 —— 车机对版本帧/KA 帧的应答都是 <100ms 级的，
-            //   1.6s×4 纯属干等。改 0.9s×3 ⇒ 认证不通时 ~2.7s 就收工回落云端，
-            //   不再出现「点解锁要等 14 秒才转云端」。
-            val maxRetry = 3
-            val STEP_MS = 900L
-
-            fun fin(r: Result<String>) {
-                if (resumed) return
-                resumed = true
-                // ★★★ 3.14.166 起：蓝牙链路**当场失败**就立刻回传一次日志 —— 把问题现场第一时间送回来，
-                //   而不是干等下一个 6 小时周期（见 LogUploader.autoUpload）。
-                // ★★★ 3.14.173（用户：「所有用户蓝牙解锁失败…都自动上传」）：
-                //   · 不再限定老钥匙用户（所有用户都传）；
-                //   · **解锁失败**单独标一个原因（`cmdCode == 0x05`，＝官方 v2CmdOf 的 OPENDOOR=5），
-                //     接收端一眼能挑出"解锁失败"那批，别的链路失败照旧归"蓝牙链路失败"。
-                //   1 小时内已传过的话内部直接 return，这里多调无妨。
-                if (r.isFailure) {
-                    val tag = if (cmdCode == 0x05) "蓝牙解锁失败" else "蓝牙链路失败"
-                    try { com.qinl.car.pub.LogUploader.autoUpload(tag) } catch (_: Throwable) {}
-                }
-                try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
-                try { gatt?.disconnect() } catch (_: Throwable) {}
-                try { gatt?.close() } catch (_: Throwable) {}
-                cont.resume(r)
+            var lastDetail = "未执行"
+            uidCands.forEachIndexed { idx, uid11 ->
+                if (idx > 0) writeDiag("   · 换 uid 候选 #${idx + 1}/${uidCands.size} = $uid11 重新握手")
+                val r = legacyAttemptOnce(adapter, targetMac, cmdCode, sendControl, uid11, pwdHex, pwd14)
+                if (r.isSuccess) return@withContext r
+                lastDetail = r.exceptionOrNull()?.message ?: "未知"
+                writeDiag("   ✗ uid=$uid11 本轮失败：$lastDetail")
             }
+            // ★★★ 3.16.13（用户 2026-10-16「部分用户扫码无法使用蓝牙」）：
+            //   所有 uid 候选都被车机**明确拒掉**（认证帧 code=40/41、isUserInfoAuthPass=0）
+            //   —— 这是「凭据不被车机认可」，不是链路故障。典型人群 = **授权账户**
+            //   （非车主本人账号：云端挖到的手机号/密码与车机认的车主号对不上，见日志
+            //    90AB96D4ED2D / EFC8E2977A6E 的 code=40）。
+            //   这类用户**唯一有效出路 = 扫码授权**（扫码下发的 shared_bt_phone / shared_bt_password
+            //   才是车机认的那一份）。所以把失败文案写成**可执行的下一步**，并带「重新扫码」
+            //   这个关键词 —— 前端 onBle 命中它会自动弹出扫码窗，用户不用自己去账户页翻入口。
+            val authRejected = lastDetail.contains("isUserInfoAuthPass") ||
+                lastDetail.contains("认证") ||
+                Regex("code=4[01]").containsMatchIn(lastDetail) ||
+                lastDetail.contains("凭据")
+            return@withContext Result.failure(
+                Exception(
+                    if (authRejected)
+                        "老钥匙蓝牙链路失败：车机拒绝了本机凭据（uid/密码不被认可，常见于「授权账号」）" +
+                            " —— 请点「扫码授权钥匙」重新扫码授权（授权账号请让**车主本人**用他的比亚迪账号扫）"
+                    else "老钥匙蓝牙链路失败：$lastDetail"
+                )
+            )
+        }
 
-            // ★★★ 3.14.80：写队列 —— 同一时刻车机写特征**只能挂一笔 GATT 操作**。
-            //
-            //   3.14.79 真机实测（phone-20261001.log 18:09:28）：
-            //     连续 wr(UserId帧) + wr(Pwd帧) 时，**第二帧必然 `⚠write=false`**
-            //     （第一笔还没走完，栈直接拒收）→ 车机只收到 UserId、永远等不到 Pwd
-            //     → 认证静默失败（`车机对 UserId/Pwd 帧无应答`）。
-            //   现在一律「写一笔 → 等 onCharacteristicWrite → 再写下一笔」，回调 300ms
-            //   不来也放行（车机忙时不至于把整条链路卡死）。
-            class WriteJob(val fr: ByteArray, val tag: String) { var attempts = 0 }
-            val writeQueue = ArrayDeque<WriteJob>()
-            var writing = false
-            var writingTag = ""
-            var writingGen = 0
+    /**
+     * 老钥匙单轮握手 + 控车（一条 GATT 会话）。全部帧由 so 生成、原样写出。
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun legacyAttemptOnce(
+        adapter: BluetoothAdapter,
+        targetMac: String,
+        cmdCode: Int,
+        sendControl: Boolean,
+        uid11: String,
+        pwdHex: String,
+        pwd14: ByteArray,
+    ): Result<String> = suspendCancellableCoroutine { cont ->
+        val h = Handler(Looper.getMainLooper())
+        val timeoutMs = 15000L
+        var gatt: BluetoothGatt? = null
+        var resumed = false
+        var session: BleAuthSession? = null
+        var rxSink: ((ByteArray) -> Unit)? = null
+        val assembler = BleFrameAssembler()
+        var writeCh: BluetoothGattCharacteristic? = null
+        var writing = false
+        var ctrlSent = false
+        // ★ 3.16.88：控制帧写出时刻（只认这之后的 0x3D）
+        var ctrlSentAt = 0L
+        // ★ 3.16.56：与主通道同源 —— 拿到 result=1 后保活 CTRL_HOLD_MS 再收尾，
+        //   避免「车机受理了但还没下发到车身控制器」就被断链打断。
+        var gotConfirmL = false
+        var exitHoldScheduledL = false
+        // ★ 3.16.20：老钥匙控制帧序号（照 3.14.163 `var ctrlSeq = 1`）——
+        //   原厂库造不出帧时的纯软件降级分支要用它。
+        var ctrlSeq = 1
+        val writeQueue = ArrayDeque<Pair<ByteArray, String>>()
 
-            fun pumpWrites() {
-                if (resumed || writing) return
-                val g = gatt ?: return
-                val c = writeCh ?: return
-                val job = writeQueue.removeFirstOrNull() ?: return
-                writing = true
-                writingTag = job.tag
-                job.attempts++
-                val myGen = ++writingGen
-                val ok = try {
-                    c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                    c.value = job.fr
-                    g.writeCharacteristic(c)
-                } catch (t: Throwable) {
-                    writeDiag("   ⚠ 写帧异常：${t.javaClass.simpleName}: ${t.message}")
-                    false
-                }
-                writeDiag(">> ${job.tag} ${job.fr.size}B ${LegacyBleFrames.hexOf(job.fr)}" + if (!ok) " ⚠write=false" else "")
-                // 写被拒（上一笔刚走完的典型窗口）→ 塞回队首重写，但**最多 3 次**，防死循环
-                if (!ok && job.attempts < 3) writeQueue.addFirst(job)
-                h.postDelayed({
-                    if (resumed || myGen != writingGen || !writing) return@postDelayed
-                    writeDiag("   · ${job.tag} 未收到 onCharacteristicWrite（300ms 兜底放行，第 ${job.attempts} 次尝试）")
-                    writing = false
-                    pumpWrites()
-                }, 300)
+        fun fin(r: Result<String>) {
+            if (resumed) return
+            resumed = true
+            try { session?.cancel() } catch (_: Throwable) {}
+            try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
+            try { gatt?.disconnect() } catch (_: Throwable) {}
+            try { gatt?.close() } catch (_: Throwable) {}
+            cont.resume(r)
+        }
+
+        /** 写一笔等 40ms 再写下一笔（NO_RESPONSE 不保证回调；官方相邻帧间隔 <1ms，40ms 是安全余量）。 */
+        fun pumpWrites() {
+            if (resumed || writing) return
+            val g = gatt ?: return
+            val c = writeCh ?: return
+            val job = writeQueue.removeFirstOrNull() ?: return
+            writing = true
+            val (fr, tag) = job
+            val ok = try {
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                c.value = fr
+                g.writeCharacteristic(c)
+            } catch (t: Throwable) {
+                writeDiag("   ⚠ 写帧异常：${t.javaClass.simpleName}: ${t.message}")
+                false
             }
+            writeDiag(">> $tag ${fr.size}B ${LegacyBleFrames.hexOf(fr)}" + if (!ok) " ⚠write=false" else "")
+            h.postDelayed({ if (!resumed) { writing = false; pumpWrites() } }, 40)
+        }
 
-            fun wr(fr: ByteArray, tag: String) {
-                writeQueue.addLast(WriteJob(fr, tag))
-                pumpWrites()
+        fun wr(fr: ByteArray, tag: String) {
+            writeQueue.addLast(fr to tag)
+            pumpWrites()
+        }
+
+        /**
+         * ★★★ 3.16.20（照 3.14.163 的 3.14.161「决定性修复」原样搬回）：
+         *   触发 = 用户 2026-10-16 实机截图
+         *   「解锁失败：老钥匙蓝牙链路失败：so 未产出控制帧（functionId=0x05）」
+         *   + 「你复制一条完整的老用户扫码路有这么难吗？」
+         *
+         *   §真因§ 老钥匙（legacy）本机**没有 dk**，而控制帧原先只走
+         *     `getCmdCtrlCode → createCtrlCmdFrameLocal` —— 那是 **DK 本地物料**路径，
+         *     so 里没 dk 时直接返回空 ⇒ 报「so 未产出控制帧」，老用户永远控不了车。
+         *
+         *   §正确顺序§（3.14.163 真机验证过的那条）：
+         *     ① 原厂库加密（**带 uid11**）：`createCtrlCmdFrameWithUserInfo(cmdCode, uid11, pwdHex)`
+         *        → 形态 20B / `5B B5 … F5 FA`。这正是官方 BydBle 扫码(watch)路径的最高优先分支
+         *        `byNativeKey.buildLegacyControlFrame(cmd, bleWatchUserId, bleWatchPwd)`。
+         *     ② 降级：纯软件 `LegacyBleFrames.ctrlFrameCrc(cmdCode, ctrlSeq, uid11, pwd14)`
+         *        ⚠ 明文版车机实测**零响应**（不认），只保证「不发崩」并留下日志证据。
+         */
+        fun sendCtrl() {
+            if (ctrlSent) return
+            val fr: ByteArray? = try {
+                BtJniUtils.createCtrlCmdFrameWithUserInfo(cmdCode.toByte(), uid11, pwdHex)
+            } catch (t: Throwable) {
+                writeDiag("   ⚠ 控制帧(原厂库) 异常：${t.javaClass.simpleName}: ${t.message}")
+                null
             }
-
-            // ★★★ 3.14.108：**版本帧用常量、KA 帧必须动态生成**（详见下方 3.14.108 说明）。
-            var versionFr: ByteArray = LegacyBleFrames.VERSION_FRAME
-            var kaFr: ByteArray = LegacyBleFrames.KA_FRAME   // 占位，稍后被 createKaFrame 结果覆盖
-            fun sendVersion() { stage = 0; wr(versionFr, "版本帧") }
-            fun sendKa() { stage = 1; wr(kaFr, "KA帧") }
-
-            // ★ 2026-10-04：KA 应答缓存 —— 诊断改到「认证失败收尾」时才跑，
-            //   让真实握手走**纯净的官方顺序**（诊断会调 setSocG2(altG2)/checkIkeyValid 等，
-            //   对 so 这种黑盒无法保证 [13] 的"还原"与"从没跑过"完全等效）。
-            var lastKaPl: ByteArray? = null
-
-            /** 把车机 KA 应答喂进本机原厂库（只为让 createAuth*Frame 拿到会话态；失败不影响纯软件帧）。 */
-            fun feedKa(pl: ByteArray) {
-                try {
-                    BtJniUtils.clearVerifyCode()
-                    val g2 = BtJniUtils.parseG2(pl)
-                    val vc = try { BtJniUtils.parseVerifyCode(pl) } catch (_: Throwable) { Int.MIN_VALUE }
-                    BtJniUtils.setSocG2(g2)
-                    writeDiag("   · KA 应答已喂库：g2=0x%08X vc=0x%08X".format(g2, vc))
-                } catch (t: Throwable) {
-                    writeDiag("   ⚠ 喂 KA 应答异常（不影响纯软件帧）：${t.javaClass.simpleName}: ${t.message}")
-                }
-                // ★ 2026-10-04：诊断**不再插在握手中途** —— 官方生产流程里没有任何诊断，
-                //   而诊断内部的 setSocG2(altG2) / checkIkeyValid / createAuth*Frame 会搅动 so 会话态。
-                //   只把 KA 应答缓存下来，等「认证失败收尾」时再跑完整诊断（见 ticker 失败分支）。
-                lastKaPl = pl
+            val shaped = fr != null && fr.size == 20 &&
+                fr[0] == 0x5B.toByte() && fr[1] == 0xB5.toByte() &&
+                fr[18] == 0xF5.toByte() && fr[19] == 0xFA.toByte()
+            val use: ByteArray
+            if (shaped) {
+                use = fr!!
+                writeDiag("   · 控制帧(原厂库加密 cmd=0x%02x) ${use.size}B: ".format(cmdCode) + LegacyBleFrames.hexOf(use))
+            } else {
+                writeDiag(
+                    "   ⚠ 原厂控制帧造不出（uid=$uid11 pwdHex=${pwdHex.length}字符 → 产出 ${fr?.size ?: -1}B）" +
+                        " → 回落纯软件明文版（车机实测不认，仅保底不发崩）"
+                )
+                use = LegacyBleFrames.ctrlFrameCrc(cmdCode, ctrlSeq, uid11, pwd14)
             }
-
-            /** 密文帧外形：20B，`5B B5 … F5 FA`（与官方 so / 抓包一致）。 */
-            fun shapedCipher(f: ByteArray?): Boolean =
-                f != null && f.size == 20 &&
-                    f[0] == 0x5B.toByte() && f[1] == 0xB5.toByte() &&
-                    f[18] == 0xF5.toByte() && f[19] == 0xFA.toByte()
-
-            /**
-             * ★★★ 3.14.82：User/Pwd 帧改用**原厂库的密文帧**（这是本次真正的根因修复）。
-             *
-             *   铁证 —— 官方三场真机抓包（BleGoldenTranscript SES_A/B/C，来源 btsnoop hci log）
-             *   里车机收到的 UserId/Pwd 帧**全是「5B B5 + 16B 密文 + F5 FA」**：
-             *     SES_A uid = 5B B5 F5 89 7E 39 64 56 54 19 37 30 FF EC 45 59 6C 73 F5 FA
-             *     SES_B uid = 5B B5 E1 70 13 73 92 B8 79 96 2E E1 77 64 21 8D 66 59 F5 FA
-             *     SES_C uid = 5B B5 0C D9 9D DE 7C 53 87 20 8E A9 17 23 78 23 58 42 F5 FA
-             *   参考实现 BydNativeKey 也写明：原厂 createUserIdFrame 出的是「5B B5+16B 密文形态」，
-             *   与「明文 E1」**不同**。
-             *
-             *   而 3.14.79/80 我们发的是纯软件「明文 E1 + 手机号 + FF FF FF + crc8」——
-             *   长度 20B、头 5B B5、尾 F5 FA 全对，外形检查能过，但**不是车机要的密文**
-             *   ⇒ 车机对这两帧一言不发（19:07 真机日志：重发 4 次零应答），认证永远过不去。
-             *
-             *   教训：3.14.80 因为 native 版「返回 5BB5DFD3…、看着不像 E1/E2」而把它当垃圾删掉，
-             *   其实那**正是密文形态**；当时是**缺了 setBluetoothVersion(1) 前置**才产出错帧。
-             *   老钥匙帧算法自检（selfTest）只证明「Kotlin 自己跟自己一致」，**证明不了车机认**。
-             */
-            fun sendUidPwd() {
-                stage = 2
-                val uidFr = try { BtJniUtils.createUserIdFrame(uid11) } catch (t: Throwable) {
-                    writeDiag("   ⚠ createUserIdFrame 异常：${t.javaClass.simpleName}: ${t.message}"); null
-                }
-                val pwdFr = try { BtJniUtils.createPwdFrame(pwdHex) } catch (t: Throwable) {
-                    writeDiag("   ⚠ createPwdFrame 异常：${t.javaClass.simpleName}: ${t.message}"); null
-                }
-                if (!shapedCipher(uidFr) || !shapedCipher(pwdFr)) {
-                    writeDiag("   ✗ 原厂密文帧造不出（uid=${uidFr?.size ?: -1}B / pwd=${pwdFr?.size ?: -1}B，期望 20B 且 5B B5…F5 FA）")
-                    fin(Result.failure(Exception("原厂库未就绪：生成不了密文 User/Pwd 帧（老钥匙认证走不通）")))
-                    return
-                }
-                writeDiag("   · User/Pwd 帧 = 原厂密文形态 ✅（5B B5 + 16B + F5 FA）")
-                wr(uidFr!!, "UserId帧")
-                wr(pwdFr!!, "Pwd帧")
+            if (use.isEmpty()) {
+                fin(Result.failure(Exception("控制帧生成失败（uid=$uid11；原厂库与软件版均产出空帧）")))
+                return
             }
+            ctrlSeq++
+            ctrlSent = true
+            ctrlSentAt = System.currentTimeMillis()
+            wr(use, "控制帧(0x%02x)".format(cmdCode))
+            // 控制帧发出后 3s 未回执行结果 → 尽快收工回落云端
+            // （措辞中性，保留「未回执行结果」关键字供 tolerantNoAck 判定）
+            h.postDelayed({
+                if (!resumed) fin(Result.failure(Exception("指令已发出，车机未回执行结果(0x24xx)，已等 3s —— 请确认车辆状态")))
+            }, 3000)
+        }
 
-            fun sendCtrl() {
-                if (ctrlSends >= 3) return
-                // ★★★ 3.14.161（决定性修复）：控制帧必须走**原厂库加密**，不能发明文 ctrlFrameCrc。
-                //
-                //   官方 BydBle 扫码(watch)路径的最高优先分支：
-                //     `byNativeKey.buildLegacyControlFrame(cmd, bleWatchUserId, bleWatchPwd)`
-                //       → JNI `createCtrlCmdFrameWithUserInfo((byte)cmd, uid11, pwdHex)`
-                //     （`ctrlFrameCrc` 只是 `ctrlProtocol==1 && !watchKeyMaterialReady()` 的降级分支）
-                //
-                //   实证（官方 btsnoop_hci_261007_110817，同一台车/同一把钥匙）：
-                //     · 真机发的控制帧 = `5BB5 | 16B 密文 | F5FA`，第 3 字节随机（≠0xE5）⇒ 加密。
-                //     · 用本会话密钥（g2 + KA 帧参数派生 mKeys → TEA/encryptBuffer）解密 7 帧，
-                //       全部得到 `E5 cmd seqHi seqLo FF×7 crc32(uid11‖pwd14) crc8` ——
-                //       与我们 ctrlFrameCrc 的 16B 明文块**逐字节一致**，唯一差别 = 没加密。
-                //     · 车机对官方密文帧每次回 `A55A24E5 <cmd回显> 01`（01=执行成功）；
-                //       对我们的明文帧 `5BB5E5070001…` **零字节响应**（2026-10-07 真机日志）。
-                //   ⇒ 这就是「认证 code=1 过了、控车却一直失败」的根因。
-                val fr: ByteArray? = try {
-                    BtJniUtils.createCtrlCmdFrameWithUserInfo(cmdCode.toByte(), uid11, pwdHex)
-                } catch (t: Throwable) {
-                    writeDiag("   ⚠ createCtrlCmdFrameWithUserInfo 异常：${t.javaClass.simpleName}: ${t.message}")
-                    null
-                }
-                val shaped = fr != null && fr.size == 20 &&
-                    fr[0] == 0x5B.toByte() && fr[1] == 0xB5.toByte() &&
-                    fr[18] == 0xF5.toByte() && fr[19] == 0xFA.toByte()
-                val use: ByteArray
-                if (shaped) {
-                    use = fr!!
-                } else {
-                    // 兜底：原厂库不可用（未就绪/会话前置不全）时退回纯软件明文版。
-                    // 注意：明文版车机**不认**（实测零响应），仅保证「不发崩」，并留下日志证据。
-                    writeDiag("   ⚠ 原厂控制帧造不出（${fr?.size ?: -1}B）→ 回落纯软件明文版（车机不会认，仅保底不发崩）")
-                    use = LegacyBleFrames.ctrlFrameCrc(cmdCode, ctrlSeq, uid11, pwd14)
-                }
-                ctrlSends++
-                stage = 3
-                wr(use, (if (shaped) "控制帧(原厂库加密 cmd=0x%02x)" else "控制帧(CRC明文·降级 cmd=0x%02x seq=%d)").format(cmdCode, ctrlSeq))
-                ctrlSeq++
+        fun startAuth(g: BluetoothGatt) {
+            val io = object : BleAuthIo {
+                override fun write(frame: ByteArray) { wr(frame, "认证帧(so)") }
+                override fun attachRx(listener: (ByteArray) -> Unit) { rxSink = listener }
+                override fun detachRx() { rxSink = null }
             }
+            val sess = BleAuthSession(
+                io, h,
+                { writeDiag("   · $it") },
+                { ok, detail ->
+                    if (ok) {
+                        writeDiag("   ✓✓ 蓝牙握手通过（$detail）")
+                        if (sendControl) h.postDelayed({ sendCtrl() }, 30)
+                        else fin(Result.success("握手通过"))
+                    } else {
+                        fin(Result.failure(Exception("蓝牙握手未通过：$detail")))
+                    }
+                }
+            )
+            session = sess
+            sess.start(null, null, null, null, uid11, pwdHex)
+        }
 
-            /** ★ 3.14.79：认证通过后的分歧点 —— 控车就发控制帧；只做握手验证就直接收工。 */
-            fun afterAuth() {
-                if (sendControl) sendCtrl()
-                else { writeDiag("   ✓✓ 老钥匙握手通过（本次只验证、不控车）"); fin(Result.success("握手通过（老钥匙）")) }
+        val timeoutRunnable = Runnable {
+            // ★ 3.16.56：已拿到执行结果、正在保活收尾时超时不算失败（结果已经拿到了）
+            if (gotConfirmL) {
+                writeDiag("   · 链路超时触发，但执行结果已拿到 → 按成功收尾")
+                fin(Result.success("车机执行成功（已收到执行回显，保活超时兜底收尾）"))
+            } else {
+                fin(Result.failure(Exception("蓝牙链路超时（${timeoutMs / 1000}s）")))
             }
+        }
+        h.postDelayed(timeoutRunnable, timeoutMs)
 
-            val ticker = object : Runnable {
-                override fun run() {
-                    if (resumed) return
-                    if (retry >= maxRetry) {
-                        val why = when (stage) {
-                            0 -> "车机对版本帧无应答"
-                            1 -> "车机对 KA 帧无应答"
-                            2 -> "车机对 UserId/Pwd 帧无应答 —— 版本帧/KA 帧都通了、只有认证不通 ⇒ 属「凭据/密文输入」问题，见上方 [0]~[14] 逐步诊断"
-                            else -> "车机未回执行结果"
-                        }
-                        // ★★★ 3.14.151（2026-10-06）：**生产路径彻底停用进程内诊断**。
-                        //
-                        //   铁证 = phone-20261004.log 真实车机、171 次老钥匙握手（10-04 全天）：
-                        //     · 本轮和上一轮都没跑过诊断 → 33/34 通过（97%）
-                        //     · 只要本轮或上一轮跑过诊断 → 130/134 失败（97%）
-                        //     · 15:48:28~16:12:15 出现过连续 37 次 100% 通过 —— 那一段全程零诊断
-                        //   原因：libJniBtLib.so 是**进程级全局有状态**的黑盒：
-                        //     createKaFrame 覆写会话 G_dh；setSocG2 / checkIkeyValid /
-                        //     createUserIdFrame 都改会话态；而这些状态**跨握手持久**——
-                        //     下一轮开头只做 setBluetoothVersion(1)+clearVerifyCode+createKaFrame，
-                        //     并不能把被搅乱的态完整复位。
-                        //   ⇒ 一次失败触发诊断 ⇒ 污染下一轮 ⇒ 下一轮必失败 ⇒ 又触发诊断……
-                        //     形成**失败自锁**（这正是 15:22~15:48 连挂 80 次、16:17~16:19 连挂 13 次的样子）。
-                        //   官方 BydAutoKey 就是为此把原厂库自检放进**独立进程**：
-                        //     AndroidManifest.xml → NativeProbeService，`android:process=":probe"`。
-                        //   ⇒ 结论：握手进程里**一个诊断调用都不许跑**。要看诊断，另起独立进程看。
-                        if (LEGACY_INPROC_DIAG) {
-                            try {
-                                LegacyBleDiag.run(object : LegacyBleDiag.ICollector {
-                                    override fun add(line: String) = writeDiag(line)
-                                }, uid11, pwd14, pwdHex, lastKaPl)
-                            } catch (t: Throwable) {
-                                writeDiag("   ⚠ 诊断异常：${t.javaClass.simpleName}: ${t.message}")
-                            }
+        try {
+            val dev = adapter.getRemoteDevice(targetMac)
+            gatt = dev.connectGatt(context, false, object : BluetoothGattCallback() {
+                override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED) {
+                        writeDiag("已连接车机 GATT：${g.device.address}")
+                        g.discoverServices()
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        writeDiag("车机 GATT 断开 (status=$status)")
+                        // ★ 3.16.56：已拿到执行结果后再断开 = 正常收尾（同主通道）
+                        if (gotConfirmL) {
+                            writeDiag("   · 保活期间车机主动断开 → 按成功收尾（执行结果已拿到）")
+                            fin(Result.success("车机执行成功（已收到执行回显，车机随后断开连接）"))
                         } else {
-                            writeDiag("   · 进程内诊断已停用（3.14.151）—— 它会把 so 会话态搅乱并让后续握手连挂；如需排查请走独立进程")
+                            fin(Result.failure(Exception("连接断开（蓝牙链路）")))
                         }
-                        // ★★★ 3.14.173：stage=3（控制帧已发出去、只是没等到车端回执）改用**中性**措辞 ——
-                        //   车机对**幂等**动作（如"前 12 秒刚解锁过、又点启动"）本就不回执，报"失败"是误伤。
-                        //   ⚠ 关键字「未回执行结果」必须保留：`BleLinkage.tolerantNoAck` 靠它判「熄火宽容无回执」。
-                        fin(Result.failure(Exception(
-                            if (stage == 3) "指令已发出，车机未回执行结果（已重发 $maxRetry 次）—— 请确认车辆状态"
-                            else "老钥匙链路失败：$why"
-                        )))
+                    }
+                }
+
+                override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        fin(Result.failure(Exception("服务发现失败：$status")))
                         return
                     }
-                    retry++
-                    when (stage) {
-                        0 -> { writeDiag("   · ${STEP_MS}ms 未见版本应答，重发版本帧（$retry/$maxRetry）"); sendVersion() }
-                        1 -> { writeDiag("   · 未见 KA 应答，重发 KA 帧（$retry/$maxRetry）"); sendKa() }
-                        2 -> { writeDiag("   · 未见认证应答，重发 UserId/Pwd 帧（$retry/$maxRetry）"); sendUidPwd() }
-                        else -> { writeDiag("   · 未见执行结果，重发控制帧（$retry/$maxRetry）"); sendCtrl() }
+                    logServices(g)
+                    val ch = pickChannels(g)
+                    if (ch == null) {
+                        fin(Result.failure(Exception("无匹配车控通道（蓝牙链路）")))
+                        return
                     }
-                    h.postDelayed(this, STEP_MS)
-                }
-            }
-
-            // ★ 3.14.82：老钥匙链路总超时单独收紧（原 45s 是 DK 路径的）。
-            //   认证不通时不该让用户干等 —— 15s 足够走完 版本→KA→认证→控制 四步。
-            val LEGACY_TIMEOUT_MS = 15000L
-            val timeoutRunnable = Runnable { fin(Result.failure(Exception("老钥匙链路超时（${LEGACY_TIMEOUT_MS / 1000}s），诊断已保存"))) }
-            h.postDelayed(timeoutRunnable, LEGACY_TIMEOUT_MS)
-
-            fun onDown(data: ByteArray) {
-                writeDiag("<< 车机下行 ${data.size}B ${LegacyBleFrames.hexOf(data)}")
-                if (stage == 2) writeDiag("   ★ 认证阶段（已发 UserId/Pwd 帧）收到车机下行 —— 这是判定\"授权过没过\"的关键证据")
-                val pl = LegacyBleFrames.payload(data) ?: run {
-                    writeDiag("   · 非 a55a…f5fa 帧，忽略")
-                    return
-                }
-                if (pl.isEmpty()) return
-                // 原厂自带的应答解析（失败只记一行，不影响主流程）
-                if (stage == 2) {
-                    try {
-                        writeDiag("   · parseAuthResultFrame = ${BtJniUtils.parseAuthResultFrame(data)}")
-                    } catch (t: Throwable) {
-                        writeDiag("   · parseAuthResultFrame 异常：${t.javaClass.simpleName}")
+                    writeCh = ch.send
+                    val r = ch.recv
+                    if (r == null) {
+                        writeDiag("   · 无 notify 特征，直接开始握手")
+                        startAuth(g)
+                        return
+                    }
+                    g.setCharacteristicNotification(r, true)
+                    val desc = r.getDescriptor(CLIENT_CONFIG_UUID)
+                    if (desc == null) {
+                        writeDiag("   · recv 无 2902，直接开始握手")
+                        startAuth(g)
+                    } else {
+                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        writeDiag(">> 写 2902 描述符以使能 notify ...")
+                        g.writeDescriptor(desc)
                     }
                 }
-                when (pl[0].toInt() and 0xFF) {
-                    0x22 -> {
-                        writeDiag("   ✓ 版本应答 (0x22) → 发 KA 帧")
-                        retry = 0; sendKa()
-                    }
-                    0x20 -> {
-                        writeDiag("   ✓ KA 应答 (0x20) → 喂库并发 UserId/Pwd 帧")
-                        feedKa(pl)
-                        retry = 0; sendUidPwd()
-                    }
-                    0x21 -> {
-                        val code = if (pl.size > 2) pl[2].toInt() and 0xFF else -1
-                        writeDiag("   · 认证应答 (0x21E2) code=$code" + if (code == 1) "  ⇒ 车机认可我们的 uid/pwd ✅" else "  ⇒ 车机**拒了**：凭据或密文不对")
-                        if (code == 1) {
-                            writeDiag("   ✓✓ 老钥匙认证通过")
-                            retry = 0; afterAuth()
-                        } else if (uidIdx + 1 < uidCands.size) {
-                            // ★★★ 3.14.162：**先换 uid 候选** —— 这是「一次上机就过」的关键。
-                            //   每个 uid 都要配一轮**新的 KA 挑战**（车机 vc 随本轮 G 变），
-                            //   所以换 uid 等价于「换个身份重新握手」，而不是重发同一对帧（那样必被拒）。
-                            uidIdx++
-                            uid11 = uidCands[uidIdx]
-                            kaReask = 0
-                            writeDiag("   ✗ 认证码非 1 → 换 uid 候选 #${uidIdx + 1}/${uidCands.size} = $uid11（本机号码候选，重发 KA 帧要新挑战）")
-                            sendKa()
-                        } else if (kaReask < 2) {
-                            // ★★★ 3.14.160：首轮被拒 ≠ 凭据错 —— 改成「重发 KA 帧取车机新挑战」。
-                            //
-                            //   铁证 = 2026-10-04 同一台车、同一把钥匙的**成功**序列：
-                            //     第一轮 g2 出的 uid/pwd 帧被车机拒（code=40）；
-                            //     **重发 KA 帧**后车机回一个新 `A5 5A 20`（新 g2）；
-                            //     用新挑战重新出帧 ⇒ 车机回 code=1 通过。
-                            //   而 3.14.152/153 收到 code≠1 后做的是「重发同一对 UserId/Pwd 帧」——
-                            //   native 对固定会话态是**确定性**的，重发 = 必然再被拒（真机实测 3 次全 40）。
-                            //   ⇒ 先取新挑战；新挑战也不认（kaReask 用尽）才退回重发密文帧。
-                            kaReask++; retry = 0
-                            writeDiag("   ✗ 认证码非 1 → 重发 KA 帧取车机新挑战（第 $kaReask 次）")
-                            sendKa()
-                        } else if (retry < maxRetry) {
-                            writeDiag("   ✗ 认证码非 1（新挑战也未被认），重试 UserId/Pwd 帧")
-                            retry++; sendUidPwd()
-                        }
-                    }
-                    0x2B -> {
-                        val flag = if (pl.size > 2) pl[2].toInt() and 0xFF else -1
-                        writeDiag("   · 2bd8 flag=0x%02x（0x60=车机拒；1=进入控车阶段）".format(flag))
-                        if (flag == 1) { writeDiag("   ✓ 2bd8=01 已进入控车阶段"); retry = 0; afterAuth() }
-                        else if (stage == 2) writeDiag("   ✗ 认证被拒（2bd8=0x%02x）⇒ 凭据/密文不被车机接受".format(flag))
-                    }
-                    0x24 -> {
-                        val code = if (pl.size > 3) pl[3].toInt() and 0xFF else -1
-                        writeDiag("   ★ 执行结果 (0x24E5) code=$code")
-                        if (code == 1) fin(Result.success("蓝牙直控成功（老钥匙 CRC）")) else fin(Result.failure(Exception("车机拒绝执行，code=$code")))
-                    }
-                    0x3D -> {
-                        writeDiag("   ★★ 车机执行确认 3d00")
-                        fin(Result.success("蓝牙直控成功（老钥匙 CRC）"))
-                    }
-                    else -> writeDiag("   · 下行帧 0x%02x（已记录）".format(pl[0].toInt() and 0xFF))
+
+                override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                    writeDiag("<< 2902 写入结果 status=$status —— 开始握手")
+                    startAuth(g)
                 }
-            }
 
-            // ★★★ 3.14.82：官方 `prepareLegacyHandshake()` = `setBluetoothVersion(1)` + `clearVerifyCode()`。
-            //
-            //   这一步**必须在造任何帧之前做**，否则 so 还停在别的协议版本上：
-            //     · 3.14.79 实测 createAuthUserIdFrame 直接返回空、createAuthPwdFrame 产出错帧；
-            //     · 只补 setBluetoothVersion(1) 之后，原厂 createUserIdFrame/createPwdFrame
-            //       才会按老钥匙协议吐「5B B5 + 16B 密文 + F5 FA」。
-            try {
-                val ver = BtJniUtils.setBluetoothVersion(1)
-                BtJniUtils.clearVerifyCode()
-                writeDiag("   · so 协议版本 → 1（prepareLegacyHandshake，setBluetoothVersion 返回 $ver）+ clearVerifyCode ✅")
-            } catch (t: Throwable) {
-                writeDiag("   ⚠ setBluetoothVersion(1) 异常（继续尝试，密文帧可能造不出）：${t.javaClass.simpleName}: ${t.message}")
-            }
+                override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                    val d = characteristic.value ?: return
+                    writeDiag("<< 车机下行 ${d.size}B ${LegacyBleFrames.hexOf(d)}")
 
-            // ★★★ 3.14.108 修复（用户 2026-10-03 用户反馈：老钥匙扫完码后蓝牙仍不解锁）：
-            //   **KA 帧改回动态生成** —— 3.14.84 把它写成抓包常量是本轮真正的回归。
-            //
-            //   为什么 3.14.84 判断错了（当时只看"帧是否逐字节一致"，没分清两种帧的性质）：
-            //     · 官方 `buildLegacyVersionFrame()`（BydNativeKey 实现）**优先返回抓包常量** ——
-            //       版本帧是"协议版本声明"，内容本就固定，所以三场抓包一致、车端接受。✅ 我们照做没错。
-            //     · 官方 `buildLegacyKaFrame()`（:883）**只调 `createKaFrame(0,0,0)`，没有常量分支** ——
-            //       KA 是密钥协商，官方参考实现 `BydKeyFrame.kaFrame()`（:305）里 bArr[3..14] 共 12 字节
-            //       全部来自 `SecureRandom`（rb=nextInt(256) / rs=nextInt(65536)）。
-            //       三场抓包的 kaReq 一致，只是**样本恰好同源**，不代表协议允许固定。
-            //     ⇒ 固定常量 KA 帧 = 重放帧，车机新鲜性校验不过 → 直接沉默。
-            //
-            //   真机对照（同一台车、同一台手机）：
-            //     · 3.14.82/83 发 so 动态 KA 帧 → 车机回 `A5 5A 20 …` ✅（LegacyBleDiag 注释存档）
-            //     · 3.14.84~107 发常量 KA 帧 → 车机对 KA 帧**完全无应答** ❌（2026-10-03 日志）
-            //   结论：这一步是"能过 → 过不去"的退化，回退到官方口径。
-            versionFr = LegacyBleFrames.VERSION_FRAME
-            kaFr = try {
-                val f = BtJniUtils.createKaFrame(0, 0, 0)
-                if (f != null && f.size == 20 &&
-                    f[0] == 0x5A.toByte() && f[1] == 0xA5.toByte() && f[2] == 0xD0.toByte()
-                ) {
-                    writeDiag("   · KA 帧  = 原厂动态帧 ${LegacyBleFrames.hexOf(f)}（createKaFrame(0,0,0)，官方口径）")
-                    f
-                } else {
-                    writeDiag("   ⚠ createKaFrame 外形不符（${f?.size ?: -1}B，期望 20B 5A A5 D0…）→ 回退抓包常量")
-                    LegacyBleFrames.KA_FRAME
-                }
-            } catch (t: Throwable) {
-                writeDiag("   ⚠ createKaFrame 异常（${t.javaClass.simpleName}: ${t.message}）→ 回退抓包常量")
-                LegacyBleFrames.KA_FRAME
-            }
-            writeDiag("   · 版本帧 = 抓包常量 ${LegacyBleFrames.hexOf(versionFr)}（官方 buildLegacyVersionFrame 优先常量）")
+                    // ★ 3.16.x：下行帧先过帧重组器（20B → [so 校验 crc8] → 16B payload），
+                    //   再整块交回官方 so 解析；软件侧不再手写切帧/偏移。
+                    val payloads = assembler.feed(d)
 
-            // ★ 2026-10-04：不再在主流程跑诊断（会搅动 so 会话态）——
-            //   真实握手只保留纯净官方顺序；完整诊断（含凭据枚举）移到失败收尾时跑。
-            //   凭据摘要已在上面那两行打过（uid11 / pwd14 来源）。
-
-            try {
-                val dev = adapter.getRemoteDevice(targetMac)
-                gatt = dev.connectGatt(context, false, object : BluetoothGattCallback() {
-                    override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                        if (newState == BluetoothProfile.STATE_CONNECTED) {
-                            writeDiag("已连接车机 GATT：${g.device.address}")
-                            g.discoverServices()
-                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                            writeDiag("车机 GATT 断开 (status=$status)")
-                            fin(Result.failure(Exception("连接断开（老钥匙链路）")))
-                        }
+                    // ① 认证期间：payload 整块喂认证会话
+                    val sink = rxSink
+                    if (sink != null) {
+                        for (p in payloads) sink(p)
+                        return
                     }
 
-                    override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            fin(Result.failure(Exception("服务发现失败：$status")))
-                            return
-                        }
-                        logServices(g)
-                        val ch = pickChannels(g)
-                        if (ch == null) {
-                            fin(Result.failure(Exception("无匹配车控通道（老钥匙链路）")))
-                            return
-                        }
-                        writeCh = ch.send
-                        val r = ch.recv
-                        if (r == null) {
-                            writeDiag("   · 无 notify 特征，直接发版本帧")
-                            sendVersion()
-                            h.postDelayed(ticker, STEP_MS)
-                            return
-                        }
-                        g.setCharacteristicNotification(r, true)
-                        val desc = r.getDescriptor(CLIENT_CONFIG_UUID)
-                        if (desc == null) {
-                            writeDiag("   · recv 无 2902，直接发版本帧")
-                            sendVersion()
-                            h.postDelayed(ticker, STEP_MS)
-                        } else {
-                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            writeDiag(">> 写 2902 描述符以使能 notify ...")
-                            g.writeDescriptor(desc)
-                        }
-                    }
+                    // ② 控制阶段：官方 so 判响应类型 → 按类型取字段
+                    for (pl in payloads) {
+                        val type = respTypeOf(pl)
 
-                    override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                        writeDiag("<< 2902 写入结果 status=$status —— 开始老钥匙握手（版本帧）")
-                        sendVersion()
-                        h.postDelayed(ticker, STEP_MS)
-                    }
-
-                    /**
-                     * ★★★ 3.14.80：**写完成回调 —— 老钥匙写队列靠它放行下一帧**（见 pumpWrites）。
-                     *
-                     * 3.14.79 就是缺了这一步：UserId/Pwd 两帧背靠背写，第二帧必然 `⚠write=false`，
-                     * 车机收不到 Pwd → 认证静默失败。
-                     * ⚠ NO_RESPONSE 写**不保证**回调一定来，所以 pumpWrites 里还有 300ms 兜底。
-                     */
-                    override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-                        if (!writing) return
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            writeDiag("   ⚠ $writingTag 写入回调 status=$status")
-                        }
-                        writing = false
-                        // 帧间留一条缝：两帧贴太近，车机侧偶发吞帧
-                        h.postDelayed({ if (!resumed) pumpWrites() }, 40)
-                    }
-
-                    override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-                        val d = characteristic.value ?: return
-                        onDown(d)
-                    }
-                }, BluetoothDevice.TRANSPORT_LE)
-            } catch (t: Throwable) {
-                fin(Result.failure(t))
-            }
-        }
-    }
-
-    /**
-     * ★ 3.8.1：候选帧枚举 —— 连接车机后，把一串候选帧**依次**发出去，逐个记录车机响应。
-     *
-     * 背景：3.7.2 真机实测，发出 AppRnd 后 582ms 车机回的是一帧**固定不变、数据长度字段=0** 的帧，
-     *   parseVehicleRndFrame 返回 null 且 outBuf 全零 → 该帧根本不是 VehicleRnd。
-     *   公开论坛/资料查不到 BYD BLE3 协议层细节，故改为**枚举**：用 so 里真实存在的各个
-     *   "首帧"构造函数逐个发给车机，看哪一个能换来**非空数据**的应答 —— 让车机自己给答案。
-     *
-     * @param frames 形如 [(名称, 帧字节)]，由调试页从"已生成的候选帧"文件读出
-     */
-    @SuppressLint("MissingPermission")
-    suspend fun probeFrames(targetMac: String, frames: List<Pair<String, ByteArray>>): Result<Unit> = withContext(Dispatchers.IO) {
-        val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) return@withContext Result.failure(Exception("手机蓝牙未开启"))
-        if (frames.isEmpty()) return@withContext Result.failure(Exception("候选帧为空 —— 请先点「① 生成候选帧」"))
-
-        return@withContext suspendCancellableCoroutine { cont ->
-            val handler = Handler(Looper.getMainLooper())
-            var isResumed = false
-            var gattRef: BluetoothGatt? = null
-            var sChar: BluetoothGattCharacteristic? = null
-            var idx = 0
-            var waiting = false
-            var sentAt = 0L
-
-            // ★ 3.8.1：每条帧都试两种写方式 —— 除"帧本身"之外最可能的变量。
-            //   实测车机写特征 42590002 同时支持 WRITE 与 WRITE_NO_RESPONSE，
-            //   Android 默认走"有响应写"，而车机侧可能只把"无响应写"当作真正的控车事务。
-            val items: List<Triple<String, ByteArray, Boolean>> = frames.flatMap { (n, d) ->
-                listOf(
-                    Triple("$n 【有响应写】", d, false),
-                    Triple("$n 【无响应写】", d, true)
-                )
-            }
-
-            fun finish(res: Result<Unit>) {
-                if (!isResumed) {
-                    isResumed = true
-                    handler.removeCallbacksAndMessages(null)
-                    try { gattRef?.disconnect(); gattRef?.close() } catch (_: Exception) {}
-                    cont.resume(res)
-                }
-            }
-
-            // 局部函数支持自递归，故可直接在超时分支里调用 next()
-            fun next() {
-                if (isResumed) return
-                if (idx >= items.size) {
-                    writeDiag("════ 候选帧枚举结束（共 ${items.size} 次发送，已全部发出）════")
-                    finish(Result.success(Unit))
-                    return
-                }
-                val sc = sChar
-                if (sc == null) { finish(Result.failure(Exception("无可用写特征"))); return }
-                val (name, data, noResp) = items[idx]
-                val myIdx = idx
-                writeDiag("──── [${idx + 1}/${items.size}] 发送 $name (${data.size}B): " + data.joinToString("") { "%02x".format(it) })
-                waiting = true
-                sentAt = System.currentTimeMillis()
-                sc.writeType = if (noResp) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                               else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                sc.value = data
-                val okWrite = gattRef?.writeCharacteristic(sc) ?: false
-                if (!okWrite) writeDiag("     ⚠ writeCharacteristic 返回 false")
-                // 这一帧最多等 FRAME_WAIT_MS；到点没响应就推进到下一帧
-                handler.postDelayed({
-                    if (!isResumed && waiting && idx == myIdx) {
-                        writeDiag("     ⏱ 本帧无响应（${FRAME_WAIT_MS}ms 超时），继续下一帧")
-                        waiting = false
-                        idx++
-                        next()
-                    }
-                }, FRAME_WAIT_MS)
-            }
-
-            try {
-                val dev = adapter.getRemoteDevice(targetMac)
-                gattRef = dev.connectGatt(context, false, object : BluetoothGattCallback() {
-                    override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                        if (newState == BluetoothProfile.STATE_CONNECTED) {
-                            writeDiag("已连接车机 GATT: ${gatt.device.address}")
-                            gatt.discoverServices()
-                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                            writeDiag("车机 GATT 断开 (status=$status)")
-                            finish(Result.failure(Exception("连接断开")))
-                        }
-                    }
-
-                    override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            finish(Result.failure(Exception("服务发现失败: $status")))
-                            return
-                        }
-                        logServices(gatt)
-                        val ch = pickChannels(gatt)
-                        if (ch == null) { finish(Result.failure(Exception("无匹配车控通道"))); return }
-                        sChar = ch.send
-                        val r = ch.recv
-                        if (r != null) {
-                            gatt.setCharacteristicNotification(r, true)
-                            val desc = r.getDescriptor(CLIENT_CONFIG_UUID)
-                            if (desc != null) {
-                                desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                                writeDiag(">> 写 2902 描述符以使能 notify ...")
-                                gatt.writeDescriptor(desc)
-                            } else {
-                                writeDiag("recv 无 2902 描述符，直接开始枚举")
-                                next()
+                        if (type == CODE_CTRL_CMD) {
+                            if (!ctrlSent) continue
+                            val echo = soByte { BtJniUtils.parseCmdType(pl) }
+                            val result = soByte { BtJniUtils.parseCtrlCmdResult(pl) }
+                            val doors = soByte { BtJniUtils.parseDoorStates(pl) } and 0x3F
+                            writeDiag("   · 控车响应 0x24：回显=0x%02x 结果=%d 门位=0x%02x".format(echo, result, doors))
+                            if (echo != (cmdCode and 0xFF)) {
+                                writeDiag("   · 回显 0x%02x ≠ 本次动作 0x%02x → 忽略".format(echo, cmdCode and 0xFF))
+                                continue
                             }
-                        } else {
-                            writeDiag("无 notify 特征，直接开始枚举")
-                            next()
-                        }
-                    }
-
-                    override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                        writeDiag("<< 2902 描述符写入结果 status=$status —— 开始枚举候选帧")
-                        next()
-                    }
-
-                    override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-                        val data = characteristic.value ?: return
-                        val dt = System.currentTimeMillis() - sentAt
-                        writeDiag("     ⬅ 车机响应 (+${dt}ms) ${data.size}B: " + data.joinToString("") { "%02x".format(it) })
-                        if (waiting) {
-                            waiting = false
-                            idx++
-                            next()
-                        } else {
-                            writeDiag("     （上一帧已超时推进，这条算额外推送）")
-                        }
-                    }
-                }, BluetoothDevice.TRANSPORT_LE)
-            } catch (t: Throwable) {
-                finish(Result.failure(t))
-            }
-        }
-    }
-
-    /**
-     * 仅连接 + 发现服务 + 列出车机真实全部 UUID（含与 SDK 期望 UUID 的对比）。
-     * 不需要钥匙，用于排查「握手失败 / 智能匹配不到」是不是 UUID 不对。
-     */
-    @SuppressLint("MissingPermission")
-    suspend fun diagnoseServices(targetMac: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val adapter = bluetoothAdapter
-        if (adapter == null || !adapter.isEnabled) {
-            return@withContext Result.failure(Exception("手机蓝牙未开启"))
-        }
-        return@withContext suspendCancellableCoroutine { continuation ->
-            val handler = Handler(Looper.getMainLooper())
-            var isResumed = false
-            var testGatt: BluetoothGatt? = null
-            fun finish(res: Result<Unit>) {
-                if (!isResumed) {
-                    isResumed = true
-                    try { testGatt?.disconnect(); testGatt?.close() } catch (_: Exception) {}
-                    continuation.resume(res)
-                }
-            }
-            val timeoutRunnable = Runnable { finish(Result.failure(Exception("连接车机超时(10s)"))) }
-            handler.postDelayed(timeoutRunnable, TIMEOUT_MS)
-            try {
-                val dev = adapter.getRemoteDevice(targetMac)
-                testGatt = dev.connectGatt(context, false, object : BluetoothGattCallback() {
-                    override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                        if (newState == BluetoothProfile.STATE_CONNECTED) {
-                            writeDiag("✅ 已连接车机 GATT: ${gatt.device.address}")
-                            gatt.discoverServices()
-                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                            writeDiag("⚠ 车机 GATT 断开 (status=$status)")
-                            finish(Result.failure(Exception("连接被断开")))
-                        }
-                    }
-                    override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                        if (status != BluetoothGatt.GATT_SUCCESS) {
-                            finish(Result.failure(Exception("服务发现失败: $status")))
+                            if (result == 1) {
+                                gotConfirmL = true
+                                // ★ 3.16.56：受理≠执行完成 —— 保活 CTRL_HOLD_MS 再断开
+                                if (!exitHoldScheduledL) {
+                                    exitHoldScheduledL = true
+                                    val okText = ctrlOkText(echo, doors)
+                                    writeDiag(
+                                        "   · 已拿到执行结果（回显=0x%02x 结果=1）→ 保持连接 %dms 再断开（让车机把指令下发完）"
+                                            .format(echo, CTRL_HOLD_MS)
+                                    )
+                                    h.postDelayed({ fin(Result.success(okText)) }, CTRL_HOLD_MS)
+                                } else {
+                                    writeDiag("   · 重复的执行结果帧（回显=0x%02x）→ 已在等待收尾，忽略".format(echo))
+                                }
+                            } else fin(Result.failure(Exception(ctrlFailText(result, doors))))
                             return
                         }
-                        handler.removeCallbacks(timeoutRunnable)
-                        logServices(gatt)
-                        val srv = runCatching { BtJniUtils.getServiceUUID() }.getOrDefault("?")
-                        val send = runCatching { BtJniUtils.getSendCharacteristicUUID() }.getOrDefault("?")
-                        val recv = runCatching { BtJniUtils.getReceiveCharacteristicUUID() }.getOrDefault("?")
-                        writeDiag("── SDK(libJniBtLib.so) 期望的 UUID ──")
-                        writeDiag("SVC =$srv")
-                        writeDiag("SEND=$send")
-                        writeDiag("RECV=$recv")
-                        // ★ 修复旧版空串 contains 陷阱（srv 为空时 contains("") 恒真 → 误报 ✅）
-                        val srvNorm = normUuid(srv)
-                        val bydNorm = normUuid(BYD_CAR_SERVICE_UUID.toString())
-                        val hitSdk = srvNorm.isNotBlank() && gatt.services.any { normUuid(it.uuid.toString()) == srvNorm }
-                        val hitByd = gatt.services.any { normUuid(it.uuid.toString()) == bydNorm }
-                        if (hitSdk) writeDiag("✅ 车机包含 native 期望的车控服务")
-                        else if (hitByd) writeDiag("✅ 车机包含【内置 BYD 广播服务 $BYD_CAR_SERVICE_UUID】")
-                        else writeDiag("⚠ native 期望服务未命中，且车机不含内置 BYD 广播服务——请把上面的全部 SVC/CHR UUID 发给开发者定位")
-                        finish(Result.success(Unit))
+
+                        if (type == CODE_CAR_CONDITION) {
+                            val st = CarConditionStatus()
+                            val ok = try { BtJniUtils.parseCarConditionStatus(st, pl) } catch (_: Throwable) { false }
+                            if (ok) {
+                                writeDiag("   · 车况状态：${st.toChineseSummary()}")
+                                // ★ 3.16.88（A 方案）：同 DK 路径 —— 只落「控制帧之后」的帧
+                                val nowMs = System.currentTimeMillis()
+                                if (ctrlSentAt > 0L && nowMs >= ctrlSentAt) {
+                                    BleDirectSession.ingestCarCondition(pl)
+                                    writeDiag("   · 车况帧已落库（控车后 +${nowMs - ctrlSentAt}ms）")
+                                } else {
+                                    writeDiag("   · 车况帧早于本次控制帧 → 只记录不落库（防旧状态误判复核）")
+                                }
+                            }
+                            continue
+                        }
                     }
-                }, BluetoothDevice.TRANSPORT_LE)
-            } catch (t: Throwable) {
-                handler.removeCallbacks(timeoutRunnable)
-                finish(Result.failure(t))
-            }
+                }
+            }, BluetoothDevice.TRANSPORT_LE)
+        } catch (t: Throwable) {
+            fin(Result.failure(t))
         }
     }
+
 }

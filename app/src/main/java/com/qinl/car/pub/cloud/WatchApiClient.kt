@@ -51,6 +51,14 @@ class WatchApiClient(
         const val P_VEHICLE = "watch/watchApp/login/watchLogin/getVehicleInfo"
         const val P_BLUE = "watch/discern/bluetooth/getWatchBlueInfo"
 
+        /* ★ 3.15.111：watch 域车况 / 云控端点（共 12 端点）。 */
+        const val P_RT_REQ = "watch/vehicleInfo/vehicle/vehicleRealTimeRequest"
+        const val P_RT_RES = "watch/vehicleInfo/vehicle/vehicleRealTimeResult"
+        const val P_STATUS_NOW = "watch/control/rc/getStatusNow"
+        const val P_AWAKE = "watch/control/rc/remoteAwakeRequest"
+        const val P_CONTROL = "watch/control/rc/remoteControl"
+        const val P_CONTROL_RESULT = "watch/control/rc/remoteControlResult"
+
         const val WATCH_APP_VERSION = "470"
         const val WATCH_OS = "ANDROID"
 
@@ -87,6 +95,12 @@ class WatchApiClient(
     var softType: String? = "0"
     var terminalType: String? = null
 
+    /** ★ 3.15.111：云控口令 —— getToken 响应 passWord 字段（云端下发，不是用户输入）。 */
+    var passWord: String? = null
+
+    /** getToken 响应 support 字段（vehicleRealTimeResult 要原样回带）。 */
+    var support: String? = null
+
     var verboseLog: ((String) -> Unit)? = null
     private fun log(s: String) {
         Log.i(TAG, s)
@@ -98,7 +112,8 @@ class WatchApiClient(
         signToken: String? = null, encryToken: String? = null, watchImei: String? = null,
         appChannel: String? = null, identifier: String? = null, identifierType: String? = null,
         objective: String? = null, vehicleBrand: String? = null, timeBase: Long? = null,
-        appVersion: String? = null, softType: String? = null, terminalType: String? = null
+        appVersion: String? = null, softType: String? = null, terminalType: String? = null,
+        passWord: String? = null, support: String? = null
     ): WatchApiClient {
         if (!signToken.isNullOrBlank()) this.signToken = signToken
         if (!encryToken.isNullOrBlank()) this.encryToken = encryToken
@@ -113,6 +128,8 @@ class WatchApiClient(
         if (appVersion != null) this.appVersion = appVersion.toString()
         if (softType != null) this.softType = softType.toString()
         if (terminalType != null) this.terminalType = terminalType.toString()
+        if (!passWord.isNullOrBlank()) this.passWord = passWord
+        if (!support.isNullOrBlank()) this.support = support
         return this
     }
 
@@ -252,6 +269,17 @@ class WatchApiClient(
         return bodyParams(inner, encryToken ?: "", key, withIdentity = true)
     }
 
+    /**
+     * ★ 3.15.111：登录态 body（watch 域车况/云控 6 端点共用）。
+     * 对齐官方 ParamsBuilder.buildLoginParams(rawParams, token)：encryData 内层 = 调用方
+     * 原始入参**原样**（vehicleRealTime 就是 vin/energyType/version/tboxVersion 四个，
+     * 不带 appVersion/softType —— 那两个只在 getVehicleInfo 的 inner 里，已实测确认）。
+     */
+    private fun loginBody(inner: Map<String, String>): String {
+        val key = signToken ?: watchImei
+        return bodyParams(inner, encryToken ?: "", key, withIdentity = true)
+    }
+
     // ───────────────────────── ① 校时 ─────────────────────────
 
     fun serverTime(): JSONObject? {
@@ -305,6 +333,10 @@ class WatchApiClient(
         info.optString("appVersion", "").takeIf { it.isNotEmpty() }?.let { appVersion = it }
         info.optString("softType", "").takeIf { it.isNotEmpty() }?.let { softType = it }
         info.optString("terminalType", "").takeIf { it.isNotEmpty() }?.let { terminalType = it }
+        // ★ 3.15.111：passWord = 云控口令（remoteControl 的 commandPwd 来源，云端下发）；
+        //   support 原样存，vehicleRealTimeResult 要回带。
+        info.optString("passWord", "").takeIf { it.isNotEmpty() }?.let { passWord = it }
+        info.optString("support", "").takeIf { it.isNotEmpty() }?.let { support = it }
         return info
     }
 
@@ -323,5 +355,109 @@ class WatchApiClient(
     fun watchBlueInfo(): JSONObject {
         requireToken()
         return business(post(P_BLUE, bodyLoginParams()), encryToken!!)
+    }
+
+    // ───────────────────────── ④ 车况 / 云控（3.15.111 新增） ─────────────────────────
+    //
+    //  时序（watch 域）：
+    //   ① vehicleRealTimeRequest  → 拿 requestSerial（车况轮询与云控共用同一串号）
+    //   ② vehicleRealTimeResult   → 同 serial 轮询，time==0 = 车机还没推上来（1.2s 后重试）
+    //   ③ remoteAwakeRequest      → 云控前唤醒车机（内层仅 vin）
+    //   ④ remoteControl           → 下发（commandPwd = getToken 响应 passWord，云下发）
+    //   ⑤ remoteControlResult     → 同 uuid 轮询，明文含 "res":2 = 成功 / "res":3 = 车端拒绝
+    //   ⑥ getStatusNow            → 空调/座舱快照（内层仅 vin）
+
+    /** ① 触发车况。响应即 AutoStatusChargeData（含 requestSerial）。 */
+    fun vehicleRealTimeRequest(
+        vin: String, energyType: String, version: String, tboxVersion: String
+    ): JSONObject {
+        requireToken()
+        val inner = linkedMapOf(
+            "vin" to vin, "energyType" to energyType,
+            "version" to version, "tboxVersion" to tboxVersion
+        )
+        return business(post(P_RT_REQ, loginBody(inner)), encryToken!!)
+    }
+
+    /** ② 轮询车况结果（requestSerial 用 ① 的返回值）。time==0/null ⇒ 还没推上来。 */
+    fun vehicleRealTimeResult(
+        vin: String, energyType: String, tboxVersion: String,
+        requestSerial: String, version: String, support: String
+    ): JSONObject {
+        requireToken()
+        val inner = linkedMapOf(
+            "vin" to vin, "energyType" to energyType, "tboxVersion" to tboxVersion,
+            "requestSerial" to requestSerial, "version" to version, "support" to support
+        )
+        return business(post(P_RT_RES, loginBody(inner)), encryToken!!)
+    }
+
+    /** ⑥ 空调/座舱快照（getStatusNow）。 */
+    fun statusNow(vin: String): JSONObject {
+        requireToken()
+        return business(post(P_STATUS_NOW, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
+    }
+
+    /** ③ 唤醒车机（remoteAwakeRequest，内层仅 vin）。 */
+    fun remoteAwake(vin: String): JSONObject {
+        requireToken()
+        return business(post(P_AWAKE, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
+    }
+
+    /**
+     * ④ 下发云控。
+     * @param commandType OPENDOOR(解锁) / LOCKDOOR(锁门) / CLOSEAIR(熄火)
+     * @param requestSerial 最近一次 vehicleRealTimeRequest 的串号
+     * @param commandPwd getToken 响应 passWord（云下发；缺失时云端会拒）
+     * @param controlParamsMap 控制参数 JSON（门锁/熄火 = 全 0 map，见 WatchCloud.ZERO_PARAMS）
+     * @return 响应里的 uuid（= ⑤ 轮询用的 requestSerial）
+     */
+    fun remoteControl(
+        vin: String, tboxVersion: String, requestSerial: String, autoType: String,
+        commandPwd: String, commandType: String, controlParamsMap: String,
+        version: String, deviceType: String = "0"
+    ): JSONObject {
+        requireToken()
+        val inner = linkedMapOf(
+            "vin" to vin,
+            "tboxVersion" to tboxVersion,
+            "requestSerial" to requestSerial,
+            "autoType" to autoType,
+            "commandPwd" to commandPwd,
+            "commandType" to commandType,
+            "controlParamsMap" to controlParamsMap,
+            "source" to "watch",
+            "version" to version,
+            "deviceType" to deviceType
+        )
+        return business(post(P_CONTROL, loginBody(inner)), encryToken!!)
+    }
+
+    /**
+     * ⑤ 轮询云控结果。返回**解密后的明文**（调用方判定）：
+     *   含 `"res":2` = 成功；`"res":3` = 车端执行失败；其余 = 还没出结果（等 1.5s 重试）。
+     *   刻意不走 [business] 的 JSON 强制解析 —— 判定是明文 contains，不是结构解析。
+     */
+    fun remoteControlResultPlain(
+        vin: String, tboxVersion: String, requestSerial: String,
+        commandType: String, version: String
+    ): String {
+        requireToken()
+        val inner = linkedMapOf(
+            "vin" to vin,
+            "tboxVersion" to tboxVersion,
+            "requestSerial" to requestSerial,
+            "commandType" to commandType,
+            "version" to version,
+            "source" to "watch",
+            "deviceType" to "0"
+        )
+        val res = unwrap(post(P_CONTROL_RESULT, loginBody(inner)))
+        val code = res.opt("code")
+        if (code != null && code.toString().isNotEmpty() && code.toString() != "0") {
+            throw WatchApiError("code=$code message=${res.optString("message")}")
+        }
+        val rd = firstStr(res, listOf("respondData")) ?: return ""
+        return WatchCipher.aes256CbcDecryptBase64Key(rd, encryToken!!)
     }
 }

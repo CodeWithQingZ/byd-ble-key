@@ -1,5 +1,7 @@
 package com.qinl.car.pub.byd
 
+import com.qinl.car.pub.AdvancedConfig
+
 import kotlinx.coroutines.delay
 import java.util.UUID
 
@@ -25,21 +27,30 @@ internal object BydCar {
         "flash" to ("FLASHLIGHTNOWHISTLE" to "1008"),
         "find" to ("FINDCAR" to "1007"),
         "windows" to ("CLOSEWINDOW" to "1026"),
+        // ★★★ 3.16.30 修复：车窗透气（DOWNWINDOW）。
+        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud 实现），
+        //   账户直连的 BydCar.CMDS 一直漏收 ⇒ 账号模式点「车窗透气」必抛
+        //   `unknown_cmd 未知指令：air_vent`（3.16.29 全量日志里 100% 复现，非偶发）。
+        //   动作名与 watch 域一致，云端不带 functionNo。
+        //   ⚠ 云端对 DOWNWINDOW 只在熄火态放行，回 code=283 属正常业务拒绝，不是协议错。
+        "air_vent" to ("DOWNWINDOW" to null),
         "start" to ("RUNENGINENODRIVE" to null),
         // ⚠ 这个值**实际用不到**：name=="off" 走 [powerOff] 独立分支（REMOTEPOWER）。
         //   保留是为了与 Python 的 CMDS 表一致，`cmdNames()` 里也仍然列出 off。
         "off" to ("VPDREMOTEPOWER" to null),
         "trunk_open" to ("OPENTRUNK" to null),
+        // ★★★ 3.15.69（用户 2026-10-11 拿官方 App 截图纠正："他明显是支持的"）：
+        //   **云端本来就有「关后备箱」** —— 官方 dex 的 RemoteCommand 枚举里
+        //   `CLOSEAIR / CLOSETRUNK / CLOSEWINDOW` 三个相邻（同一枚举、字符串池字母序连排），
+        //   第三方 autokey 也把 `CLOSETRUNK` 当一等动作（BydCommands.CLOSE_TRUNK，蓝牙帧 24=0x18）。
+        //   ⇒ 之前的"云端无此指令"是**我方动作表漏收**，不是云端限制。现已补上。
+        "trunk_close" to ("CLOSETRUNK" to null),
         "booking_air" to ("BOOKINGAIR" to null),
         "BOOKINGAIR" to ("BOOKINGAIR" to null),
     )
 
     /**
-     * ⚠ **3.14.187 起不再参与判定** —— [sendCommand] 已改成**无条件**先发唤醒（对齐官方
-     *   `BydControl.triggerAndPoll`：只要 family 有 awake 端点就先打一次，与动作无关）。
-     *   保留定义只为老对拍测试 [awakeBeforeForTest] 仍读它。
      */
-    private val AWAKE_BEFORE = setOf("ac_on", "start")
 
     /** 控制 inner 固定补的三项（林枢 de.java 同款）。 */
     private val CONTROL_EXTRA = arrayOf(
@@ -63,7 +74,7 @@ internal object BydCar {
     private const val OFFLINE_VALUE = 2.0
 
     // ── 车况轮询参数（`byd_service.py:317`）─────────────────────────────
-    private const val REALTIME_POLL_TIMES = 10
+    private val REALTIME_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.realtimePollTimes")
 
     /**
      * ★★★ 3.14.68：2000 → **1500**，**对齐现成库 `pybyd_china`**。
@@ -102,9 +113,9 @@ internal object BydCar {
     //     我们两条都照做（见 [sendCommand] 第 1 步）。
     //
     // ── 我们改之前的病 ──
-    //   我们**每一步都验**。锁车四联动 = 一次动作打 **4 次** `verifyControlPassword`
-    //   （`CloudLockChain` 每步一个 `sendCommand` → 各验一次），云端 PIN 配额很快见底 ⇒
-    //   用户看到「还剩 2 次 / 1 次机会」，点两三次就当天用光。
+    //   我们**每一步都验**。锁车联动（3.14.194 起为「熄火 → 关窗 → 锁车」三步）= 一次动作
+    //   打 **3 次** `verifyControlPassword`（`CloudLockChain` 每步一个 `sendCommand` → 各验一次），
+    //   云端 PIN 配额很快见底 ⇒ 用户看到「还剩 2 次 / 1 次机会」，点两三次就当天用光。
     //
     // ── 为什么 key 要带 md5(pin) ──
     //   用户改了 PIN ⇒ key 自然不同 ⇒ 旧缓存**自动失效**，不需要任何额外的清理逻辑。
@@ -113,7 +124,7 @@ internal object BydCar {
     // ── 为什么用内存 Map 而不是落盘 ──
     //   照官方（官方也是纯内存 `PIN_OK_CACHE`）。TTL 只有 10 分钟，
     //   而"进程被杀 → 缓存丢失"最多让用户多验一次，代价可接受；落盘反而多一处状态要维护。
-    private const val PIN_TTL_MS = 600_000L
+    private val PIN_TTL_MS: Long get() = AdvancedConfig.long("cloud.pinTtlMs")
 
     /** `"<vin>|<md5Hex(pin)>" -> 最近一次校验成功的时刻(ms)`。照官方 `PIN_OK_CACHE`。 */
     private val PIN_OK_CACHE = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -153,9 +164,9 @@ internal object BydCar {
      *   （官方 `poll_attempts=10` 是"云端会给终态"前提下的值；我们这里**实测拿不到**，
      *    照抄 8/10 只会让每一步都白等满 —— 这才是"慢"的根因。）
      */
-    private const val CONTROL_POLL_TIMES = 2
+    private val CONTROL_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.pollTimes")
     /** 轮询间隔：对齐官方 `poll_interval=1.5` 秒。 */
-    private const val CONTROL_POLL_MS = 1_500L
+    private val CONTROL_POLL_MS: Long get() = AdvancedConfig.long("cloud.pollMs")
 
     /**
      * ★ 2026-10-02：轮询**首轮**的等待（比正轮短得多）。
@@ -177,12 +188,6 @@ internal object BydCar {
 
     fun cmdNames(): Set<String> = CMDS.keys
 
-    // ── 仅供对拍测试读取内部常量（生产代码不要调）─────────────────────
-    internal fun controlExtraForTest(): Map<String, Any?> = mapOf(*CONTROL_EXTRA)
-    internal fun cmdPairForTest(name: String): List<Any?> =
-        listOf(CMDS[name]?.first, CMDS[name]?.second)
-    internal fun awakeBeforeForTest(): Set<String> = AWAKE_BEFORE
-
     /** 32 位大写 hex —— 等价 Python `uuid.uuid4().hex.upper()`。 */
     fun newSerial(): String = UUID.randomUUID().toString().replace("-", "").uppercase()
 
@@ -201,7 +206,7 @@ internal object BydCar {
      *     · 上层**跳过** `verifyControlPassword`（没有 PIN 可验）；
      *     · 控车请求下发 `commandPwd: ""`（**照官方逐字行为**，见 [buildControlInner]）；
      *     · 由**云端**去判定 —— 官方关了 PIN 就能免 PIN 控车，没关则由云端拒绝。
-     *   ⚠ 前提：官方 autokey 参考实现里确实**没有**"关闭 PIN"的接口（只有 3 个
+     *   ⚠ 前提：官方 autokey 里确实**没有**"关闭 PIN"的接口（只有 3 个
      *     vehicleswitch 端点），所以那个开关只在官方主 App 的账号设置里，我们替不了。
      *   ★ 返回 null 只表示"没有 PIN"，**不是**"跳过校验的开关" —— 是否校验由
      *     [sendCommand] 按官方口径判定（PIN 空 或 10 分钟内验过 ⇒ 不验）。
@@ -666,19 +671,19 @@ internal object BydCar {
         // ── 1) 校验控车 PIN（★★★ 3.14.182 改法 A+B）────────────────────
         //   A：**10 分钟免密缓存**（照官方 `BydControl PIN_TTL_MS=600000`）——
         //      同一个 (vin, md5(PIN)) 验过一次成功，10 分钟内所有控车都跳过重复校验。
-        //      改前的病：锁车四联动每步各验一次 ⇒ 一次动作打 4 次配额 ⇒ 用户点两三次就
+        //      改前的病：锁车联动每步各验一次 ⇒ 一次动作打多次配额 ⇒ 用户点两三次就
         //      「还剩 1 次机会」⇒ 用完即 code=15。
         //   B：**PIN 为空不阻断** —— 官方主 App 关掉远程控制密码后，我们跟着不带
         //      `commandPwd`，交给云端按账号设置判定（见 [commandPwd] 的注释）。
         if (pwd == null) {
             out["verify"] = "skipped"
             com.qinl.car.pub.AppLog.add(
-                "控车：未配置 PIN（或官方主 App 已关远程控制密码）→ 跳过 PIN 校验，直接下发由云端判定"
+                "控车：未配置 PIN（或主 App 已关远程控制密码）→ 跳过 PIN 校验，直接下发由云端判定"
             )
         } else if (pinVerifiedRecently(vin, pwd)) {
             out["verify"] = "cached"
             com.qinl.car.pub.AppLog.add(
-                "控车：PIN 10 分钟内已校验通过（官方同款免密缓存）→ 跳过重复校验，不消耗剩余尝试次数"
+                "控车：PIN 10 分钟内已校验通过（免密缓存）→ 跳过重复校验，不消耗剩余尝试次数"
             )
         } else {
             // ★ 3.14.101：撞上 224（网络繁忙）时退避 1 秒重试一次 —— 只在这一步，
@@ -695,7 +700,7 @@ internal object BydCar {
             } catch (e: BydException) {
                 // ★★★ 3.14.186：`240 该功能需要车主认证` **不阻断控车**。
                 //
-                //   现场（2026-10-08 22:40，用户 `PLATE_1003`，装了 185 之后）：
+                //   现场（2026-10-08 22:40，用户实测，装了 185 之后）：
                 //     [PIN] 送验：len=6｜纯半角数字=是｜含非ASCII=否｜含全角=否｜md5前8=C3D65D22
                 //     [云] → verifyControlPassword … idt=-（控车·官方口径）
                 //     [云] ❌ code=240 msg=该功能需要车主认证 respondData=无
@@ -734,7 +739,7 @@ internal object BydCar {
         //
         // ★★★ 3.14.187（2026-10-08）：从"白名单（只有 ac_on/start）"改成**无条件发**，对齐官方。
         //
-        //   官方依据（`BydControl.triggerAndPoll`，`BydControl`）：
+        //   官方依据（`BydControl.triggerAndPoll`，官方同款逻辑）：
         //     if (endpointFamily.getAwake() == null || (options.skipAwake && !options.forceAwake)) {
         //         /* 不唤醒 */
         //     } else {
@@ -753,7 +758,6 @@ internal object BydCar {
         //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐字对拍一致）。
         //
         //   ⚠ 唤醒失败**不阻塞**后续指令（[awake] 内部 try/catch 吞掉，照官方 `onAwakeError` 语义）。
-        //   ⚠ `AWAKE_BEFORE` 定义**保留**（老对拍测试 [awakeBeforeForTest] 仍读它），但不再参与判定。
         out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)
 
         // 3) 开后备箱必须先解锁，再等 2 秒
@@ -961,6 +965,38 @@ internal object BydCar {
         val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
         val decoded = BydCloud.postTokenJson(
             http, config, session, BydCloud.EP_STATUS_NOW, inner, nowMs, nowMs
+        )
+        return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
+    }
+
+    /**
+     * 车辆能耗（电耗 / 油耗）—— `/vehicleInfo/vehicle/getEnergyConsumption`。
+     *
+     * ★ 3.15.17（#226「充电记录 / 加油记录」）：这是车云域里**确有其数据**、且公开项目
+     *   （pyBYD `_api/energy.py`）有完整记录的那个接口。返回四大块：
+     *     · `selfGraph.energyConsumption[]`  最近 7 天逐日消耗（按 powerType 决定单位）
+     *     · `cumulativeEnergyConsumption`    终身**平均**消耗率（不是累计总量）
+     *     · `nearestEnergyConsumption`       最近 50km：电耗/油耗/等效油耗 + 电驱/空调占比
+     *     · `autoModelGraph`                 同车型平均对比（不传车型名时全 0）
+     *
+     * 请求体比通用 inner 多两个字段（照 pyBYD 原样，见其注释）：
+     *   · `powerType`      "0"=纯电视图 / "1"=燃油视图 / "2"=混动合并
+     *   · `requestType`    固定 0（官方也发，用途未明）
+     *
+     * ⚠ 返回字段名以云端原文为准（camelCase，如 `nearestEnergyConsumption`）；
+     *   调用侧会把原始字段名打进运行日志，便于日后核对/纠偏。
+     */
+    suspend fun fetchEnergy(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        powerType: String = "2",
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, randomHex = randomHex)
+        inner["powerType"] = powerType
+        inner["requestType"] = 0
+        val decoded = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_ENERGY_CONSUMPTION, inner, nowMs, nowMs
         )
         return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
     }

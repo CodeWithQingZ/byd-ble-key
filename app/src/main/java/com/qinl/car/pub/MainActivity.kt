@@ -49,14 +49,6 @@ class MainActivity : AppCompatActivity() {
 
     private var launcher: androidx.activity.result.ActivityResultLauncher<Array<String>>? = null
 
-    /**
-     * ★★★ 3.14.141（用户：「做一版 CDM 和 GATT 的版本」）：CDM 关联的系统选择框。
-     *   用 ActivityResultLauncher 而不是 startIntentSenderForResult，是为了不占用
-     *   onActivityResult（那条链路已被 WebBridge 的图片选择器占了）。
-     */
-    private var cdmPickLauncher: androidx.activity.result.ActivityResultLauncher<
-        androidx.activity.result.IntentSenderRequest>? = null
-
     override fun onCreate(savedInstanceState: Bundle?) {
         // ★ 2026-09-26 修正调用位置：setTheme 必须在 super.onCreate() **之前**，
         //   否则 Activity 的 window 已经按旧主题初始化，主题不生效
@@ -93,30 +85,12 @@ class MainActivity : AppCompatActivity() {
                         "权限回调：蓝牙权限仍未授齐 → 服务暂不启动" +
                             "（请到 系统设置 → 应用 → BYD 控车 → 权限 允许「附近的设备」）"
                     )
-                    android.widget.Toast.makeText(
-                        this,
-                        "还未允许「附近的设备」权限，蓝牙控车与自动解锁不可用；允许后重开 App 即可",
-                        android.widget.Toast.LENGTH_LONG
-                    ).show()
+                    // ★ 3.15.39（用户 2026-10-10）：「取消 App 自弹的权限提示，只留系统权限框」——
+                    //   原这里是一条 LENGTH_LONG 的「还未允许『附近的设备』权限…」Toast，长时间遮挡且无必要。
+                    //   授权进度改由上面的 AppLog 记录。
                 }
             } catch (t: Throwable) {
                 AppLog.add("权限回调：拉起蓝牙服务异常 " + (t.message ?: t.javaClass.simpleName))
-            }
-        }
-
-        // ★★★ 3.14.141：CDM 关联选择框的 launcher（见字段注释）。
-        cdmPickLauncher = registerForActivityResult(
-            ActivityResultContracts.StartIntentSenderForResult()
-        ) { r ->
-            CarCompanion.onPickerResult(this, r.resultCode, r.data)
-        }
-        CarCompanion.senderLauncher = { sender ->
-            try {
-                cdmPickLauncher?.launch(
-                    androidx.activity.result.IntentSenderRequest.Builder(sender).build()
-                )
-            } catch (t: Throwable) {
-                AppLog.add("CDM：弹关联框失败 " + (t.message ?: t.javaClass.simpleName))
             }
         }
 
@@ -198,13 +172,9 @@ class MainActivity : AppCompatActivity() {
             AppLog.add(
                 "启动④：缺少蓝牙权限 → 先申请权限，用户允许后在权限回调里自动拉起服务（本次暂不拉，避免 2 秒自杀循环）"
             )
-            try {
-                android.widget.Toast.makeText(
-                    this,
-                    "请允许「附近的设备」权限 —— 允许后会自动启动蓝牙控车（否则蓝牙与自动解锁不可用）",
-                    android.widget.Toast.LENGTH_LONG
-                ).show()
-            } catch (_: Throwable) {}
+            // ★ 3.15.39（用户 2026-10-10）：移除启动时的权限提示 Toast（LENGTH_LONG 长时间遮挡）——
+            //   只保留系统原生权限框（见下面 700ms 后的 autoGrantAutoUnlockPermissions()）；
+            //   授权进度看上面的 AppLog。
         }
 
         // ★ 3.14.21（用户指令「把自动解锁权限放开」）：启动后自动把「走近自动解锁」依赖的
@@ -215,97 +185,19 @@ class MainActivity : AppCompatActivity() {
             if (!isFinishing && !isDestroyed) autoGrantAutoUnlockPermissions()
         }, 700)
 
-        // ★★★ 3.14.141（CDM 探针）：权限框弹完后，再弹「关联车机」——系统对话框不能叠着弹。
-        //   关联成功一次即永久生效：之后由**系统**替我们盯着车机 MAC，
-        //   车机一进范围就把 App 唤醒（划掉后台、息屏都算）。
-        web.postDelayed({
-            if (!isFinishing && !isDestroyed) ensureCompanion()
-        }, 3500)
+        // ★★★ 3.16.71（用户 2026-10-21「CDM 不需要就去掉」）：CDM 关联框启动块已删除 ——
+        //   实测 onDeviceAppeared 从未触发（车机长期在范围内、无状态跳变），收益为空，整条链路移除。
 
-        // ★★★ 3.14.141（GATT 探针）：App 起来后也主动尝试启动一次。
-        //   另一处启动点在 BleScanService 扫到车机时（那里才拿得到 MAC），两处都是幂等的。
-        web.postDelayed({
-            if (!isFinishing && !isDestroyed) GattProbe.ensureStarted(this)
-        }, 6000)
+        // ★★★ 3.15.92（纯广播模式）：GATT 探针启动块已删除 —— 不再建探针连接。
 
         // ★★★ 2026-10-03：启动自动同步蓝牙钥匙已删除（登录直下发整条链路移除）。
         //   蓝牙钥匙唯一来源 = 扫码授权，不再在启动时用账号态去直查主域。
     }
 
-    /**
-     * ★★★ 3.14.141（用户：「做一版 CDM 和 GATT 的版本」）★★★
-     *
-     * 确保 CDM（配套设备）通道就绪。这是 Google 官方给「车机 / 手表」这类外部设备场景的
-     * **唯一**后台存活正道（3.14.44 引入 → 3.14.132 瘦身删掉 → 本版恢复）。
-     *
-     *   · 官方《Restrictions on starting a foreground service from the background》豁免清单：
-     *       "Your app uses the Companion Device Manager and declares the
-     *        REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND permission ...
-     *        Whenever possible, use REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND."
-     *   · AOSP CompanionDeviceService 注释：
-     *       "The app will be kept alive for as long as the device is nearby.
-     *        If the app is not running at the time device gets connected, the app will be woken up."
-     *
-     * 三步走：已关联 → 只补一次观察注册；未关联 → 弹一次系统对话框让用户选中车机。幂等，重复调用无副作用。
-     *
-     * ⚠ 本版 CDM 只做「观测 + 唤醒」，**不参与任何判定**（按用户「先不加判断」的要求）。
-     */
-    fun ensureCompanion(force: Boolean = false) {
+    private fun toastShort(s: String) {
         try {
-            if (!CarCompanion.isSupported(this)) {
-                AppLog.add("CDM：本机系统不支持配套设备管理（Android 8+ 才有）")
-                return
-            }
-            if (!CarCompanion.canObserve()) {
-                AppLog.add("CDM：系统低于 Android 13，没有配套设备观察能力")
-                return
-            }
-            val mac = CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
-            if (mac.isNotEmpty() && CarCompanion.isAssociated(this, mac)) {
-                // 已关联：只需要确保观察注册还在（系统重启 / 用户撤销后可能丢）
-                CarCompanion.startObserving(this, mac)
-                return
-            }
-            // ★★★ 3.14.169：门控从「弹过就算」改成「**关联成功了才算**」+ 失败 3 次停手。
-            //   原来 `associate()` 一进来就落 asked_once ⇒ 用户第一次在**家/办公室**打开 App
-            //   （车不在旁边、系统选择框里一个设备都没有，只能取消）⇒ 那次机会**一次性用光**
-            //   ⇒ "系统后台常驻（划掉后台也能被唤醒）"**永久开不成**。这是用户 2026-10-07
-            //   亲自指出来的真缺陷。
-            //   `canAutoAsk` = 没成功过 && 失败次数 < 3。`force=true` 可无视闸门 —— 但当前**界面
-            //   没有 CDM 手动入口**，force 只保留给将来；真正的"重试"靠 onResume 回到前台自动再试。
-            if (!force && !CarCompanion.canAutoAsk(this)) {
-                AppLog.add(
-                    "CDM：跳过自动弹框（" +
-                        (if (CarCompanion.everAsked(this)) "已关联成功过"
-                        else "已失败 ${CarCompanion.failCount(this)} 次，不再自动弹") + "）"
-                )
-                return
-            }
-            // ★★★ 3.14.169：**附近没有车就不弹** —— 否则选择框里一个设备都没有，白用一次机会。
-            //   （车机连着、或扫描发现表里有新鲜样本 ⇒ 认为车在附近。）
-            if (!force && !com.qinl.car.pub.BleScanService.hasNearbyCar()) {
-                AppLog.add("CDM：附近暂无车机（选择框里会没得选）→ 本次不弹框，等车在附近时再弹")
-                return
-            }
-            AppLog.add(
-                "CDM：尚未关联车机" +
-                    (if (mac.isEmpty()) "（车机 MAC 还没拿到，先连一次车）" else "（$mac）") +
-                    "，弹系统对话框请求关联"
-            )
-            CarCompanion.associate(
-                this,
-                { m ->
-                    AppLog.add("CDM：关联完成 → 系统开始替我们盯车机进出（$m）")
-                    try {
-                        android.widget.Toast.makeText(
-                            this, "已关联车机：系统开始替我们盯它进出", android.widget.Toast.LENGTH_LONG
-                        ).show()
-                    } catch (_: Throwable) {}
-                },
-                { err -> AppLog.add("CDM：关联未完成 → $err") }
-            )
-        } catch (t: Throwable) {
-            AppLog.add("CDM：ensureCompanion 异常 " + (t.message ?: t.javaClass.simpleName))
+            android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
         }
     }
 
@@ -319,20 +211,64 @@ class MainActivity : AppCompatActivity() {
 
     /** 供界面调用（WebBridge.requestBlePerm 里转发过来） */
     fun requestBlePermissions() {
-        val need = ArrayList<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN)
-                != PackageManager.PERMISSION_GRANTED
-            ) need.add(Manifest.permission.BLUETOOTH_SCAN)
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED
-            ) need.add(Manifest.permission.BLUETOOTH_CONNECT)
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED
-        ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        // ★★★ 3.16.71：**要哪些权限由 BleScanService 按场景给**（见 requiredPerms）：
+        //   已绑定车机 ⇒ 只要「附近的设备」两条，**不再要定位**（纯直连不扫描）；
+        //   未绑定（首次 / 换车 / 解绑后）⇒ 才要定位（扫广播认车必须它）。
+        //   旧写法在这里把三条件死，导致绑好车的用户点了按钮还会被追问位置信息。
+        val need = try {
+            com.qinl.car.pub.BleScanService.missingPermissions(this)
+        } catch (_: Throwable) { emptyList() }
         // ★ 3.14.157：用户**主动**点「申请蓝牙权限」→ 后台定位重置计数、重新给 5 次机会
         if (need.isEmpty()) maybeRequestBgLocation(manual = true) else launcher?.launch(need.toTypedArray())
+    }
+
+    /**
+     * ★★★ 3.14.196（用户 2026-10-09：「**可以在 APP 里面让用户授予权限**」）：
+     *   通知权限的**手动补授**入口 —— 设置 → 保活 →「通知权限」那枚按钮走这里。
+     *
+     *   为什么需要它：[autoGrantAutoUnlockPermissions] 只在**启动时**要一次，
+     *   用户当时点了「拒绝」之后，全 App 再也没有地方能给；
+     *   而 Android 13+ 缺这条权限时，解锁/锁车的通知会被**静默丢弃** ——
+     *   息屏 / 锁屏上什么都看不到，用户只会觉得"解锁了却没反应"。
+     *   这个入口就是那条补救路径。
+     *
+     *   已经给过的情形：直接跳本应用的**通知设置页**（顺手可以检查渠道有没有被手动关掉）。
+     */
+    fun requestNotifPermissions() {
+        try {
+            if (Build.VERSION.SDK_INT < 33) { openAppNotificationSettings(); return }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                AppLog.add("通知权限：已授权 → 打开应用通知设置页（可检查渠道是否被关）")
+                openAppNotificationSettings()
+            } else {
+                AppLog.add("通知权限：发起申请")
+                launcher?.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            }
+        } catch (t: Throwable) {
+            AppLog.add("通知权限：申请异常 " + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** 跳到本应用的通知设置页（用户在这里能放开「允许通知 / 锁屏通知」）。 */
+    private fun openAppNotificationSettings() {
+        try {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, packageName)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Throwable) {
+            // 个别老 ROM 没有这个 action ⇒ 退回应用详情页。
+            try {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                        .setData(android.net.Uri.parse("package:$packageName"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Throwable) {}
+        }
     }
 
     /**
@@ -346,6 +282,17 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeRequestBgLocation(manual: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        // ★★★ 3.16.71（用户 2026-10-21「定位权限不需要就去掉」）：**车机已绑定 ⇒ 彻底不要定位**。
+        //   后台定位只为「熄屏后广播扫描继续投递」服务；而 3.16.70 起已绑定用户的扫描
+        //   整条停掉（判定 = 直连 RSSI），这条权限对他没有作用 —— 连「始终允许」都不该问。
+        //   只在**还没认车**（要靠扫描找车）时才继续下面的申请流程。
+        val bound = try {
+            CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim().isNotEmpty()
+        } catch (_: Throwable) { false }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && bound) {
+            if (manual) AppLog.add("后台定位权限：车机已绑定 + 纯直连不扫描 → 不需要定位权限，跳过申请")
+            return
+        }
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val bg = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!fine || bg) return
@@ -431,7 +378,14 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED
             ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
-
+            // ★★★ 3.16.86（用户 2026-10-22「计步唤醒进程」）：运动识别权限。
+            //   只有它能让「计步器」在后台被系统投递（Android 10 / API 29 起是运行时权限）。
+            //   不给也没关系 —— MotionGate 会自动退回「显著运动」传感器，功能不缺失、只是灵敏度低一档；
+            //   所以这里**不单独弹窗、不打断流程**，混在这一次批量申请里一起要。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION)
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add(Manifest.permission.ACTIVITY_RECOGNITION)
             if (need.isEmpty()) {
                 AppLog.add("自动解锁权限：通知/蓝牙/定位 已全部就绪")
                 // ★ 3.14.43：批量权限都齐了也不代表完事 —— 后台定位（始终允许）必须单独查、单独弹。
@@ -499,10 +453,10 @@ class MainActivity : AppCompatActivity() {
             // ★★★ 3.14.152（修「打开几秒自己就跳走 / 像闪退」）：
             //   原来这里是**同步 startActivity**，而它由启动后 700ms 的
             //   autoGrantAutoUnlockPermissions() 末尾直接调用 —— 于是启动 0.7 秒内
-            //   「系统权限框 + 3.5 秒的 CDM 关联框 + 系统设置页」挤在一起连轴弹，
+            //   「系统权限框 + 系统设置页」挤在一起连轴弹，
             //   用户观感就是「App 刚打开自己就没了」（设备日志 08:57:49 实证：
             //   权限申请与「直接拉起系统授权页」发生在同一秒）。
-            //   现在：① 延后 12 秒，等权限框 / CDM 框先处理完；
+            //   现在：① 延后 12 秒，等权限框先处理完；
             //        ② 只在本界面**仍在前台**时才跳；
             //        ③ 没跳成**不落 prompted 标记** → 下次启动还会提醒，功能不退化。
             web.postDelayed({
@@ -561,18 +515,7 @@ class MainActivity : AppCompatActivity() {
             AppLog.add("回到前台补拉蓝牙服务异常 " + (t.message ?: t.javaClass.simpleName))
         }
 
-        // ★★★ 3.14.169：**回到前台也试一次 CDM 关联**。
-        //   原来只在 onCreate 试一次 ⇒ 用户装完 App 在家打开（车不在旁边、系统选择框里
-        //   一个设备都没有、只能取消）就把机会用光了。而现在**用户"走到车边"那一刻的
-        //   典型动作就是重新打开/切回 App** —— 那正是选择框里能列出车机的时机。
-        //   幂等：ensureCompanion 内部会把"已关联 / 已成功过 / 失败满 3 次 / 附近没车"
-        //   全部直接 return，所以这里多调不会有副作用，也不会骚扰。
-        try {
-            web.postDelayed({
-                if (!isFinishing && !isDestroyed) ensureCompanion()
-            }, 1200)
-        } catch (_: Throwable) {
-        }
+        // ★★★ 3.16.71：回到前台再试一次 CDM 关联的整块已删除（CDM 链路整体移除）。
 
         bridge?.attachBleLog()
         web.postDelayed({
@@ -591,6 +534,22 @@ class MainActivity : AppCompatActivity() {
                 AppLog.add("检查更新异常 " + (t.message ?: t.javaClass.simpleName))
             }
             bridge?.pushBleState()
+            // ★★★ 3.14.197（用户 2026-10-09：「APP 结束后台后，通知栏，强制通知 APP 保活状态。
+            //   如果说他的保活没做到位，就提醒他自己去做保活」）：
+            //   点**保活通知**进来 → 直接落到「设置」页（保活区就在那儿）。
+            //   旧版点通知**完全没有反应**（通知连 contentIntent 都没有），
+            //   用户只能自己翻菜单找、或者干脆来问作者。
+            try {
+                if (intent?.getBooleanExtra("openKeepAlive", false) == true) {
+                    intent.removeExtra("openKeepAlive")   // 只处理一次，别在后续 onResume 里重复切页
+                    AppLog.add("从保活通知进入 → 直接打开设置页的保活区")
+                    web.evaluateJavascript(
+                        "(function(){try{var b=document.querySelector('.nav-item[data-page=\"settings\"]');" +
+                            "if(b)b.click();}catch(e){}})();", null
+                    )
+                }
+            } catch (_: Throwable) {
+            }
             // ★★★ 3.14.71（用户 2026-10-01：「APP 后台待了一段时间，切回前台获取不到
             //   车况，一直停在 20 分钟前」）：
             //   以前 onResume 只推蓝牙状态和主题，**车况一发都不补** —— 而界面那边的
@@ -604,6 +563,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         uiResumed = false   // ★ 3.14.152：离开前台后，电池授权页的延迟跳转不再执行
+        // ★ 3.16.x 耗电修复：无条件 detach —— WebView 已 pause，diagMode 期间继续推
+        //   onBleState 也是白推（采样由原生 scopeAddPoint 落盘不丢，回前台 onResume
+        //   重新 attach + 补推，示波器波形照常完整）。
         bridge?.detachBleLog()
         super.onPause()
     }

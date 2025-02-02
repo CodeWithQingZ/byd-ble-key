@@ -80,13 +80,6 @@ object ActionFeedback {
     fun notifEnabled(ctx: Context): Boolean =
         try { ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_NOTIF, true) } catch (_: Throwable) { true }
 
-    fun setNotifEnabled(ctx: Context, on: Boolean) {
-        try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_NOTIF, on).apply()
-        } catch (_: Throwable) {}
-    }
-
     /** 操作中文名（与 WebBridge.ACT_CN / 服务端语义一致） */
     fun cn(action: String): String = when (action) {
         "unlock", "near" -> "解锁"
@@ -96,13 +89,26 @@ object ActionFeedback {
         "find", "findcar" -> "寻车"
         "flash" -> "闪灯"
         "windows" -> "关车窗"
+        "air_vent" -> "车窗透气"
         "start" -> "启动"
         "off" -> "熄火"
         "ac_on" -> "开空调"
         "ac_off" -> "关空调"
-        "booking_air" -> "预约空调"
+        "temp_park_toggle" -> "临时下车"
         else -> action
     }
+
+    /**
+     * ★ 3.16.44（用户 2026-10-18「解了又锁」截图）：最近一次**解锁成功**的时刻（任何通道：
+     *   蓝牙直控 / 云端 / 手动）。0 = 本进程内还没成功解锁过。
+     *   用途：BleScanService 的锁车判据在解锁后 8 秒内不启动锁车计时（[BleScanService] 的
+     *   `UNLOCK_LOCK_SUPPRESS_MS`）—— 解锁动作会打断判定链，judged 短暂沿用旧低值，
+     *   「≤离开阈值 持续 5s」会假成立，把刚解的车又锁上（现场：解锁后 6 秒即锁车，
+     *   而信号还在 -48 往上冲）。放在这里是因为**所有成功路径都经过 [report]**。
+     */
+    @Volatile
+    var lastUnlockOkAt: Long = 0L
+        private set
 
     /**
      * 统一入口：发通知 + 播音效。
@@ -112,6 +118,10 @@ object ActionFeedback {
      * @param detail  补充信息（失败原因/服务器备注）
      */
     fun report(ctx: Context, action: String, ok: Boolean, via: String, detail: String) {
+        // ★ 3.16.44：解锁成功（任何通道）→ 记时刻，供锁车方向的抑制窗用
+        if (ok && (action == "unlock" || action == "near")) {
+            lastUnlockOkAt = System.currentTimeMillis()
+        }
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
         if (notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
@@ -128,7 +138,7 @@ object ActionFeedback {
             "windows" -> R.raw.byd_closewin
             "find", "findcar", "flash" -> R.raw.byd_findcar
             "start", "off" -> R.raw.byd_flame                 // 点火 / 熄火同音（官方就这么一个）
-            "ac_on", "ac_off", "booking_air" -> R.raw.byd_air
+            "ac_on", "ac_off" -> R.raw.byd_air
             else -> R.raw.byd_succeed                          // 后备箱等：官方无专属音 → 通用成功音
         }
     }
@@ -139,6 +149,7 @@ object ActionFeedback {
      *   BLE 回调线程没有 Looper → 回调永远不来 → 实例泄漏。这里统一 post。
      */
     private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
+        // ★★★ 3.15.94（用户）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
         val resId = officialRes(action, ok)
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null
@@ -180,11 +191,21 @@ object ActionFeedback {
                     }
                 )
             }
-            // Android 13+ 通知权限没给就不发（MainActivity 启动时会请求；不给也不崩）
+            // Android 13+ 通知权限没给 ⇒ 这条通知发不出去。
+            // ★★★ 3.14.196（用户 2026-10-09：「**息屏状态下的解锁和锁车都要在通知栏里面显示。
+            //   可以在 APP 里面让用户授予权限。**」）：
+            //   这里**绝不能静默 return** —— 权限被拒时锁屏上什么都不会出现，
+            //   而用户侧看到的只是"解锁成功了却毫无反馈"，会直接判定 App 坏了。
+            //   ⇒ ① 留一行日志（作者端能查到是权限问题、不是没执行）；
+            //     ② 设置页「保活 → 通知权限」那一项给出补授入口（见 WebBridge.permState / requestPerm）。
             if (Build.VERSION.SDK_INT >= 33 &&
                 ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
                 android.content.pm.PackageManager.PERMISSION_GRANTED
-            ) return
+            ) {
+                AppLog.add("动作通知未发出（缺「通知权限」）：$name（$via）" +
+                    " —— 到 设置 → 保活 →「通知权限」补授后，息屏/锁屏上才能看到结果")
+                return
+            }
 
             val text = StringBuilder()
                 .append(if (ok) "✓ " else "✗ ").append(name)
@@ -217,7 +238,10 @@ object ActionFeedback {
             //   系统按 param_v2 渲染成岛/焦点通知。
             //   ⚠ 非小米 ROM、或用户没给「焦点通知」权限时，系统**直接忽略**这个 extra，
             //     退化成上面那条普通通知 —— 不会报错、不会有副作用。
-            val island = if (islandSupported(ctx)) buildIslandParam(name, ok, via) else null
+            // ★★★ 3.15.27（用户 2026-10-10）：默认**不注入**超级岛参数（SUPER_ISLAND_ENABLED=false）。
+            //   带了 miui.focus.param 就会被 HyperOS 当焦点通知处理，参数校验不过即**整条丢弃**
+            //   ⇒ 通知栏什么都不会出现（详见 SUPER_ISLAND_ENABLED 常量注释）。这里恢复普通通知。
+            val island = if (SUPER_ISLAND_ENABLED && islandSupported(ctx)) buildIslandParam(name, ok, via) else null
             if (island != null) {
                 try { n.extras.putString("miui.focus.param", island) } catch (_: Throwable) {}
             }
@@ -225,6 +249,8 @@ object ActionFeedback {
             //   通知栏也同步只留最新一条（这正是灵动岛该有的样子）。
             nm.notify(ISLAND_NOTIFY_ID, n)
             if (island != null) diagIslandOnce(ctx)
+            // ★ 3.15.27：首次发通知时打一条渠道自检 —— 下次出问题时一眼分清是「渠道被禁」还是别的。
+            diagChannelOnce(ctx)
         } catch (_: Throwable) {}
     }
 
@@ -241,9 +267,35 @@ object ActionFeedback {
     /** 岛通知固定 id：连续动作**更新同一条**，不在岛上堆一排。 */
     private const val ISLAND_NOTIFY_ID = 3101
 
+    /**
+     * ★★★ 3.15.27（用户 2026-10-10：「控制成功、控制失败都不会通知」）：
+     *   **默认关闭超级岛注入** —— 这是「控车通知在通知栏里什么都不出现」的真因。
+     *
+     * 为什么必须默认关（不是权限问题，是代码问题）：
+     *   一旦通知的 extras 里带了 `miui.focus.param`，小米 HyperOS 就**把这条通知按「焦点通知 /
+     *   超级岛」通道处理**，而不再走普通通知通道。而超级岛要能用，前提是**应用已在小米开发者
+     *   平台「开通超级岛服务」并报备 business / 通过《模板库》校验**（官方《超级岛开发指南》
+     *   + 常见 Q&A 明文要求）。本 App 是第三方自签名应用，**没有开通该服务**，`param_island`
+     *   的字段（islandProperty/bigIslandArea/imageTextInfoLeft…）也是在**没有官方模板库的情况下自拟的**
+     *   ⇒ 系统对这条通知的「岛参数」校验不通过 ⇒ **整条通知被丢弃**（既不上岛、也不进通知栏）。
+     *   对照：前台服务通知（`qinl_ble_service_v2`）**不带** focus.param，一直显示正常 —— 这正好
+     *   坐实了「带 focus.param 就没了」。
+     *
+     * ⇒ 结论：**先保证「控车结果一定出现在通知栏」这条底线**，恢复为标准普通通知。
+     *   超级岛作为**可选增强**保留在代码里（[buildIslandParam]/[islandSupported]/[diagIslandOnce]
+     *   全部原样保留）。将来若在小米平台开通了超级岛服务、并按《模板库》把 param_island 改成
+     *   合规模板，把这里改回 true 即可启用。
+     *   ⚠ 不要只改回 true 就发版 —— 未开通服务时它会重新把通知吞掉（本次就是教训）。
+     */
+    private const val SUPER_ISLAND_ENABLED = false
+
     /** 诊断日志限频（只打一次，避免每次控车都刷屏）。 */
     @Volatile
     private var islandDiagLogged = false
+
+    /** 渠道自检日志限频（只打一次）。 */
+    @Volatile
+    private var channelDiagLogged = false
 
     /** 本机是否支持小米超级岛（persist.sys.feature.island）。反射取，非小米 ROM 直接 false。 */
     fun islandSupported(ctx: Context): Boolean = try {
@@ -372,6 +424,27 @@ object ActionFeedback {
         }.start()
     }
 
+    /**
+     * 渠道自检（限频一次）：确认「控车动作反馈」渠道确实创建成功、且未被系统/用户封禁。
+     * 下次若又出现「控车通知看不到」，这条日志能一眼分辨是「渠道被禁」还是「岛参数吞了通知」。
+     */
+    private fun diagChannelOnce(ctx: Context) {
+        if (channelDiagLogged) return
+        channelDiagLogged = true
+        Thread {
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val ch = nm.getNotificationChannel(CHANNEL_ID)
+                AppLog.add(
+                    "控车通知自检：渠道=$CHANNEL_ID 存在=${ch != null} " +
+                        "重要级=${ch?.importance ?: -1} " +
+                        "封禁=${ch?.importance == NotificationManager.IMPORTANCE_NONE} " +
+                        "超级岛注入=$SUPER_ISLAND_ENABLED"
+                )
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
     /** 各动作专属音效（后台线程；ToneGenerator 实例用完必须 release） */
     private fun playTone(ctx: Context, action: String, ok: Boolean) {
         Thread {
@@ -399,7 +472,7 @@ object ActionFeedback {
                     "trunk_open", "trunk_close" -> {  // 后备箱：三连短音
                         repeat(3) { beep(ToneGenerator.TONE_CDMA_PIP, 90, 110) }
                     }
-                    "ac_on", "ac_off", "booking_air" -> { // 空调：长确认音
+                    "ac_on", "ac_off" -> { // 空调：长确认音
                         beep(ToneGenerator.TONE_PROP_ACK, 400, 80)
                     }
                     "find", "findcar", "flash" -> {       // 寻车/闪灯：三连双音

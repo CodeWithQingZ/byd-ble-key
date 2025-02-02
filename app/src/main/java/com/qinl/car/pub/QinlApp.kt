@@ -1,6 +1,8 @@
 package com.qinl.car.pub
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 
 /**
  * 应用入口。
@@ -45,6 +47,19 @@ class QinlApp : Application() {
             // Keystore 初始化失败也要让 App 起来，否则连看崩溃日志的机会都没有
             e.printStackTrace()
         }
+        // ★★★ 3.15.82：高级设置的参数门面。越早 init 越好 —— 各模块的常量 getter
+        //   任何时刻都可能被读，ctx 未就绪时 getter 会静默回落默认值（不会崩）。
+        try {
+            AdvancedConfig.init(this)
+        } catch (_: Throwable) {
+        }
+        // ★ 3.16.x：蓝牙手表算法自检（回归哨兵，原设计「装好第一件事」缺的挂载点在此补上）。
+        //   失败仅 Log.w 一条带返回值；成功不打日志（别刷屏）。
+        try {
+            val wq = com.qinl.car.pub.bluetooth.WatchBleCrypto.selfTest()
+            if (wq != null) android.util.Log.w("QinlApp", "WatchBleCrypto.selfTest FAIL: " + wq)
+        } catch (_: Throwable) {
+        }
         // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
         //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
         //   用户要日志是为了排障，能力保留、落点换成本机。
@@ -74,7 +89,7 @@ class QinlApp : Application() {
         }
         // ★ 3.14.2（用户要求：APK 里不要内置蓝牙底数据）：**不再写入任何内置钥匙**。
         //   这里改成一次性清理历史内置/污染数据 —— 旧版 seedDefaults 写进去的假 KA、
-        //   3.14.0 组装出的坏 spVehiclieBtDKs 等。清完必须重新扫码才可能解锁。
+        //   3.14.0 组装出的坏 spVehiclieBtDKs 等。清完由「登录直连」自动重新备料。
         //   必须放在 CredentialManager.init 之后（依赖它的 prefs）。
         try {
             com.qinl.car.pub.bluetooth.BydBleKeyManager.purgeLegacyBuiltinData(this)
@@ -86,11 +101,13 @@ class QinlApp : Application() {
         //   为什么会废（日志铁证 phone-logs/phone-20261001.log 16:07:23）：
         //     `钥匙同步：✗ 通道未就绪：`   ← initErr 是空的 ⇒ **WatchChan.init() 从来没被调过**
         //
-        //   ★ 2026-10-03 更新：`WatchQrService`（扫码授权）是**蓝牙钥匙唯一来源**，
-        //     它建激活件时必走 `BydBleKeyManager.rebuildSpVehicleBtDks`
-        //       → `WatchChan.b(json, "", DEVICE_OFFICIAL)`  ← 通道未就绪就抛「通道未就绪：」
-        //       ⇒ 激活件 spVehiclieBtDKs 建不出来 ⇒ realBleKeyReady() 恒 false
-        //       ⇒ 「开始连接」拿不到真钥匙 ⇒ 认证帧车机回 2bd8（拒绝）。
+        //   ★ 2026-10-03 建 / 3.15.13 改：白盒通道仍是 **DK 钥匙链路**的唯一前置 ——
+        //     `BydBleKeyManager` 组装 spVehiclieBtDKs 时必走
+        //       `WatchChan.b(json, "", DEVICE_OFFICIAL)`  ← 通道未就绪就抛「通道未就绪：」
+        //       ⇒ 组装件建不出来 ⇒ realBleKeyReady() 恒 false ⇒ 认证帧车机回 2bd8（拒绝）。
+        //     ⚠ 3.15.13（用户「去掉扫码授权」）：**扫码链路已删除**，主链路改为 legacy 直连
+        //       （它不用这条通道）；但老用户本机已存的 DK 钥匙仍走它 ⇒ init 照旧保留
+        //       （纯本地、幂等、零成本，去掉反而会让那批用户的 DK 链路失效）。
         //     （原「登录直下发 / BleKeyServerSync」已删，不再是这条链的一部分。）
         //
         //   init() 是**纯本地**的：读 assets/byd/predata_tables.json + wb_keys.json，
@@ -100,12 +117,12 @@ class QinlApp : Application() {
         try {
             com.qinl.car.pub.cloud.WatchChan.init(this)
             AppLog.add(
-                "启动⓪：白盒加密通道 " +
+                "启动⓪：加密通道 " +
                     (if (com.qinl.car.pub.cloud.WatchChan.isReady) "已就绪（蓝牙钥匙可正常重建）"
                     else "初始化失败 → " + com.qinl.car.pub.cloud.WatchChan.lastError)
             )
         } catch (e: Throwable) {
-            AppLog.add("启动⓪：白盒加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
+            AppLog.add("启动⓪：加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
         }
         // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
         AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
@@ -134,7 +151,8 @@ class QinlApp : Application() {
 
         // ★★★ 2026-09-29 本地化：启动时的「凭据上传服务器 + 从服务器拉钥匙」两步
         //   （BleKeySync.syncUp / pullIfMissing）**整体删除** —— 服务器没了，
-        //   凭据只存在本机加密存储里，钥匙用主域直查或扫码授权拿，都不经过第三方机器。
+        //   凭据只存在本机加密存储里，钥匙用「登录直连」备料（详见 BydLoginKeyFetch），
+        //   都不经过第三方机器。
         //   所以这里不再起那个后台线程：启动更快，也不会因为连不上服务器而卡住。
         //
         //   （原位置保留这行打点，方便对照日志看出这条链路真的被拿掉了）
@@ -170,5 +188,6 @@ class QinlApp : Application() {
             }
         } catch (_: Throwable) {
         }
+
     }
 }

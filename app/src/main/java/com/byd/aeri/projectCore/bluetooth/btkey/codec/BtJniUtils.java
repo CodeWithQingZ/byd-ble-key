@@ -1,6 +1,7 @@
 package com.byd.aeri.projectCore.bluetooth.btkey.codec;
 
-import com.byd.ble.channel.param.BtcBlueToothKeyStatInfo;
+import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp;
+import com.byd.ble.channel.CarConditionStatus;
 
 public class BtJniUtils {
     static {
@@ -32,7 +33,7 @@ public class BtJniUtils {
 
     // --- 双向握手与数字签名生成核心 (Native JNI) ---
     // 生成 APP 端随机数握手帧 (连接后第一步发出)
-    // ★★★ 破案5 动态调试 实测官方签名：createAppRndFrame(byte flag)，flag=帧 idx11 受理标志(0=受理/40=拒)
+    // ★★★ 真机实测官方签名：createAppRndFrame(byte flag)，flag=帧 idx11 受理标志(0=受理/40=拒)
     public static native byte[] createAppRndFrame(byte flag);
 
     // ★ 3.8.0：so 里存在 createWakeUpFrame（JNI 符号名已确认）。3.7.2 真机实测发现：
@@ -49,8 +50,8 @@ public class BtJniUtils {
     //   依据：so 内部 `_Z18createVersionFramePhm` = createVersionFrame(uchar*, ulong) 属纯输出形态，
     //   与 createAppRndFrame 同风格（后者 JNI 侧就是无参），故按无参推断。
     public static native byte[] createVersionFrame();                 // 版本协商帧
-    public static native byte[] createVehicleStatusInquiryFrame(int type); // 车辆状态查询帧
-    // ★★★ 破案21 静态分析：createAuthenticationFrame(String spVehiclieBtDKs) —— 激活入口。
+    public static native byte[] createVehicleStatusInquiryFrame(byte operationType); // 车辆状态查询帧
+    // ★★★ 破案21（so 行为分析）：createAuthenticationFrame(String spVehiclieBtDKs) —— 激活入口。
     //   内部白盒解密 spVehiclieBtDKs → 32 字节 → 前 16 字节写 GOT[0xd68]（控制帧密钥材料）。
     //   官方签名 (String) -> byte[]，不是无参！
     public static native byte[] createAuthenticationFrame(String spVehiclieBtDKs);
@@ -61,18 +62,30 @@ public class BtJniUtils {
     public static native int checkIkeyValidAuth(String dk, int crc);
 
     // ★★★ 破案6：setBluetoothVersion(int) —— 协议版本（ikeyBluetoothVersion="2"）。
-    //   静态分析：返回 int（w0=0 成功 / 0xff 失败），不是 void！
+    //   so 返回 int（w0=0 成功 / 0xff 失败），不是 void！
     public static native int setBluetoothVersion(int version);
 
-    // ★ 3.9.27 破案：so 静态分析确认 parseVehicleRndFrame 第 1 参不是 byte[]，
-    //   而是「状态对象 BtcBlueToothKeyStatInfo」（so 内部 GetObjectClass(第1参) +
-    //   GetFieldID mKeyState(B)/mCarRandomData([B) → SetByteField/写 vRnd）。
-    //   之前 (byte[],byte[]) 第 1 参传 byte[] → GetFieldID([B,"mKeyState")=null → fid null 崩溃。
-    //   正确：第 1 参传 BtcBlueToothKeyStatInfo，第 2 参传帧（2ad6 去 a55a 头）。
-    // ★★★ 3.9.30 破案：so 返回 int（w0=1 成功 / 0 失败），不是 byte[]！
-    //   静态分析尾部 mov w0,#1 / mov w0,wzr。之前声明 byte[] → 动态调试/ART 把 int 当
-    //   jbyteArray 解引用 → 调用卡死（timeout）。改 int。
-    public static native int parseVehicleRndFrame(BtcBlueToothKeyStatInfo statInfo, byte[] frame);
+    // ★★★ 3.15.116（用户追问「为什么可以蓝牙控车，我们 2bd8 60 拒」）：
+    //   补上漏声明的两个协议版本 getter —— so 里早已导出
+    //   （Java_com_..._BtJniUtils_getBleProtocol / getBleTransitionProtocol，
+    //   同一个 libJniBtLib.so，md5 一致），只是我们 Java 侧从没声明。
+    //   DK 车握手前置（官方参考实现 start）：
+    //     DK 车   → setBluetoothVersion(getBleTransitionProtocol())  ← 过渡协议
+    //     legacy  → setBluetoothVersion(getBleProtocol())            ← 标准协议
+    //   我们之前硬编码 setBluetoothVersion(1)（legacy）→ 污染车机会话 → DK 认证帧 2bd8 全被拒。
+    public static native int getBleProtocol();
+    public static native int getBleTransitionProtocol();
+
+    // ★★★ 3.16.x（2026-10-15「调用 so 与官方实现对齐」）：
+    //   真实 JNI 签名（官方实现同款）是
+    //     public static native boolean parseVehicleRndFrame(RandomExchangeCmdResultResp, byte[]);
+    //   即：第 1 参 = com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp，
+    //       返回 boolean（JNI 签名 (L...RandomExchangeCmdResultResp;[B)Z）。
+    //   之前我们声明 int(BtcBlueToothKeyStatInfo, byte[]) —— 类全名与 so 注册的不一致，
+    //   JNI 签名对不上 → UnsatisfiedLinkError 被 try-catch 吞掉 → so 实际从未执行。
+    //   第 2 参 = 16 字节 payload（完整 20B 帧去掉 a55a 头 2B + f5fa 尾 2B，即 [2..17]）。
+    //   判据（官方参考实现）：parseOk && crc8CheckResult==1 && keyState==1 才算随机数交换成功。
+    public static native boolean parseVehicleRndFrame(RandomExchangeCmdResultResp resp, byte[] frame);
 
     // ★ 3.6.0 修正：官方 dex 的 proto 池里 **不存在** ([BI[B)[B（出现 0 次），
     //   实际签名是 ([B[B)[B —— 即 (kaKey, vehicleRnd)，**不含 userId**
@@ -84,13 +97,13 @@ public class BtJniUtils {
     // 解析车机对认证帧的校验结果
     public static native int parseAuthResultFrame(byte[] recvData);
 
-    // ★★★ 3.9.29 破案（静态分析铁证）：真实签名是 (I [B [B)[B —— (cmdCode, userId, kaKey)
+    // ★★★ 3.9.29 破案（so 行为实证）：真实签名是 (I [B [B)[B —— (cmdCode, userId, kaKey)
     //   userId 是 byte[]，**不是 int**！
-    //   静态分析：so 对第 2 参做 GetArrayLength + GetByteArrayElements（数组语义），
+    //   so 对第 2 参做 GetArrayLength + GetByteArrayElements（数组语义），
     //   对第 3 参同样处理；第 1 参用 w 寄存器（int）。
     //   之前 (I I [B) 把 int userId 当 jbyteArray 指针解引用 →
     //   GetByteArrayElements(非法地址) → 点解锁/闭锁崩溃、控制帧恒定 5bb53950 的根因。
-    // ★★★ 破案5 动态调试 实测官方签名：(byte cmdCode, String userId, String kaKey) ★★★
+    // ★★★ 真机实测官方签名：(byte cmdCode, String userId, String kaKey) ★★★
     //   之前 (int, byte[], byte[]) 是错的 —— so 内部对第2/3参做 GetStringUTFChars（String 语义），
     //   把 byte[] 当 String 解引用 → 崩溃/控制帧恒定。userId 传 "10"，kaKey 传 pwd hex（不是 dk）。
     public static native byte[] createCtrlCmdFrameWithUserInfo(byte cmdCode, String userId, String kaKey);
@@ -105,7 +118,7 @@ public class BtJniUtils {
     // ★★★ 3.8.6：JNI 签名探测器 ★★★
     //
     // 背景：同一批方法存在**两个互相矛盾的说法**
-    //   ① 手表 App 里抠出来的"官方 SDK"文档版：createAuthKaFrame([B I [B)、
+    //   ① 外部渠道得到的"官方 SDK"文档版：createAuthKaFrame([B I [B)、
     //      createCtrlCmdFrameWithUserInfo(I I [B)、parseVehicleRndFrame([B) 单参
     //   ② 我们项目现用的版本（当年靠"多传参数就段错误"反推出来的）
     // 猜来猜去没有意义 —— so 到底注册了哪个签名，**只有调一次才知道**。
@@ -192,7 +205,7 @@ public class BtJniUtils {
     // ══════════════════════════════════════════════════════════════════════════
     // ★★★ 3.14.79：**老钥匙（legacy）握手**所需的原生方法
     //
-    //   签名**逐字照抄**官方 BydAutoKey 3.45.7 的 BtJniUtils.java（参考实现），
+    //   签名**逐字照抄**官方 BydAutoKey 3.45.7 的 BtJniUtils.java（官方同款），
     //   不做任何揣测 —— 参数个数/类型猜错会让 native 取到非法 jobject 直接 abort
     //   （官方那份诊断里就有「多传 2 参 → SIGSEGV」的血案）。
     //
@@ -225,4 +238,112 @@ public class BtJniUtils {
 
     /** 把 g2 写回 so 的会话状态（之后 createAuth*Frame 才会出正确密文）。 */
     public static native void setSocG2(int g2);
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★★★ 3.16.x（2026-10-15）：补齐「完整官方握手序列」所需的 native 声明。
+    //
+    //   背景：so（libJniBtLib.so）里这些 JNI 方法**本来全部注册了**（已核验符号表），
+    //   只是我方 Java 声明缺失 → 只能绕路自己拼帧，链路与官方序列对不上。
+    //   本节签名逐条对齐官方 BtJniUtils，把官方握手序列完整落地：
+    //
+    //   新钥匙（DK）：唤醒①→200ms→AppRnd(keyNo)→等 2ad6
+    //     → parseRespTypeCodeResult==getBtResponseCodeExchangeRandom
+    //     → parseVehicleRndFrame(ok && crc8==1 && keyState==1)
+    //     → 180ms → createAuthenticationFrame(dk)
+    //     → parseRespTypeCodeResult==getBtResponseCodeNewBtKeyAuth
+    //     → parseAuthResultFrame==1 ⇒ 认证通过
+    //
+    //   老钥匙：唤醒①→唤醒②→400ms→版本帧→(getBtResponseCodeVersion, parseVersion==1)
+    //     → KA帧→(getBtResponseCodeKA, parseG2/parseVerifyCode, checkIkeyValid, setSocG2)
+    //     → 180ms→UserId帧→180ms→Pwd帧
+    //     → (getBtResponseCodeBtKeyUserInfo, parseRespCtrlCodeResult==getBtReqCodePwdCheck,
+    //        isUserInfoAuthPass==1) ⇒ 认证通过
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /** 期望的「随机数交换应答」帧类型码（运行时从 so 动态取，不猜常量）。 */
+    public static native byte getBtResponseCodeExchangeRandom();
+
+    /** 期望的「新钥匙认证结果」帧类型码。 */
+    public static native byte getBtResponseCodeNewBtKeyAuth();
+
+    /** 期望的「版本协商应答」帧类型码。 */
+    public static native byte getBtResponseCodeVersion();
+
+    /** 期望的「KA 协商应答」帧类型码。 */
+    public static native byte getBtResponseCodeKA();
+
+    /** 期望的「用户授权应答」帧类型码。 */
+    public static native byte getBtResponseCodeBtKeyUserInfo();
+
+    /** 口令校验的请求类型码（老钥匙 Pwd 应答里 parseRespCtrlCodeResult 应与它相等）。 */
+    public static native byte getBtReqCodePwdCheck();
+
+    /** 从下行帧解析「响应类型码」——收帧第一步，用它和期望码比对，防止串帧误处理。 */
+    public static native byte parseRespTypeCodeResult(byte[] payload);
+
+    /** 从下行帧解析「响应控制码」。 */
+    public static native byte parseRespCtrlCodeResult(byte[] payload);
+
+    /** 版本协商应答解析：==1 才继续 KA。 */
+    public static native int parseVersion(byte[] payload);
+
+    /** 老钥匙用户授权结果判定：==1 通过。 */
+    public static native int isUserInfoAuthPass(byte[] payload);
+
+    /** KA 帧（官方无参版）。 */
+    public static native byte[] createKaFrame();
+
+    // ★★★ 车控帧（官方链路）：functionId(9001 解锁 / 9002 锁车 …) → 车控命令码 → 车控帧。
+    //   参考实现 OfficialBtKeyUtils.functionId2BtFrameArray：
+    //     byte cmd = getCmdCtrlCode(functionId); if (cmd == -1) return null; return createCtrlCmdFrameLocal(cmd);
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // ★ 3.16.x：车况 / 控车结果判定 —— 逐条对齐官方 BtJniUtils 参考实现签名。
+    //
+    //   这些 JNI 方法在 so 里**早已全部注册**（已核验 .dynsym 导出表，共 308 个），
+    //   此前 Java 侧缺声明 → 只能按字节偏移手写解析，链路与官方不一致、且无法跨车型。
+    //   本节补齐后，收帧判定与车况复核全部交回官方 so，软件侧不再手算。
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /** 响应类型码：0x3D 车况状态。 */
+    public static native byte getBtResponseCodeCarConditionStatus();
+
+    /** 响应类型码：0x24 控车指令响应。 */
+    public static native byte getBtResponseCodeCtrlCmd();
+
+    /** 请求码：0xE7 车况查询请求。 */
+    public static native byte getBtReqCodeVehicleStatusInquiry();
+
+    /** 车况查询帧的 operationType（createVehicleStatusInquiryFrame 的入参）。 */
+    public static native byte getOperationTypeCarConditionInquiry();
+
+    /** 故障码：挡位未在 P 档。 */
+    public static native byte getTroubleGearNotOFF();
+
+    /** 从下行帧解析「指令回显码」（本次动作码）。 */
+    public static native byte parseCmdType(byte[] payload);
+
+    /** 从下行帧解析「控车结果码」（1=成功）。 */
+    public static native byte parseCtrlCmdResult(byte[] payload);
+
+    /** 从下行帧解析「门状态位图」（低 6 位：左前/右前/左后/右后/后备箱/前引擎盖）。 */
+    public static native byte parseDoorStates(byte[] payload);
+
+    /** 车况状态帧解析：把 payload 解进 CarConditionStatus（返回 true 表示解析成功）。 */
+    public static native boolean parseCarConditionStatus(CarConditionStatus out, byte[] payload);
+
+    /** 车况判定：门锁已锁 / 已解锁。 */
+    public static native boolean isDoorLockLocked(CarConditionStatus s);
+    public static native boolean isDoorLockUnlocked(CarConditionStatus s);
+
+    /** 车况判定：已熄火 / 空调开 / 空调关。 */
+    public static native boolean isCarStalled(CarConditionStatus s);
+    public static native boolean isACStateOn(CarConditionStatus s);
+    public static native boolean isACStateOff(CarConditionStatus s);
+
+    /** 车控项 functionId(9001 解锁 / 9002 锁车 …) → 车控命令码；返回 -1 表示不支持。 */
+    public static native byte getCmdCtrlCode(int functionId);
+
+    /** 车控命令码 → 完整 20 字节控制帧（走官方默认用户信息）。 */
+    public static native byte[] createCtrlCmdFrameLocal(byte cmdCode);
 }

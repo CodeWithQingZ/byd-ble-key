@@ -33,6 +33,28 @@ object CredentialManager {
     //
     //   落盘后：命中一次就永久记住，重启第一件事就是读回来，再不用重新登录。
     const val BYD_IDT2 = "byd_identifier_type2"
+
+    // ★★★ 3.15.62：车辆能力（电动尾门）—— getLatestConfig 判定结果，**按 VIN 落盘**
+    //   （每车只拉一次配置表；换车/换账号 VIN 变了才重新判）。值 = "1"(支持) / "0"(不支持)。
+    const val BYD_CAP_TRUNK_VIN = "byd_cap_trunk_vin"
+    const val BYD_CAP_TRUNK = "byd_cap_trunk"
+    // ★★★ 3.15.84：能力判定的**判据版本号**。判据（端点/参数/口径）一变就抬版本，
+    //   旧版落盘的结果自动作废、重拉一次 —— 否则老用户会被旧判定永久钉死
+    //   （这正是「代码改了、用户那儿还是老样子」的经典陷阱）。
+    const val BYD_CAP_TRUNK_RULE = "byd_cap_trunk_rule" 
+
+    // ★★★ 2026-10-11（用户规格）：「登录」= **四步全部走完**才算数：
+    //   ① 登录（账号/密码/控制密码）② 判定账户身份（主/授权）③ 取 VIN ④ 取蓝牙钥匙。
+    //   "1" = 四步全绿 → 界面按钮切成「退出登录」；空 = 未完成 → 按钮仍是「保存账户并测试」。
+    //   由 [WebBridge.loginFlow] 四步跑完时置位；退出账户 / 换账号时清除。
+    const val LOGIN_READY = "login_ready"
+    // ★★★ 2026-10-12（用户要求）：**登录时是否自动获取蓝牙钥匙**（账户页新增的勾选项，默认勾选）。
+    //   "0" = 用户取消了勾选 ⇒ 只登录账户（前三步），**不自动取钥匙**，
+    //         蓝牙钥匙改由「蓝牙」页的「扫码授权钥匙」获取；
+    //   空 / 其它 = 勾选（默认）⇒ 登录后自动取钥匙（与旧版一致）。
+    //   由 [WebBridge.saveConfig] 落盘；[com.qinl.car.pub.byd.BydLoginKeyFetch.runLoginFlow]
+    //   第④步、[com.qinl.car.pub.byd.BydLoginKeyFetch.needsAutoPrepare] 据此决定是否取钥匙。
+    const val LOGIN_GET_BLE_KEY = "login_get_ble_key"
     // 巴法云：**只认私钥 UID（32 位，MQTT clientId），不认登录账号密码**
     //   ⚠ UID 等同密钥：不许回显到任何日志 / Toast / 崩溃报告里。
     const val BEMFA_UID = "bemfa_uid"
@@ -54,6 +76,11 @@ object CredentialManager {
     const val AI_MODEL = "ai_model"
     const val BLE_TARGET_NAME = "ble_target_name"
     const val BLE_TARGET_MAC = "ble_target_mac"
+    /** ★★★ 3.15.67：车机**真身** MAC（不变的身份）。
+     *  云端 `bluetoothMacAddress` 给的就是它；车机把它写进广播的厂商数据里
+     *  （实测 raw=…07FF D3 54 DA 57 FA AD）。而车机的**广播地址**是随机的、会变的
+     *  ⇒ 认车必须靠真身，连接才用当前活地址（[BLE_TARGET_MAC]）。 */
+    const val BLE_CAR_IDENTITY = "ble_car_identity"
     const val BLE_KA_KEY = "ble_ka_key"
     // ★ 3.8.4：车钥匙密钥的第二别名（用户口语里称 "KD"）。与 KA 同值，
     //   存一份便于后续协议若要用到独立 KD 时直接取，不影响现有链路。
@@ -67,6 +94,10 @@ object CredentialManager {
     const val BLE_ENCRY_TOKEN = "ble_encry_token"       // 登录后业务体加密密钥
     const val BLE_SIGN_TOKEN = "ble_sign_token"         // 登录后签名密钥
     const val BLE_KEY_NO = "ble_key_no"                 // empowerBluetoothKeyNo（进 appRnd 帧）
+    // ★★★ 3.16.31：keyNo 的**归属指纹**（写入时那把 dk 的前 8 位）。
+    //   keyNo 是「这台车上这把钥匙的槽位号」，换车/换钥匙后旧值必须作废 ——
+    //   否则会拿着 A 车的槽位号去问 B 车，车机回 keyState=0x00（PLATE_0013 实证）。
+    const val BLE_KEY_NO_FP = "ble_key_no_fp"
     const val BLE_WATCH_MAC = "ble_watch_mac"           // 服务器登记 MAC（伪地址，仅供参考）
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
     const val BLE_WATCH_USER_ID = "ble_watch_user_id"   // 扫码登录后账号 identifier（18 位）
@@ -91,9 +122,14 @@ object CredentialManager {
     const val BLE_DK_KA_KEY = "ble_dk_ka_key"           // kaKey（DK 认证 KA 密钥）
     const val BLE_DK_CERT = "ble_dk_cert"               // certificate / cert
     const val BLE_AUTH_PROTO = "ble_auth_proto"         // authBluetoothProtocol（0=老钥匙，非0=DK）
+    const val BLE_AUTH_PROTO_STATE = "ble_auth_proto_state" // authBluetoothProtocolState（1=车端已切到新钥匙协议；null/0=老钥匙）
     const val RSSI_ENTER = "rssi_enter"
     const val RSSI_EXIT = "rssi_exit"
-    const val DEBOUNCE_COUNT = "debounce_count"
+    // ★ 3.15.103：`DEBOUNCE_COUNT`（老 key）与 `DEBOUNCE_COUNT_V2` 两个常量已删除 ——
+    //   用户指令「去掉解锁和锁车防抖和轮数」，去抖次数不再参与判定（判定 = 单帧命中即触发，
+    //   防误触发交给 ProximityRssiFilter 的净化 + 曲率 + 单步跳变拦截）。
+    //   老用户 prefs 里残留的这两个键**不再被任何代码读取**，无需清理。
+
     // 媒体蓝牙闭环校验总开关（2026-10-04 定案）。1=开，0=关（默认关 —— 设置页那一行手动开）
     const val CAR_BT_SUPPRESS = "car_bt_suppress"
     // ★★★ 2026-10-04（「做成可调的。但是直接不显示界面…连点5次就出现微调界面」）：
@@ -104,7 +140,7 @@ object CredentialManager {
     // ★ 2026-09-26 媒体抑制独立阈值（dBm，默认 -75）：媒体蓝牙（A2DP）连接距离比钥匙 BLE 远，
     //   人已走远媒体仍连着 → 只认"媒体已连接"会把离开锁车永久吞掉。
     //   规则：媒体已连接 **且** 钥匙 RSSI ≥ 本阈值（确实还在车边）才抑制；
-    //   钥匙信号弱于阈值 = 人真的走了，照常上锁。与钥匙的进/离阈值分开调互不影响。
+    //   钥匙信号弱于阈值 = 人真的走了，照常锁车。与钥匙的进/离阈值分开调互不影响。
     const val RSSI_MEDIA_SUPPRESS = "rssi_media_suppress"
     // 车机蓝牙 MAC（用户 2026-09-18：抑制判定别拿车锁 MAC 凑数——车锁是 BLE 信标，
     //   车机是经典蓝牙 A2DP/HFP 设备，两者完全不是一个 MAC；独立存一份让用户单独绑）
@@ -120,14 +156,28 @@ object CredentialManager {
      */
     const val CAR_NAME_OVERRIDE = "car_name_override"
 
-    // ★★★ 3.14.150（用户 2026-10-06：「把上锁4联动做个开关 用户可以自由选择。
-    //   如果打开 那么上锁指令，蓝牙和云端都是四联动。如果是关闭的 上锁就是单上锁。」）
+    // ★★★ 3.15.19（#226，用户 2026-10-10：「…这个近7天趋势。报错的。」）：
+    //   车辆能耗接口**本机确认不可用**的标记。值 "1" = 已确认（404 / 路径不存在）。
     //
-    //   锁车四联动**总开关**，同时作用于两条上锁通道：
+    //   为什么要有这个位：
+    //     3.15.17 引入的「车辆能耗」抄的是 `/vehicleInfo/vehicle/getEnergyConsumption`（源自 pyBYD）。
+    //     2026-10-10 实测该端点**直接回 HTTP 404**（pub-logs 里所有机型、所有账号一致）——
+    //     即这个路径在比亚迪车云域里根本不存在，官方 dex 里 `/vehicleInfo/vehicle/` 下也**没有**能耗路径。
+    //   ⇒ 继续发只会每次刷新都刷一行 404 报错（用户看到的就是那句红色 toast）。
+    //
+    //   策略（与「不猜端点」一致）：**探到一次就记住，此后一个请求都不再发**；
+    //   前端见 `unsupported:true` 就把整块「车辆能耗」隐藏，不留报错、不占位置。
+    //   不写死成"永久不支持" —— 万一以后比亚迪把这个端点开出来，用户清一次数据即可恢复探测。
+    const val ENERGY_UNSUPPORTED = "energy_unsupported"
+
+    // ★★★ 3.14.150（用户 2026-10-06：「把锁车4联动做个开关 用户可以自由选择。
+    //   如果打开 那么锁车指令，蓝牙和云端都是四联动。如果是关闭的 锁车就是单锁车。」）
+    //
+    //   锁车**联动**总开关，同时作用于两条锁车通道：
     //     · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.runLockChain]
     //     · 云端 —— [CloudLockChain.run]
-    //   开（默认）：关空调 → 熄火 → 关车窗 → 锁车
-    //   关：只发一条上锁指令，不关空调 / 不熄火 / 不关窗
+    //   开（默认）：熄火 → 关车窗 → 锁车   ★ 3.14.194 起去掉了「关空调」（三联动）
+    //   关：只发一条锁车指令，不熄火 / 不关窗
     //
     //   值语义："1" / 空 = 开；"0" = 关。默认开 = 保持既有行为，老用户升级后体感不变。
     //
@@ -135,12 +185,12 @@ object CredentialManager {
     //   都是这个按钮控制。并且这个按钮不要做成简单的开启和关闭。要做成多选项 ——
     //   锁车是必选项，剩下的三个按钮是多选项。」）：
     //   **这个键退居"兼容老用户"用**，新的权威是下面的 [LOCK_STEPS]。
-    //   没写过 LOCK_STEPS 时，[lockSteps] 会把本键翻译成"三个全选 / 一个不选"。
+    //   没写过 LOCK_STEPS 时，[lockSteps] 会把本键翻译成"全选 / 一个不选"。
     const val LOCK_CHAIN = "lock_chain"
 
     // ★★★ 3.14.177：**锁车联动步骤**（逗号分隔的 action 名，取值只能从 [LOCK_STEP_ALL] 里挑）。
     //
-    //   "ac_off" = 关空调 · "off" = 熄火 · "windows" = 关车窗
+    //   "off" = 熄火（发熄火帧） · "ac_off" = 熄火候选（发关空调熄火，与 off **互斥**） · "windows" = 关车窗
     //   · **"lock"（锁车）恒执行、不入库** —— 它是必选项，不存在"不锁车"这种配置；
     //   · **空串 = 只锁车**（等价于旧开关的"关"）。
     //
@@ -150,18 +200,8 @@ object CredentialManager {
     //     · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
     const val LOCK_STEPS = "lock_steps"
 
-    // ★★★ 3.14.152（用户 2026-10-07：「加入锁车失败发声的开关 有些用户他不想让出声」）：
-    //   锁车「失败持续告警」的**铃声**开关。默认开 = 保持既有行为，老用户升级后体感不变。
-    //
-    //   为什么单独做一枚、而不是复用主页那个全局 🔊：
-    //     · 全局音效开关（[com.qinl.car.pub.ActionFeedback.soundEnabled]）管的是"每个动作
-    //       success / fail 各一声"的短提示音；
-    //     · 这里管的是**循环铃**（MediaPlayer isLooping=true）—— 车没锁上时会一直响下去。
-    //     用户要的是"别一直吵"，但**不等于连提醒都不要**。
-    //   ⇒ 关掉它：只静音铃声；通知栏那条「⚠ 车没锁上」（含「停止告警」按钮）照常显示。
-    //
-    //   值语义："1" / 空 = 开；"0" = 关。默认开。
-    const val LOCK_ALARM_SOUND = "lock_alarm_sound"
+    /* ★ 3.15.17（#228）：原 LOCK_ALARM_SOUND（锁车失败告警音）常量已删除 ——
+       整条「锁车告警」链路（60 秒云端复核 + 循环铃 + 告警通知）都不要了，见 BleScanService。 */
 
     private lateinit var prefs: SharedPreferences
 
@@ -250,19 +290,44 @@ object CredentialManager {
     /**
      * ★★★ 3.14.177：锁车联动里**可选**的步骤（**不含**必选的 lock）。
      *
-     * 数组顺序 = 执行顺序，是固定的：`关空调 → 熄火 → 关车窗`。
+     * 数组顺序 = 执行顺序，是固定的：`熄火 → 关车窗`。
      * ⚠ 顺序**不能改**：云端「关车窗」有前置校验（车必须已熄火，否则固定回 code=283），
-     *   所以熄火必须排在关窗之前；关空调排在最前（先关电器再熄火）。
+     *   所以熄火必须排在关窗之前。
      * 用户勾选的先后顺序**不影响**这里 —— [lockSteps] 一律按本数组的次序输出。
+     *
+     * ★★★ 3.14.194（用户 2026-10-09：「比亚迪的熄火，和关空调的执行结果是一样。所以锁车联动中
+     *   去掉关空调，只留熄火关窗锁车，四联动全部改成三联动」）：
+     *   **「关空调」已从链里删除** —— 比亚迪上熄火本身就把空调关掉，这一步是冗余的，
+     *   只会多占一次握手 / 一次超时（蓝牙侧每步都是一次完整重连，弱信号下最容易挂的就是它）。
+     *   ⚠ 删的是**链里这一步**，不是「关空调」这个功能本身：
+     *     · 手动按钮 `ac_off`、小爱卡片 `caracoff006` 照旧，随时能单独关空调。
+     *
+     *   ★★★ 3.15.114（用户 2026-10-14 拍板）：
+     *     ① **「熄火候选」选项整体移除**（3.15.62 曾以 ac_off 名义加回）——
+     *        熄火指令已统一为关空调指令（WatchCloud.CMD_TYPE：off → CLOSEAIR），
+     *        「熄火」与「熄火候选」不再是两种手段，候选没有存在意义；
+     *     ② **熄火默认不勾选** —— 老用户没写过 LOCK_STEPS 时的回落默认值由
+     *        "off,windows" 改为 "windows"（只关车窗）；
+     *     ③ 老配置里遗留的 `ac_off` 由 [lockSteps] 的 `LOCK_STEP_ALL.filter`
+     *        自动丢弃（读时就自愈），不需要任何迁移代码。
+     *
+     *   ★★★ 3.16.15（用户 2026-10-16：「把熄火和熄火候选也加进去，但熄火和熄火候选只能选一个，
+     *     保持这几个按钮在同一排」）：
+     *     **「熄火候选」(ac_off) 加回可选步骤**，顺序 熄火 → 熄火候选 → 关车窗
+     *     （关车窗有"车必须先熄火"的前置校验，必须排在两种熄火之后）。
+     *     · 「熄火」      = 发车机**熄火帧**（蓝牙 STALL_VEHICLE / 云端 CLOSEAIR）；
+     *     · 「熄火候选」  = 发**关空调**指令来熄火（蓝牙 TURN_OFF_AC / 云端 CLOSEAIR）——
+     *       部分车型只认关空调，这时勾它而不是「熄火」。
+     *     · **两者互斥**：清洗见 [lockSteps]。
      */
-    val LOCK_STEP_ALL = listOf("ac_off", "off", "windows")
+    val LOCK_STEP_ALL = listOf("off", "ac_off", "windows")
 
     /**
      * ★★★ 3.14.177：当前生效的锁车联动步骤（**不含** lock，lock 恒执行）。
      *
      * ── 兼容老用户（关键）──
      * 从没写过新键 [LOCK_STEPS] 时，**回落到 3.14.150 那个旧布尔开关** [LOCK_CHAIN]：
-     *   · 旧开关没关过（空串 / "1"）→ 三个步骤全选（= 原来「四联动：开」）
+     *   · 旧开关没关过（空串 / "1"）→ 只关车窗（3.15.114 起熄火默认不勾选）
      *   · 旧开关显式关过（"0"）    → 空集（= 原来「只锁车」）
      * 这样老用户升级后**体感完全不变**，第一次进新界面看到的就是自己原来那一档。
      *
@@ -273,78 +338,79 @@ object CredentialManager {
         val raw: String = if (pr != null && pr.contains(LOCK_STEPS)) {
             pr.getString(LOCK_STEPS, "").orEmpty()
         } else {
-            if (get(LOCK_CHAIN, "1") != "0") "ac_off,off,windows" else ""
+            if (get(LOCK_CHAIN, "1") != "0") "windows" else ""
         }
         val picked = raw.split(',').map { it.trim() }.toHashSet()
-        // ★ 按 LOCK_STEP_ALL 的固定顺序输出：勾选次序 / 脏值（多写、写错）都不会污染执行序
+        // ★★★ 3.16.15：**「熄火」与「熄火候选」互斥** —— 老配置 / 脏数据两个都写时只留「熄火」，
+        //   避免一次锁车既发熄火帧又发关空调（重复动作，还多占一次蓝牙握手）。
+        if (picked.contains("off") && picked.contains("ac_off")) picked.remove("ac_off")
+        // ★ 按 LOCK_STEP_ALL 的固定顺序输出：勾选次序 / 脏值（多写、写错）都不会污染执行序。
         return LOCK_STEP_ALL.filter { picked.contains(it) }
     }
 
     /**
      * ★ 3.14.150（3.14.177 起改由 [lockSteps] 推导）：锁车**联动**是否开启。
      *
-     * 语义 = 「上锁时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
-     * 三条上锁通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain] /
+     * 语义 = 「锁车时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
+     * 三条锁车通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain] /
      * [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006）共用本判据，
      * 保证界面那一份设置同时决定三边的行为，不会一边联动一边单锁。
      */
     fun lockChainEnabled(): Boolean = lockSteps().isNotEmpty()
 
-    /**
-     * ★ 3.14.152：锁车失败「持续告警铃声」是否允许（默认开）。
-     *
-     * 语义与 [lockChainEnabled] 一致：只有显式存过 "0" 才算关；
-     * 空串 / 读不到（加密存储降级）一律按**开**处理 ——
-     * 「车没锁上」是安全类提醒，不能因为存储故障就静默失效。
-     */
-    fun lockAlarmSoundEnabled(): Boolean = get(LOCK_ALARM_SOUND, "1") != "0"
+    /* ★ 3.15.17（#228）：原 lockAlarmSoundEnabled()（锁车失败持续告警铃声开关）已删除。 */
 
     /**
-     * ★★★ 3.14.91：**唯一的协议族判据** —— 全部调用点必须共用，杜绝再次分叉。
+     * ★★★ 3.16.x（2026-10-15 定案）：**是否是「新钥匙（DK）认证模式」** ——
+     *   认车 / 控车 / 门控三处握手的路由判据，与手表端参考实现逐字对齐
+     *   （同款逻辑在参考实现的两处入口各有一份，行为一致）：
      *
-     * ── 为什么必须统一（2026-10-02 实机日志定位）──
-     * `BLE_PROTO_MODE` 全项目**只读、零写入** ⇒ 它永远是空串。而 3.14.79 引入的两处判定
-     * 对「空值」的处理不一致：
-     *   · 控车 `executeSignedCommand`      ：`protoMode.isEmpty() && carIsDk` → 走 **DK** ✅
-     *   · 认车 `verifyVehicleHandshake`    ：`.ifEmpty { "legacy" }`，无 carIsDk → 走 **legacy** ❌
-     * 后果：实机日志里 03:27 起 **25 次** `握手验证：老钥匙(legacy/CRC) 模式=legacy`，
-     * 而车是 DK（`authBluetoothProtocol=1`）⇒ 认车这一关永远失败，自动解锁整条链断。
+     *     ① authBluetoothProtocol     == 1   （车端「支持」新协议）
+     *     ② authBluetoothProtocolState == 1   （车端「已切到」新协议；null/0 = 还没切/老钥匙）
+     *     ③ dk 非空                           （本机有真实 dk，发得出认证帧）
      *
-     * ── 判据（与官方 `BydWatchLogin.isOldKeyProtocol` 语义对齐）──
-     * 车端 `authBluetoothProtocol` 非 0 ⇒ **DK 新钥匙**；本机开关只做**显式覆盖**：
-     * 填 "dk" / "legacy" 时以它为准；**留空则完全按车端协议族走** ——
-     * 即用户说的「登录了之后就应该能判断是走 dk 还是 legacy」。
+     *   三条件**全中**才走新钥匙（2ad6/2bd8 + dk 认证帧）；**任一不中一律老钥匙**
+     *   （版本帧→KA→UserId→Pwd）。三个字段全部来自云端同一次扫码/登录下发
+     *   （WatchBlueToThKeyStatInfo 同源 22 字段），不猜、不降级。
+     *
+     * ── 2026-10-15 实机定性（用户亲口 + 日志铁证）──
+     *   PLATE_0001（DK 车）：proto=1 + state=1 + dk ⇒ 新钥匙 ✅（10-14 23:16 DK+软件手表算法
+     *     2bd8 payload=[1,255] 认证通过，实证）
+     *   PLATE_0010（老钥匙车）：proto=1 + state 云端未下发 + dk ⇒ 老钥匙 ✅
+     *
+     * ── 作废的中间方向（勿回退）──
+     *   3.16.x 曾试过「按物料分流」（有蓝牙密码+手机号就走老钥匙，出自手机端参考实现
+     *   BydBle.watchKeyMaterialReady）。该判据把手表端场景套到我们链路上，把 DK 车
+     *   （PLATE_0001 有 28 字符蓝牙密码）误推去老钥匙 ⇒ 12:04 老钥匙 code=40 拒。
+     *   用户定性 + 两台日志反证：手表端三条件才是本链路的正确路由。
      */
-    fun wantsDk(): Boolean {
-        val mode = get(BLE_PROTO_MODE).trim()
-        if (mode.equals("dk", ignoreCase = true)) return true
-        if (mode.equals("legacy", ignoreCase = true)) return false
-        val carProto = get(BLE_AUTH_PROTO).trim()
-        return carProto.isNotEmpty() && carProto != "0"
+    fun isNewBtKeyAuthMode(): Boolean {
+        val proto = get(BLE_AUTH_PROTO).trim()
+        val state = get(BLE_AUTH_PROTO_STATE).trim()
+        val dk = get(BLE_KA_KEY).trim()
+        return proto == "1" && state == "1" && dk.isNotEmpty()
     }
 
     /**
-     * ★★★ 3.14.129（2026-10-04 实机定案）：**是否「明确」是老钥匙车** ——
-     *   只有当本函数为 true 时才允许走 legacy 握手（认车 / 控车两条路都要用）。
-     *
-     * ── 与 [wantsDk] 的区别（关键）──
-     *   `wantsDk()` 在车端协议**未知**时返回 false（=「不是 DK」），但**「不是 DK」≠「明确是 legacy」**。
-     *   旧代码用 `!wantsDk()` 当 legacy 入口 ⇒ 协议未知时对 **DK 车**误走 legacy 握手。
-     *
-     * ── 为什么误走 legacy 是灾难（2026-10-04 实测）──
-     *   legacy 握手会调 `prepareLegacyHandshake()` = `setBluetoothVersion(1)`，把车机会话带进 legacy 态；
-     *   此后车机对 **DK 认证帧(2bd8) 一律不回** —— 误握手一次后认证全失败，**重启 App 无效**，
-     *   只能**重新扫码**恢复。
+     * ★★★ 3.14.129（2026-10-04 实机定案）→ 3.16.x（2026-10-15 重定为三条件）：
+     *   **是否走老钥匙（legacy）握手** —— 认车 / 控车两条路都用它
+     *   （LegacyBleFrames.isLegacyReady 门控也走它，三处永远同源）。
      *
      * ── 判据 ──
      *   显式开关 "legacy" ⇒ true；显式开关 "dk" ⇒ false；
-     *   否则**车端协议明确为 "0"** ⇒ true；**其余（含未知 / DK）⇒ false**（未知宁可走 DK 干净失败，也不污染）。
+     *   否则 `!isNewBtKeyAuthMode()` —— 手表端三条件全中走 DK，其余（含 state≠1 /
+     *   state 未下发的车）一律老钥匙。
+     *
+     * ── 为什么协议未知时也不能乱走 legacy（3.14.129 教训）──
+     *   legacy 握手会调 prepareLegacyHandshake() = setBluetoothVersion(1)，把车机会话带进
+     *   legacy 态；此后车机对 DK 认证帧(2bd8) 一律不回 —— 误握手一次后认证全失败，
+     *   **重启 App 无效**，只能重新扫码。所以默认分支只跟三条件走，不自己加戏。
      */
     fun explicitlyLegacy(): Boolean {
         val mode = get(BLE_PROTO_MODE).trim()
         if (mode.equals("legacy", ignoreCase = true)) return true
         if (mode.equals("dk", ignoreCase = true)) return false
-        return get(BLE_AUTH_PROTO).trim() == "0"
+        return !isNewBtKeyAuthMode()
     }
 
     // ★ 本地化：getServerHost / getServerPort / getServerKey / isServerConfigured 已删除
@@ -367,104 +433,18 @@ object CredentialManager {
         }
         encryToken?.let { put(BLE_ENCRY_TOKEN, it.trim()) }
         signToken?.let { put(BLE_SIGN_TOKEN, it.trim()) }
-        keyNo?.let { put(BLE_KEY_NO, it.toString()) }
+        // ★★★ 3.16.31（PLATE_0013 keyState=0x00 根因）：
+        //   旧代码 `keyNo?.let { put(...) }` —— 云端**不给** keyNo 时不动旧值，
+        //   历史残留（如登录直取写的 2）就永远压着，而重建 spVehiclieBtDKs 用的是
+        //   `keyNo ?: 0` ⇒ AppRnd 发 2、spDks 记 0，两处打架，车机直接 keyState=0。
+        //   现在：云端给就用云端的，不给就**明确归零**（与 spDks 的 `?: 0` 同源）。
+        //   同时把 keyNo 绑到这把 dk 的指纹上，换钥匙/换车自动作废。
+        val keyNoEff = keyNo ?: 0L
+        put(BLE_KEY_NO, keyNoEff.toString())
+        if (!dk.isNullOrBlank()) put(BLE_KEY_NO_FP, dk.trim().take(8).uppercase())
         mac?.let { put(BLE_WATCH_MAC, it.trim()) }
         vin?.let { put(BLE_WATCH_VIN, it.trim()) }
         userId?.let { put(BLE_WATCH_USER_ID, it.trim()) }
         put(BLE_WATCH_IMEI, watchImei.trim())
     }
-
-    // ── 蓝牙钥匙云端托管（用户 2026-09-25：云端直接下发，扫码只需一次）──────────
-    //   换机 / 重装 / 清数据后，本机 prefs 是空的，而「官方 App 扫码确认」这一步
-    //   是比亚迪云侧的设计、绕不过去。所以扫码一次就托管到自己的服务器：
-    //   上传时用**用户自己的 master** 在服务器侧加密（服务器磁盘只有密文），
-    //   新设备拉回来直接用，永远不必再扫。
-    /** 本机现有钥匙材料 → 上传用的字段包（空值不传，避免覆盖线上好数据）。 */
-    fun watchBundle(): Map<String, String> {
-        // ★★★ 3.14.2：**只有本机「扫码得来」的 dk 才允许上传托管**（来源标记 = "scan"）。
-        //
-        //   为什么（这是"车机永远 2bd8 60"的污染源，整条链条）：
-        //     · 旧版 seedDefaults() 装机即把内置假 KA 写进加密存储；
-        //     · 旧 watchBundle() 用 KA 兜底上传 ⇒ 一把**过期假 dk** 被托管到服务器；
-        //     · pullIfMissing() 之后把它当"钥匙"拉回本机 ⇒ 永久顶掉真实钥匙；
-        //     · 现象：日志 `选用 dk=E58434…8852（内置）`，看着用了真钥匙，实际全是过期常量。
-        //   加来源标记后：服务器下发的值（src 非 "scan"）**不可能再被回传**，
-        //   即使服务器上残着历史假值，循环也就此切断。
-        //
-        //   实测证据（2026-09-26 真机日志）：`· 选用 dk=E58434D3DCD0709D909BC85861DC8852（内置）`。
-        val dk = if (get(BLE_DK_SRC).trim() == "scan") get(BLE_DK_KEY).trim() else ""
-        return linkedMapOf(
-            "dk" to dk,
-            "key_no" to get(BLE_KEY_NO).trim(),
-            "vin" to get(BLE_WATCH_VIN).trim().ifEmpty { get(BYD_VIN).trim() },
-            // ★ 2026-09-26：上报时**优先用本机真实绑定的车机 MAC**
-            //   （BLE_TARGET_MAC 是 autoLearn 握手验证通过后才写下的那个，最可信）；
-            //   BLE_WATCH_MAC 可能是扫码链路带下来的"伪地址"，只作兜底。
-            //   这样服务器的钥匙包里就带上了真正的车机地址，换机也不用再"发现疑似"。
-            "mac" to (get(BLE_TARGET_MAC).trim().ifEmpty { get(BLE_WATCH_MAC).trim() }),
-            "watch_imei" to get(BLE_WATCH_IMEI).trim(),
-            "user_id" to get(BLE_WATCH_USER_ID).trim(),
-            "encry_token" to get(BLE_ENCRY_TOKEN).trim(),
-            "sign_token" to get(BLE_SIGN_TOKEN).trim(),
-        ).filterValues { it.isNotEmpty() }
-    }
-
-    /** 服务器下发的钥匙包 → 落盘。空值不覆盖本机已有值。返回写入字段数。 */
-    fun applyWatchBundle(b: Map<String, String>): Int {
-        var n = 0
-        fun setOnly(key: String, v: String?) {
-            val s = (v ?: "").trim()
-            if (s.isEmpty()) return
-            put(key, s); n++
-        }
-        val dk = b["dk"]?.trim().orEmpty()
-        // ★★★ 3.14.2：服务器下发的 dk **不算可信来源** —— 可以写进本机（换机免扫的初衷），
-        //   但**绝不打 "scan" 标记**。于是 watchBundle() 不会再把它回传服务器，
-        //   "本机假值 → 服务器 → 本机"的循环污染被切断。
-        //   另外：本机已有扫码所得（src=="scan"）且与下发值不同时，**保留本机值**（更可信）。
-        val localSrc = get(BLE_DK_SRC).trim()
-        if (dk.isEmpty()) {
-            // 服务器没下发 dk：不写
-        } else if (localSrc == "scan" && get(BLE_DK_KEY).trim() != dk) {
-            AppLog.add("⚠ 服务器下发的 dk 与本机扫码所得不一致 → 保留本机扫码值（更可信）")
-        } else {
-            put(BLE_DK_KEY, dk); put(BLE_KA_KEY, dk); put(BLE_KD_KEY, dk)
-            put(BLE_DK_SRC, "")   // 明确标记：非扫码来源
-            n += 3
-        }
-        setOnly(BLE_KEY_NO, b["key_no"])
-        setOnly(BLE_WATCH_VIN, b["vin"])
-        setOnly(BLE_WATCH_MAC, b["mac"])
-        // ★★★ 3.14.164（用户 2026-10-07：「新老用户都不自动绑定。手动选择。好多用户反馈。
-        //   选错车了。」）—— 本条只在「服务端下发」这条路径上成立，见下面的 169 修正。
-        //
-        //   这里原来是**第二个自动绑定点**（第一个在 BleScanService.autoLearn）：
-        //   2026-09-26 为了让"扫码后不用再猜车机"而加 —— 本机没绑过 MAC 时，直接把**服务端
-        //   下发**的 mac 填进 BLE_TARGET_MAC（"下发即绑定"）。
-        //
-        //   现在**整块删除**：服务端下发值无法保证就是用户站的那台车；
-        //   与 autoLearn（按广播猜）一样会绑错（用户实测反馈"选错车了"）。
-        //   ⇒ 服务端下发在这里只落 [BLE_WATCH_MAC]（参考值，供「车机选择」列表预填/诊断用）。
-        //
-        //   ★★★ 3.14.169（用户 2026-10-07：「扫码不是能返回 Mac 地址吗？直接绑定这个 mac 地址。
-        //   不让用户手动选择。用户手动选择。全是问题。」）——
-        //   与上面**不是同一件事**：164 删的是「服务端下发即绑定」（来源不可信）；
-        //   169 恢复的是「**扫码响应**里的 bluetoothMacAddress 直绑」（见 WatchQrService.saveKey）：
-        //   那个值来自用户**自己账号、自己刚扫的那把钥匙**（watchBlueToothKeyStatInfo），
-        //   是云端权威值，且老钥匙（authBluetoothProtocol=0）同样返回（日志实证）。
-        //   ⇒ 现在 BLE_TARGET_MAC 的写入口共三处，**要么取云端权威值、要么过握手核验**：
-        //     ① WatchQrService.saveKey —— 扫码直绑（主路径）；
-        //     ② BleScanService.bindCar —— 界面点选，WebBridge 后台握手核验，非本车自动撤销；
-        //     ③ BleScanService.autoLearn —— 握手验证通过后补空白绑定。
-        //   ⚠ 只做加法/更正，**已绑定的老用户 MAC 原样保留**，不会被这段改动清掉。
-        setOnly(BLE_WATCH_IMEI, b["watch_imei"])
-        setOnly(BLE_WATCH_USER_ID, b["user_id"])
-        setOnly(BLE_ENCRY_TOKEN, b["encry_token"])
-        setOnly(BLE_SIGN_TOKEN, b["sign_token"])
-        return n
-    }
-
-    /** 本机是否已有可用钥匙（dk）。用于决定要不要去服务器拉。 */
-    val hasBleKey: Boolean
-        get() = get(BLE_KA_KEY).trim().isNotEmpty() || get(BLE_DK_KEY).trim().isNotEmpty()
 }

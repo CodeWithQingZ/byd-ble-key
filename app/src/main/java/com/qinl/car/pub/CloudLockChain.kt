@@ -1,15 +1,18 @@
 package com.qinl.car.pub
 
+import com.qinl.car.pub.byd.BydLocal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 
 /**
- * ★★★ 3.14.116：云端锁车四联动链 —— **关空调 → 熄火 → 关车窗 → 锁车**。
+ * ★★★ 3.14.116：云端锁车联动链 —— **熄火 → 关车窗 → 锁车**（★3.14.194 起为**三联动**）。
  *
- * 用户 2026-10-04 定案：锁车走四联动（顺序即上面）。
+ * 用户 2026-10-04 定案：锁车走联动（顺序即上面）。
+ * ★ 3.14.194（用户 2026-10-09）：「比亚迪的熄火，和关空调的执行结果是一样。所以锁车联动中
+ *   去掉关空调，只留熄火关窗锁车，四联动全部改成三联动」⇒ **关空调一步已删除**。
  *
  * ── 来源 ──
- *   这套链不是比亚迪的行为（官方 autokey / 林枢 / 磁贴参考实现里锁车都是**单条**
+ *   这套链不是比亚迪的行为（官方 autokey / 林枢 / 磁贴里锁车都是**单条**
  *   `LOCKDOOR`；见 BydCommands.LOCK），是**我们项目自己加**的定制：
  *     · 服务器侧 `cloud/qinl_actions.py` 的 `carlock006` = ["off","ac_off","windows","lock"]
  *     · 本地侧 `local/car_hub.py` `run_lock_chain()` = off → wait_off → ac_off → windows → lock
@@ -45,11 +48,10 @@ object CloudLockChain {
      */
     private const val RETRY_283_WAIT_MS = 2_500L
 
-    /** 链里的一步。 */
-    data class Step(val action: String, val label: String) {
-        /** 只有「锁车」这一步受靠近自动路径的云端风控保护（见 CloudCmdQueue.guard）。 */
-        val guarded: Boolean get() = action == "lock"
-    }
+    /** 链里的一步。
+     * ★ 3.16.34：`guarded` 不再写死 =（action=="lock"），改由 [chain]/[run] 按调用路径传入 ——
+     *   自动路径 true（保留靠近自动的风控/频控保护）；手动路径 false（见 [run] 注释）。 */
+    data class Step(val action: String, val label: String, val guarded: Boolean = false)
 
     /** 一次联动的执行结果。 */
     data class Outcome(
@@ -61,37 +63,63 @@ object CloudLockChain {
     )
 
     /**
-     * 联动链定义。顺序即执行顺序（`关空调 → 熄火 → 关车窗 → 锁车`，锁车恒在最后）。
+     * 联动链定义。顺序即执行顺序（**熄火 → 关车窗 → 锁车**，锁车恒在最后）。
+     *
+     * ★★★ 3.14.194（用户 2026-10-09：「比亚迪的熄火，和关空调的执行结果是一样。所以锁车联动中
+     *   去掉关空调，只留熄火关窗锁车，四联动全部改成三联动。」）：
+     *   **「关空调」已从链里删除** —— 比亚迪上熄火本身就把空调关掉，这一步是冗余的；
+     *   云端侧每步还要各自轮询执行结果，少一步就少一段白等。
+     *   ⚠ 删的只是链里这一步：手动 `ac_off` / 小爱 `caracoff006` 照旧能单独关空调；
+     *     老用户已落盘配置里的 `ac_off` 由 [CredentialManager.lockSteps] 的过滤自动失效。
      *
      * ★★★ 3.14.177（用户 2026-10-08：「锁车是必选项，剩下的三个按钮是多选项」）：
      *   受**多选配置** [CredentialManager.LOCK_STEPS]（经 [CredentialManager.lockSteps] 读）控制 ——
-     *   勾了哪几步就发哪几步，三个都不勾 = 只发一条 `lock`。
+     *   勾了哪几步就发哪几步，都不勾 = 只发一条 `lock`。
      *   与蓝牙侧 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]、
      *   小爱侧 [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006 共用**同一份**配置。
      *
      *   ⚠ 老用户兼容在 [CredentialManager.lockSteps] 里：没写过新键就回落旧开关
-     *     （开 = 三个全勾，关 = 只锁车），所以这里不用再判旧开关。
+     *     （开 = 全勾，关 = 只锁车），所以这里不用再判旧开关。
      */
-    fun chain(): List<Step> {
+    fun chain(guarded: Boolean = true): List<Step> {
         val steps = CredentialManager.lockSteps()
         return buildList {
-            if (steps.contains("ac_off")) add(Step("ac_off", "关空调"))
+            // ★★★ 3.15.62（用户 2026-10-11：「部分车型熄火命令执行不了，只有关空调命令才能熄火」
+            //   ⇒ 恢复关空调、名称改「熄火候选」、默认不勾、所有车型都显示）：
+            //   `ac_off` **加回联动词**（顺序 熄火 → 熄火候选 → 关车窗 → 锁车，三通道一致）。
+            //   底层动作仍是关空调（CLOSEAIR）；默认不勾 ⇒ [CredentialManager.lockSteps] 默认值不含它，
+            //   体感与"三联动"时一致。
             if (steps.contains("off")) add(Step("off", "熄火"))
+            if (steps.contains("ac_off")) add(Step("ac_off", "熄火候选"))
             if (steps.contains("windows")) add(Step("windows", "关车窗"))
-            add(Step("lock", "锁车"))          // ★ 必选：永远在
+            add(Step("lock", "锁车", guarded))   // ★ 必选：永远在；guarded 随调用路径
         }
     }
-
-    /** 仅用于展示：本链的中文步骤名（不含码值）。 */
-    fun labels(): List<String> = chain().map { it.label }
 
     /**
      * 逐条执行锁车联动链（全云端）。
      *
      * @param onStep 每完成一步回调一行人话（写日志 / 通知用），可空
+     * @param guarded ★★★ 3.16.34（用户 2026-10-18 报「手动控制为什么要报错，不是取消拦截了吗」）：
+     *   **手动路径必须传 false**。旧实现把「锁车步的风控/频控保护」写死在 Step 上
+     *   （`guarded = action=="lock"`），而手动点按钮也走这条链 ⇒ 手动锁车照样过
+     *   [CloudCmdQueue.guard] —— 自动路径撞过 224 的冷却期、或 10 秒内重复点按钮，
+     *   手动锁车直接被拦在入队前（「锁车✗」，实际根本没发出去）。3.16.31 取消的是
+     *   「下发前拉车况预检」，guard 这层漏了。现在语义归位：
+     *     · **自动路径**（BleScanService 走远落锁/复核补发）不传 = true，保护保留；
+     *     · **手动路径**（WebBridge 控车面板）传 false，点多少次都直接发。
+     * @param manual ★★★ 3.16.44（用户 2026-10-18：「手动只锁车 自动保持联动」）：
+     *   **手动路径传 true —— 只发单条 lock，忽略熄火/关车窗等可选联动步**。
+     *   联动（收拾车：熄火→关窗→锁上）是**自动**离车落锁的语义；用户手动点「锁车」
+     *   就该是单条 LOCKDOOR（与官方 APP 一致），不该顺手把车熄火关窗。
+     *   手动想要联动 → 用设置里的多选 + 自动路径，或者将来给手动加独立配置。
      */
-    suspend fun run(onStep: ((String) -> Unit)? = null): Outcome {
-        val steps = chain()
+    suspend fun run(
+        onStep: ((String) -> Unit)? = null,
+        guarded: Boolean = true,
+        manual: Boolean = false
+    ): Outcome {
+        val steps = if (manual) listOf(Step("lock", "锁车", guarded)) else chain(guarded)
         var okCount = 0
         var lockOk = false
         /** ★ 3.14.181：链内短路标记（只对"超时取消"生效，详见循环里的说明）。 */
@@ -101,7 +129,10 @@ object CloudLockChain {
         val notes = ArrayList<String>(steps.size)
 
         // ★★★ 3.14.179：把"提交 + 等结果"抽成局部函数 —— 撞 283 时要能原样再跑一次。
-        suspend fun runStep(step: Step): Pair<Boolean, String> {
+        // ★★★ 3.16.87（用户 2026-10-22「把这个防风控的代码 把自动操作的兜底拦截去掉」）：
+        //   `force = true` ⇒ **这一步不吃 `CloudCmdQueue.guard` 的 10 秒同动作频控**。
+        //   只给"兜底性质的补发"用，见下方 lock 步的幂等重发。
+        suspend fun runStep(step: Step, force: Boolean = false): Pair<Boolean, String> {
             // 用 CompletableDeferred 把 CloudCmdQueue 的异步回调变回"可 await 的一步"，
             // 这样才能保证「上一步真的跑完才发下一步」，且不用任何 sleep。
             val done = CompletableDeferred<Pair<Boolean, String>>()
@@ -122,7 +153,7 @@ object CloudLockChain {
                     }
                     done.complete(good to why)
                 }
-            }, guarded = step.guarded)
+            }, guarded = step.guarded && !force)
             return done.await()
         }
 
@@ -133,11 +164,41 @@ object CloudLockChain {
             //   ⚠ **业务失败不短路**（如 code=283 / 车机拒绝）：那一步"失败"常常是
             //     "车本来就已经熄火 / 空调本来就关着"——属正常现象，绝不能连累锁车。
             //     这条是原注释就定下的语义，本次一字未改。
-            if (aborted) {
+            // ★★★ 3.14.192（用户 2026-10-09「蓝牙 80-99 锁车失败，这个问题要处理」）
+            //   —— 与蓝牙侧 [com.qinl.car.pub.bluetooth.BleLinkage] **对称**：
+            //   **短路不许把「锁车」一起吃掉**。
+            //
+            //   锁车是必选步（关空调 / 熄火 / 关车窗 是可选项），也是唯一"不做就出事"的一步。
+            //   181 引入短路是为了省掉"通道卡死时后面几步的白等"，但它顺带把锁车也省了 ——
+            //   于是出现「因为空调没关成功，所以车不锁了」这种最坏的组合。
+            //
+            //   现场：2026-10-07~09 全量日志里，蓝牙链失败 25 次、其中「锁车✗」23 次（92%）；
+            //   蓝牙转云端兜底后再失败 12 次 —— 那 12 次里有相当一部分就是这条短路造成的
+            //   （通道一卡，锁车连发都没发）。
+            //
+            //   ⚠ 语义只动这一点：**中间可选项照旧短路**，`lock` 永远照发（多花 ≤30s 的通道超时）。
+            if (aborted && step.action != "lock") {
                 notes.add(step.label + "⊘跳过")
                 onStep?.invoke("${step.label} 跳过：云端通道超时，不再逐个白等")
                 continue
             }
+            if (aborted) {
+                // 能走到这里 = aborted 且这一步是「锁车」：前面虽已放弃，锁车单独再发一次。
+                onStep?.invoke("锁车：（前面步骤已放弃）锁车是必选步，仍单独再发一次")
+            }
+            // ★★★ 3.16.31（用户 2026-10-17：「我不是让你把蓝牙控制的、云端获取的这个验证取消了吗」）：
+            //   **删掉「下发前先拉车况、已达标就跳过」的预检。**
+            //
+            //   这段是 3.15.83+ 加的（当时为了省重复下发），但它带来两类必翻的错误：
+            //     ① **空壳车况被当成"已完成"**（PLATE_0007 实证）：`awaitState` 首帧取的是
+            //        EP_REALTIME_REQUEST 的受理回执 —— 114 字段、onlineStatus=-1、time=0、全 0。
+            //        四窗全 0（未上报）恰好让 `windows_open_n==0` 成立 ⇒ 判"已关窗"跳过；
+            //        2 秒后同一台车的 RESULT 报文才显示 leftFrontWindow=2（真开着）⇒ 窗压根没关。
+            //     ② **车机推云滞后**：缓存报旧态，把"没做"挡成"跳过" = 漏做。
+            //   两类的共同点：**拿一个不可信的观测去否决一个必需的动作**。锁车链里每一步都是
+            //   用户明确勾选要做的，宁可多发一次（车端幂等），也不能凭一次读不准的车况跳过。
+            //   ⚠ 保留：aborted 短路（链路已不通时省掉中间可选项的白等）、锁车必发、
+            //     关车窗撞 283 后的 awaitState("off") 等待（那是"等前置成立"，不是"跳过动作"）。
             var (good, why) = runStep(step)
 
             // ★★★ 3.14.179（云端提速的前置保护）：「关车窗」在云端有「**必须已熄火**」的前置校验 ——
@@ -146,12 +207,31 @@ object CloudLockChain {
             //   ⇒ 关窗有可能"发早了"。这里撞 283 就**退避 2.5 秒重试**（最多 2 次）——
             //   熄火迟早会生效，等它一下就能自愈，不必为此把整条链再拖慢。
             //   ⚠ 只对 windows 这一步做（283 只可能是它的前置），其余步骤语义一字不变。
+            // ★★★ 3.16.3 修（用户 2026-10-16「用户不候选熄火 / 手动熄火 / 自动解锁不会关闭车窗」）：
+            //   复现路径 = **锁车动作里没勾「熄火」**，用户自己手动熄火后离车，自动锁车；此时
+            //   链路里没有任何人为他等"熄火已生效"，关车窗一头撞上云端的硬前置（code=283
+            //   「请在车辆熄火状态下使用远程关闭功能」）。
+            //   旧实现撞 283 只是 `delay(2.5s)` 再原样重发，最多 2 次 —— 共 5 秒。
+            //   但**手动静止熄火**后云端车况刷新常常比 5 秒慢得多（车辆休眠、状态上报稀疏），
+            //   于是 5 秒后重发仍是"未熄火" ⇒ 关窗静默失败，用户看到的就是「锁上了、窗没关」。
+            //   现在改为：撞 283 ⇒ **先等车况自己确认熄火**（awaitState("off")），
+            //   确认到熄火再重发（这才是真正让前置条件成立的等法）；确认不到就如实报出来，
+            //   不再盲目连发。⚠ 只有 windows 步、且**已经失败之后**才付出这段等待 ——
+            //   正常路径（车已熄火，首帧就达标）一秒都不多花。
             if (!good && step.action == "windows" && why.contains("283")) {
                 var tries = 0
                 while (!good && tries < 2) {
                     tries++
-                    onStep?.invoke("关车窗 需先熄火（code=283）→ 等 ${RETRY_283_WAIT_MS / 1000} 秒后重试（第 $tries 次）")
-                    delay(RETRY_283_WAIT_MS)
+                    // 第一轮多等（手动静止熄火后状态普遍滞后），第二轮收敛，别把锁车拖太久
+                    val waitMs = if (tries == 1) 6_000L else 3_000L
+                    val offOk = try {
+                        BydLocal.awaitState("off", waitMs, 1_000L)
+                    } catch (_: Throwable) { false }
+                    onStep?.invoke(
+                        if (offOk) "关车窗 撞「需先熄火」(283)：车况已确认熄火 → 重发（第 $tries 次）"
+                        else "关车窗 撞「需先熄火」(283)：等了 ${waitMs / 1000} 秒车况仍未报熄火 → 重发（第 $tries 次）"
+                    )
+                    if (!offOk) delay(RETRY_283_WAIT_MS)   // 没确认到熄火，再补一小段退避
                     val again = runStep(step)
                     good = again.first
                     why = again.second
@@ -164,6 +244,54 @@ object CloudLockChain {
                 if (step.action == "lock") lockOk = true
                 notes.add(step.label + "✓")
                 onStep?.invoke("${step.label} 完成")
+
+                // ★★★ 3.16.44（PLATE_0010 实锤的「云端锁车假成功」）：
+                //   watch 通道 remoteControl 对 lock 的响应是无 uuid 空载荷（3.15.113 实测常态），
+                //   「云端已受理」≠「车端执行」—— PLATE_0010 17:16 三条全✓、车况 DoorLock 始终=1（未锁），
+                //   官方 APP 同样锁不上（TBOX 链路问题）。3.15.26 的「受理即成功」在这里就变成谎报。
+                //   ⇒ lock 步「下发成功」后**用真实车况验收**：触发车况 + 每秒轮询，最多 6s。
+                //     · 车况确认 locked → 维持成功（多一层实证，不亏）；
+                //     · 车况确认未锁 → **幂等重发一条 lock**（车端可能没收到）再验 5s；
+                //       仍未锁 → keyOk=false，如实报「车辆未执行」，上层通知/台账不再谎报成功；
+                //     · 复查本身拉不到车况（异常/离线）→ 不冤枉这条已受理的指令，维持原判，
+                //       detail 注明「车况复查失败，结果未确认」。
+                //   ★ 3.16.44 二次修正（用户：「手动不复核」）：复查**只做在自动路径**（manual=false）——
+                //     手动点「锁车」保持一键即回，不等车况（快是手动的第一体验）；自动落锁是无人
+                //     监督的关键动作，必须复核。手动假成功的风险由用户点完后的车况页自行印证。
+                if (step.action == "lock" && !manual) {
+                    val recheck = try {
+                        BydLocal.awaitState("lock", 6_000L, 1_200L)
+                    } catch (_: Throwable) { null }
+                    when (recheck) {
+                        true -> onStep?.invoke("锁车：车况已确认锁上")
+                        null -> onStep?.invoke("锁车：车况复查失败，结果未确认")
+                        false -> {
+                            onStep?.invoke("锁车：车况确认未锁上 → 幂等重发一次 lock")
+                            // ★★★ 3.16.87（用户 2026-10-22「把自动操作的兜底拦截去掉」）：
+                            //   **必须 force**。上面 `awaitState("lock", 6s)` 已经花掉 6 秒，
+                            //   而 `CloudCmdQueue.GUARD_MS` 默认 10 秒 ⇒ 这条"补一把"以前 100% 被
+                            //   `guard()` 拦在入队之前（拦下来还不算 cancelled，直接判业务失败）⇒
+                            //   车没锁上、日志写「锁车：已下发但车辆未执行」。
+                            //   这是**同一次自动锁车意向内的幂等重发**，不是"用户连点两次"，
+                            //   本来就该免于频控 —— 风控要拦的是短时间内反复无脑重发。
+                            val again = runStep(step, force = true)
+                            val recheck2 = try {
+                                BydLocal.awaitState("lock", 5_000L, 1_200L)
+                            } catch (_: Throwable) { null }
+                            if (recheck2 != true) {
+                                lockOk = false
+                                okCount--
+                                notes[notes.size - 1] = "锁车：已下发但车辆未执行"
+                                onStep?.invoke(
+                                    if (recheck2 == null) "锁车：重发后车况复查失败，结果未确认"
+                                    else "锁车：重发后车况仍未锁上（车辆可能离线/TBOX 未执行）"
+                                )
+                            } else {
+                                onStep?.invoke("锁车：重发后车况已确认锁上")
+                            }
+                        }
+                    }
+                }
             } else {
                 notes.add(step.label + "✗")
                 onStep?.invoke("${step.label} 失败：$why")

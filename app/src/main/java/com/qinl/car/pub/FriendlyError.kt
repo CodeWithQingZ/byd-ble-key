@@ -23,31 +23,6 @@ object FriendlyError {
         return (if (cut > 0) s.substring(0, cut) else s).trim().trimEnd('，', ',', '。', '：', ':')
     }
 
-    /**
-     * @param code      HTTP 状态码；<= 0 表示压根没连上
-     * @param serverErr 服务器返回的 err 字段
-     * @param rawBody   原始响应体，只用于补充判断，绝不外露
-     */
-    fun fromHttp(code: Int, serverErr: String? = null, rawBody: String? = null): String {
-        val human = serverErr?.trim().orEmpty()
-        if (isHuman(human)) return trim(human)
-
-        val low = (human + " " + (rawBody ?: "")).lowercase()
-        Log.w(TAG, "fromHttp code=$code err=$human body=${(rawBody ?: "").take(400)}")
-
-        if (code <= 0) return "连不上服务器，检查手机能不能上网、以及设置页的服务器地址对不对"
-        if (code == 401 || code == 403 || low.contains("bad key")) {
-            return "连接密钥不对，回设置页核对「连接密钥」（一个字符都不能差）"
-        }
-        if (code == 404) return "服务器上没有这个功能，可能服务器版本旧了，联系作者更新"
-        if (code == 408 || code == 504) return "服务器响应太慢，稍等一下再试"
-        if (code in 500..599) return "服务器内部出错了，稍后再试；一直这样就联系作者"
-        if (low.contains("timeout")) return "等服务器回话超时了，稍后再试"
-        if (low.contains("json") || low.contains("unexpected")) {
-            return "服务器返回的内容看不懂，检查设置页的服务器地址是不是填成了别的服务"
-        }
-        return "操作没成功，请稍后重试；一直不行就把日志发给作者（your@email.com）"
-    }
 
     /**
      * ★★★ 2026-09-30（用户发火：「让你打印日志，发你好几次了，你找到问题了吗」）：

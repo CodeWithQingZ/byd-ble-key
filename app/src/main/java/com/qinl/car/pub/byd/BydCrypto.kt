@@ -65,41 +65,6 @@ internal object BydCrypto {
     fun sha256Hex(value: String): String =
         toHex(MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)))
 
-    /** MD5 原始 16 字节（手表域 watchKeyCandidates 用）。 */
-    fun md5Bytes(value: String): ByteArray =
-        MessageDigest.getInstance("MD5").digest(value.toByteArray(Charsets.UTF_8))
-
-    /**
-     * AES/CBC/PKCS5Padding，**零 IV**，密钥为**原始字节**，返回大写 hex。
-     * 照 autokey `aesCbcEncryptHex(str, bArr)`（BydDk 实现）——手表域 encryData 用。
-     */
-    fun aesCbcEncryptHexBytes(plaintext: String, key: ByteArray): String {
-        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(ZERO_IV))
-        return toHex(c.doFinal(plaintext.toByteArray(Charsets.UTF_8)), upper = true)
-    }
-
-    /** AES/CBC/PKCS5Padding 解密，密钥为原始字节，返回 UTF-8 串；失败抛异常。 */
-    fun aesCbcDecryptBytes(cipherBytes: ByteArray, key: ByteArray): String {
-        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(ZERO_IV))
-        return String(c.doFinal(cipherBytes), Charsets.UTF_8)
-    }
-
-    /**
-     * HMAC-SHA256，**大写** hex。
-     * 照 autokey `hmacSha256HexUpper(key, msg)`（BydDk 实现）——手表域 sign 用。
-     */
-    fun hmacSha256HexUpper(key: String, msg: String): String {
-        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-        return toHex(mac.doFinal(msg.toByteArray(Charsets.UTF_8)), upper = true)
-    }
-
-    /** 是否纯 hex 串。 */
-    fun isHex(value: String): Boolean =
-        value.isNotEmpty() && value.length % 2 == 0 && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-
     /** 登录 inner 的 AES 密钥 = md5(md5(password))。 */
     fun pwdLoginKey(password: String): String = md5Hex(md5Hex(password))
 

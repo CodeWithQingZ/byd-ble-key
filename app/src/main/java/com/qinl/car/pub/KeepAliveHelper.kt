@@ -53,7 +53,7 @@ object KeepAliveHelper {
      *
      * 现象：用户明明设了「无限制」，App 每次启动还是弹电池优化页 —— 就是本项造成的。
      *
-     * ⇒ 对策（与 CDM 的 everAsked 门控同构）：**引导过一次就落盘记下**，
+     * ⇒ 对策（引导过一次就落盘记下，别每次启动都骚扰）：**引导过一次就落盘记下**，
      *   之后不再自动弹，状态按「已处理」显示；设置页保留手动入口，随时可重开。
      */
     private const val PREFS = "qinl_keepalive"
@@ -70,14 +70,6 @@ object KeepAliveHelper {
         try {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_BA_PROMPTED, true).apply()
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun resetBatteryPrompted(ctx: Context) {
-        try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_BA_PROMPTED, false).apply()
         } catch (_: Throwable) {
         }
     }
@@ -121,6 +113,24 @@ object KeepAliveHelper {
     }
 
     /**
+     * ★★★ 3.14.197：本 App **最近一次更新**的时刻（epoch ms）。
+     *
+     *   为什么必须看它 —— 这是 174 留下的一处**误报**：
+     *     `BOOT_COMPLETED` 接收器是 174 才加的，所以**任何刚升级上来的老用户**，
+     *     他"本次开机"那一刻跑的还是**没有接收器的旧版本** ⇒ 一定收不到广播。
+     *     旧判据只看 `firstInstallTime`（装机很久之前 ⇒ 早于本次开机）⇒ 判成 `off`
+     *     ⇒ 通知/设置页**冤枉他"未允许自启动"**。用户跑去设置里一看：明明是开的。
+     *     ——这正是"被用户问烦"的另一半来源。
+     *   ⇒ 只要**装机或最近一次更新晚于本次开机**，本次开机就**不可能**被我们叫起来，
+     *     一律判「尚未验证」，绝不报成问题。
+     */
+    private fun updatedAt(ctx: Context): Long = try {
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
+    } catch (_: Throwable) {
+        0L
+    }
+
+    /**
      * ★ **自启动的真实状态**（三态）—— 本次改动里唯一能**自动**判定
      *   「华为三开关开没开」的东西（间接判定，不动系统设置、不需要任何权限）。
      *
@@ -137,8 +147,11 @@ object KeepAliveHelper {
         val bootAt = deviceBootAt()
         val recv = bootReceivedAt(ctx)
         if (recv > 0L && bootAt > 0L && recv >= bootAt) return "on"
-        val inst = installedAt(ctx)
-        if (inst > 0L && bootAt > 0L && inst > bootAt) return "unknown"
+        // ★★★ 3.14.197 修误报：**装机或最近一次更新晚于本次开机** ⇒ 本次开机时跑的是
+        //   还没有 BOOT_COMPLETED 接收器的旧版本 ⇒ 必须判「尚未验证」，不许报成 off。
+        //   （旧写法只看 firstInstallTime ⇒ 所有刚升级的老用户都被冤枉成"未允许自启动"。）
+        val since = maxOf(installedAt(ctx), updatedAt(ctx))
+        if (since > 0L && bootAt > 0L && since > bootAt) return "unknown"
         return "off"
     }
 
@@ -258,26 +271,292 @@ object KeepAliveHelper {
     }
 
     // ★★★ 3.14.125（方案二瘦身）：删除无障碍保活段（isAccessibilityOn / openAccessibilitySettings）——
-    //   KeepAliveAccessibilityService 已整体移除，保活只保留 CDM + 托管扫描 + 开机自启。
+    //   KeepAliveAccessibilityService 已整体移除；CDM 也已在 3.16.71 移除 ——
+    //   保活只剩「托管扫描 + 开机自启 + 前台服务 + 自愈闹钟」。
+
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.197（用户 2026-10-09：「APP 结束后台后，通知栏，强制通知 APP
+    //   保活状态。我被用户问烦了。如果说他的保活没做到位，就提醒他自己去做保活」）
+    //
+    //   「被问烦了」的根因不是用户不看通知，而是 **通知里根本没说保活这件事**：
+    //     · 旧版只在「电池未加白」时提一行，**自启动 / 省电模式从不提** ——
+    //       而华为 / 荣耀用户「保活不住」恰恰绝大多数栽在自启动上；
+    //     · 更要命的是旧通知**连 contentIntent 都没有**，点一下毫无反应 ——
+    //       用户看到「⚠ 未加入电池白名单」却不知道去哪加，只能来问作者。
+    //   ⇒ 这里把「保活到底做到位没有」收成**唯一一份判定**：
+    //     通知栏、设置页、日志全都读它 ⇒ 用户看到的话与排障看到的话**永远是同一句**。
+    // ══════════════════════════════════════════════════════════════════════
 
     /**
-     * ★★★ 3.14.36：一行人类可读的保活状态（进通知展开视图）。
-     *
-     * 用户 2026-09-27 两张截图给出硬证据：22:31「第 1 次启动」→ 22:33「第 2 次启动」，
-     * 两分钟内 `bootCount` 涨了 1、`proximityState` 从「靠近」回到默认「安全区域」、
-     * `lastSeenAt` 归零 —— 主进程被杀过。
-     * 而**电池优化白名单这一项不在系统「权限」列表里**，光看权限页永远看不出来，
-     * 所以必须摊在通知上，让用户一眼知道该点哪。
+     * 一条保活体检项。
+     * @param label 用户可读的「没做到位的是什么」（要短，能进通知一行）。
+     * @param fix   修复动作标识：`battery` / `autostart` / `powersave`。
      */
-    fun statusText(ctx: Context): String {
-        // ★ 3.14.46：带本地兜底 —— 国产 ROM 上系统查询恒为 false（见 isBatteryOk 注释）
-        val white = isBatteryOk(ctx)
-        val save = isPowerSaveMode(ctx)
+    data class Issue(val label: String, val fix: String)
+
+    /**
+     * **系统设置缺项** —— 用户自己没做到位、只有他能在系统设置里点的那几项。
+     *
+     *   ★ 这对**不是判据**，是"药方"。判"后台到底有没有保住"看 [runtime]（服务重建次数）；
+     *     只有判出"没保住"之后，才用这里的内容告诉用户**具体该去开哪一项**。
+     *     同一份东西两处用，是为了让通知栏说的话和设置页显示的话永远是同一句。
+     *
+     *   · 电池优化未加白 → 锁屏几分钟后被厂商省电冻结；
+     *   · 自启动 `off`   → 重启 / 被杀之后系统不许任何组件自己起来（华为 / 荣耀的重灾区）；
+     *   · 省电模式开着   → 即便已加白，后台 BLE 扫描仍被压制。
+     *
+     * ⚠ `autoStartState == "unknown"`（装完 / 更新完还没重启过手机）**不算问题** —— 不冤枉用户。
+     * ⚠ 蓝牙权限 / 后台定位那些由通知主文案和设置页各自负责，不在这里重复。
+     */
+    fun issues(ctx: Context): List<Issue> {
+        val out = ArrayList<Issue>(3)
+        try { if (!isBatteryOk(ctx)) out.add(Issue("未加入电池白名单", "battery")) } catch (_: Throwable) {}
+        try { if (autoStartState(ctx) == "off") out.add(Issue("未允许自启动", "autostart")) } catch (_: Throwable) {}
+        try { if (isPowerSaveMode(ctx)) out.add(Issue("省电模式开着", "powersave")) } catch (_: Throwable) {}
+        return out
+    }
+
+    /** 一行体检结论（项名用「、」连接）；全部就绪 ⇒ 空串。 */
+    fun issuesSummary(ctx: Context): String =
+        try { issues(ctx).joinToString("、") { it.label } } catch (_: Throwable) { "" }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.14.197（用户 2026-10-09 二次澄清：「**我们不是去检测权限有没有给到，
+    //   还是检测我们 APP 是否在后台运行**，如果不能就让用户自己去做后台保活」）
+    //
+    //   ⇒ **主判据只看我们自己的运行事实** —— 服务被系统重建了多少次。
+    //     上面那些系统设置读数（电池白名单 / 自启动 / 省电模式）**降级成"药方"**：
+    //     只在判定「后台没保住」之后，用来告诉用户具体该去开哪一项。
+    //
+    //   为什么用「服务重建次数」当判据，而不是查设置：
+    //     · 它是**我们自己观察到的事实**，不依赖厂商 ROM 是否如实回答系统查询
+    //       （国产 ROM 的 `isIgnoringBatteryOptimizations` 恒 false 就是现成的反例）；
+    //     · 它能覆盖"设置看起来全对、系统还是把你清了"的真实情况；
+    //     · 每次 `onCreate` 都必定落盘 —— 连被 kill -9（onDestroy 都不派）的也算得到。
+    // ══════════════════════════════════════════════════════════════════════
+
+    private const val KEY_LAUNCH_LOG = "svc_launch_log_v2"
+    private const val LAUNCH_WINDOW_MS = 24 * 3600_000L
+
+    /**
+     * 24 小时内「**被系统清掉**」超过这个次数 ⇒ 判定「后台没保住」。
+     *
+     * ★★★ 3.16.71（用户 2026-10-21「通知栏有时候会显示后台没有保住，这种是怎么回事？」）：
+     *   **判据从「服务重建次数」改成「被系统清掉的次数」**。
+     *
+     *   旧口径把下面这些都算成"没保住"，于是正常使用的用户也会被报：
+     *     · 手机重启 / App 覆盖安装 —— 系统必然杀旧进程，服务重建一次；
+     *     · 用户自己从最近任务里划掉 App —— 服务被回收，再打开时重建一次；
+     *     · 一天点开几次 App（服务已被回收的前提下）—— 每次都算一次。
+     *   一天里凑够 4 次太容易了，这就是「有时候显示后台没保住」的真正来源 ——
+     *   **不是保活失败，是判据把正常操作当成了故障**。
+     *
+     *   现在只在「**我们被系统清掉、又靠自愈通道自己爬回来**」时计数：
+     *   心跳闹钟（[com.qinl.car.pub.ServiceWatchdogReceiver.ACTION_HEARTBEAT]）、
+     *   阶梯重试（ACTION_LADDER）、托管扫描唤醒（BleScanService.ACTION_OFFLOAD_SCAN）。
+     *   这三条 action 只可能由**系统在后台**发出 —— 走到了就说明进程确实被清过。
+     */
+    private const val UNSTABLE_LAUNCHES = 4
+
+    /** 装机 / 更新后的**免判期**（见 [runtime] 的误报护栏）。 */
+    private const val FRESH_GRACE_MS = 24 * 3600_000L
+
+    /** 一条服务重建记录：`at` 时刻、`killed` = 是否「被系统清掉后自愈拉起」。 */
+    private data class LaunchRec(val at: Long, val killed: Boolean)
+
+    /**
+     * 服务每次启动都来记一笔（[com.qinl.car.pub.BleScanService.onCreate] 调用）。
+     * 只留 24 小时窗口内的，最多存 30 条。
+     *
+     * ⚠ 服务**已经在跑**时 `startForegroundService` 是幂等的、不会走 `onCreate`，
+     *   所以这里记到的每一次都真的是"服务被重建"（不是心跳闹钟的噪音）。
+     *
+     * ★ 3.16.71：这里先记成「性质待定」（`-`），等 `onStartCommand` 拿到本次 action 后
+     *   由 [markLaunchKind] 回填 —— 因为 `onCreate` 早于 `onStartCommand`，此时还不知道
+     *   是自己人拉起的（用户点开 App / 开机 / 安装）还是自愈通道拉起的（被系统清过）。
+     */
+    fun noteServiceLaunch(ctx: Context) {
+        try {
+            val now = System.currentTimeMillis()
+            val kept = launchLog(ctx).filter { now - it.at < LAUNCH_WINDOW_MS }
+            val txt = (kept.map { it.at.toString() + ":" + (if (it.killed) "k" else "n") } +
+                (now.toString() + ":-")).takeLast(30).joinToString(",")
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAUNCH_LOG, txt).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * ★ 3.16.71：回填「本次重建是被谁拉起来的」。
+     *   `killed = true` 只由三条自愈通道传入（心跳闹钟 / 阶梯重试 / 托管扫描唤醒）——
+     *   它们只可能由系统在后台发出，走到即证明进程被清过。
+     */
+    fun markLaunchKind(ctx: Context, killed: Boolean) {
+        try {
+            val now = System.currentTimeMillis()
+            val log = launchLog(ctx)
+            val i = log.indexOfLast { now - it.at < 30_000L && !it.killed }
+            if (i < 0) return
+            val fixed = log.toMutableList()
+            fixed[i] = fixed[i].copy(killed = killed)
+            val txt = fixed.takeLast(30).joinToString(",") { it.at.toString() + ":" + (if (it.killed) "k" else "n") }
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAUNCH_LOG, txt).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun launchLog(ctx: Context): List<LaunchRec> = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_LAUNCH_LOG, "")?.split(',')
+            ?.mapNotNull { tok ->
+                val t = tok.trim()
+                if (t.isEmpty()) null else {
+                    val p = t.split(':')
+                    val ts = p[0].toLongOrNull()
+                    if (ts == null) null
+                    // 老格式（只有时间戳）= 性质未知 ⇒ 按「正常重建」算，不冤枉用户
+                    else LaunchRec(ts, (p.getOrNull(1) ?: "n") == "k")
+                }
+            } ?: emptyList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    /** 24 小时内服务被重建的次数（含正常重建）—— 只作读数，不再单独用于判定。 */
+    fun launches24h(ctx: Context): Int = try {
+        val now = System.currentTimeMillis()
+        launchLog(ctx).count { now - it.at < LAUNCH_WINDOW_MS }
+    } catch (_: Throwable) {
+        0
+    }
+
+    /** ★ 3.16.71：24 小时内「被系统清掉后靠自愈爬回来」的次数 —— **判定只看这个**。 */
+    fun kills24h(ctx: Context): Int = try {
+        val now = System.currentTimeMillis()
+        launchLog(ctx).count { it.killed && now - it.at < LAUNCH_WINDOW_MS }
+    } catch (_: Throwable) {
+        0
+    }
+
+    /**
+     * **后台运行体检报告** —— 通知栏 / 设置页共用的唯一结论。
+     *
+     * @param stable   后台是否保住了（**主判据 = 24h 内服务重建次数**）
+     * @param launches 24h 内服务被重建次数
+     * @param uptimeMs 当前这一轮的连续守护时长（= 距上次被重建多久）
+     * @param fixes    判定「没保住」时建议用户去做的项（**药方**，来自系统设置读数）
+     */
+    data class Runtime(
+        val stable: Boolean,
+        val launches: Int,
+        /** ★ 3.16.71：其中「被系统清掉后自愈爬回来」的次数 —— 判定与文案都用它。 */
+        val kills: Int,
+        val uptimeMs: Long,
+        val fixes: List<Issue>
+    )
+
+    /** @param uptimeMs 由调用方传服务的连续存活时长（[com.qinl.car.pub.BleScanService] 的 `serviceStartedAt`）。 */
+    fun runtime(ctx: Context, uptimeMs: Long): Runtime {
+        val n = launches24h(ctx)
+        // ★★★ 3.16.71：判定改用 kills（只数"被系统清掉后自愈"的次数）——
+        //   正常重建（开机 / 覆盖安装 / 用户自己划掉再打开）不再算故障。
+        val k = kills24h(ctx)
+        // ★★★ 3.14.197 **误报护栏**：装机 / 最近一次**更新**后 24 小时内，一律判「保住了」。
+        //
+        //   为什么必须有这条 —— 那段时间里的"服务重建"多半是**我们自己造成的**：
+        //     · 覆盖安装新版本时系统必然杀掉旧进程（这就算一次重建）；
+        //     · 用户装完 / 更新完马上就打开 App，服务被拉起（又一次）；
+        //     · 有人一天点开好几次 App，每次若服务已被回收就再算一次。
+        //   拿这些当"你保活没做到位"，用户去设置里一看：我明明设了 —— 于是 App 变成"乱报"，
+        //   而这恰恰是最伤信任的一种反馈（用户就是被这种东西问烦的）。
+        //   24 小时后若系统设置仍未就绪、服务仍在被反复清，再提醒就理直气壮了。
+        val since = maxOf(installedAt(ctx), updatedAt(ctx))
+        val fresh = since > 0L && System.currentTimeMillis() - since < FRESH_GRACE_MS
+        return Runtime(
+            stable = fresh || k < UNSTABLE_LAUNCHES,
+            launches = n,
+            kills = k,
+            uptimeMs = uptimeMs,
+            fixes = try { issues(ctx) } catch (_: Throwable) { emptyList() }
+        )
+    }
+
+    /** 24h 重建阈值（通知文案要用，暴露出去免得两边各写一个数）。 */
+    fun unstableThreshold(): Int = UNSTABLE_LAUNCHES
+
+    /** 人类可读的时长（"2 小时 13 分" / "3 分钟" / "12 秒"）。 */
+    fun humanDuration(ms: Long): String {
+        val s = ms / 1000
         return when {
-            !white && save -> "电池优化：未加白 + 省电模式开着（划掉后极易被冻结）"
-            !white -> "电池优化：未加白（划掉后可能被系统冻结）"
-            save -> "电池优化：已加白（但省电模式开着，后台扫描仍会被压制）"
-            else -> "电池优化：已加白（划掉后仍可后台运行）"
+            s >= 3600 -> "${s / 3600} 小时 ${(s % 3600) / 60} 分"
+            s >= 60 -> "${s / 60} 分钟"
+            else -> "${s} 秒"
+        }
+    }
+
+    // ── 「不再提醒」的静音（7 天，**不是永久**）────────────────────────────
+
+    private const val KEY_KA_MUTE_UNTIL = "keepalive_mute_until"
+    private const val MUTE_DAYS = 7
+
+    /** 保活提醒是否还在静音期内。 */
+    fun keepAliveMuted(ctx: Context): Boolean = try {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_KA_MUTE_UNTIL, 0L) > System.currentTimeMillis()
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * 用户点「不再提醒」→ 静音 7 天。
+     *
+     * ★ 为什么不永久静音：用户可能只是**暂时**不想看（正准备去设），也可能
+     *   他以为自己设好了其实没设 —— 7 天后系统设置仍未就绪的话，再提醒一次是合理的。
+     *   用户就是"被自己用户问烦"的那个作者；那我们宁可多提醒一次，
+     *   也别让人以为 App 在跑、其实后台早被冻着。
+     */
+    fun muteKeepAlive(ctx: Context, days: Int = MUTE_DAYS) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(KEY_KA_MUTE_UNTIL, System.currentTimeMillis() + days * 24L * 3600_000L)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 取消静音（设置页「重新体检」用）。 */
+    fun unmuteKeepAlive(ctx: Context) {
+        try {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(KEY_KA_MUTE_UNTIL, 0L).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * 打开**最该先修的那一项**对应的系统页面（通知栏「去设置保活」按钮的落点）。
+     *
+     * 顺序 = [issues] 的顺序（电池白名单 → 自启动 → 省电模式）；
+     * 一个已知入口都没有时兜底到「应用详情页」—— 那个页面任何机型都有。
+     */
+    fun openFixSettings(activity: Activity) {
+        try {
+            when (issues(activity).firstOrNull()?.fix) {
+                "battery" -> requestIgnoreBatteryOptimizations(activity)
+                "autostart" -> if (!openAutoStartSettings(activity)) openAppDetails(activity)
+                "powersave" -> try {
+                    // ⚠ 是 `Intent.ACTION_POWER_USAGE_SUMMARY`（不是 Settings 的）。
+                    activity.startActivity(Intent(Intent.ACTION_POWER_USAGE_SUMMARY))
+                } catch (_: Throwable) {
+                    openAppDetails(activity)
+                }
+                else -> openAppDetails(activity)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "打开保活设置页失败", t)
         }
     }
 

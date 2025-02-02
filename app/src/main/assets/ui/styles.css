@@ -70,6 +70,7 @@ b{font-weight:600}
   transition:all .15s ease;
 }
 .icon-btn:active{transform:scale(.92);background:var(--card2);color:var(--accent)}
+.icon-btn.active{color:var(--accent);background:var(--card2)}   /* ★ 3.15.26：⚙️ 停在设置页时高亮 */
 .icon-btn svg{width:20px;height:20px}
 
 /* ═══════════════════ 内容区（流畅滚动）═════════════════════════ */
@@ -94,6 +95,26 @@ b{font-weight:600}
   transition:border-color .2s;
 }
 .card:hover{border-color:rgba(255,255,255,.1)}
+/* ★★★ 3.15.51（用户 2026-10-11「音效卡片…默认折叠 保活卡片默认折叠」）：
+   可折叠卡片 —— 点标题行切换 .folded；折叠时只留标题 + 右侧箭头。
+   `.fold-head` = 标题把手，`.fold-body` = 要收起的内容。 */
+.card.foldable > .fold-head{
+  cursor:pointer;display:flex;justify-content:space-between;align-items:center;user-select:none;
+  /* ★ 3.15.79（用户：「设置里面的卡片很难点开」）：标题行本来只有一行文字那么高、热区太小、
+     点了也没反馈。这里用「负 margin 抵消 padding」把可点区域撑大到整行（仍落在卡片内，
+     不改视觉排版），再补 tap 高亮 + 去掉移动端点击延迟。 */
+  padding:12px 12px;margin:-12px -12px 12px;border-radius:12px;
+  -webkit-tap-highlight-color:rgba(120,170,255,.20);touch-action:manipulation;
+  transition:background .12s ease;
+}
+.card.foldable > .fold-head:active{background:rgba(255,255,255,.07)}
+.card.foldable > .fold-head::after{content:"▾";opacity:.55;font-size:14px;transition:transform .18s ease}
+.card.foldable.folded > .fold-head::after{transform:rotate(-90deg)}
+.card.foldable.folded > .fold-body{display:none}
+/* ★ 3.15.80（用户：「标签页关闭的时候，它的高度只能是一行文字」）：折叠态去掉卡片内边距，
+   卡片高度 = 一行标题；标题行自带 padding 撑出可点区域与圆角。 */
+.card.foldable.folded{padding:0}
+.card.foldable.folded > .fold-head{margin:0;padding:16px;border-radius:var(--radius)}
 .sec-title{
   font-size:13px;font-weight:600;color:var(--muted);
   margin:18px 6px 10px;letter-spacing:.5px;
@@ -115,12 +136,12 @@ b{font-weight:600}
   --warn:#FFB454; --warn-bg:rgba(255,180,84,.14); --warn-line:rgba(255,180,84,.30);
 }
 .hero-bg{
-  position:absolute;inset:0;overflow:hidden;
+  position:absolute;top:0;right:0;bottom:0;left:0;overflow:hidden;
   background:linear-gradient(160deg,#101827,#080C14);   /* 图片尚未加载时的兜底底色 */
 }
 /* ★ 3.14.21：卡片背景图铺满整卡（默认图 / 用户上传图共用同一套样式） */
 .hero-bg-img{
-  position:absolute;inset:0;width:100%;height:100%;
+  position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;
   object-fit:cover;object-position:center;display:block;
 }
 /* ★ 3.14.42（用户）：两张**内置**背景图加宽 30px、右边 30px 被裁掉 ——
@@ -132,7 +153,7 @@ b{font-weight:600}
 }
 /* 可读性遮罩：左侧信息区压暗、右侧留亮露出车 —— 保证任何照片上文字都清晰 */
 .hero-bg::after{
-  content:'';position:absolute;inset:0;
+  content:'';position:absolute;top:0;right:0;bottom:0;left:0;
   background:linear-gradient(100deg,rgba(6,10,18,.94) 0%,rgba(6,10,18,.76) 40%,rgba(6,10,18,.24) 100%);
 }
 .hero-body{position:relative;padding:18px 16px}
@@ -263,6 +284,14 @@ html[data-theme="light"] .hero-metric{border-top-color:rgba(0,0,0,.07)}
 .grid4{
   display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px
 }
+/* ★ 3.15.114：车辆控制卡 5 列 × 2 行 = 10 钮（用户「5*2 对应的功能放到一起」） */
+.grid5{
+  display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-bottom:12px
+}
+/* 5 列下按钮略收窄：图标 33→29、文字 13→12，窄屏不挤爆 */
+.grid5 .ctl{padding:14px 3px 11px;gap:7px;min-height:80px;border-radius:15px}
+.grid5 .ctl-svg{width:29px;height:29px}
+.grid5 .ctl-t{font-size:12px}
 .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
 
 /* ── 控制按钮（3.14.19 车机风格重做）──
@@ -286,7 +315,7 @@ html[data-theme="light"] .ctl{
   box-shadow:inset 0 1px 0 #FFFFFF, 0 2px 8px rgba(22,40,70,.10);
 }
 .ctl::before{
-  content:'';position:absolute;inset:0;
+  content:'';position:absolute;top:0;right:0;bottom:0;left:0;
   background:linear-gradient(180deg,rgba(255,255,255,.05) 0%,transparent 46%);
   pointer-events:none;
 }
@@ -310,6 +339,8 @@ html[data-theme="light"] .ctl::before{background:none}
 .ctl[data-act="unlock"]     .ctl-svg{color:#3FD07F}
 .ctl[data-act="lock"]       .ctl-svg{color:#4C9DFF}
 .ctl[data-act="trunk_open"] .ctl-svg{color:#E3A857}
+.ctl[data-act="trunk_close"] .ctl-svg{color:#D0873A}
+.ctl[data-act="air_vent"]   .ctl-svg{color:#6FD3C4}
 .ctl[data-act="windows"]    .ctl-svg{color:#93A9C4}
 .ctl[data-act="flash"]      .ctl-svg{color:#FFC845}
 .ctl[data-act="find"]       .ctl-svg{color:#4DD0FF}
@@ -320,6 +351,8 @@ html[data-theme="light"] .ctl::before{background:none}
 html[data-theme="light"] .ctl[data-act="unlock"]     .ctl-svg{color:#178A4C}
 html[data-theme="light"] .ctl[data-act="lock"]       .ctl-svg{color:#1466C0}
 html[data-theme="light"] .ctl[data-act="trunk_open"] .ctl-svg{color:#A96E15}
+html[data-theme="light"] .ctl[data-act="trunk_close"] .ctl-svg{color:#8A5A12}
+html[data-theme="light"] .ctl[data-act="air_vent"]   .ctl-svg{color:#0E7F72}
 html[data-theme="light"] .ctl[data-act="windows"]    .ctl-svg{color:#4E6B85}
 html[data-theme="light"] .ctl[data-act="flash"]      .ctl-svg{color:#A87B00}
 html[data-theme="light"] .ctl[data-act="find"]       .ctl-svg{color:#0277BD}
@@ -333,11 +366,18 @@ html[data-theme="light"] .ctl[data-act="off"]        .ctl-svg{color:#6A46A8}
 .ac-sub{font-size:12px;color:var(--muted);margin-top:3px}
 
 /* 空调状态：并入 Hero 卡底部的**一行动态文字**（无独立卡片、无圆点图标） */
+/* ★★★ 3.15.51（用户 2026-10-11「首页第一个卡片。左对齐是空调数据。同一行右对齐，
+   加一个充电数据」）：hero 底部这行由"单段空调文字"改为**一行两栏** ——
+   左（#acLiveTxt）空调数据、右（#chgLive）充电数据，两端对齐撑满。 */
 .ac-live{
   margin-top:16px;padding-top:14px;
   border-top:1px solid rgba(255,255,255,.08);
-  font-size:12.5px;color:var(--muted);line-height:1.55;text-align:left;
+  font-size:12.5px;color:var(--muted);line-height:1.55;
+  display:flex;justify-content:space-between;align-items:center;gap:10px;
 }
+.ac-live #acLiveTxt{text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ac-live .ac-chg{text-align:right;white-space:nowrap}
+.ac-live .ac-chg.on{color:var(--ok)}
 html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
 .ac-live.on{color:var(--ok)}
 .ac-live em{font-style:normal;color:var(--sub);font-size:11.5px}
@@ -387,7 +427,17 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
   border:3px solid var(--card);
   box-shadow:0 2px 8px rgba(0,0,0,.25),0 0 0 4px rgba(59,158,255,.08);
   cursor:pointer;transition:all .15s cubic-bezier(.4,0,.2,1);
-  margin-top:-10px; /* 滑块28px vs 轨道8px：负偏移让原点垂直居中于轨道 */
+  /* ★★★ 3.15.11（用户 2026-10-09「他这个圆点…有点偏上了」）：原来是 `margin-top:-10px`
+     （注释写"28px vs 轨道8px：负偏移让原点垂直居中"）—— **这个负偏移是多余的**。
+     实测（_uitest/_sc313.py，Edge --force-device-scale-factor=3 逐像素量 thumb bbox 中心）：
+        margin-top  -10px  ⇒ 圆心比轨道中心**偏上 2.67px**、且 thumb 顶部被吃掉 5px（bbox 28×23）
+                    -6px   ⇒ 偏上 1.67px
+                    -2px   ⇒ 偏上 0.67px
+                    **0px  ⇒ 偏上 0.17px（= 居中）、bbox 完整 28×28**  ← 正解
+                    +2px   ⇒ 偏下 0.33px
+     ⇒ Chrome/Edge 对 `-webkit-slider-thumb` **本来就是垂直居中于轨道**的，再叠负偏移只会把
+       圆点顶上去。改成 0。 */
+  margin-top:0;
 }
 .range::-webkit-slider-thumb:hover{
   box-shadow:0 3px 12px rgba(0,0,0,.3),0 0 0 6px rgba(59,158,255,.12);
@@ -417,7 +467,39 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
     rgba(59,158,255,.45) 100%);
 }
 
-/* 阈值滑轨（蓝牙页，更低调） */
+/* ★★★ 3.15.19（#227，用户 2026-10-10「空调的圆点偏下于滑轨了」）：**空调两条滑轨的垂直补偿**。
+ *
+ * ── 规则（本轮实测，推翻 3.15.11 的旧结论）──
+ *   Blink 里 thumb 是 **`thumb.top = track.top + margin-top`（顶对齐 track 顶）**，
+ *   **不是**"自动垂直居中"。所以"居中"的充要条件是
+ *       `margin-top = (trackH − thumbH) / 2`
+ *
+ * ── 为什么只有这两条要补 ──
+ *   · **其它滑轨**（设置页防抖、空调预约 .tl2-range…）**没有**自定义
+ *     `::-webkit-slider-runnable-track` ⇒ 走 Blink 默认 track，而默认高度**恰好等于
+ *     thumb 高度** ⇒ 顶对齐 track 顶 == 居中 ⇒ `margin-top:0` 正确（3.15.11 的改法对它们是对的）。
+ *   · **`#acTemp` / `#acWind`** 为了画 8px 的渐变色带，把 track 显式设成了 `height:8px`
+ *     ⇒ thumb(28px) 顶对齐 8px track 顶 ⇒ 圆点整条往下挂 **10px** ⇒ 就是用户看到的"偏下"。
+ *
+ * ── 3.15.11 的错 ──
+ *   3.15.11 的定标脚本（_uitest/_sc313.py）只量了**裸 `.range`**，量到 `margin-top:0` 居中，
+ *   就把 `.range::-webkit-slider-thumb` 的 `-10px` 统一改成 `0` —— 对裸 `.range` 是对的，
+ *   却把这两条**原本正确（-10px 正好居中）**的滑轨一起改坏了。
+ *
+ * ── 实测（_uitest/_sc316.py，Edge --force-device-scale-factor=3 逐像素量 thumb/track 中心）──
+ *     margin-top:0     ⇒ 圆点距轨道中心 **+10.00px**（偏下）
+ *     margin-top:-6px  ⇒ +4.00px
+ *     margin-top:-10px ⇒ **+0.00px（居中）**   ← 正解
+ *     margin-top:-12px ⇒ -2.00px（偏上）
+ *   算式：(8 − 28) / 2 = −10
+ *   ⚠ 以后再加"自定义 track 高度"的滑轨，必须同步给它的 thumb 配 (trackH−thumbH)/2，
+ *     否则会重现同一个 bug。 */
+#acTemp::-webkit-slider-thumb,
+#acWind::-webkit-slider-thumb{margin-top:-10px}
+
+/* 阈值滑轨（蓝牙页，更低调）—— ★ 3.15.11：这三条滑条（#rgEnter/#rgExit/#rgDeb）
+   已随 3.15.7 的「阈值判定退役」从 HTML 整块删除，这里保留样式只为不误伤历史，
+   但原来的 `margin-top:-9px` 同 .range 一样是多余负偏移，一并归零。 */
 #rgEnter,#rgExit,#rgDeb{
   height:6px;border-radius:4px;margin:8px 0 4px;
   background:linear-gradient(90deg,
@@ -433,7 +515,7 @@ html[data-theme="light"] .ac-live{border-top-color:rgba(0,0,0,.07)}
   background:linear-gradient(145deg,rgba(59,158,255,.7),rgba(59,158,255,.9));
   border:2px solid var(--card);
   box-shadow:0 1px 6px rgba(0,0,0,.2);
-  margin-top:-9px; /* 滑块24px vs 轨道6px：垂直居中 */
+  margin-top:0;
 }
 #rgEnter::-webkit-slider-thumb:active,
 #rgExit::-webkit-slider-thumb:active,
@@ -467,7 +549,10 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
   border:2px solid var(--card);
   box-shadow:0 2px 10px rgba(0,0,0,.3),0 0 0 3px rgba(38,166,154,.1);
   cursor:pointer;transition:all .12s cubic-bezier(.4,0,.2,1);
-  margin-top:-8px; /* 竖滑块30px vs 粗轨14px：垂直居中 */
+  /* ★★★ 3.15.11：原 `margin-top:-8px` 同样是多余的（与 .range 同因）——
+     实测偏移 -3.42px（竖条竖高 30px、轨道 14px），改 0 后偏移 -0.42px ≈ 居中。
+     测量方法见 .range::-webkit-slider-thumb 上方的注释（_uitest/_sc313.py）。 */
+  margin-top:0;
 }
 .tl2-range::-webkit-slider-thumb:hover{
   transform:scale(1.08);box-shadow:0 2px 14px rgba(0,0,0,.35),0 0 0 5px rgba(38,166,154,.15);
@@ -475,10 +560,27 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .tl2-range::-webkit-slider-thumb:active{
   transform:scale(1.14);box-shadow:0 1px 8px rgba(0,0,0,.25),0 0 0 8px rgba(38,166,154,.2);
 }
+/* ★★★ 3.15.11（用户 2026-10-09「他这个圆点。和刻度线。不对中」）：
+   原来用 `display:flex; justify-content:space-between` —— 那是按**容器宽度**均布，
+   而 thumb 的圆心只在 [半径, 宽-半径] 之间跑（16px 宽 ⇒ 半径 8px）⇒ 两端天生差
+   「半个 thumb 宽度 + 半个字宽」。实测(320px 卡)：左端差 +1.8px、右端差 **+5.4px**。
+   改为**绝对定位**，把每个刻度的**中心**钉在 thumb 圆心的等分点上：
+       第 i 个点 = calc(8px + (100% - 16px) × i/(n-1))       （i = 0..n-1）
+   ⚠ 本规则按**5 段刻度**写死（当前唯一使用者 = 空调「预约时间」滑条，5 个档位）。
+     以后加刻度要同步补 nth-child。 */
 .tl2-scale{
-  display:flex;justify-content:space-between;font-size:11px;color:var(--sub);
+  position:relative;height:16px;
+  font-size:11px;color:var(--sub);
   margin-top:8px;font-variant-numeric:tabular-nums;font-weight:500;
 }
+.tl2-scale>span{
+  position:absolute;top:0;white-space:nowrap;transform:translateX(-50%);
+}
+.tl2-scale>span:nth-child(1){left:8px}
+.tl2-scale>span:nth-child(2){left:calc(8px + (100% - 16px) * .25)}
+.tl2-scale>span:nth-child(3){left:calc(8px + (100% - 16px) * .5)}
+.tl2-scale>span:nth-child(4){left:calc(8px + (100% - 16px) * .75)}
+.tl2-scale>span:nth-child(5){left:calc(100% - 8px)}
 .ac-hint{font-size:12px;color:var(--sub);margin:-4px 0 14px;line-height:1.55}
 .ac-hint-inline{font-size:11.5px;color:var(--sub);font-weight:400;margin-left:4px}
 .ac-btns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}
@@ -487,6 +589,12 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 
 /* 时长芯片 */
 .chips{display:flex;gap:8px;flex-wrap:wrap}
+/* ★★★ 3.16.94（用户 2026-10-24）：「空调预约时间 10 20 30 60 做成一行」——
+   原来四个时长档跟着 .chips 的 flex-wrap:wrap 走，窄屏上会折成 2+2。
+   这组一共就四个短标签，改成永不换行 + 等分宽度：几档都排在同一行，
+   左右内边距从 16px 收到 6px（"10分"三个字本来就窄，不需要那么宽的胶囊）。 */
+#chipDur{flex-wrap:nowrap;gap:6px}
+#chipDur .chip{flex:1 1 0;min-width:0;padding-left:6px;padding-right:6px;white-space:nowrap}
 .chip{
   padding:9px 16px;border-radius:12px;border:1px solid var(--line);
   background:var(--card2);color:var(--muted);font-size:13px;
@@ -497,6 +605,13 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
   box-shadow:0 3px 12px rgba(59,158,255,.3)
 }
 .chip:active{transform:scale(.94)}
+/* ★ 3.15.21（#231）：判定方案二选一 —— 两枚**等宽** chip（阈值方案 / 趋势方案）。
+   用 grid 1fr/1fr 保证等宽，比 flex:1 更稳（长文案也不会把比例压歪）。 */
+.chips.seg2{display:grid;grid-template-columns:1fr 1fr}
+/* ★ 3.15.23（#236，用户 2026-10-10「切换的时候只有一个弹窗，标签上面没有显示它正在使用的是
+   哪个模式」）：卡片标题右侧的**常驻「当前生效档」**文字 —— 弹窗一闪就没了，得有一直看得见的。
+   （`.sec-inline` 本身已是 flex + space-between ⇒ 直接当第二个子元素即可右对齐。） */
+.sec-now{font-size:12px;font-weight:500;color:var(--accent);letter-spacing:.2px}
 
 /* 全局按钮 */
 .btn{
@@ -514,6 +629,17 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .btn.busy{opacity:.5;pointer-events:none}
 .ble-actions{display:flex;flex-direction:column;gap:10px;margin-top:14px}
 
+/* ★★★ 3.15.28（用户 2026-10-10）：「保存并测试连接 / 退出账户」两按钮布局重做。
+   主操作整行；「退出账户」是破坏性低频操作 ⇒ 降级为右下角小号描边按钮（--danger 色）。 */
+.cfg-actions{display:flex;flex-direction:column;gap:10px;margin-top:2px}
+/* ★★★ 3.15.31：账户卡改**单按钮两态** —— 已登录时 #btnSaveCfg 变「退出登录」并套 .btn-logout
+   （整行、破坏性描边色；原并排的 #btnLogout 已删除）。 */
+.cfg-actions .btn-logout{
+  background:transparent;color:var(--danger);border:1px solid rgba(255,107,107,.35);
+  box-shadow:none;
+}
+.cfg-actions .btn-logout:active{background:var(--danger-bg);transform:scale(.97)}
+
 /* ★★★ 3.14.164 手动选择车机：附近车机列表行
    ⚠⚠ `.btn` 自带 `width:100%` + `min-height:50px` —— 行内小按钮必须**显式覆盖这两条**，
       否则按钮会撑满整行、把左侧车机名挤成 0 宽 ⇒ 文字逐字竖排、行高爆炸
@@ -529,15 +655,19 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 
 /* ═══════════════════ 键值行（车况详情）═════════════════════════════ */
 .kv{
-  display:flex;justify-content:space-between;align-items:center;
+  display:flex;justify-content:space-between;align-items:center;gap:10px;min-width:0;
   padding:12px 0;border-bottom:1px solid var(--line);
   transition:background .15s;
 }
 .kv:last-child{border-bottom:none;padding-bottom:0}
 .kv:first-child{padding-top:0}
 .kv:active{background:rgba(255,255,255,.03);border-radius:8px}
-.kv-k{font-size:14px;color:var(--muted);font-weight:500}
-.kv-v{font-size:14px;font-weight:600;text-align:right;max-width:60%;word-break:break-all}
+/* ★ 3.14.196：flex item 默认 min-width:auto ⇒ 长标签（如「通知权限（息屏）」）
+   会把 .kv 行撑破、把右侧的值挤出屏幕（360 视口实测）。显式 min-width:0 才允许收缩。 */
+.kv-k{font-size:14px;color:var(--muted);font-weight:500;flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* ★ 3.14.196：值**保留折行**（长值如「开机自启」的解释文案要完整显示，不能省略）；
+   单行右对齐的短值不受影响。溢出由上面的 .kv-k 可收缩 + gap 兜住。 */
+.kv-v{font-size:14px;font-weight:600;text-align:right;max-width:60%;min-width:0;word-break:break-all}
 .kv-v.ok{color:var(--ok)}.kv-v.warn{color:var(--warn)}.kv-v.danger{color:var(--danger)}
 .switch-row{padding:14px 0}
 
@@ -617,7 +747,7 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
    于是露在液面以上的轮廓就上下起伏 ⇒ 看起来就是水在涌。
    水位只改 top，不用动画布，纯 transform 动画，GPU 友好。 */
 .ble-liquid{
-  position:absolute;inset:0;border-radius:50%;overflow:hidden;z-index:0;pointer-events:none;
+  position:absolute;top:0;right:0;bottom:0;left:0;border-radius:50%;overflow:hidden;z-index:0;pointer-events:none;
   opacity:0;transition:opacity .5s ease;
   box-shadow:inset 0 0 26px var(--ble-glow);
 }
@@ -663,6 +793,30 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
 .ble-rb.done::before{content:"✓ ";font-weight:700}
 html[data-theme="light"] .ble-rb{background:rgba(22,40,70,.05)}
 html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+/* ★★★ 3.14.195：蓝牙卡片信息区改「两行两列」（用户：「竖排太大了…比亚迪车机和 mac 地址同一排、
+   运动状态和信号值第二排、明确一下名称」）。每个值是「标签 + 值」，行内左右分列。
+   ⚠ 旧的 .ble-name / .ble-mac / .ble-rssi 是**块级单行**样式（.ble-mac margin-top:5px、
+     .ble-rssi margin-top:8px）：在 flex 子项里这些 margin 会把基线顶偏 ⇒ 本版起 index.html
+     不再引用它们（保留类名定义仅为兼容旧引用，实际无元素使用）。
+   布局：每行 space-between；cell 内 label 固定、值 flex 收窄 + 省略号（长车机名 / MAC 不撑破卡片）。 */
+.ble-info{margin-top:11px;display:flex;flex-direction:column;gap:9px}
+.ble-info-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.ble-info-cell{display:flex;align-items:baseline;gap:6px;flex:1 1 0;min-width:0}
+/* ★ 右侧列（第 1 行=MAC、第 2 行=信号）多分一份弹性：MAC 是 17 字符定长（129px），
+   360 屏下 1:1 平分只剩 108px 会截成「B0:10:A0:77…」；1:1.5 后右侧 ≈173px ⇒ MAC 完整、
+   左侧车机名仍有 115px（≈ 6 个中文字）够用。400px 以上两者本就都放得下，比例无副作用。
+   ⚠ 这**不是**写死宽度（写死会在长车机名/大字号下重新溢出）——弹性仍会收缩 + 省略号兜底。 */
+.ble-info-cell:last-child{justify-content:flex-end;flex:1.5 1 0}
+/* ★ 3.14.196：**第 2 行单独调弹性**（运动 / 信号）。
+   第 1 行右列是 MAC（17 字符定长，需要 1.5 那份宽），但第 2 行右列只是「-80 dBm」这类短值
+   （约 56px）—— 而左边的运动文案最长是「静止 18s 后停扫」（约 167px），
+   跟着第 1 行用 1.5 会被省略号截掉 20px（真渲染实测：motionCut=20:CUT）。
+   ⇒ 第 2 行右列让到 0.6：左列 ≈180px（放得下最长文案）、右列 ≈108px（信号值 79px 够用）。 */
+.ble-info-row:nth-child(2) .ble-info-cell:last-child{flex:0.6 1 0}
+.ble-info-k{font-size:11.5px;color:var(--sub);font-weight:600;letter-spacing:.4px;flex:0 0 auto;opacity:.85}
+.ble-info-v{font-size:14px;font-weight:600;color:var(--txt);letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ble-info-v.mono{font-family:ui-monospace,monospace;font-size:12.5px;letter-spacing:.6px;color:var(--sub);font-weight:500}
+.ble-info-v.accent{color:var(--accent)}
 .ble-name{font-size:18px;font-weight:600;letter-spacing:.3px}
 .ble-mac{font-size:12px;color:var(--sub);font-family:ui-monospace,monospace;margin-top:5px;letter-spacing:.8px}
 .ble-rssi{font-size:14px;color:var(--accent);font-weight:600;margin-top:8px}
@@ -698,6 +852,37 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   font-family:ui-monospace,Menlo,"Cascadia Code",monospace;margin:0;
   -webkit-user-select:text;user-select:text;
 }
+/* ★★★ 3.15.61：更新日志卡 = 累计版本历史（新→旧）—— 去掉等宽/pre-wrap，改成排版列表 */
+.log.chg{
+  font-family:inherit;white-space:normal;word-break:normal;
+  max-height:42vh;overflow-y:auto;padding:12px 12px 6px;
+}
+.chg-ver{
+  display:flex;align-items:center;gap:6px;
+  font-size:13px;font-weight:700;color:var(--txt);
+  margin:14px 0 6px;padding-bottom:5px;border-bottom:1px solid var(--line);
+}
+.chg-ver:first-child{margin-top:0}
+.chg-ver .chg-tag{
+  font-size:10px;font-weight:600;color:var(--accent);
+  border:1px solid var(--accent);border-radius:6px;padding:0 5px;line-height:15px;
+}
+.chg-item{
+  position:relative;padding-left:13px;margin-top:3px;
+  font-size:12px;line-height:1.75;color:var(--muted);
+}
+.chg-item::before{
+  content:"·";position:absolute;left:2px;top:0;color:var(--accent);font-weight:700;
+}
+/* ★★★ 3.15.90：更新日志里每条版本下方的「⬇ 下载」按钮 */
+.chg-dl{
+  margin:6px 0 4px 13px;
+  background:var(--card2);border:1px solid var(--line);color:var(--accent);
+  border-radius:8px;padding:6px 14px;font-size:12px;font-family:inherit;cursor:pointer;
+  display:inline-flex;align-items:center;gap:4px;
+  transition:all .12s;min-height:32px;
+}
+.chg-dl:active{transform:scale(.95)}
 .mini-btn{
   background:var(--card2);border:1px solid var(--line);color:var(--muted);
   border-radius:8px;padding:5px 12px;font-size:12px;font-family:inherit;cursor:pointer;
@@ -709,6 +894,11 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .stat{text-align:center;padding:18px 12px;transition:transform .1s}
 .stat:active{transform:scale(.98)}
 .stat-v{font-size:24px;font-weight:700;color:var(--accent)}
+/* ★★★ 3.15.113（用户 2026-10-14：「行程页四个卡片文字大小不一样，好别扭」）：
+   平均能耗是云端原样串（DM-i 如「(6.7度+2.6升)/百公里」），24px 必换行成两行，
+   视觉上比旁边三卡的大一号。长值自动降字号（JS 按长度挂 .long），单行放得下、
+   四张卡重新回到同一档视觉重量。 */
+.stat-v.long{font-size:16px;line-height:1.3;word-break:keep-all}
 .stat-k{font-size:12px;color:var(--muted);margin-top:6px}
 .trip-list{max-height:300px;overflow-y:auto}
 .trip-item{
@@ -722,6 +912,23 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 .trip-item .mi{font-weight:600}
 .empty{text-align:center;color:var(--sub);font-size:13px;padding:22px 0}
 
+/* ═══ 车辆能耗 · 7 天条形（★ 3.15.17 / #226）═══
+   条高按当日最大值等比缩放；数值标签在柱下方，驾驶场景一眼可读。 */
+.en-bars{display:flex;align-items:flex-end;gap:6px;min-height:66px;padding:8px 2px 2px}
+.en-bar{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:3px;min-width:0}
+.en-bar i{display:block;width:100%;max-width:26px;border-radius:4px 4px 2px 2px;
+  background:linear-gradient(180deg,var(--accent),rgba(59,158,255,.35))}
+.en-bar b{font-size:9px;font-weight:500;color:var(--muted);white-space:nowrap}
+
+/* ═══ 自定义控车音效 行（★ 3.15.17 / #229）═══
+   `.snd-k` 是 flex item：必须给 min-width:0，否则长文案不可收缩会撑破整行（老坑）。 */
+.snd-row{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)}
+.snd-row:last-child{border-bottom:0}
+.snd-k{flex:1 1 auto;min-width:0;font-size:13px;color:var(--txt);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snd-btn{flex:0 0 auto;font-size:11px;padding:5px 9px;margin:0}
+.snd-btn.on{border-color:var(--accent);color:var(--accent)}
+
 /* 表单输入框 */
 .fld{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line)}
 .fld:last-of-type{border-bottom:none}
@@ -733,6 +940,19 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
   transition:border-color .15s;
 }
 .fld input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+/* ★★★ 3.16.30（用户 2026-10-17）：「执行命令做成选择框」 —— 自定义卡片的 <select>。
+   与 .fld input 同一套观感；原生下拉箭头在深色主题下是浅灰方块，换成自绘 SVG 细箭头。
+   ⚠ option 的配色由系统渲染，同色系设一遍只是尽量减少割裂（安卓各家表现不一）。 */
+.fld select{
+  flex:1;background:var(--bg2);border:1px solid var(--line);border-radius:12px;
+  padding:12px 34px 12px 14px;color:var(--txt);font-size:14px;font-family:inherit;
+  outline:none;min-width:0;appearance:none;-webkit-appearance:none;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%238b93a7' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 13px center;
+  transition:border-color .15s;
+}
+.fld select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+.fld select option{background:var(--bg2);color:var(--txt)}
 /* ★ 3.14.184：控制 PIN 的「显示/隐藏」小控件。
    ⚠ 它是 .fld 内的绝对定位小图标，**绝不能带 .btn 类**（.btn 有 width:100%，
      会把这一行撑坏 —— 车机名被挤成竖排那次事故就是这个原因）。 */
@@ -774,7 +994,7 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 
 /* ═══════════════════ 弹层 / Toast ════════════════════════════════════ */
 .sheet{
-  position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:90;
+  position:fixed;top:0;right:0;bottom:0;left:0;background:rgba(0,0,0,.72);z-index:90;
   display:flex;align-items:center;justify-content:center;padding:20px;
   backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
   animation:sheetIn .2s ease-out;
@@ -789,19 +1009,14 @@ html[data-theme="light"] .ble-rb.primary{background:var(--accent);border-color:v
 @keyframes cardUp{from{opacity:0;transform:translateY(20px) scale(.96)}to{opacity:1;transform:none}}
 .sheet-title{font-size:17px;font-weight:600}
 .sheet-sub{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.6;min-height:38px}
-.qr-box{
-  margin:18px auto;width:220px;height:220px;background:#fff;border-radius:16px;
-  display:flex;align-items:center;justify-content:center;overflow:hidden;
-  box-shadow:0 4px 20px rgba(0,0,0,.3);
-}
-.qr-box img{width:100%;height:100%;object-fit:contain}
-.qr-box .qr-ph{color:#888;font-size:13px;padding:18px;text-align:center}
 .sheet-actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
 
-/* 扫码授权弹层 */
+/* ★★★ 3.15.77（2026-10-11）：扫码授权弹层样式**恢复**（3.15.76 恢复弹层时漏了这里，
+   导致 `<img>` 无约束、二维码撑满卡片）。尺寸较 3.14.x 原版（76vw/320px）收紧一档，
+   避免手机上一屏塞不下 —— 不影响官方 App 识别（≥240px 足够）。 */
 .wq-qrbox{
   background:#fff;border-radius:14px;padding:12px;margin:14px auto 8px;
-  width:min(76vw,320px);box-shadow:0 6px 24px rgba(0,0,0,.4);
+  width:min(62vw,240px);box-shadow:0 6px 24px rgba(0,0,0,.4);
 }
 .wq-qrbox img{display:block;width:100%;height:auto;image-rendering:pixelated}
 .wq-steps{margin:14px 0 6px;display:flex;flex-direction:column;gap:10px}
@@ -826,17 +1041,9 @@ html[data-theme="light"] .toast{background:rgba(255,255,255,.97)}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast.ok{border-color:var(--ok-line);color:var(--ok);background:rgba(0,230,118,.08)}
 .toast.err{border-color:rgba(255,107,107,.3);color:var(--danger);background:rgba(255,107,107,.08)}
-
-/* 使用教程 */
-.tutorial { text-align: left; font-size:13.5px; line-height:1.7; color: var(--muted); }
-.t-step { display: flex; gap:12px; padding:12px 0; border-bottom:1px dashed var(--line); }
-.t-step:last-of-type { border-bottom: 0; }
-.t-num { flex:0 0 28px;height:28px;border-radius:50%;background:var(--accent);color:#fff;
-         font-weight:700;display:flex;align-items:center;justify-content:center;font-size:13px; }
-.t-step b { display:block;margin-bottom:3px;font-size:14px }
-.t-step p { margin:3px 0 8px; }
-.t-pic { background:var(--card2);border-radius:10px;padding:10px 12px;
-         font-size:12.5px;color:var(--accent);letter-spacing:.4px;font-weight:500; }
+/* ★★★ 3.15.19（#230）：中性档 toast —— 代码里早就在用 'warn'（排队提示 / 191 的"未回执"），
+   样式表却一直没有对应规则 ⇒ 以前落到默认灰底。现在补上，与控制台账的黄色「未确认」一致。 */
+.toast.warn{border-color:var(--warn-line);color:var(--warn);background:var(--warn-bg)}
 
 /* 关于作者 */
 .about-author { margin-top:12px;padding:12px 14px;border-radius:14px;
@@ -989,6 +1196,17 @@ html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
   background:var(--card2);border-left:2px solid var(--ok-line);
 }
 .cmdlog-row.bad{border-left-color:var(--danger)}
+/* ★★★ 3.15.19（#230）：**未确认**档 —— 指令已下发、但没等到车端执行确认
+   （既不是成功、也不是失败）。以前这类记录走 `.bad` 红字 ⇒ 一排「解锁｜失败」，
+   把"只是没回执"报成了"没解锁"，正是用户 2026-10-10 反馈的现象。 */
+.cmdlog-row.unc{border-left-color:var(--warn-line)}
+/* ★★★ 3.16.14（用户 2026-10-16「如果被挡了，为什么被挡的控车日志里面应该有显示才对吧？」）：
+   **未执行**档 —— 本该动作（波形上的锁车/解锁竖线就是"判定达成"标注，与是否发起控车解耦），
+   但被一道门槛挡下（服务重建静默期 / 车况门控 / 锁车冷却 / 临时下车 / 开关关 / 云端冷却…），
+   **压根没发起控车**。既非成功、也非失败 ⇒ 用**灰**，与红(失败)/黄(未确认)三者互不混淆。 */
+.cmdlog-row.skip{border-left-color:var(--muted)}
+.cmdlog-row.skip .cl-res{color:var(--muted)}
+.cl-via.skip{background:rgba(160,170,190,.14);color:var(--muted)}
 .cl-l{min-width:0}
 .cl-t{font-size:10.5px;color:var(--sub)}
 .cl-m{font-size:13px;font-weight:500;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1001,6 +1219,7 @@ html[data-theme="light"] .ab-op{border-color:rgba(16,32,56,.18)}
 .cl-via.cloud{background:rgba(160,170,190,.14);color:var(--muted)}
 .cl-res{font-size:11px;font-weight:600;color:var(--ok)}
 .cmdlog-row.bad .cl-res{color:var(--danger)}
+.cmdlog-row.unc .cl-res{color:var(--warn)}   /* ★ 3.15.19（#230）未确认 = 黄字 */
 /* ★ 3.14.113：触发类型标签（自动·走近 / 自动·离开 / 手动） */
 .cl-trig{
   font-size:10px;font-weight:600;padding:1px 7px;border-radius:8px;
@@ -1064,13 +1283,333 @@ body.ble-live .ble-badge{
 /* ═══ ★ 3.14.177 锁车动作多选（锁车必选 · 关空调/熄火/关车窗可多选）═══ */
 /* 用户 2026-10-08：「这个按钮不要做成简单的开启和关闭。要做成多选项 ——
    锁车是必选项，剩下的三个按钮是多选项。」
-   · .locksteps 一行放不下就自动换行（窄屏也不挤）；
+   ★ 3.16（用户「三个选择做成同一排」）：flex 改 **nowrap + 均分**，永远挤在同一行，不换行。
+   ★ 3.16.15（用户「把熄火和熄火候选也加进去……保持这几个按钮在同一排」）：
+   变成四项 锁车（必选）/ 熄火 / 熄火候选 / 关车窗 —— 仍 nowrap 均分，gap/padding/字号一并收紧。
    · .locked（锁车那项）用弱化色 + disabled，一眼看出"取消不了"。
    ⚠ 判据/落盘全在原生侧（CredentialManager.lockSteps），这里只管长什么样。 */
-.locksteps{display:flex;flex-wrap:wrap;gap:9px 20px;margin:7px 0 3px;padding:1px 0}
-.lstep{display:flex;align-items:center;gap:8px;font-size:14px;
-  color:var(--txt);cursor:pointer;-webkit-user-select:none;user-select:none}
-.lstep input[type=checkbox]{width:18px;height:18px;flex:none;margin:0;
+.locksteps{display:flex;flex-wrap:nowrap;gap:5px;margin:7px 0 3px;padding:1px 0}
+.lstep{flex:1 1 0;min-width:0;justify-content:center;display:flex;align-items:center;gap:5px;font-size:13px;
+  color:var(--txt);cursor:pointer;-webkit-user-select:none;user-select:none;white-space:nowrap}
+.lstep input[type=checkbox]{width:17px;height:17px;flex:none;margin:0;
   accent-color:#3b82f6;cursor:pointer}
 .lstep.locked{color:var(--muted);cursor:default}
 .lstep.locked input[type=checkbox]{cursor:default;opacity:.7}
+
+
+/* ═══════════════════ ★ 3.15.32 音效库面板 ═══════════════════════════ */
+.snd-lib{
+  display:grid;grid-template-columns:1fr 1fr;gap:8px;
+  margin:12px 0 4px;max-height:46vh;overflow-y:auto;padding-right:2px;
+}
+.snd-item{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:9px 9px 9px 12px;border-radius:12px;background:var(--card2);
+  border:1px solid var(--line);cursor:pointer;font-size:13.5px;transition:all .15s;
+}
+.snd-item:active{transform:scale(.98)}
+.snd-item.active{border-color:var(--accent);color:var(--accent);background:rgba(64,158,255,.10)}
+.snd-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.snd-play{
+  flex:none;width:28px;height:28px;border-radius:50%;border:1px solid var(--line);
+  background:transparent;color:var(--txt);font-size:11px;line-height:1;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;padding:0;
+}
+.snd-play:active{background:var(--bg2)}
+
+/* ★★★ 3.15.40（用户 2026-10-10）：「纯电车隐藏燃油类数据，且隐藏后保持布局对齐」——
+   隐藏后把容器列数一起改，避免留出空档 / 塌向一侧。
+   · #heroMetric.ev：首页指标行 4 列 → 2 列（电量 / 纯电续航 居中撑满）。
+   · #tripStats.ev ：行程统计行 2 列 → 3 列（总里程 / 纯电里程 / 平均能耗 一行摆满）。
+   优先级：#id.class 高于 .hero-metric / .grid2，稳定覆盖。 */
+#heroMetric.ev{grid-template-columns:repeat(2,1fr)}
+#tripStats.ev{grid-template-columns:repeat(3,1fr)}
+
+/* ══════════════════════════════════════════════════════════════
+   ★★★ 3.15.82（用户 2026-10-11）：「高级设置」面板
+   一组可调参数 = 名称 + 当前值输入 + 默认值 + 一句话说明。
+   复用现有 .card/.foldable/.sheet 结构，只补「参数行」这一层。
+   ══════════════════════════════════════════════════════════════ */
+.adv-group{margin-bottom:10px}
+.adv-item{padding:12px 0;border-bottom:1px solid var(--line)}
+.adv-item:last-of-type{border-bottom:none}
+.adv-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.adv-label{font-size:14px;font-weight:600;color:var(--txt)}
+.adv-dirty .adv-label{color:var(--accent)}   /* 被改过的参数：名称高亮 */
+.adv-def{font-size:11.5px;color:var(--sub);flex:none;white-space:nowrap}
+.adv-ctl{display:flex;align-items:center;gap:10px;margin-top:8px}
+.adv-input{
+  flex:1;min-width:0;background:var(--bg2);border:1px solid var(--line);
+  border-radius:var(--radius-xs);padding:10px 12px;color:var(--txt);
+  font-size:14px;font-family:inherit;outline:none;
+  -webkit-user-select:text;user-select:text;transition:border-color .15s;
+}
+.adv-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,158,255,.12)}
+.adv-desc{font-size:12px;color:var(--muted);line-height:1.6;margin-top:7px}
+
+/* ═══════════════ 蓝牙示波器（车机信号稳定性检查）══════════════ */
+/* 入口按钮：车机卡片标题右侧 */
+.sec-link{
+  font-size:12px;font-weight:600;color:var(--accent);
+  background:rgba(59,158,255,.12);border:1px solid rgba(59,158,255,.30);
+  border-radius:999px;padding:3px 10px;cursor:pointer;
+  flex:0 0 auto;margin-left:8px;white-space:nowrap;
+}
+.sec-link:active{transform:scale(.96);opacity:.8}
+
+/* 弹层主体：左对齐（sheet-card 默认居中） */
+.scope-card{text-align:left}
+
+/* 示波器画布容器 */
+.scope-chart{
+  margin:14px 0 2px;background:rgba(255,255,255,.02);
+  /* ★ 3.16.47（用户「底部是不是你又绘制了一层」）：容器边框删除 ——
+     canvas 内部现在自己画了「绘图区边框」（X/Y 轴范围），容器再套一圈就是双层框；
+     只留 canvas 内那一圈，范围感由坐标轴自己表达。 */
+  border:none;border-radius:14px;padding:8px;
+}
+#scopeCanvas{display:block;width:100%;height:150px}
+.scope-scale{
+  display:flex;justify-content:space-between;
+  font-size:10.5px;color:var(--sub);margin-top:4px;padding:0 2px;
+}
+
+/* 实时状态行：3.16.4 起统一由下方「蓝牙页三卡视觉升级」块定义（2×2 栅格），
+   此处旧版 2 列定义已删，避免与生效规则冲突。 */
+
+/* 弹层内的卡片：左对齐、收紧 */
+.scope-set{margin-top:12px;text-align:left}
+.scope-set .fold-body{text-align:left}
+
+/* 示波器图例（原 scope-scale 已删，刻度改由 canvas 绘制） */
+.scope-legend{
+  display:flex;gap:16px;flex-wrap:wrap;
+  font-size:11px;color:var(--sub);margin-top:8px;
+}
+.scope-legend .lg{display:inline-flex;align-items:center;gap:5px}
+.scope-legend .lg i{
+  display:inline-block;width:16px;height:0;
+  border-top:2px solid transparent;
+}
+.scope-legend .lg-raw i{border-top-color:rgba(120,170,255,.35)}
+.scope-legend .lg-sig i{border-top-color:rgba(59,158,255,.95)}
+.scope-legend .lg-enter i{border-top-color:rgba(63,208,127,.9)}
+.scope-legend .lg-exit i{border-top-style:dashed;border-top-color:rgba(255,180,84,.9)}
+
+
+/* ══════════════════════════════════════════════════════════════
+   ★★★ 3.15.95（用户）：蓝牙页三卡视觉升级
+   · 示波器卡 = 仪表屏风格（渐变屏 + 网格 + 悬浮数据块）
+   · 采样调整卡 = 参数清单（右对齐数值输入、聚焦发光）
+   · 控车设置卡 = 开关 / 多选 / 数值分区清晰
+   纯视觉改动：不触碰任何 DOM 结构与交互逻辑。
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── 蓝牙页卡片：更厚的玻璃质感 + 顶部微渐变 ── */
+#page-ble > .card{
+  position:relative;overflow:hidden;
+  background:linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.012) 42%, transparent 100%),
+             var(--card);
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  box-shadow:var(--shadow);
+}
+/* 左上角一道极淡的高光，卡片不至于平得像纸 */
+#page-ble > .card::before{
+  content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
+  background:radial-gradient(560px 180px at 12% -40%, rgba(59,158,255,.10), transparent 70%);
+}
+
+/* ── ① 示波器：画布做成一块「仪表屏」── */
+/* ★★★ 3.16.49（用户「底部的那个网格还是没有去掉」+「分隔线不随拖动」）：
+   本条「仪表屏」样式里有 **repeating-linear-gradient 的 CSS 固定网格**（90deg 每 10%、
+   0deg 每 20% 一条线）——它画在容器背景上，**永不随拖动/缩放变化**，还会从 canvas
+   透明区（时间标签区）透出来，就是用户反复指的「底部网格」「不动的分隔线」。
+   网格现在**全部由 canvas 内 scopeDraw 绘制**（随拖动移动、随缩放换档），容器只留纯底色。 */
+.scope-chart{
+  margin:12px 0 0;
+  padding:6px;
+  border:none;
+  border-radius:var(--radius-xs);
+  background:rgba(255,255,255,.02);
+  box-shadow:none;
+}
+html[data-theme="light"] .scope-chart{
+  border:none;
+  background:rgba(255,255,255,.6);
+  box-shadow:none;
+}
+#scopeCanvas{
+  display:block;width:100%;height:174px;
+  border-radius:8px;
+  background:transparent;
+  /* ★ 3.15.104：竖向滑动仍交给页面滚动（pan-y）；横向拖动/捏合由 JS 手势接管，
+     拖动阈值时再靠 touchmove 拦一层，避免长按过程中被浏览器滚动判走导致断触。 */
+  touch-action:pan-y;
+  -webkit-user-select:none;user-select:none;
+}
+.scope-hint{
+  font-size:11px;line-height:1.5;color:var(--muted);
+  margin-top:8px;padding-left:2px;opacity:.85;
+}
+
+/* ★ 3.16.4（用户「界面对齐 / 字体可以缩放一点」）：
+   图例 6 项 + 状态 4 项在手机窄屏下自由折行 → 参差不齐。
+   改为固定栅格：图例 3 列 × 2 行、状态 2 列 × 2 行，逐格等宽对齐。 */
+/* ★★★ 3.16.94（用户 2026-10-24）：「示波器界面原始采样这几个文字提示 分了两行 不合理，
+   做成一行」—— 3.16.4 的 repeat(3,1fr) 让 4 项排成 3+1（第二行孤零零一个），
+   而且窄屏上「原始采样」四个字自己还会在格子里折成两行。
+   现在改 flex 等分 + nowrap：几项就均分几格，永远一行；括号里的色线固定 12px，
+   内边距/字号各收一档，360px 宽的屏上四格合计也放得下。 */
+.scope-legend{
+  display:flex;
+  gap:5px;margin-top:10px;
+  font-size:11px;color:var(--sub);
+}
+.scope-legend .lg{
+  flex:1 1 0;min-width:0;
+  padding:4px 5px;border-radius:999px;
+  background:rgba(255,255,255,.05);
+  border:1px solid var(--line);
+  font-size:11px;letter-spacing:0;color:var(--muted);
+  justify-content:center;white-space:nowrap;
+}
+.scope-legend .lg i{flex:0 0 auto;width:12px}
+html[data-theme="light"] .scope-legend .lg{background:rgba(25,118,210,.05)}
+
+/* 实时状态：三格等宽（连接 / 信号 / 判定）；★ 3.16.12 删除「媒体」格 */
+.scope-live{
+  display:grid;grid-template-columns:repeat(3,1fr);gap:1px;
+  margin:12px 0 2px;
+  background:var(--line);border-radius:var(--radius-xs);overflow:hidden;
+  border:1px solid var(--line);
+}
+.scope-live-item{
+  display:flex;flex-direction:column;align-items:center;gap:5px;
+  padding:11px 6px;background:var(--card);min-width:0;
+}
+.scope-live-k{font-size:12px;color:var(--sub);letter-spacing:.4px}
+.scope-live-v{
+  font-size:16px;font-weight:700;line-height:1.15;text-align:center;
+  font-variant-numeric:tabular-nums;letter-spacing:.2px;
+}
+.scope-live-v.accent{color:var(--accent)}
+
+/* ── ②③ 采样参数 / 数值行：清单式两栏 ── */
+.tune-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:11px 2px;
+  border-bottom:1px solid var(--line);
+}
+.tune-row:last-child{border-bottom:0}
+.tune-k{
+  font-size:13px;color:var(--muted);flex:1 1 auto;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.tune-input{
+  flex:0 0 118px;width:118px;
+  padding:8px 10px;text-align:right;
+  font-family:inherit;font-size:14px;font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:var(--txt);
+  background:var(--card2);
+  border:1px solid var(--line);
+  border-radius:10px;
+  outline:none;
+  transition:border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.tune-input:focus{
+  border-color:var(--accent);
+  background:rgba(59,158,255,.08);
+  box-shadow:0 0 0 3px rgba(59,158,255,.18);
+}
+html[data-theme="light"] .tune-input:focus{background:rgba(25,118,210,.07)}
+
+/* ★★★ 3.16.22（用户）：「趋势解锁」的「趋势跨度」输入行。
+   只在开关打开时由 JS 显示（display:''），默认 display:none 由行内样式控制。
+   复用 .tune-input 的外观，只是收窄一点、右对齐，和上面的开关行保持同一节奏。 */
+#nearTrendWinRow{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:10px 0 4px;
+}
+#nearTrendWinRow .tune-input{flex:0 0 96px;width:96px}
+
+/* ── ③ 控车设置：锁车动作多选做成可点的「选项片」── */
+.locksteps{gap:5px;margin:9px 0 4px}
+.lstep{
+  padding:6px 8px;gap:6px;
+  border:1px solid var(--line);border-radius:999px;
+  background:var(--card2);
+  font-size:12.5px;font-weight:500;color:var(--txt);
+  transition:border-color .16s ease, background .16s ease, color .16s ease;
+  user-select:none;
+}
+.lstep:active{transform:scale(.97)}
+.lstep input[type=checkbox]{accent-color:var(--accent)}
+.lstep.locked{
+  color:var(--sub);
+  background:transparent;border-style:dashed;
+}
+
+/* 开关行：更松的呼吸 + 选中时标题提亮 */
+.switch-row{padding:13px 2px;border-bottom:1px solid var(--line)}
+.switch-row:last-of-type{border-bottom:0}
+.switch-row .kv-k{font-size:14px}
+
+/* 折叠卡展开后标题把手与正文之间留一道淡分隔 */
+.card.foldable:not(.folded) > .fold-head{
+  border-bottom:1px solid var(--line);
+  border-radius:var(--radius) var(--radius) 0 0;
+}
+
+/* 卡片标题把手：微微加粗 + 缩进对齐 */
+#page-ble .sec-inline{
+  font-size:14.5px;font-weight:600;letter-spacing:.3px;color:var(--txt);
+}
+
+/* ── 3.15.98：采样调整两模块（信号 / 自动灵敏度）+ 每项一句说明 ── */
+.tune-sec{margin-top:14px}
+.tune-sec:first-child{margin-top:6px}
+.tune-sec-t{
+  font-size:12px;font-weight:700;letter-spacing:1px;color:var(--accent);
+  text-transform:none;margin:0 0 8px;padding-left:2px;
+}
+.tune-line{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+}
+.tune-tip{
+  margin-top:5px;font-size:11.5px;line-height:1.55;color:var(--sub);
+  padding-left:2px;
+}
+.tune-sec .tune-row{
+  display:block;padding:11px 2px;border-bottom:1px solid var(--line);
+}
+.tune-sec .tune-row:last-child{border-bottom:0}
+/* ★ 3.16.66：模式分组 —— 子标题（公用区里的「自动灵敏度」）+ 可隐藏的整块 */
+.tune-sec-t.tune-sub{
+  font-size:11.5px;font-weight:600;letter-spacing:.5px;color:var(--sub);
+  margin-top:16px;
+}
+.tune-sec[hidden]{display:none}
+.tune-tip.sec-tip{
+  margin:0 0 8px;padding:7px 10px;border-radius:9px;
+  background:rgba(59,158,255,.08);border:1px solid rgba(59,158,255,.16);
+  color:var(--muted);font-size:11.5px;
+}
+html[data-theme="light"] .tune-tip.sec-tip{background:rgba(25,118,210,.06)}
+
+/* ★ 3.16.90：控制日志筛选（蓝牙/云端分开看） */
+.seg-row { display: flex; gap: 6px; }
+.seg-btn {
+  flex: 1; padding: 7px 0; border-radius: 9px; border: 1px solid var(--line, #2a3245);
+  background: transparent; color: var(--muted, #8b95ad); font-size: 13px;
+}
+.seg-btn.on { background: var(--accent, #3b82f6); border-color: var(--accent, #3b82f6); color: #fff; }
+
+/* ★ 3.16.90：按钮音效选择面板 */
+.snd-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+.snd-item {
+  padding: 12px 4px; border-radius: 11px; border: 1px solid var(--line, #2a3245);
+  background: transparent; color: inherit; font-size: 14px;
+}
+.snd-item.on { border-color: var(--accent, #3b82f6); background: rgba(59,130,246,.15); }

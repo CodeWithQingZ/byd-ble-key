@@ -2,6 +2,8 @@ package com.qinl.car.pub
 
 import com.qinl.car.pub.byd.BydException
 import com.qinl.car.pub.byd.BydLocal
+import com.qinl.car.pub.cloud.WatchCloud
+import com.qinl.car.pub.cloud.WatchQrService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,7 +47,7 @@ import java.util.concurrent.atomic.AtomicInteger
 object CloudCmdQueue {
 
     /** 每条指令的总时限（含排队等待） */
-    const val TIMEOUT_MS = 30_000L
+    val TIMEOUT_MS: Long get() = AdvancedConfig.long("cloud.timeoutMs")
 
     /**
      * ★ 3.14.101（用户：「巴法云控制延迟好高」）：**排队上限**。
@@ -57,10 +59,10 @@ object CloudCmdQueue {
      *   8 条 ≈ 最坏 8 × 短等待，超过就如实拒绝，不再假装"已受理"。
      *   （正常使用——小爱一次一条链——永远到不了这个上限。）
      */
-    const val MAX_WAITING = 8
+    val MAX_WAITING: Int get() = AdvancedConfig.int("cloud.maxWaiting")
 
     /** 队列排满时的提示文案 */
-    const val BUSY_TEXT = "前面排队太多（已达 $MAX_WAITING 条），这条没有排队 —— 请稍等几秒再试"
+    val BUSY_TEXT: String get() = "前面排队太多（已达 $MAX_WAITING 条），这条没有排队 —— 请稍等几秒再试"
 
     // ── ★ 3.14.104：云端风控保护（**只保护「靠近自动落锁 / 靠近自动解锁」**）──────────
     //
@@ -81,10 +83,10 @@ object CloudCmdQueue {
     //  ⚠ 只拦"短时间内重复"。冷却是自愈的（到点自动放行），不会把功能永久焊死。
 
     /** 同动作的最小下发间隔（仅自动路径） */
-    const val GUARD_MS = 10_000L
+    val GUARD_MS: Long get() = AdvancedConfig.long("cloud.guardMs")
 
     /** 撞上 224/2 之后的冷却时长（仅自动路径） */
-    const val RISK_COOLDOWN_MS = 20_000L
+    val RISK_COOLDOWN_MS: Long get() = AdvancedConfig.long("cloud.riskCooldownMs")
 
     /** 上次提交（= 已决定要打云端）的时刻，按动作记 */
     private val lastSubmitAt = HashMap<String, Long>()
@@ -127,6 +129,16 @@ object CloudCmdQueue {
      *                小爱语音、其他所有动作都走默认值，**不受任何保护、行为一字不变**。
      */
     fun submit(action: String, args: Map<String, String>, cb: Callback, guarded: Boolean = false) {
+        // ★★★ 3.15.111（用户 2026-10-14：「扫码登录账户之后…所有错误描述怎么都是关于
+        //   账号没有登录？我们不是扫码方式吗？」）：**扫码会话也是合法云控凭据**。
+        //   未登录账户不再一律拒绝 —— 有托管扫码会话就走 watch 域云控（WatchCloud），
+        //   两条线互为备援：账户登录走 BydLocal，扫码授权走 watch。
+        //   两边都没有 → 如实说明「还没授权」，并指出两条可行路径。
+        if (!BydLocal.isConfigured() && !WatchQrService.hasSession()) {
+            AppLog.add("控车→未授权（无账户登录、无扫码会话），不发送云端请求：$action")
+            cb.onDone(0, false, "", "尚未授权：请先扫码授权（账户页），或用比亚迪账户登录", false, 0L)
+            return
+        }
         val id = ++seq
         // ★ 3.14.104：风控保护（**只对靠近自动路径**，见 [guarded]）——
         //   拦在入队之前，既不打云端、也不占队列位置。
@@ -159,8 +171,14 @@ object CloudCmdQueue {
                     // 原始异常留一份（Result 是 value class，不能在下面用 res.exceptionOrNull()）
                     var rawEx: Throwable? = null
                     // ★ 2026-09-29：直连比亚迪云（PIN 校验 → 唤醒 → 下发，全在本机完成）
+                    //   ★ 3.15.111：账户登录态走 BydLocal；否则（扫码会话）走 watch 域云控。
                     val res: Result<Map<String, Any?>>? = try {
-                        withTimeoutOrNull(TIMEOUT_MS) { runCatching { BydLocal.command(action, args) } }
+                        withTimeoutOrNull(TIMEOUT_MS) {
+                            runCatching {
+                                if (BydLocal.isConfigured()) BydLocal.command(action, args)
+                                else WatchCloud.command(action, args)
+                            }
+                        }
                     } catch (_: Throwable) { null }
                     val cost = System.currentTimeMillis() - t0
                     if (res == null) {
@@ -180,7 +198,8 @@ object CloudCmdQueue {
                         detail = ""
                         note = when (ack) {
                             "success" -> "已执行（车端已确认）"
-                            "unconfirmed" -> "已下发（未收到车端执行确认，请看下车辆状态）"
+                            // ★ 3.15.26：文案中性化（远端不下发终态是常态，见 WebBridge 台账处注释）
+                            "unconfirmed" -> "已下发给云端（车端未回执，通常已执行）"
                             else -> "已下发云端"
                         }
                         if (cost >= TIMEOUT_MS - 50) cancelled = true
@@ -213,6 +232,13 @@ object CloudCmdQueue {
                                             ?.takeIf { it.isNotEmpty() } ?: "未说明原因")
                                     else -> "比亚迪云 code=${ex.code}：${ex.message ?: "未说明原因"}"
                                 }
+                            }
+                            // ★★★ 3.15.113（用户截图：车况刷新失败 code=9001「已在其他手表
+                            //   设备登录」）：扫码会话被其他手表顶掉 → 清掉死凭据 + 指引重扫。
+                            //   云控线同理：不清的话下次还拿同一套死 token 打云端。
+                            msg.contains("code=9001") -> {
+                                WatchQrService.clearSession()
+                                detail = "扫码授权已被其他设备顶掉，请到账户页「钥匙授权」重新扫码"
                             }
                             msg.contains("timeout", true) || msg.contains("超时") -> {
                                 cancelled = true

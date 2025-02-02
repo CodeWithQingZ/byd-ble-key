@@ -21,28 +21,13 @@ object BydNativeBtBridge {
         }
     }
 
-    fun isReady(): Boolean = isLoaded
-
-    /**
-     * 读取比亚迪车机原厂 BLE 核心 UUID
-     */
-    fun getBleUuids(): Map<String, String> {
-        if (!isLoaded) return emptyMap()
-        return mapOf(
-            "ServiceUUID" to (runCatching { BtJniUtils.getServiceUUID() }.getOrNull() ?: ""),
-            "SendCharacteristicUUID" to (runCatching { BtJniUtils.getSendCharacteristicUUID() }.getOrNull() ?: ""),
-            "ReceiveCharacteristicUUID" to (runCatching { BtJniUtils.getReceiveCharacteristicUUID() }.getOrNull() ?: ""),
-            "ObdReadServiceUUID" to (runCatching { BtJniUtils.getObdReadServiceUUID() }.getOrNull() ?: ""),
-            "ObdWriteServiceUUID" to (runCatching { BtJniUtils.getObdWriteServiceUUID() }.getOrNull() ?: "")
-        )
-    }
 
     /**
      * 获取标准指令编码
      *
      * ★★★ 3.14.38（用户：「主界面的所有功能优先蓝牙控制你也没有做的啊」）：
      *   这里现在是**主界面所有车控动作的蓝牙码真值来源** —— 不再只当"自检门面"用。
-     *   `WebBridge.cmd()` 对每个动作（解锁/上锁/闪灯/寻车/关窗/启动/熄火/空调/尾箱）
+     *   `WebBridge.cmd()` 对每个动作（解锁/锁车/闪灯/寻车/关窗/启动/熄火/空调/尾箱）
      *   都先来这里取码，取到就走 BLE 直控，取不到（so 未加载 / 返回 ≤0）才回落云端。
      *
      *   为什么以 so 为准、而不是我们手工推断：so 是比亚迪自己发布的实现，
@@ -68,5 +53,29 @@ object BydNativeBtBridge {
             "START_ENGINE" to (runCatching { BtJniUtils.getCtrlCodeStartEngineNotToDrive() }.getOrDefault(-1)),
             "STALL_VEHICLE" to (runCatching { BtJniUtils.getCtrlVehicleStalling() }.getOrDefault(-1))
         )
+    }
+
+    private var dumped = false
+
+    /**
+     * ★★★ 3.16.74：把官方 so 的车控码表**打进日志**（每个进程只打一次）。
+     *
+     * 起因（用户 2026-10-21：「解锁熄火上电都测试了啊，只有锁车不行」）：
+     *   闪灯实测能行、码是 **0x16**；而 WebBridge 里硬编码的 `0x0a` 是协议导出表的「闪灯鸣笛」推断值。
+     *   ⇒ 这张手工标定表本身就有错项，锁车硬编码的 `0x07` 因此同样可疑。
+     *   把 so 真值打出来，一次实车就能比出「0x07 到底是不是锁车」。
+     */
+    fun dumpCodesOnce(why: String) {
+        if (dumped) return
+        dumped = true
+        val m = getCommandCodes()
+        val body = m.entries.joinToString(" ") { (k, v) ->
+            if (v in 1..0xFF) "$k=0x%02x".format(v) else "$k=--"
+        }
+        Log.i(TAG, "车控码表（$why）：$body")
+        try {
+            com.qinl.car.pub.AppLog.add("[码表] 官方 so（$why）：$body")
+        } catch (_: Throwable) {
+        }
     }
 }

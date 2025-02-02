@@ -74,7 +74,7 @@ object WatchChan {
 
             com.wbsk.CryptoTool.ensureLoaded()
             if (!com.wbsk.CryptoTool.isLoaded()) {
-                throw IllegalStateException("白盒库加载失败：" + com.wbsk.CryptoTool.lastError())
+                throw IllegalStateException("加密库加载失败：" + com.wbsk.CryptoTool.lastError())
             }
             ready = true
             initErr = ""

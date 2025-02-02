@@ -56,6 +56,12 @@ object UpdateChecker {
     private const val PREFS = "qinl_runtime"        // 与 ActionFeedback 同一份（非敏感数据）
     private const val K_IGNORED_VC = "update_ignored_vc"
     private const val K_LAST_CHECK = "update_last_check"
+    /* ★★★ 3.15.56（用户 2026-10-11「更新完之后就不显示更新公告。用户好多都不懂了」）：
+       本版更新公告**自动提示过的版本号** —— 自动检查只要弹过一次（不管用户点没点按钮），
+       之后不再重复弹，避免每次开 App 都来一遍把用户烦到。
+       ≠ K_IGNORED_VC（那是"用户点过稍后再说"）；本键是"系统已提示过"。
+       手动「检查更新」不受此约束（用户主动问，照常给结果 + 可再看弹层）。 */
+    private const val K_SHOWN_VC = "update_shown_vc"
 
     /** 自动检查的最小间隔：24 小时 */
     private const val AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000L
@@ -92,19 +98,39 @@ object UpdateChecker {
         try { prefs(ctx).edit().putInt(K_IGNORED_VC, vc).apply() } catch (_: Throwable) {}
     }
 
+    private fun shownVc(ctx: Context): Int =
+        try { prefs(ctx).getInt(K_SHOWN_VC, 0) } catch (_: Throwable) { 0 }
+
+    /** 自动提示过某版本的更新公告 → 记下，之后同版本不再自动弹（见 K_SHOWN_VC 注释） */
+    private fun markShown(ctx: Context, vc: Int) {
+        try { prefs(ctx).edit().putInt(K_SHOWN_VC, vc).apply() } catch (_: Throwable) {}
+    }
+
     // ───────────────────────── 地址 ─────────────────────────
 
     /**
-     * 更新清单地址 = 日志地址把结尾的 `/log` 换成 `/update`
-     * （同一台机器、同一个 token；用户在设置页改过日志地址时自动跟着走）。
+     * ★★★ 3.15.64（用户 2026-10-11）：更新清单改走**腾讯云轻量服务器自建 relay**
+     * ——独立于家用 IPv6 通道、IPv4+IPv6 全覆盖、固定公网地址、systemd 常驻。
+     * 演进：最初从日志地址派生（作者家庭 IPv6 DDNS）——纯 IPv4 的 WiFi 连不上；
+     *       3.15.63 试过腾讯云 COS 静态托管，但 COS 禁止默认域名分发 APK（403）；
+     *       3.15.64 定为云服务器（与日志同源），走 /update 路由。
+     * 地址固定写死；若拉不到，再回退日志地址派生地址。
      */
-    private fun updateUrl(): String = try {
-        val base = LogUploader.logHost().trim().trimEnd('/')
-        if (base.isEmpty()) "" else {
-            val b = if (base.endsWith("/log")) base.dropLast(4) else base
-            b + "/update"
-        }
-    } catch (_: Throwable) { "" }
+    private const val UPDATE_BASE = "http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN"
+
+    /** 依次尝试的清单地址：云服务器（主）→ 日志地址派生（备） */
+    private fun updateUrls(): List<String> {
+        val out = LinkedHashSet<String>()
+        if (UPDATE_BASE.isNotBlank()) out.add("$UPDATE_BASE/update")
+        try {
+            val base = LogUploader.logHost().trim().trimEnd('/')
+            if (base.isNotEmpty()) {
+                val b = if (base.endsWith("/log")) base.dropLast(4) else base
+                out.add("$b/update")
+            }
+        } catch (_: Throwable) {}
+        return out.toList()
+    }
 
     private fun fetchJson(url: String): JSONObject? {
         var conn: HttpURLConnection? = null
@@ -148,15 +174,16 @@ object UpdateChecker {
         }
         try { prefs(app).edit().putLong(K_LAST_CHECK, now).apply() } catch (_: Throwable) {}
 
-        val url = updateUrl()
-        if (url.isEmpty()) {
+        val urls = updateUrls()
+        if (urls.isEmpty()) {
             if (manual) cb(JSONObject().put("has", false).put("cur", curVn).put("err", "更新地址未配置"))
             return
         }
 
         try {
             exec.execute {
-                val obj = fetchJson(url)
+                var obj: JSONObject? = null
+                for (u in urls) { obj = fetchJson(u); if (obj != null) break }
                 val out = JSONObject()
                 when {
                     obj == null -> {
@@ -180,6 +207,10 @@ object UpdateChecker {
                         } else if (!manual && vc == ignoredVc(app)) {
                             // 用户点过「稍后」—— 自动检查就闭嘴；手动检查照样能看到
                             out.put("has", false).put("cur", curVn).put("ignored", true)
+                        } else if (!manual && vc == shownVc(app)) {
+                            // ★ 3.15.56：这一版的更新公告**已经自动提示过一次** → 不再重复弹。
+                            //   （手动检查不受此约束 —— 用户主动问，就必须给结果。）
+                            out.put("has", false).put("cur", curVn).put("ignored", true)
                         } else {
                             out.put("has", true)
                                 .put("versionCode", vc)
@@ -188,6 +219,9 @@ object UpdateChecker {
                                 .put("apkUrl", obj.optString("apkUrl", ""))
                                 .put("cur", curVn)
                             maybeNotify(app, out)
+                            // ★ 3.15.56：自动检查弹过一次就记下 —— 同版本之后不再自动弹，
+                            //   不再每次开 App 都来一遍（装好新版本后 vc<=curVc 本就不弹）。
+                            if (!manual) markShown(app, vc)
                         }
                     }
                 }

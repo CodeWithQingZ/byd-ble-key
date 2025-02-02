@@ -340,15 +340,6 @@ internal object Wbsk {
         return buf.copyOfRange(0, buf.size - padVal)
     }
 
-    fun addPkcs7(buf: ByteArray, blockSize: Int = 16): ByteArray {
-        val remainder = buf.size % blockSize
-        val pad = if (remainder == 0) blockSize else blockSize - remainder
-        val out = ByteArray(buf.size + pad)
-        System.arraycopy(buf, 0, out, 0, buf.size)
-        for (i in buf.size until out.size) out[i] = pad.toByte()
-        return out
-    }
-
     fun addWbcPkcs7(buf: ByteArray, blockSize: Int = 16): ByteArray {
         val enc = WbskTablesData.MYSTERY_ENCODE
         val remainder = buf.size % blockSize
