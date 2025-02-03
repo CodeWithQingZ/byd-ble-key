@@ -697,6 +697,34 @@ class BleScanService : Service() {
         private const val UNLOCK_LOCK_SUPPRESS_MS = 8_000L
 
         /**
+         * ★★★ 3.18.1（用户 2026-10-24「为什么进入会先上锁」）：**归位后的锁车免疫窗**（毫秒）。
+         *
+         * 现场铁证（diag-20261024-074003）：
+         *   07:37:37 状态归位（连续两帧 ≥ -80，原状态=FAR，只改状态不动作）
+         *   07:37:37 **同一秒**「远离确认窗开始」（judged=-78 ≤ -70，且 -78 ≤ -76 命中 farDeep 免检）
+         *   07:37:42 累计满 5s → 蓝牙锁车（此时窗斜率 **+0.30dB/s** —— 人在往车边走）
+         *   07:37:52 趋势解锁 -70 → -59
+         * ⇒ 人走近 → 先被锁一次（还熄火）→ 10 秒后才解锁。归位本身就是「人已经到近侧」的证明，
+         *   这一秒起锁车判定就该闭嘴，等它安静一会儿。
+         *
+         * 12 秒的依据：归位/解锁之后人若真要走，正常步速 3 秒出 3 米、8 秒已掉 15dB 以上；
+         * 免疫窗只挡「建窗」，窗内掉得够深够快的话 12 秒后照样一次建窗 + 5 秒确认，全程不误事。
+         */
+        private const val LOCK_AFTER_RELOCATE_MS = 12_000L
+
+        /**
+         * ★★★ 3.18.1：锁车确认窗内「实际回升」的作废门限（dB）。
+         *
+         * 确认窗建窗那一刻记下当时的净化值（[farBaseJudged]），窗内**相对建窗值**回升超过这个数
+         * ⇒ 人掉头往回走 ⇒ 计时清零。
+         * 为什么用「相对建窗值的净值」而不是只看坡度：慢速掉头（坡度只有 +0.2dB/s）坡度门永远够不着，
+         * 但这 5 秒里净值照样能爬 1~2dB，再等 5 秒就是净涨 4~5dB —— 净值会说话，坡度不会。
+         * 3dB 取在「噪声单帧摆动（±2dB）之上、真折返（≥4dB）之下」，且只用于**作废已建好的窗**
+         * （不是用于准入），所以不会像「净涨否决准入」那样把真走远卡死。
+         */
+        private const val LOCK_ABORT_RISE_DB = 3
+
+        /**
          * ★★★ 3.15.108：**自动锁车最小间隔**（跨重启 / 跨服务实例，prefs 持久）。
          *
          * 09:32:45 现场：一次误锁链完成后的**同一秒**又触发第二次（熄火+关车窗+锁车连做两遍）。
@@ -1551,6 +1579,13 @@ class BleScanService : Service() {
      *   上限 2 次（见 [BleDirectSession.warmUpForLockChain]），确认窗重启时归零。
      */
     private var farWarmCount = 0
+
+    /**
+     * ★★★ 3.18.1：建「远离确认窗」那一刻的净化值（dBm）。
+     *   用途只有一个 —— 窗内**相对建窗值**回升 ≥ [LOCK_ABORT_RISE_DB] 就判定「人掉头往回走」，
+     *   把计时清零（见 evaluateProximity 锁车分支）。建窗时写入，窗作废/锁车成功后置 null。
+     */
+    private var farBaseJudged: Int? = null
 
     // ★★★ 3.15.103：原 nearStreak / farStreak（连续确认轮数）已删除 ——
     //   「解锁确认轮数」与「去抖次数」两个参数随用户指令整块移除，判定改为单帧命中即触发；
@@ -3637,12 +3672,24 @@ class BleScanService : Service() {
             catch (_: Throwable) { 10000L }
         } else 0L
         val curvBase = AdvancedConfig.int("prox.curvBaseDb").coerceIn(3, 30).toDouble()
+        /* ★★★ 3.18.1（用户 2026-10-24「拆开 解锁和上锁的曲率分开 确定要用曲率判定」）：
+           锁车方向的曲率基准**独立**，不再借解锁侧的 [prox.curvBaseDb]。
+           为什么要拆：走近和走远的信号物理形状压根不对称 ——
+             · 走近：人主动逼近，信号整体上行，幅度大（10~20dB），但也有「停一下看手机」的平台；
+             · 走远：人背对车走，身体遮挡 + 多径衰减同时发生，下行**更缓更碎**（同一段距离掉得比走近慢），
+               而且走到半路回头、绕车尾、开后备箱都会造出上行段。
+           共用一个基准的结果就是二选一：基准按走近定（8dB）⇒ 慢慢走远攒不够 4.8dB，锁不了车；
+           按走远定（小）⇒ 走近时的正常平台被当成「已经走远」。所以必须两套。 */
+        val lockCurvBase = AdvancedConfig.int("prox.curvBaseDbLock").coerceIn(3, 30).toDouble()
         /* 曲率窗长：趋势解锁开了就用「趋势跨度」（用户已经理解这个时间尺度）；
            没开也要有 —— **锁车方向同样要走曲率区间**（用户原话「这个解锁曲率和锁车曲率
            压根没生效啊」），默认给 5 秒。 */
         val curvWinMs = if (trendWinMs > 0L) trendWinMs else 5_000L
         val needRise = maxOf(3.0, curvBase * 0.6)
         val bendMaxDb = (curvBase * 2.0).toInt().coerceAtLeast(6)
+        /* 锁车侧同款公式，但基准独立：净跌幅下限 / 弯折上限都由 lockCurvBase 推导。 */
+        val lockNeedFall = maxOf(3.0, lockCurvBase * 0.6)
+        val lockBendMaxDb = (lockCurvBase * 2.0).toInt().coerceAtLeast(6)
         val stepJump = AdvancedConfig.int("prox.stepJumpDb").coerceAtLeast(1)
         val tri = rssiFilter.lastTriple()                 // (v2,v1,v0) 或 null
         val v1 = tri?.second ?: rssiFilter.prevValue()    // 上一帧净化值（可无）
@@ -3661,8 +3708,9 @@ class BleScanService : Service() {
              · 走远下穿：d2 ≥ −1.5×bendMax（原放宽保留）且 d2 ≤ +0.6×bendMax（走远中急回升 = 折返，不算下穿）。 */
         val smoothNear = stepOk && (d2 == null ||
             (d2 <= bendMaxDb && d2 >= -(bendMaxDb / 2)))
+        /* ★ 3.18.1：走远方向改用它自己的弯折上限（lockBendMaxDb），不再借解锁侧的 bendMaxDb。 */
         val smoothFar = stepOk && (d2 == null ||
-            (d2 >= -((bendMaxDb * 3) / 2) && d2 <= (bendMaxDb * 3) / 5))
+            (d2 >= -((lockBendMaxDb * 3) / 2) && d2 <= (lockBendMaxDb * 3) / 5))
 
         var usedWinMs = curvWinMs
         var bend = try { rssiFilter.pathBend(usedWinMs) } catch (_: Throwable) { null }
@@ -3679,6 +3727,11 @@ class BleScanService : Service() {
         /* 上限 = 下限 × 4（**刻意放宽**：「范围要大」）。5 秒窗 ⇒ 最多 24dB / 5s 仍算走近；
            真正一帧窜 28dB 的突变由单步闸（stepJump 20dB）先拦，这里只是第二道。 */
         val slopeHi = slopeLo * 4.0
+        /* ★ 3.18.1：锁车侧坡度区间。下限 = 锁车基准净跌幅 ÷ 实际窗长；上限 = 下限 × 8
+           （比解锁侧更宽 —— 走远是「衰减 + 人体遮挡 + 多径」三重叠加，掉得比走近快得多，
+            卡 4 倍会出现「干脆利索走远反而锁不上」；一帧窜几十 dB 的突变由单步闸先拦掉）。 */
+        val lockSlopeLo = lockNeedFall / effSec
+        val lockSlopeHi = lockSlopeLo * 8.0
 
         /* ★ 3.16.90：窗形状计算整体上移到穿越判定之前 —— 曲率方向门控（nearCrossSlopeOk）
            要用窗斜率 bend / slopeHi，原来它在穿越判定之后才算，引用会编译不过。 */
@@ -3796,7 +3849,7 @@ class BleScanService : Service() {
             log("趋势形状未过：$why ｜ 窗=${usedWinMs / 1000.0}s 样本=${bend.n} 地板=$nearFloor")
         }
         if (newFrame && crossedFar && !smoothFar) {
-            log("判定拦截：跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}（远离方向允许 ${-((bendMaxDb * 3) / 2)}~${(bendMaxDb * 3) / 5}dB）｜" +
+            log("判定拦截：跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}（远离方向允许 ${-((lockBendMaxDb * 3) / 2)}~${(lockBendMaxDb * 3) / 5}dB）｜" +
                 "远离方向 平滑穿越未成立（净化 $v1 → $judged 跨线）")
         }
         val nearHitAbs = crossedNear && smoothNear
@@ -3901,35 +3954,52 @@ class BleScanService : Service() {
         //   ★★★ 3.16.43（用户 2026-10-18：「锁车曲率压根没生效」）：
         //     判「进入远侧」不再只看「值 ≤ 离开阈值」——那会**贴着线抖也算**。
         //     PLATE_0001 15:40:36 实测：净化 -81 vs 阈值 -80，只低 1dB、坡度≈0、弯折 -1dB ⇒ 锁了车。
-        //     现在必须满足「曲线确实在往下走」之一：
-        //       ① 已经掉得够深：judged ≤ 阈值 − FAR_MARGIN_DB（默认 6dB，等效穿越余量）；
-        //       ② 坡度够负：窗内回归斜率落在 [−slopeHi, −slopeLo]（**同一区间镜像**：
-        //          太缓=贴着线抖，太陡=突变下坠/遮挡，两头都不算）。
-        //     贴着阈值线只抖 1~2dB 的，两条都不成立 ⇒ 不锁。
-        //   ★★★ 3.16.44（用户「按用户体验优先级修复」#5「解了又锁」）：
-        //     解锁成功后 [UNLOCK_LOCK_SUPPRESS_MS]（8s）内**不启动/不保持锁车计时**。
-        //     现场实锤（PLATE_0003 / 3.16.31 / 16:52 截图）：解锁（绿）后 6 秒就锁车（橙），
-        //     而锁车那刻信号 ≈-48 且在往上冲 —— 离开阈值还有 32dB，锁车判据在数学上
-        //     不可能成立 ⇒ 那次锁车是解锁动作打断判定链、judged 沿用旧低值（前 80 秒
-        //     一直平在 -80）造成的假成立。放在 [ActionFeedback.lastUnlockOkAt] 里记时刻，
-        //     因为所有成功路径（蓝牙/云端/手动）都走 report()。
+        //     现在必须满足「曲线确实在往下走」：窗内回归斜率落在 [−lockSlopeHi, −lockSlopeLo]
+        //     （**锁车专属区间**，太缓＝贴着线抖/站着漂移，太陡＝突变下坠/遮挡，两头都不算）。
+        //   ★★★ 3.18.1（用户 2026-10-24「拆开 解锁和上锁的曲率分开 确定要用曲率判定」）：
+        //     ① **曲率不再被「掉得够深」旁路**。旧版 `farCurvOk = farDeep || farSlopeOk`，
+        //        farDeep（judged ≤ 阈值−6dB）单独就能放行 —— 而人走近时整段区间本来就在
+        //        -75~-80，farDeep 恒真 ⇒ 曲率整条失效。diag-20261024-074003 铁证：
+        //        07:37:42 锁车那一刻窗斜率是 **+0.30dB/s（正在上行）**，日志却照打
+        //        「区间 -3.84~-0.96」照锁不误，10 秒后才靠趋势解锁救回来。
+        //        现在 farCurvOk = farSlopeOk —— 一步一算，只认锁车侧斜率区间。
+        //     ② 归位后的 [LOCK_AFTER_RELOCATE_MS] 免疫窗：归位本身就是「人在近侧」的证明，
+        //        这一秒起不许建锁车窗（真走远 12 秒后照常建窗 + 5 秒确认，不误事）。
         val unlockSuppress =
             (System.currentTimeMillis() - ActionFeedback.lastUnlockOkAt) < UNLOCK_LOCK_SUPPRESS_MS
         val farZone = judged <= exitThreshold
+        /* 仅用于日志/诊断：掉得够深**不再具备准入效力**（见上 ①）。 */
         val farDeep = judged <= exitThreshold - FAR_MARGIN_DB
-        val farSlopeOk = bend != null && bend.slope <= -slopeLo && bend.slope >= -slopeHi
-        val farCurvOk = farDeep || farSlopeOk
-        val farEnter = farZone && smoothFar && farCurvOk && !unlockSuppress
-        /* ★★★ 3.16.90：持续确认期也要看走向 —— 旧版只要 judged ≤ 离开阈值就继续累计，
-           建窗之后哪怕信号已回升（人掉头往回走）也照锁。实锤（用户 2026-10-23 截图 13:31 四次）：
-           靠近途中一次自然回落建了窗，确认期 5 秒内值一直 ≤ 阈值 ⇒ 靠近也锁车。
-           现在：窗斜率明显上行（> +slopeLo = 正在走近）⇒ 计时清零，下次重新攒。 */
-        val farRising = bend != null && bend.slope > slopeLo
-        if (!thawed && currentState != State.FAR && !unlockSuppress &&
+        val farSlopeOk = bend != null && bend.slope <= -lockSlopeLo && bend.slope >= -lockSlopeHi
+        val farCurvOk = farSlopeOk
+        /* ★ 3.18.1：归位（原状态 FAR 被纠正回 NEAR）之后一段时间内不建锁车窗。 */
+        val lockAfterRelocate =
+            relocatedNearAt > 0L && now - relocatedNearAt < LOCK_AFTER_RELOCATE_MS
+        /* ★ 3.18.1：本轮**自身**就要归位（连续两帧已回到近侧）⇒ 更不许建锁车窗。
+           归位判定写在锁车分支之后（见下方「状态归位」），不在这里提前挡一下，
+           就会出现现场那一幕：07:37:37 归位与「远离确认窗开始」落在同一秒。 */
+        val willRelocate = currentState != State.NEAR && v1 != null &&
+            v1 >= enterThreshold && judged != null && judged >= enterThreshold
+        val farEnter = farZone && smoothFar && farCurvOk && !unlockSuppress &&
+            !lockAfterRelocate && !willRelocate
+        /* ★★★ 3.18.1：确认期内「人掉头往回走」的两条作废判据（都换成**锁车侧**的量）：
+             ① 窗斜率 ≥ +lockSlopeLo —— 明显上行（等效窗内净涨够 lockNeedFall）；
+             ② 相对**建窗那一刻**的净化值回升 ≥ [LOCK_ABORT_RISE_DB] —— 慢速掉头也兜得住。
+           旧版 ① 借的是解锁侧 slopeLo（+0.96dB/s），实测 +0.30 的上行永远够不着 ⇒
+           确认期一秒不停地累计到 5s，一路锁过去（这正是本次误锁的直接成因）。
+           ② 只用于**作废已建好的窗**、不参与准入，所以不会像「净涨否决准入」那样把真走远卡死。 */
+        val farBase = farBaseJudged
+        val farNetRise = if (farBase != null && judged != null) judged - farBase else 0
+        val farRising = (bend != null && bend.slope >= lockSlopeLo) ||
+            (farBase != null && farNetRise >= LOCK_ABORT_RISE_DB)
+        if (!thawed && currentState != State.FAR && !unlockSuppress && !lockAfterRelocate &&
+            !willRelocate &&
             (farEnter || (farSinceAt > 0L && farZone && !farRising))) {
             if (farSinceAt <= 0L) {
                 farSinceAt = now
                 farWarmCount = 0
+                // ★ 3.18.1：记下建窗时的净化值，供「回升作废」判据比对。
+                farBaseJudged = judged
                 // ★★★ 3.16.89（用户 2026-10-23「Ac」· C 项）：**把远离确认窗用来预热蓝牙链路**。
                 //
                 //   为什么必须提前（diag-20261023-082953 铁证）：锁车触发那一刻直连是
@@ -3962,8 +4032,11 @@ class BleScanService : Service() {
                 proximityState = "远离"
                 log(">>> 远离（源=$srcTag 平滑进入远侧 $exitThreshold → 净化 $judged" +
                     "，已持续 ${heldMs / 1000}s，跨步=${dy}dB 弯折=${d2?.let { "${it}dB" } ?: "—"}" +
-                    "，坡度=${bend?.let { "%.2f".format(it.slope) } ?: "—"}dB/s（区间 ${"%.2f".format(-slopeHi)}~${"%.2f".format(-slopeLo)}）" +
+                    "，锁车曲率 基准=${lockCurvBase.toInt()}dB 净跌下限=${"%.1f".format(lockNeedFall)}dB" +
+                    " 坡度=${bend?.let { "%.2f".format(it.slope) } ?: "—"}dB/s（区间 ${"%.2f".format(-lockSlopeHi)}~${"%.2f".format(-lockSlopeLo)}）" +
                     (if (farDeep) "，已低于阈值 ${FAR_MARGIN_DB}dB" else "") + "）→ 蓝牙锁车 <<<")
+                // ★ 3.18.1：窗用完即清基准值。
+                farBaseJudged = null
                 refreshNotification(force = true)
                 pushState()
                 scopeAddTrigger(now, "lock")   // ★ 3.15.91：锁车标注
@@ -3972,6 +4045,9 @@ class BleScanService : Service() {
             } else if (now - farConfirmLogAt >= 2000L) {
                 farConfirmLogAt = now
                 log("远离确认中：净化=$judged ≤ $exitThreshold 已持续 ${heldMs / 1000}s" +
+                    "｜锁车曲率 坡度=${bend?.let { "%.2f".format(it.slope) } ?: "—"}dB/s" +
+                    "（准入区间 ${"%.2f".format(-lockSlopeHi)}~${"%.2f".format(-lockSlopeLo)}）" +
+                    " 相对建窗净涨=${farNetRise}dB（≥$LOCK_ABORT_RISE_DB 即作废）" +
                     "（需 ${FAR_CONFIRM_MS / 1000}s 才锁车；信号回上则重新计时）")
             }
         } else {
@@ -3979,13 +4055,20 @@ class BleScanService : Service() {
             if (unlockSuppress && farSinceAt > 0L) {
                 log("解锁后 ${UNLOCK_LOCK_SUPPRESS_MS / 1000}s 抑制窗内，锁车计时清零（防「解了又锁」）")
             }
-            // ★ 3.16.90：确认期内信号明显回升 = 人掉头往回走，锁车计时清零（曲率方向门控）
+            // ★ 3.18.1：归位免疫窗内建过窗 ⇒ 立刻作废（归位＝「人已经到近侧」的证明刚发生）
+            if (lockAfterRelocate && farSinceAt > 0L) {
+                log("锁车计时清零：${(now - relocatedNearAt) / 1000}s 前刚归位为「靠近」，" +
+                    "${LOCK_AFTER_RELOCATE_MS / 1000}s 内不判锁车（3.18.1 防「走近先上锁」）")
+            }
+            // ★ 3.18.1：确认期内信号回升 = 人掉头往回走，锁车计时清零（锁车侧曲率方向门控）
             if (farRising && farSinceAt > 0L) {
-                log("锁车确认作废：确认期内信号明显回升（坡度 " +
-                    "%.2f".format(bend?.slope ?: 0.0) + "dB/s > " + "%.2f".format(slopeLo) +
-                    "dB/s）＝ 正在走近，不锁车（3.16.90 曲率方向门控）")
+                log("锁车确认作废：确认期内信号回升（坡度 " +
+                    "%.2f".format(bend?.slope ?: 0.0) + "dB/s，阈值 +" + "%.2f".format(lockSlopeLo) +
+                    "dB/s；相对建窗值净涨 " + farNetRise + "dB，阈值 " + LOCK_ABORT_RISE_DB +
+                    "dB）＝ 正在走近/掉头，不锁车（3.18.1 锁车曲率方向门控）")
             }
             farSinceAt = 0L
+            farBaseJudged = null   // ★ 3.18.1：窗作废，建窗基准值同步清空
             farWarmCount = 0   // ★ 3.16.89 C 项：确认窗作废，预热次数跟着归零
         }
 
