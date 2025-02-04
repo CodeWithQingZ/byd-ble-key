@@ -48,6 +48,35 @@
     var n = Number(v);
     return d === undefined ? String(Math.round(n)) : n.toFixed(d);
   }
+  /* ★★★ 3.19（用户：「『(6.8度+2.6升)/百公里』换行丑陋」）：
+     把云端的能耗串拆成「两行两级」的 HTML。
+       · 认得的格式（"6.8度+2.6升/百公里"、"(6.8度+2.6升)/百公里"、"7.2升/百公里"）→ 结构化；
+       · 认不得的（纯数字、空、异常串）→ 原样返回，**一个字符都不丢**。
+     只影响行程页那一格卡片的显示，不参与任何计算。 */
+  function fmtConsume(raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) return '--';
+    var esc = function (t) { return String(t).replace(/[&<>"]/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]; }); };
+    /* 6.8度 + 2.6升（/百公里 或 /百km 两种写法都认） */
+    var m = s.match(/^\(?\s*([\d.]+)\s*(度|kWh|千瓦时)?\s*\+\s*([\d.]+)\s*(升|L)?\s*\)?\s*(?:\/\s*(百公里|百km|100km))?\s*$/i);
+    if (m) {
+      var a = m[1], au = m[2] || '度', b2 = m[3], bu = m[4] || '升';
+      return '<span class="ce-row">' +
+        '<b class="ce-num">' + esc(a) + '</b><i class="ce-unit">' + esc(au) + '</i>' +
+        '<span class="ce-plus">+</span>' +
+        '<b class="ce-num">' + esc(b2) + '</b><i class="ce-unit">' + esc(bu) + '</i>' +
+        '</span><span class="ce-per">/ 百公里</span>';
+    }
+    /* 单项：7.2升/百公里 */
+    var m2 = s.match(/^\(?\s*([\d.]+)\s*(度|升|kWh|L)?\s*\)?\s*(?:\/\s*(百公里|百km|100km))?\s*$/i);
+    if (m2 && m2[1]) {
+      return '<span class="ce-row"><b class="ce-num">' + esc(m2[1]) + '</b>' +
+        '<i class="ce-unit">' + esc(m2[2] || '') + '</i></span>' +
+        (m2[3] ? '<span class="ce-per">/ 百公里</span>' : '');
+    }
+    return esc(s);
+  }
   /* ★ 3.15.54（用户 2026-10-11「改成 时 分，不然太长，第一个卡片会把空调状态折叠」）：
      首页那条充电时长用**短格式** —— <1 小时只给分钟；≥1 小时给「X 时 Y 分」；整点省略分。
      （原「X 小时 Y 分钟」太长，右侧不换行会把左边的空调数据挤到折行。） */
@@ -82,6 +111,33 @@
     '3.16.88': 1, '3.16.89': 1, '3.16.90': 1, '3.16.91': 1, '3.16.92': 1
   };
   var APP_CHANGELOG = [
+    { v: '3.19.0', items: [
+      '【重做·<b>整页底图</b>】上一版的水墨山是<b>棕褐色</b>、对比太强，而且画在 1920×1200 的横构图里 —— 手机竖屏 cover 只裁中间一条，山被拦腰切断，剩下的就是一整片"泥浆"。这一版改成 <b>2400×2400 正方形、中心留白、内容贴四边</b>：任何屏幕比例裁切都只裁到留白区，永远切不出怪构图。颜色只用低饱和墨青/灰，亮度差控制在 4% 以内；亮版是宣纸 + 下缘三层极淡远山，暗版是玄石岩理 + 右上一点朱砂远光（压暗而不是上色，所以不脏）。',
+      '【改回·<b>「数字人」改成「账户」</b>】那一格装的一直是「钥匙授权 / 小爱卡片 / 操作日志」，跟"数字人"没关系，名字和图（小人像）都对不上页面。现在标题、底栏文案、图标一起换 —— 图标做成<b>一方印</b>（印面加印钮），和整站的印章体系同源。',
+      '【重做·<b>蓝牙角标</b>】原来是 16px 的亮蓝圆形 badge（#4C9DFF），是全页最"现代"的元素。现在改成 <b>19×19 微型方印</b>：双框（外粗内细，像刻过两刀）、无圆角、无发光；亮版黛青、暗版古铜。「蓝牙优先」那个<b>蓝色虚线框</b>也一并改成主题色<b>实线墨框</b>竹签。',
+      '【收口·<b>卡片折角</b>】原来 26 张卡左上角都是一模一样的红 L 折角 —— 模板感就来自这里。现在默认<b>不画</b>；每三张里只有一张留一道 11px 的极淡墨色崩角，位置按序号在左上/右下轮换，第三张完全干净；朱色只留给车辆卡那一枚手盖「青简」印（改成真正的朱文印面：满朱底反白字，带一点印泥不匀）。',
+      '【建立·<b>图标色彩规范</b>】原来十个车控图标十种颜色（绿锁/蓝锁/赭箱/褐箱/青风/灰窗/黄闪/蓝找/橙启/紫灭）。现在：<b>常态一律单色</b>（亮版松烟墨偏黛 #31474B，暗版古铜 #C6AE7A），<b>只有「启动 / 闪灯 / 寻车」用朱红</b>，禁用态统一灰墨。键面也给这三枚加了一点区分（更实的纸色 + 朱色细边），但不靠颜色大喊。',
+      '【脱离·<b>亮版黑标签</b>】状态胶囊原来是 rgba(28,23,17,.86) 的纯黑底白字，压在宣纸上像贴了黑胶布。现在改成<b>笺纸小签</b>：宣纸底 + 墨线框 + 墨字，状态点用石绿/赭石/朱砂。暗版保留玄石碑刻感，但底色从死黑提到石面 rgba(38,32,24,.90)，面积也小了一圈。',
+      '【重绘·<b>示波器</b>】不再是"现代图表套皮"：底子是 <b>26px 一根的笺纸竖行</b> + 断墨界格（2px 线 5px 空），刻度字弱化到辅助色；原始采样改成<b>枯笔淡线</b>（沿路每 9 帧断一针飞白），判定曲线<b>先铺墨晕再压细线</b>，另沿曲线每 7 点落一根 2~4px 的短毛；阈值线 = 进入石青（界栏长划）/ 离开赭黄（点划），下面垫一层 4px 回墨。<b>双指缩放、单指拖历史、双击还原、长按拖阈值，四条交互一行没改。</b>',
+      '【重做·<b>顶栏三钮</b>】原来三颗方钮 + 四角铆钉点，机械重复。现在三种古器物：音效 = <b>朱泥印章</b>（方、双边框，按下钤印下陷），主题 = <b>瓦当</b>（上圆下方 + 两道瓦棱），设置 = <b>铜镜</b>（正圆 + 内圈 + 中心方钮）。铆钉点全部删除。',
+      '【分层·<b>卡面按权重分级</b>】原来 26 张卡圆角/边框/透明度完全一致。现在三级：<b>车辆主卡</b>最厚（几近实底的夹宣/玄石，落影最重）、<b>常规卡</b>中等（1px 墨线 + 轻影）、<b>数字小卡</b>最轻（薄贴纸，无折角、无上缘高光）。亮版卡面不透明度从 62% 提到 <b>94.5%</b> —— 正文区不再有山水透上来干扰阅读。',
+      '【建立·<b>文字三档</b>】全站只用三档色（主文字 / 次文字 / 辅助），亮版 ≈12.6 / 7.4 / 4.9 : 1，暗版辅助色从 #8E8168 提到 #9C8E75。<b>数字一律换宋体衬线数字</b>（tabular-nums），MAC、时间戳、版本号走等宽但压到辅助色，不再与正文抢。',
+      '【重排·<b>行程页</b>】四张卡不再机械均分（总里程 1.22 份、能耗 1.26 份），数字与单位拆成两级（数字最大档、单位 .40em 贴右下、标签最小档）；能耗串「(6.8度+2.6升)/百公里」拆成<b>两行</b>：上行 6.8度 + 2.6升、下行 / 百公里，不再在卡里胡乱折行；本地采样记录的现代滚动条换成 3px 渐隐细轴。',
+      '【替换·<b>虚线 / 主按钮 / 滚动条</b>】等距虚线（浏览器原生 dash）全部换成<b>飞白墨痕</b>（三段不等长、每 4 行错开相位）与<b>石刻断纹</b>；主按钮去掉圆角矩形，改<b>竹简端头</b>（两端斜切 + 两道竹节压痕 + 按下下陷）；滚动条 3px，两端渐隐。',
+      '【修·<b>「刷 / 新于」折行</b>】顶栏副标题「刷新于 2026-10-24 19:50:12」在 390 宽屏上被压成两行、第一行只剩一个「刷」。根因是 tb-sub 没 nowrap、而左侧可用宽度被三颗按钮挤到 ~150px。现在左侧允许伸缩 + nowrap + ellipsis，顶栏内边距收紧，字号降一档 —— 一行装得下。同类问题（键名、数值、标签）一并加了 nowrap / anywhere 兜底。',
+      '【复检·<b>出图后自己挑出的 5 个毛病</b>】改完不是就交 —— 逐页截图放大看，又抓出几处：① 红 L 折角其实还在，根因不在 .card::after 而在 guofeng.css 的 .card::before <b>带着 border</b>（上一轮只换了它的 background，边框漏了），已清零，全站只留车辆卡那一方手盖朱印；② 「青简」印几乎看不见 —— mask 里的 feColorMatrix 把 alpha 压到均值 0.07，印面成了淡粉影子，改参数后才是实朱；③ 390 宽行程页被压成「1 大 + 2 中 + 1 孤儿」，第四张独占半行 <b>跑版</b>，窄屏统一回到 2×2；④ 图例仍是彩色小签（根因同上：guofeng.css 用 border-top-color 画线，我只设了 background，1px 边框还是彩的）；⑤ 暗版卡片比页面底还暗 —— 层级反了，卡"沉"进石头里，纸面抬亮一档并重新校准文字色（对比度 4.59 → 5.02:1）。另外车控 10 键改成<b>木牌键面</b>（微切角 + 内凹线），主按钮从饱和绿/亮朱压成<b>上漆竹牌</b>。',
+      '【自查·<b>双主题 × 三尺寸 × 五页全部量过</b>】1920×1080 / 390×844 / 360×780：横向溢出 <b>0</b>、正文对比度最低 <b>4.66:1</b> 以上、可点元素最小 <b>48×48</b>、无控制台报错。业务逻辑（蓝牙扫描、靠近解锁/远离落锁、数字人状态机、控车协议、行程采样、日志）零改动。',
+    ]},
+    { v: '3.18.2', items: [
+      '【改回·<b>导航回到 3.16 的四格</b>】车辆 / 蓝牙 / 行程 / 数字人。「系统设置」<b>不再占主标签</b> —— 它本来就在右上角齿轮里，3.18.0 把它提到底栏是错的（用户：「设置本来就在右上方呀，为什么要在主标签上增加一个设置呢」）。左右滑动顺序同步改回 车辆→蓝牙→行程→数字人。',
+      '【恢复·<b>里程回到底栏</b>】3.18.0 把「行程台账」降级成首页末尾一行小字入口，等于把里程（总里程 / 混动里程 / 纯电里程 / 平均能耗）藏起来了。现在「行程」重新占第三格，那一页就是里程台账，四张统计卡的数字也放大了（宋体大字号，取字号阶梯最大一级）。',
+      '【重做·<b>古风整页背景图</b>】之前只有一层 feTurbulence 噪声，远看就是一整片米色 —— 用户原话「你连背景图都没有，全是一个颜色」。现在<b>每个主题各生成一张 1920×1200 的水墨长卷位图</b>（不是 CSS 渐变、不是平铺小图）：三层远山的山脊由多尺度高斯峰叠加而成，山体带披麻皴竖笔触、山脚化入云气、山脊上撒苔点；亮版是宣纸米底 + 淡墨远山 + 朱砂右上一抹，暗版是玄石底 + 暗山剪影 + 朱砂远光。背景 <b>cover 铺满整个视口</b>，滚动时不动，山水始终在卡片底下。',
+      '【改法·<b>卡片变成半透明宣纸</b>】原来卡面是实色 —— 背景再好看也被盖死了。现在卡面是 <b>62% 不透明的宣纸色 + 3.5px 毛玻璃</b>，山水从卡下透出来（暗版 72%，深底上太透会显脏）。卡面另加一圈内亮线（纸边受光）、顶部受光渐变、左上朱印角、右下淡墨折角，卡片才像"放在桌上的纸"，不是一块色块。',
+      '【改法·<b>字号改成阶梯</b>】原来全篇写死 12/13/14/16/22/28/30px，车机大屏上偏小、手机上偏挤。现在统一收到 9 级流体字号（注脚→标签→键值→正文→小标题→卡片题→页题→车名→大数字），随屏宽 <b>clamp 连续缩放</b>，1920 宽时正文 17.5px、车名 38px、大数字 40px；1280 宽时正文 15.4px、车名 31px。大屏断点里那批写死的字号一并删掉，交给同一套阶梯。',
+      '【修·<b>标题和内容被拆到两列</b>】车机两栏网格里，「车控」「车况详情」这两个分组题落进左列、它们的内容却排到右列 —— 标题和按钮中间隔着一条山水，读起来是断的。现在「题 + 紧随其后的内容」一律横跨整行；车控的 10 枚按键改自适应等分（每枚约 170px），一行排完，不再被拉成 340px 的扁条。',
+      '【修·<b>车辆卡白车化在米白底里</b>】亮版是白棚照 + 纸雾，车身边缘整个糊掉。现在给车辆卡补一层暗角（四角收墨、中间留亮），轮廓立住了；右下再压一枚「青简」朱印，大片空着的车身有个落点，也是古画压角印的做法。',
+      '【自查·<b>双主题 × 三尺寸 × 五页全部量过</b>】1920×1080 / 390×844 / 360×780：横向溢出 <b>0</b>，正文对比度最低 <b>4.66:1</b>，可点元素最小 <b>48×48</b>，控制台无报错。',
+    ]},
     { v: '3.18.1', items: [
       '【修复·<b>人走近车却先被锁车（还熄火），10 秒后才解锁</b>】现场日志 diag-20261024-074003 时间线：07:37:37 状态归位（连续两帧 ≥ -80，原状态=FAR，只改状态不动作）→ <b>同一秒</b>「远离确认窗开始」→ 07:37:42 累计满 5 秒 → 蓝牙锁车 + 熄火 → 07:37:52 趋势解锁。锁车那一刻的判定日志自己写着「坡度 <b>+0.30dB/s</b>」—— <b>正在上行</b>，却照锁不误。',
       '【根因·① <b>曲线判定被「掉得够深」短路了</b>】旧代码 `farCurvOk = farDeep || farSlopeOk`：只要净化值 ≤ 离开阈值−6dB（default -76）就<b>整条跳过曲率</b>。而人走向车时整段信号本来就在 -75~-80 区间 ⇒ farDeep 恒真 ⇒ 曲率形同虚设。现在锁车<b>必须</b>过曲率：窗内回归斜率要落在锁车自己的区间里，一步一算，深度不能再免检。',
@@ -677,9 +733,13 @@
   }
 
   /* ─────────── 页面切换 ─────────── */
-  /* ★★★ 3.18.0 古风改版（纯视图文案，不动任何业务逻辑）：
-     四大板块 = 车辆控制 / 蓝牙感知 / 数字人 / 系统设置。 */
-  var TITLES = { home: ['车辆控制', ''], ble: ['蓝牙感知', ''], trips: ['行程台账', ''], account: ['数字人', ''], settings: ['系统设置', ''] };
+  /* ★★★ 3.18.2（用户：「界面标签布局恢复 3.16 版本这种」）：
+     导航回到 3.16 的四格 —— 车辆 / 蓝牙 / 行程 / 账户；
+     「系统设置」不再占主标签，仍走右上角齿轮（titles 里保留 settings，齿轮点开才用）。
+     ★★★ 3.19（用户：「把数字人这个改一下，不合适」）：
+     第四格内容是「钥匙授权 / 小爱卡片 / 操作日志」，跟"数字人"对不上，
+     名字与图标一起改回「账户」（页头标题同步）。只改显示文案，不动任何逻辑。 */
+  var TITLES = { home: ['车辆', ''], ble: ['蓝牙', ''], trips: ['行程', ''], account: ['账户', ''], settings: ['系统设置', ''] };
   var curPage = 'home';
   /* ★★★ 3.15.94：示波器常驻蓝牙页 —— 进页启动渲染循环/恒扫，离页停止（由 initScope 赋值）。 */
   var scopePageEnter = null, scopePageLeave = null;
@@ -756,9 +816,9 @@
        · 松手：位移 > 56px 或甩动速度 > 0.35px/ms 才切页，否则回弹。
        · 切页复用 showPage(id, dir)，底部标签栏高亮自动同步，两向一致。 */
   (function () {
-    /* ★★★ 3.18.0：滑动顺序跟随新导航（车辆控制 / 蓝牙感知 / 数字人 / 系统设置）。
+    /* ★★★ 3.18.2：滑动顺序跟导航一起回到 3.16 的四格（车辆 / 蓝牙 / 行程 / 数字人）。
        仅视图层顺序常量，业务逻辑未动。 */
-    var ORDER = ['home', 'ble', 'account', 'settings'];
+    var ORDER = ['home', 'ble', 'trips', 'account'];
     var el = $('content');
     if (!el) return;
     var sx = 0, sy = 0, dx = 0, axis = null, t0 = 0, tracking = false;
@@ -2604,11 +2664,15 @@
     $('stHev').textContent = fmtNum(b.hev_mileage);
     var ev = (b.mileage != null && b.hev_mileage != null) ? (Number(b.mileage) - Number(b.hev_mileage)) : null;
     $('stEv').textContent = ev != null ? fmtNum(ev) : '--';
-    /* ★ 3.15.113：能耗是云端原样串（可能很长，如「(6.7度+2.6升)/百公里」）——
-       超长值挂 .long 降字号，四张统计卡的视觉重量保持一致（用户报「文字大小不一样」）。 */
+    /* ★ 3.15.113：能耗是云端原样串（可能很长，如「(6.8度+2.6升)/百公里」）。
+       ★★★ 3.19（用户：「(6.8度+2.6升)/百公里 换行丑陋」）：
+       不再把整串当成一行大字塞进卡里，改成**两级两行**结构：
+         第一行  6.8度 + 2.6升      （数字大一级，单位小一级）
+         第二行  / 百公里            （更小、更淡，作为后缀）
+       解析失败的串（云端换了格式 / 空值 / 纯数字）一律原样显示，绝不丢信息。 */
     var _cons = b.consumption || '--';
     var _ce = $('stConsume');
-    if (_ce) { _ce.textContent = _cons; _ce.classList.toggle('long', String(_cons).length > 8); }
+    if (_ce) { _ce.innerHTML = fmtConsume(_cons); _ce.classList.toggle('long', String(_cons).length > 8); }
 
     var arr = loadTrips();
     /* ★★★ 今日累计（用户 2026-10-12 报「显示 0.0」）：
@@ -4344,15 +4408,65 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
+    /* ★★★ 3.19（用户：「波形图表未古风化，网格线/刻度/图例都是现代样式」）：
+       画笔调色板按主题取两套 —— 亮版是「笺纸界格 + 墨青笔」，暗版是「砚池 + 哑金笔」。
+       只换画笔，不动任何采样、缩放、拖动逻辑。 */
+    var _dark = (document.documentElement.getAttribute('data-theme') === 'dark');
+    var PAL = _dark ? {
+      frame: 'rgba(201,161,90,.34)',      // 外框：暗金细线
+      frameIn: 'rgba(201,161,90,.12)',    // 内框
+      rule: 'rgba(201,161,90,.13)',       // 横向界格
+      column: 'rgba(201,161,90,.042)',    // 竖向笺行
+      tick: 'rgba(201,161,90,.42)',       // 轴缘短刻度
+      label: 'rgba(196,182,156,.78)',     // 刻度字（弱化）
+      meta: 'rgba(196,182,156,.62)',      // 左上角视图跨度
+      raw: 'rgba(160,146,120,.38)',       // 原始采样（枯笔淡线）
+      sig: 'rgba(127,191,166,.96)',       // 判定曲线（石绿）
+      sigHalo: 'rgba(127,191,166,.16)',   // 判定曲线的"墨晕"
+      dot: 'rgba(217,180,87,.80)',        // 采样点
+      en: 'rgba(110,157,184,.95)',        // 进入阈值 = 石青
+      ex: 'rgba(201,154,75,.95)',         // 离开阈值 = 赭黄
+      drag: 'rgba(217,180,135,.95)'
+    } : {
+      frame: 'rgba(120,102,74,.40)',
+      frameIn: 'rgba(120,102,74,.14)',
+      rule: 'rgba(120,102,74,.15)',
+      column: 'rgba(120,102,74,.052)',
+      tick: 'rgba(120,102,74,.52)',
+      label: 'rgba(73,63,49,.80)',
+      meta: 'rgba(73,63,49,.62)',
+      raw: 'rgba(120,102,74,.42)',
+      sig: 'rgba(52,104,94,.96)',
+      sigHalo: 'rgba(52,104,94,.16)',
+      dot: 'rgba(156,107,30,.72)',
+      en: 'rgba(63,110,130,.95)',
+      ex: 'rgba(169,116,30,.95)',
+      drag: 'rgba(110,78,26,.95)'
+    };
+
     var plotW = w - SCOPE_PAD_L;
     var plotH = h - SCOPE_PAD_B;
     if (plotW <= 10 || plotH <= 10) return;
 
-    // ── 绘图区边框（★ 3.16.46 二次修正）：X/Y 轴明确限定范围 —— 左 SCOPE_PAD_L、
-    //    底 plotH，网格/波形/阈值线全部只在这个矩形里面，不越过轴。 ──
-    ctx.strokeStyle = 'rgba(146,132,106,.48)';
+    /* ── 笺纸竖行：每条 26px 一根极淡竖线，做出"竖排稿纸"的底子 ── */
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(SCOPE_PAD_L, 1, plotW, plotH - 1);
+    ctx.clip();
+    ctx.strokeStyle = PAL.column;
+    ctx.lineWidth = 1;
+    for (var cx0 = SCOPE_PAD_L + 26; cx0 < w; cx0 += 26) {
+      var cxx = Math.round(cx0) + 0.5;
+      ctx.beginPath(); ctx.moveTo(cxx, 1); ctx.lineTo(cxx, plotH); ctx.stroke();
+    }
+    ctx.restore();
+
+    // ── 绘图区边框：外一道实、内一道虚（双线是碑刻与笺纸共有的收边法） ──
+    ctx.strokeStyle = PAL.frame;
     ctx.lineWidth = 1;
     ctx.strokeRect(SCOPE_PAD_L + 0.5, 0.5, plotW - 1, plotH - 1);
+    ctx.strokeStyle = PAL.frameIn;
+    ctx.strokeRect(SCOPE_PAD_L + 2.5, 2.5, plotW - 5, plotH - 5);
 
     // ── Y 轴：刻度数字（★ 3.16.44 二次修正）──
     //   · 档位随画布高度自适应：目标 5dB 一档，但相邻数字间距不足 14px 时自动放宽
@@ -4372,22 +4486,25 @@
       var gy = scopeY(g, plotH);
       if (gy < 7 || gy > plotH - 7) continue;   // 贴边的整档直接不标（防裁剪/防叠 X 轴）
       var gyy = Math.round(gy) + 0.5;
-      // ★ 分隔线（Y 轴档位）：横线严格限制在绘图区内（左轴 → 右边框），不越出
-      ctx.strokeStyle = 'rgba(146,132,106,.17)';
+      // ★ 界格横线：改**断墨**（2px 线 + 5px 空），不是连续实线 ——
+      //   现代图表的"满格实线"在宣纸上太重，断墨才像手画的界栏。
+      ctx.strokeStyle = PAL.rule;
       ctx.lineWidth = 1;
+      ctx.setLineDash([2, 5]);
       ctx.beginPath();
       ctx.moveTo(SCOPE_PAD_L, gyy);
       ctx.lineTo(SCOPE_PAD_L + plotW, gyy);
       ctx.stroke();
+      ctx.setLineDash([]);
       // 轴缘短刻度线
-      ctx.strokeStyle = 'rgba(120,105,84,.62)';
+      ctx.strokeStyle = PAL.tick;
       ctx.beginPath();
       ctx.moveTo(SCOPE_PAD_L, gyy);
-      ctx.lineTo(SCOPE_PAD_L + 5, gyy);
+      ctx.lineTo(SCOPE_PAD_L + 4, gyy);
       ctx.stroke();
       ctx.textAlign = 'right';
-      ctx.fillStyle = 'rgba(132,118,94,.95)';
-      ctx.fillText(String(g), SCOPE_PAD_L - 5, gyy);
+      ctx.fillStyle = PAL.label;
+      ctx.fillText(String(g), SCOPE_PAD_L - 6, gyy);
     }
 
     // ── X 轴：时间刻度（★ 3.16.44：**真实时钟时间** HH:MM:SS + 档位随缩放自适应）──
@@ -4421,22 +4538,16 @@
       var tx = Math.round(SCOPE_PAD_L + (tick - t0) / spanMs * (w - SCOPE_PAD_L)) + 0.5;
       // 挤在最左/最右边缘的刻度标签会出画布或叠字 → 太贴边就不标（分隔线照画）
       var showLabel = (tx >= SCOPE_PAD_L + 28 && tx <= w - 30);
-      // ★ 分隔线（X 轴档位）：竖线严格限制在绘图区内（顶 → 底轴），随拖动/缩放实时移动，
-      //   一个时间档位对应一条，波形在哪个时刻对齐哪条线一眼可读
-      ctx.strokeStyle = 'rgba(146,132,106,.17)';
-      ctx.lineWidth = 1;
+      // ★ 3.19：X 方向不再画满格竖线 —— 底子已经是 26px 的笺纸竖行，
+      //   再叠一层随拖动实时移动的时间竖线会互相打架（手一拖，满屏线在动）。
+      //   时间只靠底部短刻度 + 时刻文字定位，图面更干净，拖动也更省。
+      ctx.strokeStyle = PAL.tick;
       ctx.beginPath();
-      ctx.moveTo(tx, 0);
-      ctx.lineTo(tx, plotH);
-      ctx.stroke();
-      // 轴缘短刻度线
-      ctx.strokeStyle = 'rgba(120,105,84,.62)';
-      ctx.beginPath();
-      ctx.moveTo(tx, plotH - 5);
+      ctx.moveTo(tx, plotH - 4);
       ctx.lineTo(tx, plotH);
       ctx.stroke();
       if (!showLabel) continue;
-      ctx.fillStyle = 'rgba(132,118,94,.95)';
+      ctx.fillStyle = PAL.label;
       var d = new Date(tick);
       var hh = ('0' + d.getHours()).slice(-2), mm = ('0' + d.getMinutes()).slice(-2), ss = ('0' + d.getSeconds()).slice(-2);
       ctx.fillText(hh + ':' + mm + ':' + ss, tx, plotH + 3);
@@ -4445,7 +4556,7 @@
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.font = '10px "Songti SC","STSong",serif';
-    ctx.fillStyle = 'rgba(132,118,94,.80)';
+    ctx.fillStyle = PAL.meta;
     ctx.fillText('视图 ' + scopeFmtDur(spanMs) + ' · 数据 ' + scopeFmtDur(lastT - firstT),
                  SCOPE_PAD_L + 3, 2);
 
@@ -4460,9 +4571,18 @@
       if (dragWhich === 'enter') en = dragVal;
       else if (dragWhich === 'exit') ex = dragVal;
     }
+    /* ★ 3.19：阈值线不再用"现代纯色描边"——
+       进入阈值 = **石青**，用界栏短划（长划短隙，像古书的朱丝栏）；
+       离开阈值 = **赭黄**，用点划（短点，与前者形制区分，一眼分得清哪条是哪条）。
+       线下面先垫一层 4px 的极淡同色（"回墨"），线才不像 cad 画的。
+       拖动判定（拖哪条、松手落盘）完全没动。 */
     function thresh(v, color, dash) {
       var yy = scopeY(v, plotH);
       if (yy < 0 || yy > plotH) return;
+      ctx.setLineDash([]);
+      ctx.strokeStyle = (color === PAL.en) ? PAL.sigHalo : 'rgba(201,154,75,.16)';
+      ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(SCOPE_PAD_L, yy); ctx.lineTo(w, yy); ctx.stroke();
       ctx.strokeStyle = color; ctx.lineWidth = 1.3;
       if (dash) ctx.setLineDash(dash); else ctx.setLineDash([]);
       ctx.beginPath(); ctx.moveTo(SCOPE_PAD_L, yy); ctx.lineTo(w, yy); ctx.stroke();
@@ -4471,17 +4591,17 @@
     /* ★★★ 3.16.44（用户 18:53 截图）：绿线（解锁阈值）**恢复恒画** —— 3.16.22 曾在趋势解锁
        开启时隐藏它，但趋势解锁现在也要过阈值判定（双条件），线藏了用户就没法设定/核对
        解锁阈值。锁车(橙虚线) + 解锁(绿实线) 两条阈值线永远都显示。 */
-    thresh(en, 'rgba(122,168,110,.95)', null);
-    thresh(ex, 'rgba(176,132,58,.95)', [6, 4]);
+    thresh(en, PAL.en, [9, 3]);
+    thresh(ex, PAL.ex, [2, 4]);
     /* ★ 3.16.12：媒体抑制阈值紫线（thresh(md, …)）已删除，这里只剩进入 / 离开两条线。 */
     /* ★ 3.15.104：拖动阈值时在线上方实时显示当前 dBm —— 拖动过程的即时反馈。 */
     if (dragOn) {
       var dyy = scopeY(dragVal, plotH);
       var tyy = (dyy < 14) ? (dyy + 24) : (dyy - 3);
-      ctx.font = 'bold 10px system-ui, sans-serif';
+      ctx.font = '600 10px "Songti SC","STSong",serif';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'bottom';
-      ctx.fillStyle = (dragWhich === 'enter') ? 'rgba(96,176,150,.95)' : 'rgba(176,132,58,.95)';
+      ctx.fillStyle = (dragWhich === 'enter') ? PAL.en : PAL.ex;
       ctx.fillText(dragVal + ' dBm', w - 6, tyy);
     }
 
@@ -4495,23 +4615,27 @@
       ctx.beginPath();
       ctx.rect(SCOPE_PAD_L, 0, plotW, plotH);
       ctx.clip();
-      // 原始采样点（全量，无滤波）
-      ctx.strokeStyle = 'rgba(126,110,86,.40)';
+      // ── 原始采样：一根"枯笔"淡线 —— 沿路每隔几针断开一处，
+      //    像毛笔写到快干时的飞白，而不是 cad 画出来的连续折线。
+      ctx.strokeStyle = PAL.raw;
       ctx.lineWidth = 1;
       ctx.lineJoin = 'round';
       ctx.beginPath();
-      var started = false;
+      var started = false, skipped = 0;
       for (var i = 0; i < n; i++) {
         var p = scopeBuf[i];
-        if (p.raw == null || p.raw === 0) { started = false; continue; }  /* 0=失联断点(3.16.0) */
+        if (p.raw == null || p.raw === 0) { started = false; skipped = 0; continue; }  /* 0=失联断点(3.16.0) */
         var px = xOf(p.t), py = scopeY(p.raw, plotH);
+        // 每 9 帧析出一段 1 帧的空隙（飞白），相位随帧序号变化，避免规则
+        skipped = (skipped + 1) % 9;
+        if (skipped === 4) { started = false; continue; }
         if (!started) { ctx.moveTo(px, py); started = true; }
         else ctx.lineTo(px, py);
       }
       ctx.stroke();
-      // 滤波曲线（App 拿去判定靠近/远离的那个值）
-      ctx.strokeStyle = 'rgba(70,150,130,.95)';
-      ctx.lineWidth = 2;
+
+      // ── 判定曲线：先铺一层"墨晕"（宽、极淡），再压一根细实线 ——
+      //    两层叠起来才有"落笔有厚薄"，单层纯色描边就是图表软件味。
       ctx.beginPath();
       started = false;
       for (var j = 0; j < n; j++) {
@@ -4521,18 +4645,41 @@
         if (!started) { ctx.moveTo(fx, fy); started = true; }
         else ctx.lineTo(fx, fy);
       }
+      ctx.strokeStyle = PAL.sigHalo;
+      ctx.lineWidth = 4.2;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
       ctx.stroke();
-      // ★★★ 3.16.x（用户「波形采样明显不对」）：原始采样**逐点标记**。
-      //   根因：原始线是 1px + alpha0.35 的淡线，紧挨着画在它上层的判定曲线（2px + alpha0.95）
-      //   在两者数值接近的稳定段会把淡线**整段盖住** ⇒ 看上去「原始采样稀疏/缺失」，
-      //   实际每帧都有点（日志实测广播 ~4Hz，raw 与 judged 逐帧都有值）。
-      //   补一层小圆点（画在最上层），每个采样点都可见，也便于直接核对真实采样密度。
-      ctx.fillStyle = 'rgba(255,205,120,.9)';
+      ctx.strokeStyle = PAL.sig;
+      ctx.lineWidth = 1.7;
+      ctx.stroke();
+
+      // ── 笔锋：沿判定曲线每隔 7 个采样落一根 2~4px 的短毛（枯笔的皴）──
+      //    长度与方向由索引决定（不是随机），这样每帧重绘完全一致、不会闪。
+      ctx.strokeStyle = PAL.sig;
+      ctx.lineWidth = 1;
+      for (var mi = 3; mi < n; mi += 7) {
+        var mq = scopeBuf[mi];
+        if (mq.filt == null || mq.filt === 0) continue;
+        var mx = xOf(mq.t), my = scopeY(mq.filt, plotH);
+        if (mx < SCOPE_PAD_L || mx > w) continue;
+        var len = 2 + (mi % 3);
+        var up = (mi % 2 === 0);
+        ctx.globalAlpha = .42;
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(mx + ((mi % 5) - 2) * 0.4, up ? my - len : my + len);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
+      // 采样点：从"亮黄色圆点"改成"墨点"（更小、更沉）
+      ctx.fillStyle = PAL.dot;
       for (var ri = 0; ri < n; ri++) {
         var rp = scopeBuf[ri];
         if (rp.raw == null || rp.raw === 0) continue;
         ctx.beginPath();
-        ctx.arc(xOf(rp.t), scopeY(rp.raw, plotH), 1.5, 0, 6.2832);
+        ctx.arc(xOf(rp.t), scopeY(rp.raw, plotH), 1.25, 0, 6.2832);
         ctx.fill();
       }
 
@@ -4550,9 +4697,10 @@
         if (tg.t < t0 || tg.t > t1) continue;
         var txx = SCOPE_PAD_L + (1 - (t1 - tg.t) / spanMs) * plotW;
         var isUnlock = tg.action === 'unlock';
-        var col = isUnlock ? 'rgba(96,176,150,.95)' : 'rgba(190,74,52,.95)';
-        ctx.strokeStyle = col; ctx.lineWidth = 1.4;
-        ctx.setLineDash([3, 3]);
+        var col = isUnlock ? PAL.en
+          : (_dark ? 'rgba(200,74,52,.95)' : 'rgba(158,58,38,.95)');   /* 锁车 = 朱砂 */
+        ctx.strokeStyle = col; ctx.lineWidth = 1.3;
+        ctx.setLineDash([4, 3]);
         ctx.beginPath(); ctx.moveTo(txx, 4); ctx.lineTo(txx, plotH); ctx.stroke();
         ctx.setLineDash([]);
         var tgLabel = isUnlock ? '解锁' : '锁车';

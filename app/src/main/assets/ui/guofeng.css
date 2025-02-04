@@ -21,6 +21,20 @@
   --tex-patina:url("data:image/svg+xml;charset=utf8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='700'%20height='700'%3E%3Cfilter%20id='p'%20x='0'%20y='0'%20width='100%25'%20height='100%25'%3E%3CfeTurbulence%20type='fractalNoise'%20baseFrequency='0.035'%20numOctaves='4'%20seed='55'/%3E%3CfeColorMatrix%20type='matrix'%20values='0%200%200%200%200.20%200%200%200%200%200.44%200%200%200%200%200.36%200%200%200%200.14%200'/%3E%3C/filter%3E%3Crect%20width='700'%20height='700'%20filter='url(%23p)'/%3E%3C/svg%3E");
 }
 
+/* ── 字号阶梯（3.18.2）：随屏幕宽度流体缩放，车机 1024~1920 宽都合眼。
+      古风排版忌讳「密」——正文偏松、题字偏大、数字最大，形成三级节奏。 ── */
+:root{
+  --fs-fine:clamp(11px, .30vw + 7.6px, 13px);     /* 注脚 / 图例 */
+  --fs-sm:clamp(12px, .34vw + 8.0px, 14px);       /* 标签 / 胶囊 */
+  --fs-row:clamp(13.5px, .42vw + 8.6px, 16.5px);  /* 键值行 / 列表 */
+  --fs-body:clamp(14.5px, .50vw + 9.0px, 18px);   /* 正文 */
+  --fs-lead:clamp(15px, .56vw + 9.4px, 19.5px);   /* 卡内小标题 */
+  --fs-h:clamp(16.5px, .78vw + 9.4px, 23px);      /* 卡片题 */
+  --fs-title:clamp(21px, 1.05vw + 10.4px, 30px);  /* 页题 */
+  --fs-hero:clamp(26px, 1.50vw + 11.4px, 38px);   /* 车名 */
+  --fs-num:clamp(26px, 1.65vw + 11px, 40px);      /* 车况大数 */
+}
+
 /* ══════════════════════ 1. 主题令牌 ══════════════════════ */
 
 /* ── 素笺青徽 · 亮版宣纸水墨 ── */
@@ -67,6 +81,16 @@ html[data-theme="light"]{
   --tex-op:.55;
   --line-w:1px;
   --track-h:1.75em;
+
+  /* 3.18.2 整页背景：宣纸水墨长卷（位图，见 _gen_gf_bg.py） */
+  --bg-art:url("bg-guofeng-light.jpg");
+  --sheet-a:rgba(250,244,231,.62);      /* 半透明卡面 —— 让山水从卡下透出来 */
+  --sheet-a2:rgba(240,230,209,.52);
+  --bar-a:rgba(236,226,203,.74);        /* 顶栏 / 导航底 */
+  --card-edge:inset 0 1px 0 rgba(255,255,255,.62);
+  --card-ring:inset 0 0 0 1px rgba(255,255,255,.34);
+  --card-top:linear-gradient(180deg,rgba(255,255,255,.26),rgba(255,255,255,0) 78px);
+  --card-drop:0 12px 26px -18px rgba(74,56,30,.66), 0 2px 6px -3px rgba(74,56,30,.26);
 }
 
 /* ── 玄烬朱纹 · 暗版玄石碑刻 ── */
@@ -113,6 +137,16 @@ html[data-theme="dark"]{
   --tex-op:.75;
   --line-w:1px;
   --track-h:1.9em;          /* 暗版字形略厚，行距放宽 */
+
+  /* 3.18.2 整页背景：玄石远山 + 朱砂远光 */
+  --bg-art:url("bg-guofeng-dark.jpg");
+  --sheet-a:rgba(36,30,22,.70);
+  --sheet-a2:rgba(44,37,27,.62);
+  --bar-a:rgba(16,13,9,.78);
+  --card-edge:inset 0 1px 0 rgba(232,221,198,.075);
+  --card-ring:inset 0 0 0 1px rgba(232,221,198,.055);
+  --card-top:linear-gradient(180deg,rgba(232,221,198,.05),rgba(232,221,198,0) 84px);
+  --card-drop:0 14px 34px -22px rgba(0,0,0,.95);
 }
 
 /* ══════════════════════ 2. 根骨与排版 ══════════════════════ */
@@ -124,28 +158,33 @@ body{
   margin:0;
   color:var(--txt);
   font-family:var(--font-body);
-  font-size:16px;
+  font-size:var(--fs-body);
   line-height:var(--track-h);
   letter-spacing:.045em;      /* 古风阅读：字距松开 */
   -webkit-font-smoothing:antialiased;
   text-rendering:optimizeLegibility;
   background-color:var(--paper);
-  /* 纸/石纹理：SVG 噪声天生无缝，不会出现平铺接缝 */
-  background-image:var(--tex-page);
-  background-repeat:repeat;
-  background-size:900px 900px;
+  /* ★ 3.18.2：全页面渗透的古风背景 —— 两层叠：
+       ① 上层 纸/石纤维噪声（repeat，900px，无缝，做"纸的质地"）
+       ② 底层 水墨山水长卷（no-repeat + cover，铺满整个视口）
+     顺序即层级：写在前的在上。纹理层半透明，山水从纤维下透出来。 */
+  background-image:var(--tex-page), var(--bg-art);
+  background-repeat:repeat, no-repeat;
+  background-size:900px 900px, cover;
+  background-position:0 0, center center;
   overflow:hidden;
   -webkit-tap-highlight-color:transparent;
   -webkit-user-select:none;user-select:none;
 }
 
-/* 墨晕／石晕：几团不规则压暗，位置刻意不居中、不对称 */
+/* 墨晕／石晕：几团不规则压暗，位置刻意不居中、不对称。
+   3.18.2 起底图本身已有山与云，这里只留极淡的一层，负责"压角"而不是"上色"。 */
 body::before{
   content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
   background:
-    radial-gradient(58% 42% at 12% -6%, rgba(70,56,32,.10), transparent 72%),
-    radial-gradient(46% 36% at 96% 18%, rgba(70,56,32,.075), transparent 70%),
-    radial-gradient(70% 52% at 48% 104%, rgba(52,40,22,.10), transparent 74%);
+    radial-gradient(58% 42% at 12% -6%, rgba(70,56,32,.055), transparent 72%),
+    radial-gradient(46% 36% at 96% 18%, rgba(70,56,32,.04), transparent 70%),
+    radial-gradient(70% 52% at 48% 104%, rgba(52,40,22,.06), transparent 74%);
   mix-blend-mode:multiply;
 }
 html[data-theme="dark"] body::before{
@@ -173,8 +212,10 @@ svg{width:24px;height:24px;fill:currentColor}
 .topbar{
   flex:none;
   display:flex;align-items:center;justify-content:space-between;gap:16px;
-  padding:calc(env(safe-area-inset-top,0px) + 16px) 24px 16px;
-  background:linear-gradient(180deg,var(--paper-2) 0%,transparent 100%);
+  padding:calc(env(safe-area-inset-top,0px) + 14px) 24px 14px;
+  /* 3.18.2：不再用实底 —— 半透明让山水从栏下透出来，下沿虚化收进纸里 */
+  background:linear-gradient(180deg,var(--bar-a) 0%,var(--bar-a) 58%,transparent 100%);
+  -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
   border-bottom:var(--line-w) solid var(--line);
   position:relative;
 }
@@ -187,7 +228,7 @@ svg{width:24px;height:24px;fill:currentColor}
 .tb-left{display:flex;flex-direction:column;gap:2px;min-width:0}
 .tb-title{
   font-family:var(--font-title);
-  font-size:22px;font-weight:600;letter-spacing:.14em;
+  font-size:var(--fs-title);font-weight:600;letter-spacing:.14em;
   color:var(--ink);line-height:1.3;
 }
 html[data-theme="dark"] .tb-title{
@@ -195,7 +236,7 @@ html[data-theme="dark"] .tb-title{
   text-shadow:0 0 12px rgba(184,64,44,.22);
 }
 .tb-sub{
-  font-size:13px;color:var(--sub);letter-spacing:.08em;
+  font-size:var(--fs-sm);color:var(--sub);letter-spacing:.08em;
   font-family:var(--font-kai);
 }
 .tb-right{display:flex;gap:8px;align-items:center}
@@ -243,34 +284,81 @@ html[data-theme="dark"] .tb-title{
 /* ══════════════════════ 4. 卡面：宣纸 / 石面 ══════════════════════ */
 .card{
   position:relative;
-  background:var(--sheet);
-  background-image:var(--tex-card);
-  background-size:600px 600px;
+  /* ★ 3.18.2：卡面改成「半透明宣纸」不再是一块死色 ——
+     底下的水墨山水透过卡面仍能看见，整页才是一体的，不是"贴了张白纸"。 */
+  background:var(--sheet-a);
+  background-image:var(--card-top),var(--tex-card);
+  background-size:100% 100%,600px 600px;
   border:var(--line-w) solid var(--rule);
   border-radius:var(--radius);
-  padding:24px 20px;
-  margin-bottom:16px;
-  box-shadow:var(--shadow);
+  padding:22px 18px;
+  margin-bottom:14px;
+  /* 上缘一线受光 + 落影：纸片被"放"在桌面上的重量感 */
+  box-shadow:var(--card-ring),var(--card-edge),var(--card-drop);
+  -webkit-backdrop-filter:blur(3.5px) saturate(1.06);
+  backdrop-filter:blur(3.5px) saturate(1.06);
   animation:cardRise .46s var(--ease-ink) both;
 }
 /* 卡面左上角一点朱印色，作为"用了朱墨"的暗示，不是装饰花边 */
 .card::before{
-  content:"";position:absolute;left:-1px;top:-1px;width:14px;height:14px;
+  content:"";position:absolute;left:-1px;top:-1px;width:19px;height:19px;
   border-top-left-radius:var(--radius);
-  border-left:2px solid var(--seal);border-top:2px solid var(--seal);
-  opacity:.55;
+  border-left:2.5px solid var(--seal);border-top:2.5px solid var(--seal);
+  opacity:.72;pointer-events:none;z-index:2;
 }
+html[data-theme="dark"] .card{border-color:var(--rule-2)}
 html[data-theme="dark"] .card::before{
   border-left:2px solid var(--seal);border-top:2px solid var(--seal);opacity:.8;
   box-shadow:0 0 10px rgba(184,64,44,.28);
 }
+/* 右下角一道折线：与左上朱角对角呼应，卡片便有了"纸折过"的立体感 */
+.card::after{
+  content:"";position:absolute;right:-1px;bottom:-1px;width:15px;height:15px;
+  border-right:1px solid var(--rule-2);border-bottom:1px solid var(--rule-2);
+  border-bottom-right-radius:var(--radius);
+  opacity:.55;pointer-events:none;z-index:2;
+}
+html[data-theme="dark"] .card::after{opacity:.8}
 .card:hover{border-color:var(--rule)}
+
+/* 车辆卡另有照片与深色文字体系：不参与半透明/毛玻璃/折角（否则照片会透出底图） */
+.hero.card{
+  background:var(--paper-3);
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+  box-shadow:var(--shadow);
+}
+/* 车辆卡：右下留一枚「闲章」——古画压角印，横平竖直的方章，
+   一是有古意，二是把大片空白的车身区域"压"住，卡面不至于飘。 */
+.hero.card::after{
+  content:"青简";
+  /* 压在车身右上方的留白处 —— 落下沿会盖住「充电 --」，所以提到上三分之一 */
+  position:absolute;right:16px;top:26%;
+  width:40px;height:40px;padding:6px 0;
+  display:grid;place-items:center;
+  writing-mode:vertical-rl;text-orientation:upright;
+  font-family:var(--font-title);font-size:11.5px;font-weight:600;
+  letter-spacing:.12em;line-height:1;
+  color:rgba(166,59,42,.66);
+  border:2px solid rgba(166,59,42,.52);
+  border-radius:2px;
+  background:rgba(250,244,231,.16);
+  opacity:.95;pointer-events:none;z-index:5;
+  transform:rotate(-1.2deg);
+}
+@media (max-width:899px){
+  .hero.card::after{width:34px;height:34px;font-size:10px;right:12px;top:30%}
+}
+html[data-theme="dark"] .hero.card::after{
+  color:rgba(214,86,62,.72);
+  border-color:rgba(214,86,62,.55);
+  background:rgba(0,0,0,.18);
+}
 
 /* 分区题（小节标题）：题字 + 一道随字长的淡墨引线 */
 .sec-title{
   display:flex;align-items:center;gap:8px;
   font-family:var(--font-title);
-  font-size:14px;font-weight:600;letter-spacing:.24em;
+  font-size:var(--fs-row);font-weight:600;letter-spacing:.24em;
   color:var(--muted);
   margin:24px 0 12px;padding-left:2px;
 }
@@ -278,11 +366,24 @@ html[data-theme="dark"] .card::before{
   content:"";flex:1;height:1px;
   background:linear-gradient(90deg,var(--rule),transparent);
 }
+/* 3.18.2：背景有了山水，分组题会落在墨块上 —— 用纸色光晕把字从画里拔出来，
+   不改布局、不加底色块，只在字周围"描"一圈纸。 */
+.sec-title{
+  text-shadow:0 0 6px var(--paper),0 0 12px var(--paper),0 0 20px rgba(239,230,210,.85);
+}
 .sec-inline{
+  position:relative;
   display:flex;align-items:center;justify-content:space-between;
+  padding-left:12px;
   font-family:var(--font-title);
-  font-size:16px;font-weight:600;letter-spacing:.1em;color:var(--ink);
-  margin-bottom:16px;
+  font-size:var(--fs-lead);font-weight:600;letter-spacing:.08em;color:var(--ink);
+  margin-bottom:14px;
+}
+/* 朱线：题字左侧一段竖笔，取自古籍条目标记 */
+.sec-inline::before{
+  content:"";position:absolute;left:0;top:50%;transform:translateY(-50%);
+  width:3px;height:1.05em;border-radius:1px;
+  background:var(--seal);opacity:.78;
 }
 
 /* ── 可折叠卡片的题栏 ── */
@@ -335,14 +436,14 @@ html[data-theme="dark"] .card::before{
 .hero-info{display:flex;flex-direction:column;align-items:flex-start;position:relative;z-index:4;padding-right:6px}
 .hero-name{
   font-family:var(--font-title);
-  font-size:28px;font-weight:600;letter-spacing:.12em;line-height:1.25;
+  font-size:var(--fs-hero);font-weight:600;letter-spacing:.12em;line-height:1.22;
   color:#F6F0E2;
   text-shadow:0 2px 12px rgba(0,0,0,.55);
 }
 .hero-name.holding{opacity:.72;transform:scale(.97);transition:none}
 .hero-plate{
   display:inline-block;margin-top:8px;padding:2px 12px;
-  font-size:13px;font-weight:600;letter-spacing:.3em;
+  font-size:var(--fs-sm);font-weight:600;letter-spacing:.3em;
   background:rgba(46,107,91,.30);
   color:#CFE8DE;border:1px solid rgba(143,203,155,.42);
   border-radius:var(--radius-xs);
@@ -380,16 +481,16 @@ html[data-theme="dark"] .card::before{
 }
 .hm-val{
   font-family:var(--font-title);
-  font-size:30px;font-weight:600;line-height:1.1;letter-spacing:.04em;
+  font-size:var(--fs-num);font-weight:600;line-height:1.06;letter-spacing:.04em;
   color:#F6F0E2;
 }
-.hm-val em{font-size:12px;font-style:normal;font-weight:400;color:#B8AA8E;margin-left:2px;letter-spacing:0}
-.hm-key{font-size:12px;color:#A99B80;margin-top:4px;letter-spacing:.16em}
+.hm-val em{font-size:.40em;font-style:normal;font-weight:400;color:#B8AA8E;margin-left:2px;letter-spacing:0}
+.hm-key{font-size:var(--fs-sm);color:#A99B80;margin-top:4px;letter-spacing:.16em}
 .ac-live{
   margin-top:16px;padding-top:12px;
   border-top:1px solid rgba(244,238,224,.14);
   display:flex;justify-content:space-between;align-items:center;gap:8px;
-  font-size:12.5px;color:#B8AA8E;letter-spacing:.04em;
+  font-size:var(--fs-sm);color:#B8AA8E;letter-spacing:.04em;
 }
 .ac-live.on{color:#8FCB9B}
 .ac-live b{font-weight:600;color:inherit}
@@ -443,7 +544,7 @@ html[data-theme="dark"] .ctl:active{
   color:var(--muted);
 }
 .ctl-t{
-  font-size:13px;font-weight:500;letter-spacing:.08em;
+  font-size:var(--fs-sm);font-weight:500;letter-spacing:.08em;
   color:var(--ink);white-space:nowrap;line-height:1.3;
 }
 /* 功能色：只染图标，不铺满键面（避免刺眼、也符合"墨色为主"） */
@@ -469,12 +570,12 @@ html[data-theme="dark"] .ctl[data-act="start"] .ctl-svg{color:#E09A62}
 html[data-theme="dark"] .ctl[data-act="off"] .ctl-svg{color:#AE9AD0}
 .grid5 .ctl{min-height:84px;padding:14px 3px 11px;gap:7px}
 .grid5 .ctl-svg{width:26px;height:26px}
-.grid5 .ctl-t{font-size:12px;letter-spacing:.04em}
+.grid5 .ctl-t{font-size:var(--fs-fine);letter-spacing:.04em}
 
 /* ══════════════════════ 7. 空调卡 ══════════════════════ */
 .ac-card{padding:24px 20px}
 .ac-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px}
-.ac-title{font-family:var(--font-title);font-size:20px;font-weight:600;letter-spacing:.14em;color:var(--ink)}
+.ac-title{font-family:var(--font-title);font-size:var(--fs-h);font-weight:600;letter-spacing:.14em;color:var(--ink)}
 .ac-sub{font-size:12.5px;color:var(--sub);margin-top:4px;letter-spacing:.05em}
 .ac-temp{text-align:center;margin-bottom:16px}
 .ac-temp-val{
@@ -632,7 +733,7 @@ html[data-theme="dark"] input[type="range"]::-webkit-slider-thumb{
 .btn{
   min-height:52px;width:100%;
   display:flex;align-items:center;justify-content:center;
-  font-family:var(--font-title);font-size:16px;font-weight:600;letter-spacing:.16em;
+  font-family:var(--font-title);font-size:var(--fs-lead);font-weight:600;letter-spacing:.16em;
   border-radius:var(--radius-s);
   border:var(--line-w) solid var(--rule-2);
   background:var(--sheet-2);color:var(--ink);
@@ -656,8 +757,8 @@ html[data-theme="dark"] .btn-primary{
 /* 小方钮（chip） */
 .chip{
   display:inline-flex;align-items:center;justify-content:center;
-  min-height:40px;padding:0 16px;
-  font-family:var(--font-body);font-size:13.5px;letter-spacing:.08em;
+  min-height:48px;padding:0 16px;   /* 3.18.2：40 → 48，车机上手指按得准 */
+  font-family:var(--font-body);font-size:var(--fs-sm);letter-spacing:.08em;
   color:var(--muted);
   background:var(--sheet-2);
   border:var(--line-w) solid var(--rule);
@@ -720,7 +821,7 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb{background:var(--rule-2);backg
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
   min-height:60px;padding:6px 0;
   background:none;border:none;cursor:pointer;
-  font-family:var(--font-body);font-size:12px;letter-spacing:.12em;
+  font-family:var(--font-body);font-size:var(--fs-sm);letter-spacing:.12em;
   color:var(--sub);
   transition:color .3s var(--ease-ink),transform .22s var(--ease-press);
 }
@@ -811,10 +912,35 @@ html[data-theme="dark"] #toast,html[data-theme="dark"] .toast{
   border-bottom:1px dashed var(--rule);
 }
 .kv:last-child{border-bottom:none}
-.kv-k{font-size:14px;color:var(--muted);letter-spacing:.06em;flex:0 1 auto;min-width:0;
+.kv-k{font-size:var(--fs-row);color:var(--muted);letter-spacing:.06em;flex:0 1 auto;min-width:0;
       white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kv-v{font-size:14px;font-weight:600;color:var(--ink);text-align:right;max-width:60%;
+.kv-v{font-size:var(--fs-row);font-weight:600;color:var(--ink);text-align:right;max-width:60%;
       min-width:0;word-break:break-all;letter-spacing:.04em}
+
+/* ── 里程统计卡（行程页 / 能耗卡）：数字用宋体大字，标签散排小字 ──
+   3.18.2 起统一到字号阶梯，数字取最大一级，做成「碑刻上的字」的分量。 */
+.card.stat{
+  text-align:center;
+  padding:22px 14px 20px;
+  margin-bottom:0;
+}
+.stat-v{
+  font-family:var(--font-title);
+  font-size:var(--fs-num);
+  font-weight:600;line-height:1.04;
+  color:var(--ink);
+  letter-spacing:.02em;
+  font-variant-numeric:tabular-nums;
+  transition:color .3s var(--ease-ink);
+}
+.stat-v.long{font-size:var(--fs-h);line-height:1.28}
+.stat-k{
+  font-size:var(--fs-sm);
+  color:var(--muted);
+  margin-top:9px;letter-spacing:.16em;
+}
+/* 小卡只留左上朱角，右下折角省掉（格子太密，多一笔就碎） */
+.card.stat::after{display:none}
 
 .fld{
   display:flex;align-items:center;gap:12px;
@@ -822,7 +948,7 @@ html[data-theme="dark"] #toast,html[data-theme="dark"] .toast{
 }
 .fld:last-of-type{border-bottom:none}
 .fld > span{
-  flex:none;width:88px;font-size:13.5px;color:var(--muted);letter-spacing:.05em;
+  flex:none;width:92px;font-size:var(--fs-row);color:var(--muted);letter-spacing:.05em;
 }
 .fld input,.fld select{flex:1;min-width:0}
 
@@ -898,7 +1024,7 @@ html[data-theme="dark"] .page.active{animation:pageGlow .46s var(--ease-ink) bot
 /* ══════════════════════ 18. 版本行 ══════════════════════ */
 #appVer{
   font-family:var(--font-body) !important;
-  font-size:11px !important;
+  font-size:var(--fs-fine) !important;
   letter-spacing:.18em !important;
   color:var(--sub) !important;
   padding:6px 0 8px !important;
@@ -909,7 +1035,6 @@ html[data-theme="dark"] .page.active{animation:pageGlow .46s var(--ease-ink) bot
 
 /* ══════════════════════ 19. 大屏（车机横屏）兜底 ══════════════════════ */
 @media (min-width:900px){
-  body{font-size:17px}
   .app{
     display:grid;
     grid-template-columns:108px minmax(0,1fr);
@@ -917,8 +1042,6 @@ html[data-theme="dark"] .page.active{animation:pageGlow .46s var(--ease-ink) bot
     grid-template-areas:"nav top" "nav content" "nav ver";
   }
   .topbar{grid-area:top;padding:20px 32px 16px}
-  .tb-title{font-size:26px}
-  .tb-sub{font-size:14px}
   .content{grid-area:content;padding:24px 32px 32px;columns:auto}
   #appVer{grid-area:ver}
   .navbar{
@@ -926,7 +1049,7 @@ html[data-theme="dark"] .page.active{animation:pageGlow .46s var(--ease-ink) bot
     display:flex;flex-direction:column;justify-content:flex-start;gap:8px;
     padding:16px 12px;border-top:none;border-right:1px solid var(--rule);
   }
-  .nav-item{width:84px;height:84px;min-height:84px;font-size:13px}
+  .nav-item{width:88px;height:88px;min-height:88px}
   .nav-item svg{width:26px;height:26px}
   .nav-item.active::after{bottom:8px}
   .page.active{
@@ -934,14 +1057,39 @@ html[data-theme="dark"] .page.active{animation:pageGlow .46s var(--ease-ink) bot
     gap:16px;align-items:start;
   }
   .page.active > .hero{grid-column:1 / -1}
+  /* ★ 3.18.2：分组题（车控 / 车况详情）在 2 列网格里会单独掉进左列，
+       而它的内容跑到右列 —— 标题和内容被山水隔开，读起来是断的。
+       这里让「题 + 紧随其后的内容」横跨整行，顺序就顺了。 */
+  .page.active > .sec-title{grid-column:1 / -1;margin:18px 0 10px}
+  .page.active > .sec-title + .grid4,
+  .page.active > .sec-title + .grid5,
+  .page.active > .sec-title + .card{grid-column:1 / -1}
+  /* 车控键横跨整行时不准被拉成 340px 的扁条：改为自适应等分，
+     一行排完，每枚约 170px —— 车机上手指够得着，也不再空。 */
+  .page.active > .sec-title + .grid4{
+    grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+  }
+  .page.active > .sec-title + .grid5{
+    grid-template-columns:repeat(auto-fit,minmax(132px,1fr));
+  }
   .card{margin-bottom:0}
   .hero-body{padding:24px 50% 20px 32px;
     background:linear-gradient(100deg,rgba(18,14,10,.96) 0%,rgba(18,14,10,.92) 40%,rgba(18,14,10,.55) 58%,rgba(18,14,10,0) 80%);}
-  .hero-name{font-size:32px}
-  .hm-val{font-size:40px}
   .ctl{min-height:104px}
   .ctl-svg{width:34px;height:34px}
   #page-settings.active,#page-account.active,#page-trips.active{display:block;columns:2;column-gap:16px}
+  /* ★ 3.18.2：行程页的里程四卡是整页的"头"，必须横跨两栏；
+       否则跟着 columns 流动会被挤进左栏，右栏的「本地采样记录」反倒在上面。 */
+  #page-trips.active > #tripStats{
+    column-span:all;
+    grid-template-columns:repeat(4,minmax(0,1fr));
+    margin-bottom:18px;
+  }
+  /* 分组题也要横跨：否则「本地采样记录」留在左栏，它那张卡却流到右栏，
+     标题和内容又是分家的。break-after:avoid 保证标题不和它的卡被拆开。 */
+  #page-trips.active > .sec-title{
+    column-span:all;break-after:avoid;margin:0 0 10px;
+  }
   #page-settings.active > .card,#page-account.active > .card,#page-trips.active > .card{
     break-inside:avoid;margin:0 0 16px;
   }
@@ -974,10 +1122,12 @@ html[data-theme="light"] .hero-bg{background:linear-gradient(160deg,#E9DFC8,#D9C
 html[data-theme="light"] .hero-bg::after{
   background:
     /* ① 左侧：浓一点的纸雾，给车名 / 车牌 / 胶囊干净的底 */
-    linear-gradient(100deg,rgba(239,230,210,.965) 0%,rgba(239,230,210,.86) 30%,rgba(239,230,210,.10) 54%,rgba(239,230,210,0) 70%),
+    linear-gradient(100deg,rgba(239,230,210,.94) 0%,rgba(239,230,210,.74) 28%,rgba(239,230,210,.08) 52%,rgba(239,230,210,0) 70%),
     /* ② 底部：一条横向纸带，把四个指标数字下面的车漆压干净 */
-    linear-gradient(0deg,rgba(243,235,217,.95) 0%,rgba(243,235,217,.80) 30%,
-                   rgba(243,235,217,.34) 52%,rgba(243,235,217,0) 76%);
+    linear-gradient(0deg,rgba(243,235,217,.92) 0%,rgba(243,235,217,.72) 30%,
+                   rgba(243,235,217,.28) 52%,rgba(243,235,217,0) 76%),
+    /* ③ 暗角：白车压在米白底上会「化掉」，四角收一点墨，轮廓就出来了 */
+    radial-gradient(ellipse 74% 96% at 72% 44%,rgba(88,72,44,0) 34%,rgba(88,72,44,.16) 100%);
 }
 html[data-theme="light"] .hero-body{
   background:linear-gradient(180deg,rgba(239,230,210,.10) 0%,rgba(239,230,210,.55) 44%,rgba(243,235,217,.96) 100%);
