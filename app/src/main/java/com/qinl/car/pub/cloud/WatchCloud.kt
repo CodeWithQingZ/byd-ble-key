@@ -63,7 +63,12 @@ object WatchCloud {
         "trunk_open" to "OPENTRUNK",
         "trunk_close" to "CLOSETRUNK",
         "booking_air" to "BOOKINGAIR",
-        "BOOKINGAIR" to "BOOKINGAIR"
+        "BOOKINGAIR" to "BOOKINGAIR",
+        // ★★★ 3.22.03（用户「检查方向盘加热 座椅功能 是否也对齐了」）：
+        //   **扫码域原来根本没有这一条** —— 备车发 seat_climate 时直接抛
+        //   「不支持的指令」，冬季座椅加热 / 方向盘加热、夏季座椅通风一直全废。
+        "seat_climate" to "VENTILATIONHEATING",
+        "seat" to "VENTILATIONHEATING"
     )
 
     /** 门锁/关空调用的全 0 控制参数（对齐官方 executeWatchCloudControl 的 WatchControlParamsMap 默认构造）。 */
@@ -92,21 +97,114 @@ object WatchCloud {
      * @param tempC 目标温度 17~33（官方强校验范围，超范围抛 IllegalArgumentException）
      * @param airType vehicleBasic.airType（空 → remoteMode=0）
      */
-    fun airParams(tempC: Int, airType: String): String {
+    /**
+     * ★★★ 3.22.03：座椅 / 方向盘参数（`VENTILATIONHEATING`），逐字段照 pyBYD
+     * `models/control.py: SeatClimateParams`。
+     *
+     * 三条硬规矩（不照做就会被云端判非法）：
+     *   ① **必须整包下发** —— 所有座位字段一次带全，漏一个就拒；
+     *   ② 命令档位与状态回读**方向相反**：`1=高 2=低 3=关`，`0` = 该车无此功能；
+     *   ③ `chairType` 指定本次改哪个座位："1"主驾 / "2"副驾 / "5"方向盘，`remoteMode` 恒为 1。
+     *
+     * 方向盘只有 **开/关**（1=开 3=关），没有高低档 —— 前端传 2（低）也按开处理。
+     */
+    private fun seatParams(args: Map<String, String>): String {
+        /* ★ 3.22.04：**区分「没传」和「传了 0」**。
+           没传 ⇒ 用参考实现的默认值（加热 3=关、通风 0=不参与）；
+           传了 0 ⇒ 原样发 0，意思是"这一路别动"——方向盘那条命令靠它避免顺手关掉主驾座椅。 */
+        fun a(k: String): Int? = args[k]?.trim()?.toIntOrNull()?.coerceIn(0, 3)
+        fun v(k: String): Int = a(k) ?: 0
+        val chair = args["chairType"]?.trim()?.takeIf { it.isNotEmpty() } ?: "1"
+        /* ★★★ 3.22.04（用户 diag-20261110：「**座椅通风测试是加热**」「加热档位不可靠」）：
+           这里原来把「没指定的通道」一律填 **3（关）**，而两个公开实现都不是这么写的 ——
+
+             pyBYD `SeatClimateParams`（src/pybyd/models/control.py:408）
+               main_heat=3, **main_ventilation=0**, copilot_heat=3, **copilot_ventilation=0**
+             BydAutoLock `SeatClimateParams`（model/SeatClimateParams.java）
+               mainHeat=3, **mainVentilation=0**, copilotHeat=3, **copilotVentilation=0**
+
+           两个独立实现**都**给通风通道默认 0、给加热通道默认 3。语义分工很清楚：
+             · **3 = 明确关掉这一路**
+             · **0 = 这一路不参与本次动作（N/A / no action）**
+           pyBYD 的 `to_command_level()` 对无数据项也明确返回 0，注释写的就是 "no action"。
+
+           我们发成 3，等于每次动通风时都顺手对加热发一句"关"，而 0/3 在**这台车**上到底怎么解释
+           并没有实车核对过 —— 用户看到的就是"点通风、座椅在加热"，以及"档位忽高忽低"。
+           现在按两个参考实现统一：**没选的通道发 0，不替车机做决定**。 */
+        return JSONObject().apply {
+            put("chairType", chair)
+            put("remoteMode", 1)
+            put("mainHeat", a("heat") ?: 3)
+            put("mainVentilation", a("vent") ?: 0)
+            put("copilotHeat", a("copilotHeat") ?: 3)
+            put("copilotVentilation", a("copilotVent") ?: 0)
+            put("lrSeatHeatState", v("lrHeat"))
+            put("lrSeatVentilationState", v("lrVent"))
+            put("rrSeatHeatState", v("rrHeat"))
+            put("rrSeatVentilationState", v("rrVent"))
+            put("steeringWheelHeatState", if (v("swHeat") > 0) 1 else 3)
+        }.toString()
+    }
+
+    /** 分钟数 → 官方时长档位码：1=10min 2=15 3=20 4=25 5=30（不足 10 按 10 算）。 */
+    fun spanCode(minutes: Int): Int = when {
+        minutes <= 10 -> 1
+        minutes <= 15 -> 2
+        minutes <= 20 -> 3
+        minutes <= 25 -> 4
+        else -> 5
+    }
+
+    /**
+     * ★★★ 3.22.02（用户「去查阅资料，网上去找」→ 查到 pyBYD 的实车验证实现）：
+     *
+     * 参数集换成 pyBYD（github.com/jkaberg/pyBYD, `models/control.py: ClimateStartParams`）
+     * **实车验证过**的那一套，而不是从手表 App 手抄的 17 字段：
+     *
+     *     mainSettingTemp / copilotSettingTemp / cycleMode / remoteMode /
+     *     timeSpan / airAccuracy / airConditioningMode / airSet
+     *
+     * 三处关键修正：
+     *   ① **键名 `cycleMode`，不是 `circleMode`**。手表域抄来的那个键云端**根本不认**，
+     *      所以循环从上线到现在一直是"原样不动"（看起来永远内循环）。
+     *      取值：**1 = 外循环（fresh），2 = 内循环（recirculate）**。
+     *   ② **`airSet` 必须显式给 null**（remoteMode=4 即时开启时）。pyBYD 原话：
+     *      "Immediate mode requires airSet: null in the payload."
+     *   ③ `timeSpan` 1~5 = 10/15/20/25/30 分钟（`_DURATION_TO_CODE`，与 3.21.98 一致）。
+     *
+     * 温度仍按 ℃-16（本车 17~33 对应档位 1~17），这一段 3.21.96 已实车验证生效，不动。
+     *
+     * @param tempC     目标温度 17~33
+     * @param airType   vehicleBasic.airType（保留入参，当前参数集不再依赖它）
+     * @param minutes   时长分钟数（10/15/20/25/30），转成 timeSpan 档位码
+     * @param cycleMode 1=外循环 / 2=内循环（前端 Params.cycle 同口径）
+     */
+    fun airParams(tempC: Int, airType: String, minutes: Int = 1, cycleMode: Int = 2): String {
         val t = tempC.coerceIn(AIR_TEMP_MIN, AIR_TEMP_MAX)
         val delta = t - 16
-        val remoteMode = when (airType.trim()) {
-            "3" -> 4
-            "4" -> 5
-            else -> 0
-        }
+        val cyc = if (cycleMode == 1) 1 else 2
         return JSONObject().apply {
-            put("acSwitch", 0); put("airControl", 0); put("airDefrost", 0)
-            put("airFastTempDown", 0); put("airFastTempUp", 0); put("airVentilate", 0)
-            put("circleMode", 0); put("copilotSettingTemp", delta); put("copilotVentilation", 0)
-            put("defrost", 0); put("mainSettingTemp", delta); put("mainVentilation", 0)
-            put("remoteMode", remoteMode); put("timeSpan", 1); put("ventilate", 0)
-            put("windLevel", 0); put("windMode", 0)
+            put("mainSettingTemp", delta)
+            put("copilotSettingTemp", delta)
+            /* ★★★ 3.23.37（用户 2026-11-13：「空调内外循环 之前有一版是确定能调了 现在又调不了」）
+           ── **循环字段同时发两个键**。
+           原因：这个字段在两份参考实现里**名字不同**，而我们在两者之间来回摆过两次：
+             · 官方 `WatchControlParamsMap`（扫码/watch 域，就是本文件 [ZERO_PARAMS] 照拄的那份）：**circleMode**，0=内 / 1=外
+               —— 3.22.00 用的就是它，当时用户实车反馈「能调」。
+             · pyBYD `ClimateStartParams`（**账号域**参考实现）：**cycleMode**，1=外 / 2=内
+               —— 3.22.02 改成了它，从此内外循环又调不了。
+           两次都是「换掉另一个」，于是一定有一次是错的。两个键**表达同一个意图、方向不冲突**
+           （外：circleMode=1 / cycleMode=1；内：circleMode=0 / cycleMode=2），
+           云端不认识的键会被忽略 ⇒ **两个都发，哪个真管用都能生效**。
+           ⚠ 3.21.93 曾说「多塞字段会让整包被判非法」—— 那一次的真因是 `timeSpan=20` 超出 1~5 档位（见
+             BydCar.acParams 的注释），不是多了一个键。档位码已修，这里不再担心。 */
+        put("circleMode", if (cyc == 1) 1 else 0)
+        put("cycleMode", cyc)
+            put("remoteMode", 4)
+            put("timeSpan", spanCode(minutes))
+            put("airAccuracy", 1)
+            put("airConditioningMode", 1)
+            put("airSet", JSONObject.NULL)
         }.toString()
     }
 
@@ -117,6 +215,18 @@ object WatchCloud {
     /** 云控结果轮询：最多 10 轮 × 1.5s（官方同参）。 */
     private const val CTRL_POLL = 10
     private const val CTRL_GAP_MS = 1500L
+
+    /**
+     * ★★★ 3.20.38（用户 2026-10-27 三个诊断包定案）：**车况点多「多旧」就不算数**。
+     *
+     * `time == 0` 只代表「车机从来没把数推上云」，**拦不住陈旧快照**。
+     * 实证 diag-20261027-191114：19:10:18 拿到的 `time=1793098742` = **18:59:02**，滞后 11 分 16 秒，
+     * 里面 `leftFrontDoor=0` 是十几分钟前的门 —— 拿它判"门没开"纯属瞎判。
+     *
+     * 正常情况 `vehicleRealTimeRequest` 触发后 1~3 秒车机就推上来了（实测 time 与实际时间
+     * 相差 0~1 秒），30 秒足够宽松；超了就是云端把旧缓存当结果返回。
+     */
+    private const val DOOR_STALE_SEC = 30L
 
     /** 串号有效期（内存持有；过期后下次云控自动重新触发车况取新串号）。 */
     private const val SERIAL_TTL_MS = 10 * 60 * 1000L
@@ -222,35 +332,80 @@ object WatchCloud {
      *
      * @throws WatchApiError 会话缺失 / 通道不可用 / 云端拒绝 / 轮询超时
      */
-    suspend fun brief(): Map<String, Any?> = withContext(Dispatchers.IO) {
+    suspend fun brief(
+        minTimeMs: Long = 0L,
+        pollMax: Int = RT_POLL,
+    ): Map<String, Any?> = withContext(Dispatchers.IO) {
         val (c, vin, vb) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
         val version = c.appVersion ?: WatchApiClient.WATCH_APP_VERSION
+        val maxPoll = pollMax.coerceAtLeast(1)
 
         // ① 触发（拿 requestSerial）
-        val first = netWrap("车况触发") {
+        var serial = netWrap("车况触发") {
             c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
-        }
-        val serial = first.optString("requestSerial", "")
-        if (serial.isEmpty()) {
-            AppLog.add("[$TAG] 车况触发没回 requestSerial：" + first.toString().take(200))
-            throw WatchApiError("云端没回车况串号（requestSerial）")
-        }
+        }.also {
+            if (it.optString("requestSerial", "").isEmpty()) {
+                AppLog.add("[$TAG] 车况触发没回 requestSerial：" + it.toString().take(200))
+            }
+        }.optString("requestSerial", "")
+        if (serial.isEmpty()) throw WatchApiError("云端没回车况串号（requestSerial）")
         rememberSerial(serial)
 
-        // ② 同串号轮询：time==0/null = 车机还没把数推上来（等 1.2s 再问）
+        /* ② 轮询：time==0/null = 车机还没把数推上来（等 1.2s 再问）
+         *
+         * ★★★ 3.20.45（用户 2026-10-28「不要和上次一样，云端重复拉取，读取的是第一次的缓存。
+         *   每次都拉新的」）—— 新增**新鲜度闸** [minTimeMs]：
+         *
+         *   实测（PLATE_0003 10-28 16:40）：锁车帧 16:40:27 写出，车机当秒 0x3D 已报四门锁=2，
+         *   而 16:40:28 拿到的云端车况 `time` 还是锁车**之前**那一条 ⇒ `locked=false`
+         *   ⇒ 判"蓝牙锁车失败"，白补发一次云端，直到 16:40:35 云端才追上。
+         *
+         *   根因与 3.20.38「拉门判据」完全同源：`vehicleRealTimeResult` 返回的是**该
+         *   requestSerial 对应的那一份快照**，不是「当前最新」。车机还没推新数据时，
+         *   新串号拿回来的仍是旧快照（`time` 非 0，所以旧代码 `!tZero` 直接收下）。
+         *
+         *   现在：`time` 早于调用方要求时刻 ⇒ **丢弃 + 换新串号重新触发**，不采信、不返回。
+         *   这样每次 `brief()` 拿到的都必然是「本次触发之后车机真推上来的」那一份。
+         *
+         *   ⚠ 默认 `minTimeMs = 0` ⇒ 老调用方行为完全不变（不启用闸门）。
+         */
         var data: JSONObject? = null
-        for (i in 0 until RT_POLL) {
+        var staleDropped = 0
+        for (i in 0 until maxPoll) {
             val r = netWrap("车况轮询") {
                 c.vehicleRealTimeResult(
                     vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
                 )
             }
-            val t = r.opt("time")
-            val tZero = t == null || (t.toString().toLongOrNull() ?: 0L) == 0L
-            if (!tZero) { data = r; break }
-            if (i < RT_POLL - 1) delay(RT_GAP_MS)
+            val tRaw = r.opt("time")
+            val tv = (tRaw as? Number)?.toLong()
+                ?: tRaw?.toString()?.trim()?.toLongOrNull() ?: 0L
+            if (tv == 0L) {
+                if (i < maxPoll - 1) delay(RT_GAP_MS)
+                continue
+            }
+            if (minTimeMs > 0L && tv * 1000L < minTimeMs) {
+                staleDropped++
+                AppLog.add(
+                    "[$TAG] 车况第 ${i + 1}/$maxPoll 次：快照 time=$tv 早于要求 " +
+                        "${minTimeMs / 1000}（滞后 ${(System.currentTimeMillis() - tv * 1000L) / 1000}s）" +
+                        "→ 陈旧，丢弃并换新串号重触发"
+                )
+                val s2 = try {
+                    netWrap("车况重触发") {
+                        c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+                    }.optString("requestSerial", "")
+                } catch (_: Throwable) { "" }
+                if (s2.isNotEmpty()) { serial = s2; rememberSerial(s2) }
+                if (i < maxPoll - 1) delay(RT_GAP_MS)
+                continue
+            }
+            data = r; break
         }
-        if (data == null) throw WatchApiError("车况轮询超时（车机未上报，请稍后重试）")
+        if (data == null) throw WatchApiError(
+            if (staleDropped > 0) "车况全是陈旧快照（丢弃 $staleDropped 次，车机还没推新数据上来）"
+            else "车况轮询超时（车机未上报，请稍后重试）"
+        )
 
         // ③ 空调/座舱快照（对齐账户线 fetchHvac：realtime 不推空调，必须单独拉）。
         //    失败不阻断主体车况（hvac=null → 空调组显示「未上报」，不编数据）。
@@ -273,6 +428,65 @@ object WatchCloud {
         com.qinl.car.pub.byd.BydLocal.toAppBrief(raw, hvacMap)
     }
 
+    /**
+     * ★★★ 3.22.21：**等车况到达目标状态**（扫码线版，与 [com.qinl.car.pub.byd.BydLocal.awaitState] 同义）。
+     *
+     * ## 为什么需要它
+     *
+     * `CloudLockChain` 有三处「等熄火 / 等锁上」，一直调的是 `BydLocal.awaitState`（账号域
+     * `withSession`）。扫码用户一进那里就抛 `NotConfigured`，被 `catch` 成 false ——
+     * 表现就是「锁车复核永远说没锁上 → 幂等重发 → 还是没锁上 → 报『车辆未执行』」，
+     * 而车其实早就锁好了。
+     *
+     * ## 实现差异（有意为之，不是偷懒）
+     *
+     * 账号线有独立的 realtime 端点，能"触发一次 + 每秒问同一串号"，一秒一次很轻。
+     * 扫码线没有等价的轻量端点 —— 只能整份 [brief] 重取（触发 + 轮询 + 空调快照）。
+     * 所以这里**把 [intervalMs] 当最小间隔**，且**首次立刻取一次**（多数场景首帧就达标，
+     * 一秒都不多花），只有没达标才进循环。
+     *
+     * ★ 新鲜度闸：每轮传 `minTimeMs = 本次调用开始时刻 - 2s`。
+     *   减 2 秒是因为车机把数推上云的时刻通常比我们发指令早一点点；
+     *   不减的话，锁车那一秒的快照会卡在闸门外，白白多轮一轮。
+     *
+     * @param what      "off"(熄火) / "ac_off"(关空调) / "windows"(关车窗) / "lock"(锁车)
+     * @return true=已达成；false=超时未达成
+     * @throws WatchApiError 本机没有扫码会话（与 [brief] 一致，调用方自行 catch）
+     */
+    suspend fun awaitState(
+        what: String,
+        timeoutMs: Long = 10_000L,
+        intervalMs: Long = 1_000L
+    ): Boolean = withContext(Dispatchers.IO) {
+        // 会话缺失是永久性失败 —— 在开跑前就抛，而不是空转到超时再返回 false，
+        // 让上层能区分「复查失败(null)」和「确认未达成(false)」（CloudLockChain 依赖这个区分）。
+        if (!hasSession()) throw WatchApiError("本机没有可用的扫码授权记录")
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var first = true
+        do {
+            if (!first) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0L) return@withContext false
+                delay(minOf(intervalMs, left))
+            }
+            first = false
+
+            val b = try {
+                // pollMax=2：只取最新一份，不为了"等齐"耗掉整个超时窗
+                brief(minTimeMs = System.currentTimeMillis() - 2_000L, pollMax = 2)
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (b != null && com.qinl.car.pub.byd.BydLocal.stateReached(what, b)) {
+                return@withContext true
+            }
+        } while (System.currentTimeMillis() < deadline)
+
+        false
+    }
+
     /** JSONObject → 扁平 Map（toAppBrief 的 hvac 形参就是扁平 Map）。 */
     private fun jsonToMap(o: JSONObject): Map<String, Any?> {
         val m = HashMap<String, Any?>()
@@ -282,6 +496,189 @@ object WatchCloud {
             m[k] = o.opt(k)
         }
         return m
+    }
+
+    /**
+     * ★★★ 用户 2026-10-26（诊断 `diag-20261026-235333` 定位）：**「拉门上电」的云端判据**。
+     *
+     * ## 为什么必须放在扫码线（这条注释是本功能唯一的成因记录，别再挪回账户线）
+     * 3.20.26 第一版把它写成了 `BydLocal.awaitDriverDoorOpen()`（账户域 `withSession`）。
+     * 而本 App 的产品前提就是**不要比亚迪账号密码**、只有扫码会话（3.16.32 定案）。
+     * 现场日志铁证（PLATE_0001 / 02:00:00:00:00:01）：
+     *   · `拉门上电：云端判据异常：还没填比亚迪账号 / 密码` × 6 次，每次都 `云端 0 次都没读到…`；
+     *   · 同一分钟里 `[WatchCloud] 车况 OK：106 字段` —— **扫码线本来就是通的**。
+     * ⇒ 不是轮询写错，是**通道选错**：一条永远走不通的路，功能等于不存在。
+     * 这与 3.16.32 给「临时下车判熄火」修的坑一字不差，结论照抄：只走扫码线。
+     *
+     * ## 它做什么
+     *   ① `vehicleRealTimeRequest` 触发、拿 requestSerial；**每采到一份有效快照就重新触发一次**；
+     *   ② 每 [intervalMs] 一次 `vehicleRealTimeResult`，最多 [maxPolls] 次；
+     *      ★ 3.20.31（用户 2026-10-27「窗口期 60 秒」）：调用方传的是
+     *      `BleRuntime.doorStartCloudMaxPolls()`（按 60s 窗算出来的 **60 次**），
+     *      不再是写死的 5 次 —— 5 次只覆盖 8 秒，人还没走到车门窗就关了。
+     *   ③ 读到 `leftFrontDoor == 1`（主驾驶门开）立即返回，
+     *      同一条报文的 `powerGear == 3` 一并带回 —— 调用方据此保住
+     *      「车已上电就不再补发 0x02」的安全闸，云端判据不能成为绕过它的后门。
+     *
+     * ## ★★★ 3.20.38（用户 2026-10-27，三个诊断包定案）：**60 次轮询其实只采样 1 次**
+     *
+     * 病灶（3.20.37 及以前）：只在上边触发**一次** request，拿到一个串号后，
+     * 后面 60 次 `vehicleRealTimeResult` **全查同一个串号**。
+     * 而 fact（diag-20261027-192238 量化）：19:20:05 布防 → 19:20:47 才出现下一个 request，
+     * **42 秒里 request 发了 0 次、result 打了 40 次**。
+     * 云端对同一个串号返回的是**那一次的快照**，不会因为多问几遍就变新 ⇒
+     * 采样点只有布防后那 1 秒（人还在 -60 没到车门，门当然关着），
+     * 之后人拉门 / 上车 / 上电的 44 秒**一次也没采到**。
+     *
+     * 对照（同一个包，同一小时）：`getStatusNow` 走同一条云端接口、但它**每次都重新 request** ——
+     * 19:19:08 `powerGear=3` → 19:19:13 `powerGear=1`，**5 秒就抓到**。
+     * ⇒ 不是云端抓不到瞬时事件，是我们自己没再去问。
+     *
+     * 修法：**每采到一份有效快照就把串号作废、下一轮重新触发**（`needNewSerial`）。
+     * 节奏变成「触发 → 查到值 → 触发 → 查到值」，60 次窗 ⇒ 约 30 次真采样（每 2 秒一次）。
+     * 顺带把 `time` 换算成**数据龄**打进日志，并加 [DOOR_STALE_SEC] 新鲜度闸。
+     *
+     * ## 字段口径（与账户线同源，权威 pybyd_china `models/realtime.py`）
+     *   · `leftFrontDoor`：0=关 / 1=开 / -1=未上报；
+     *   · `leftFrontDoorLock`：1=未锁 / 2=已锁（解锁后仍是 2 ⇒ 云端没刷新，door 值不可信）；
+     *   · `powerGear`：3 = ON（已上电）；
+     *   · `time`：车机把数推上云的时刻（秒级 epoch）。`0` = 还没推上来；
+     *     与当前时间差 = **数据龄**，超过 [DOOR_STALE_SEC] 一律不采信（陈旧快照）。
+     *
+     * ⚠ 读不到只如实返回 `open=false` + 实际读了几次，**不替调用方断言"没人拉门"**
+     *   （可能是没扫码会话 / 车机没上报 / 云端给旧缓存 / 真没拉）。整窗结束时另打一行
+     *   「采信 N 次 / 陈旧 M 次 / 触发 K 次串号」，让下一次排查一眼看出是哪一种。
+     */
+    suspend fun awaitDriverDoorOpen(
+        maxPolls: Int = 5,
+        intervalMs: Long = 1_000L
+    ): com.qinl.car.pub.byd.BydLocal.DoorProbeResult = withContext(Dispatchers.IO) {
+        val (c, vin, vb) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
+        val version = c.appVersion ?: WatchApiClient.WATCH_APP_VERSION
+
+        fun intOf(m: Map<String, Any?>, k: String): Int? {
+            val v = m[k] ?: return null
+            return (v as? Number)?.toInt() ?: v.toString().trim().toIntOrNull()
+        }
+
+        var serial = ""
+        var needNewSerial = true
+        var poll = 0
+        var reqOk = 0
+        var freshPolls = 0
+        var stalePolls = 0
+        var lastPowered: Boolean? = null
+        var lastDoor: Int? = null
+        var lastLock: Int? = null
+
+        fun msgOf(e: Throwable) = e.message?.take(70) ?: e.javaClass.simpleName
+
+        while (poll < maxPolls) {
+            if (poll > 0) delay(intervalMs)
+            poll++
+
+            /* ① 换串号（3.20.38 核心）：
+               `vehicleRealTimeResult` 返回的是**该 requestSerial 对应的那一份快照**，
+               不是「当前最新」。3.20.37 及以前只在开头 request 一次、后面 60 次全查同一个串号
+               ⇒ 60 次"轮询"实质只有 1 次采样（实测见下方 3.20.38 注释）。
+               现在：拿到一次有效值就立刻换新串号，每次采样都是新触发出来的。 */
+            if (needNewSerial) {
+                val got = try {
+                    netWrap("拉门判据·触发") {
+                        c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+                    }.optString("requestSerial", "")
+                } catch (e: Throwable) {
+                    AppLog.add("[$TAG] 拉门判据·第 $poll 次触发失败：${msgOf(e)}")
+                    ""
+                }
+                if (got.isNotEmpty()) {
+                    serial = got
+                    needNewSerial = false
+                    reqOk++
+                } else if (serial.isEmpty()) {
+                    continue   // 一个串号都没有，这一轮没法查
+                }
+            }
+
+            /* ② 读这份串号的结果。刚触发的那一次多半还是 time=0（车机还没推上来），
+               下一轮再查同一个串号即可 —— 不浪费轮次，也不重复触发。 */
+            val r = try {
+                netWrap("拉门判据·轮询") {
+                    c.vehicleRealTimeResult(
+                        vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
+                    )
+                }
+            } catch (e: Throwable) {
+                // 单次失败不打断整条判据：还有下一次机会（最常见是息屏瞬间的 DNS/超时）
+                AppLog.add("[$TAG] 拉门判据·第 $poll 次取车况失败：${msgOf(e)}")
+                continue
+            }
+            val m = jsonToMap(r)
+            val t = (m["time"] as? Number)?.toLong()
+                ?: m["time"]?.toString()?.trim()?.toLongOrNull() ?: 0L
+            if (t == 0L) {
+                // 不每轮打：一窗 60 次会刷满诊断包
+                if (poll <= 3 || poll % 10 == 0) {
+                    AppLog.add("[$TAG] 拉门判据·第 $poll 次：车机还没把数推上云（time=0）→ 不采信")
+                }
+                continue
+            }
+
+            val ageSec = System.currentTimeMillis() / 1000 - t
+            val d = intOf(m, "leftFrontDoor")
+            val lk = intOf(m, "leftFrontDoorLock")
+            val pg = intOf(m, "powerGear")
+            val pw = pg?.let { it == 3 }
+            if (pg != null) lastPowered = pw
+
+            /* ③ 新鲜度闸（3.20.38 新增）：`time != 0` 只能证明「车机曾把数推上云」，
+               **拦不住陈旧快照** —— diag-20261027-191114 实证 19:10:18 拿到的
+               `time=1793098742` 是 18:59:02 的数据，滞后 11 分 16 秒。
+               这种数据里的 door=0 毫无意义，必须丢掉并重新触发。 */
+            if (ageSec > DOOR_STALE_SEC) {
+                stalePolls++
+                if (stalePolls == 1 || poll == maxPolls || poll % 10 == 0) {
+                    AppLog.add(
+                        "[$TAG] 拉门判据·第 $poll/$maxPolls 次：读到 ${ageSec}s 前的陈旧快照" +
+                            "（门=$d 锁=$lk 上电=$pg）→ 不采信，重新触发"
+                    )
+                }
+                needNewSerial = true
+                continue
+            }
+            freshPolls++
+
+            if (d == 1) {
+                AppLog.add(
+                    "[$TAG] 拉门判据·第 $poll 次：leftFrontDoor=1（主驾驶门开）→ 命中" +
+                        "｜上电=$pg 锁=$lk 数据龄=${ageSec}s 串号=${serial.take(8)}…"
+                )
+                return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(true, pw, poll)
+            }
+
+            /* ★★★ 3.20.31（用户 2026-10-27 窗口 60 秒）：**不能每轮都打一行**
+               （一次解锁就刷 57 行日志，诊断包会被灌满）。
+               只在三种时机落笔：第 1 次 / 读到值变了 / 每 10 轮一条进度。
+               ★ 3.20.38：值变了要把锁位一起带上 —— 解锁后 `leftFrontDoorLock` 该从 2 变 1，
+                 不变说明云端压根没刷新（这是判断"真没开门"还是"数据没来"的唯一依据）。 */
+            val changed = lastDoor != d || lastLock != lk
+            if (poll == 1 || changed || poll % 10 == 0) {
+                AppLog.add(
+                    "[$TAG] 拉门判据·第 $poll/$maxPolls 次：" +
+                        (if (d == null) "leftFrontDoor 字段缺失" else "leftFrontDoor=$d（不是 1）") +
+                        " 锁=$lk 上电=$pg 数据龄=${ageSec}s" +
+                        (if (poll % 10 == 0 && !changed) "（窗内继续等）" else "")
+                )
+            }
+            lastDoor = d
+            lastLock = lk
+            needNewSerial = true   // 这份快照已经用过了，下一轮换新的
+        }
+        AppLog.add(
+            "[$TAG] 拉门判据·整窗结束：${poll} 次里采信 $freshPolls 次（陈旧 $stalePolls 次）" +
+                "，共触发 $reqOk 次串号"
+        )
+        com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, lastPowered, poll)
     }
 
     /** 把扫码会话里的车牌/车型写进 CredentialManager（账户线同键；为空才写，避免互踩）。
@@ -507,12 +904,34 @@ object WatchCloud {
 
             // 控制参数：空调开=温度参数集，其余=全零
             val params = if (type == "OPENAIR") {
-                val rawTemp = args["temp"]?.trim()?.toIntOrNull()
+                /* ★★★ 3.21.96：原来只有 `toIntOrNull()` —— 传进来 "28.0"（Double.toString）
+                   就解析失败静默回落 22℃，车机怎么都是 22。现在先按整数解，解不动再按小数解，
+                   仍然解不动才用默认值，并且**一定留一行日志**，不再默默吞掉。 */
+                val rawText = args["temp"]?.trim().orEmpty()
+                val rawTemp = rawText.toIntOrNull()
+                    ?: rawText.toDoubleOrNull()?.let { Math.round(it).toInt() }
                 val temp = rawTemp?.coerceIn(AIR_TEMP_MIN, AIR_TEMP_MAX) ?: 22
-                if (rawTemp != null && rawTemp !in AIR_TEMP_MIN..AIR_TEMP_MAX) {
+                if (rawTemp == null) {
+                    if (rawText.isNotEmpty()) {
+                        AppLog.add("[$TAG] 空调温度参数无法解析：\"$rawText\" → 回落默认 ${temp}℃")
+                    }
+                } else if (rawTemp !in AIR_TEMP_MIN..AIR_TEMP_MAX) {
                     AppLog.add("[$TAG] 空调温度 $rawTemp 超出 $AIR_TEMP_MIN~$AIR_TEMP_MAX，已收敛为 $temp")
                 }
-                airParams(temp, vb.airType)
+                val mins = args["min"]?.trim()?.toIntOrNull()?.coerceIn(1, 60) ?: 1
+                // cycle：1=外循环 / 2=内循环（前端 Params.cycle 与 cycleMode 同口径，直接透传）
+                val cyc = if (args["cycle"]?.trim()?.toIntOrNull() == 1) 1 else 2
+                val ap = airParams(temp, vb.airType, mins, cyc)
+                AppLog.add(
+                    "[$TAG] 空调参数 OPENAIR → 目标 ${temp}℃ · 时长 ${mins} 分（档位 ${spanCode(mins)}）· " +
+                        "${if (cyc == 1) "外循环" else "内循环"}(circleMode=${if (cyc == 1) 1 else 0}" +
+                        "/cycleMode=$cyc) · $ap"
+                )
+                ap
+            } else if (type == "VENTILATIONHEATING") {
+                val sp = seatParams(args)
+                AppLog.add("[$TAG] 座椅参数 VENTILATIONHEATING → $sp")
+                sp
             } else {
                 ZERO_PARAMS
             }
@@ -526,7 +945,19 @@ object WatchCloud {
                 // ★ 3.15.113（用户实测翻案）：云端 code=0 但响应无 uuid —— 车端照常执行
                 //   （FINDCAR/OPENTRUNK/CLOSETRUNK/RUNENGINENODRIVE/FLASHLIGHTNOWHISTLE 实测如此）。
                 //   没有流水号就无从轮询回执，直接按「已下发给云端」返回，不误报失败。
-                AppLog.add("[$TAG] 云控 $action → 云端已受理（响应无流水号）：" + resp.toString().take(200))
+                //   ★ 3.20.10（diag-20261025-020447）：实测**全指令集**都回空 `{}`
+                //   （lock/unlock/windows/air_vent/flash/start/off 共 14 条，0 次轮询、0 次车端确认）
+                //   ⇒ 不再是「个别指令如此」，而是 watch 域控制接口的普遍现象。
+                //   ★★★ 3.20.11（diag-20261025-021349 定案）：**回执这条路彻底放弃**。
+                //   3.20.10 试过用自己的 `requestSerial` 去 `remoteControlResult` 反查，
+                //   4/4 全回 `code=2 网络繁忙`；而账户域 `byd/BydCar.kt` 有 163 次核对，
+                //   那个端点永远只回 `code=0` + 4 个字段、**从不含 controlState/res**。
+                //   ⇒ 比亚迪这个 HTTP 接口本身不下发执行终态（官方 App 靠 MQTT 推送拿结果），
+                //     不是字段名错、不是 serial 传法错 —— 再试下去只是白烧请求。
+                //   ⇒ 那个探测请求已删除（每次白花 ~600ms 且必然 code=2）。
+                //   真正的「车已执行」确认改由 [com.qinl.car.pub.CloudAckConfirm] 在后台
+                //   用车况反推（下发后 ~6 秒拉一次车况比对，达成才改判成功）。
+                AppLog.add("[$TAG] 云控 $action → 云端已受理（该通道不回执，转车况复核）：" + resp.toString().take(200))
                 return@withContext mapOf("ack" to "unconfirmed")
             }
 
@@ -544,7 +975,7 @@ object WatchCloud {
                 }
                 if (i < CTRL_POLL - 1) delay(CTRL_GAP_MS)
             }
-            AppLog.add("[$TAG] 云控 $action → 云端已受理、车端未回执（${CTRL_POLL} 轮超时）")
+            AppLog.add("[$TAG] 云控 $action → 云端已受理、${CTRL_POLL} 轮轮询未出终态（转车况复核）")
             mapOf("ack" to "unconfirmed")
         }
 

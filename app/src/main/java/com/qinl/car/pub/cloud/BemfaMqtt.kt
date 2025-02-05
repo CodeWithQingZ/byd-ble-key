@@ -148,15 +148,10 @@ object BemfaMqtt {
      *   固定顺序由 [CredentialManager.lockSteps] 保证，这里只管映射成动作表。
      */
     private fun lockChainActs(): List<Map<String, String>> {
-        val steps = CredentialManager.lockSteps()
-        return buildList {
-            // ★★★ 3.15.62（用户 2026-10-11）：`ac_off` 以「熄火候选」之名**加回**小爱锁车链
-            //   （熄火 → 熄火候选 → 关车窗 → 锁车）。默认不勾 ⇒ 与蓝牙/云端三通道行为一致。
-            if (steps.contains("off")) add(mapOf("action" to "off"))
-            if (steps.contains("ac_off")) add(mapOf("action" to "ac_off"))
-            if (steps.contains("windows")) add(mapOf("action" to "windows"))
-            add(mapOf("action" to "lock"))          // ★ 必选：永远在
-        }
+        // ★★★ 3.20.39（用户 2026-10-27）：「锁车和熄火的顺序做成可调的…云端和蓝牙都要做出相对应的变化」。
+        //   小爱走的就是云端腿 ⇒ 顺序同样由 [CredentialManager.lockChainOrder] 给出，
+        //   与蓝牙 / CloudLockChain 完全同源（关车窗永远最后）。
+        return CredentialManager.lockChainOrder().map { mapOf("action" to it) }
     }
 
     /**
@@ -239,8 +234,51 @@ object BemfaMqtt {
      */
     private val activeChains = HashSet<String>()
 
+    /**
+     * ★ 3.20.41：「联动步骤间隔」的定时器。
+     *   必须走 postDelayed —— MQTT 读循环里 `Thread.sleep` 会把心跳/订阅一起卡住。
+     */
+    private val gapHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     /** ★ 3.14.101：当前 socket —— 网络一变就关掉它，主循环读阻塞立刻返回 → 马上重连 */
     @Volatile private var activeSock: Socket? = null
+
+    /**
+     * ★★★ 客户需求（2026-10-29）「巴法云要双向」：**当前 socket 的输出流**，供任意线程发消息。
+     *
+     *   为什么必须存这个引用：原来 `out` 是 [loop] 里的局部变量，只有 MQTT 线程自己能写，
+     *   于是 App **从来没有一条主动发给巴法云的消息**（只有收到 on 之后自复位那条 off）。
+     *   要在"车况变了 / 指令执行完了"这类**别的线程**触发时上报，就必须有一个能拿到的写口。
+     *
+     * ⚠ 并发写：MQTT 报文是**字节流**，两个线程各写半条就彻底乱套。
+     *   所以所有写操作（含主循环自己的 CONNECT/SUBSCRIBE/PINGREQ）统一走 [send]，内部 `synchronized(out)`。
+     */
+    @Volatile private var activeOut: java.io.DataOutputStream? = null
+
+    /**
+     * 向巴法云发一条消息（**任何线程都可调**）。返回 false = 当前没连上（调用方自己决定要不要补发）。
+     *
+     * ⚠ 用 QoS0（publishPacket 里首字节 0x30），不占 packetId、不等 PUBACK ——
+     *   状态上报丢一条无所谓，不值得为它引入重传队列。
+     */
+    fun publish(topic: String, payload: String): Boolean {
+        if (!connected) return false
+        val out = activeOut ?: return false
+        return try {
+            send(out, publishPacket(topic, payload, nextPacketId()))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 唯一的 socket 写口（串行化，见 [activeOut] 的说明）。 */
+    private fun send(out: java.io.DataOutputStream, bytes: ByteArray) {
+        synchronized(out) {
+            out.write(bytes)
+            out.flush()
+        }
+    }
 
     /** 网络变化回调（需要用 Context 注册，stop 时注销） */
     private var netCb: android.net.ConnectivityManager.NetworkCallback? = null
@@ -287,19 +325,12 @@ object BemfaMqtt {
      */
     @Synchronized
     fun start(ctx: Context): Boolean {
-        val hasAccount = try {
-            com.qinl.car.pub.byd.BydLocal.isConfigured()
-        } catch (_: Throwable) {
-            false
-        }
-        val hasQr = try {
-            WatchQrService.hasSession()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!hasAccount && !hasQr) {
+        // ★ 3.22.21：判据收敛到 CloudRoute.ready()（账号 或 **严格版**扫码会话）。
+        //   原来这里分别取 isConfigured() 与 WatchQrService.hasSession()，后者是宽松版
+        //   （key 非空即 true）—— 会话过期后仍会起 MQTT，连上也发不动指令。
+        if (!com.qinl.car.pub.cloud.CloudRoute.ready()) {
             if (running) stop()
-            AppLog.add("小爱语音：未登录账户，不启动 MQTT（已停止任何网络收发）")
+            AppLog.add("小爱语音：还没有授权（无账号、无有效扫码会话），不启动 MQTT")
             return false
         }
         val u = uid()
@@ -434,8 +465,9 @@ object BemfaMqtt {
                 val out = DataOutputStream(sock.getOutputStream())
                 val inp = DataInputStream(sock.getInputStream())
                 activeSock = sock
+                activeOut = out
 
-                out.write(connectPacket(uid)); out.flush()
+                send(out, connectPacket(uid))
                 val ca = readPacket(inp)
                 if (ca == null || ca.type != 2) throw java.io.IOException("CONNACK 不对：${ca?.type}")
 
@@ -473,7 +505,7 @@ object BemfaMqtt {
                     var subOk = false
                     for (attempt in 1..2) {
                         if (!running) break
-                        out.write(subscribePacket(t, nextPacketId())); out.flush()
+                        send(out, subscribePacket(t, nextPacketId()))
                         // 等这条的 SUBACK。期间对端可能插 PUBLISH（并发到达的指令）/ PINGRESP ——
                         // 一并处理，只有 SO_TIMEOUT_MS 内什么都没等到才算这次订阅失败。
                         while (running) {
@@ -526,7 +558,7 @@ object BemfaMqtt {
                             // 这就是"半开连接"，只能主动断掉重来。
                             throw java.io.IOException("心跳 ${silent} 轮无任何回包，判定连接已死")
                         }
-                        out.write(byteArrayOf(0xC0.toByte(), 0x00)); out.flush()   // PINGREQ
+                        send(out, byteArrayOf(0xC0.toByte(), 0x00))   // PINGREQ
                         val nowMs = System.currentTimeMillis()
                         // ★ 3.15.86 冻结自检：本轮 read 超时的**实际耗时**远超 SO_TIMEOUT(15s)
                         //   ⇒ 系统冻结了 CPU（WakeLock 没保住 / ROM 强杀 Doze），broker 大概率已按
@@ -547,7 +579,7 @@ object BemfaMqtt {
                             val t = pendingResub.first()
                             resubTopic = t
                             resubPid = nextPacketId()
-                            out.write(subscribePacket(t, resubPid)); out.flush()
+                            send(out, subscribePacket(t, resubPid))
                             AppLog.add("小爱语音：补订主题「$t」（初次订阅未成功）")
                         }
                         continue
@@ -589,6 +621,8 @@ object BemfaMqtt {
             } finally {
                 releaseWakeLock()
                 if (activeSock === sock) activeSock = null
+                // 断线后输出流立刻作废 —— 留着它，publish() 会往死 socket 上写（写不报错但也不会到达）
+                activeOut = null
                 try { sock?.close() } catch (_: Throwable) {}
             }
             if (!running) break
@@ -691,7 +725,7 @@ object BemfaMqtt {
      */
     private fun resetSwitch(out: DataOutputStream, topic: String) {
         try {
-            out.write(publishPacket(topic, "off", nextPacketId())); out.flush()
+            send(out, publishPacket(topic, "off", nextPacketId()))
             AppLog.add("小爱语音：$topic 已自动复位为「关」")
         } catch (t: Throwable) {
             AppLog.add("小爱语音：$topic 复位失败（${t.javaClass.simpleName} ${t.message ?: ""}）")
@@ -700,6 +734,27 @@ object BemfaMqtt {
 
     /** 串行执行一条链（锁车链 off→windows→lock）。每条走队列，排队+超时规则完全一致。 */
     private fun runChain(acts: List<Map<String, String>>, idx: Int, chainKey: String) {
+        if (idx >= acts.size) { releaseChain(chainKey); return }
+        // ★★★ 3.20.41（用户 2026-10-28「联动锁车三个线路统一用锁车联动延时」）：
+        //   蓝牙（[com.qinl.car.pub.bluetooth.BleLinkage.runLockChain]）和云端
+        //   （[com.qinl.car.pub.CloudLockChain.run]）从 3.20.27 起都读 `linkage.stepGapMs`，
+        //   只有小爱这条链是"上一跳 onDone 立刻发下一跳" —— 三条线路里唯一没有间隔的一条，
+        //   于是同一条锁车联动，喊小爱和用 App 有**两种节奏**。
+        //   现在同样现读同一个值（`BleLinkage.lockStepGapMs()`，0~3000 夹取，默认 500）：
+        //     · 单步链（只勾了锁车）不受影响：gap 只在 idx>0 时生效；
+        //     · 等待期间链占用（[activeChains]）不解 —— 重复触发照样被丢掉，不会堆队列；
+        //     · 主线程 postDelayed，不阻塞 MQTT 读循环（sleep 会把心跳/订阅一起卡住）。
+        val gapMs = com.qinl.car.pub.bluetooth.BleLinkage.lockStepGapMs()
+        if (idx > 0 && gapMs > 0L) {
+            AppLog.add("小爱语音：与上一跳间隔 ${gapMs}ms（联动步骤间隔，与蓝牙/云端同一个值）")
+            gapHandler.postDelayed({ submitStep(acts, idx, chainKey) }, gapMs)
+        } else {
+            submitStep(acts, idx, chainKey)
+        }
+    }
+
+    /** 真正下发第 [idx] 跳。拆出来只为让 [runChain] 能按联动间隔延时。 */
+    private fun submitStep(acts: List<Map<String, String>>, idx: Int, chainKey: String) {
         if (idx >= acts.size) { releaseChain(chainKey); return }
         val a = acts[idx]
         val name = a["action"]
@@ -714,6 +769,17 @@ object BemfaMqtt {
                 cancelled: Boolean, costMs: Long
             ) {
                 AppLog.add("小爱语音：$name → ${if (ok && !cancelled) "成功" else "失败（$detail）"}")
+                /* ★★★ 客户需求（2026-10-29）「巴法云要双向」：**执行结果写回原来那张卡**。
+                   格式 `off#ok` / `off#err:<原因>`：
+                     · 前缀必须是 `off` —— 巴法云开关卡的合法值，而且 [isOnCmd] 只认 `on`，
+                       写回去的消息不会再被自己当指令执行（无回环）；
+                     · `#` 后面是附带信息，巴法云 App 里能直接看到"成 / 没成 + 原因"。
+                   为什么别用状态 topic 代劳：状态 topic 是车况快照（5 分钟一次），
+                   用户点完卡片的 3 秒内要看到结果，等不到下一次车况。 */
+                val ackText = if (ok && !cancelled) "off#ok"
+                else "off#err:" + (if (cancelled) "超时/被取消" else detail.ifBlank { "失败" })
+                    .replace("\n", " ").take(40)
+                try { publish(chainKey, ackText) } catch (_: Throwable) {}
                 // 只有真正跑成功才继续下一跳；失败/被拒/超时一律**结束整条链并释放**，
                 // 否则重复的链会把后面每一跳都堆进队列（正是延迟高的成因）。
                 if (ok && !cancelled) runChain(acts, idx + 1, chainKey) else releaseChain(chainKey)

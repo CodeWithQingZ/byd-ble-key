@@ -79,13 +79,18 @@ class WidgetSettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // 主题与 App 主体一致：必须在 super.onCreate() 之前 setTheme
         try { ThemeManager.applyBeforeCreate(this) } catch (_: Throwable) {}
+        /* ★★★ 3.23.72：再盖一层「卡片同款深青主题」。
+           桌面卡片已经锁成 V8.10 那套深青霓虹，而 App 主体可能是白底 Daylight ——
+           同一屏里上面是深色卡片预览、下面是白底设置表，割裂得厉害。
+           setTheme 可以连调，最后一次生效，所以放在 applyBeforeCreate 之后。 */
+        try { setTheme(R.style.Theme_QinL_Card) } catch (_: Throwable) {}
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_widget_settings)
 
         // ⓪ 小组件预览：圆角描边容器模拟桌面边界 + 初始渲染
         try {
             findViewById<FrameLayout>(R.id.wsPreviewBox).background = GradientDrawable().apply {
-                cornerRadius = dpF(24f)
+                cornerRadius = dpF(com.qinl.car.pub.widget.WidgetCfg.BG_CORNER_DP)
                 setStroke(dp(1), colorAttr(com.qinl.car.pub.R.attr.q_stroke))
             }
         } catch (_: Throwable) {}
@@ -97,8 +102,14 @@ class WidgetSettingsActivity : AppCompatActivity() {
         // ① —— ⓶ 不透明度滑条
         setupAlphaSlider()
 
-        // ① —— ⓷ 卡片主题（白 / 黑 / 跟随系统）
-        setupThemeSection()
+        // ① —— ⓷ 卡片风格（经典 / 霓虹）
+        setupStyleSection()
+
+        // ① —— ⓸ 卡片版式（★ 3.21.08：简约版 / 详情版）
+        setupModeSection()
+
+        // ① —— ⓹ 按钮防误触（★ 3.21.45：桌面卡片专属，与首页那个不通用）
+        setupConfirmSection()
 
         // ② 车控功能 1..4
         buildSlotRows()
@@ -110,35 +121,167 @@ class WidgetSettingsActivity : AppCompatActivity() {
     // ── ① 卡片背景 ────────────────────────────────────────────────────
 
     /**
-     * 卡片主题三选一（★ 2026-10-17 用户「做两套主题 白色和黑色」）：
-     * 白 = 白底深字 / 黑 = 黑底白字 / 跟随系统 = 旧行为；选中项 accent 描边 + accent 文字。
+     * 卡片风格二选一（★★★ 3.23.73 用户 2026-11-15「风格做成两套」）：
+     * 经典 = 我们 3.22.x ~ 3.23.71 那套（深蓝底 + 大图标按钮、20 档背景透明度）；
+     * 霓虹 = V8.10 深青发光皮肤（9-patch 外框 + 斜角数据框 + 图标带文字）。
+     *
+     * ⚠ 这里写的是 `card_style`，与老的 `theme`（白/黑/跟随系统）**不是同一个 key** ——
+     *   老 key 里可能还存着用户上次选的 0/1/2，直接复用会被误读成"经典"。
      */
-    private fun setupThemeSection() {
+    private fun setupStyleSection() {
         val defs = listOf(
-            R.id.wsThemeAuto to WidgetCfg.THEME_AUTO,
-            R.id.wsThemeLight to WidgetCfg.THEME_LIGHT,
-            R.id.wsThemeDark to WidgetCfg.THEME_DARK,
+            R.id.wsStyleClassic to WidgetCfg.STYLE_CLASSIC,
+            R.id.wsStyleNeon to WidgetCfg.STYLE_NEON,
         )
         fun sync() {
-            val cur = try { WidgetCfg.theme(this) } catch (_: Throwable) { WidgetCfg.THEME_AUTO }
-            defs.forEach { (id, t) ->
+            val cur = try { WidgetCfg.style(this) } catch (_: Throwable) { WidgetCfg.STYLE_NEON }
+            defs.forEach { (id, st) ->
                 try {
                     findViewById<com.google.android.material.button.MaterialButton>(id).apply {
-                        val sel = cur == t
-                        strokeWidth = dp(if (sel) 2 else 1)
-                        setStrokeColor(android.content.res.ColorStateList.valueOf(colorAttr(if (sel) R.attr.q_accent else R.attr.q_stroke)))
-                        setTextColor(colorAttr(if (sel) R.attr.q_accent else R.attr.q_text))
+                        /* 与「卡片版式」三颗按钮同一套观感：选中 = 强调色实底 + 白字，
+                           未选中 = 卡片底色 + 次级字，圆角 18dp。 */
+                        val sel = cur == st
+                        cornerRadius = dp(18)
+                        strokeWidth = 0
+                        backgroundTintList = android.content.res.ColorStateList.valueOf(
+                            try { colorAttr(if (sel) R.attr.q_accent else R.attr.q_surface) }
+                            catch (_: Throwable) { android.graphics.Color.TRANSPARENT }
+                        )
+                        setTextColor(
+                            if (sel) android.graphics.Color.WHITE
+                            else try { colorAttr(R.attr.q_text_sub) }
+                            catch (_: Throwable) { android.graphics.Color.GRAY }
+                        )
                     }
                 } catch (_: Throwable) {}
             }
         }
-        defs.forEach { (id, t) ->
+        defs.forEach { (id, st) ->
             try {
                 findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
-                    WidgetCfg.setTheme(this, t)
+                    WidgetCfg.setStyle(this, st)
                     sync()
                     refreshPreview()
                     CarWidgetProvider.updateAll(this)
+                }
+            } catch (_: Throwable) {}
+        }
+        sync()
+    }
+
+    /**
+     * ★★★ 3.21.08（用户 2026-11-04）：「在桌面卡片设置里面做一个选择按钮 简约版 / 详情版，
+     * 用户点简约版卡片就渲染成简约，选详情就是现在这样；其他配置需要同步，不另外单独设置。」
+     *
+     * ⇒ 只写一个 `layout_mode` 开关；4 个数据格 / 4 个车控键 / 背景 / 主题 / 不透明度
+     *   **两版共用同一份 prefs**，切版式不碰它们，也不会多出一套设置项。
+     */
+    private fun setupModeSection() {
+        /* ★ 3.23.64：第三套「8 键版」。角标（作者 抖音id 1057740224 提供）是布局里的
+           独立 TextView（wsMode8KeyBy），跟着这颗按钮一起显隐 —— 选中别的版式时它只是
+           一行说明文字，不参与点击。 */
+        val defs = listOf(
+            R.id.wsModeSimple to WidgetCfg.MODE_SIMPLE,
+            R.id.wsModeDetail to WidgetCfg.MODE_DETAIL,
+            R.id.wsMode8Key to WidgetCfg.MODE_8KEY,
+        )
+        fun sync() {
+            val cur = try { WidgetCfg.mode(this) } catch (_: Throwable) { WidgetCfg.MODE_DETAIL }
+            defs.forEach { (id, m) ->
+                try {
+                    findViewById<com.google.android.material.button.MaterialButton>(id).apply {
+                        /* ★★★ 3.21.26（用户 2026-11-04「桌面卡片设置里也采用…去除边框」）：
+                           原来靠 1dp/2dp 描边区分选中，跟"去边框"的新风格打架。
+                           现在改成**填充块**：选中 = 强调色实底 + 白字；未选中 = 卡片底色 + 次级字。
+                           圆角 18dp，与前端按钮、与小组件按钮（16dp）同一族。 */
+                        val sel = cur == m
+                        cornerRadius = dp(18)
+                        strokeWidth = 0
+                        backgroundTintList = android.content.res.ColorStateList.valueOf(
+                            try { colorAttr(if (sel) R.attr.q_accent else R.attr.q_surface) }
+                            catch (_: Throwable) { android.graphics.Color.TRANSPARENT }
+                        )
+                        setTextColor(
+                            if (sel) android.graphics.Color.WHITE
+                            else try { colorAttr(R.attr.q_text_sub) }
+                            catch (_: Throwable) { android.graphics.Color.GRAY }
+                        )
+                    }
+                } catch (_: Throwable) {}
+            }
+            /* ★ 3.23.64：8 键版的作者角标 —— 选中它时用强调色，其余版式保持次级色。
+               只是"说明是谁做的"，不改变任何交互。 */
+            try {
+                findViewById<TextView>(R.id.wsMode8KeyBy).setTextColor(
+                    if (cur == WidgetCfg.MODE_8KEY) colorAttr(R.attr.q_accent)
+                    else colorAttr(R.attr.q_text_muted)
+                )
+            } catch (_: Throwable) {}
+        }
+        defs.forEach { (id, m) ->
+            try {
+                findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
+                    val before = try { WidgetCfg.slotCount(this) } catch (_: Throwable) { 0 }
+                    WidgetCfg.setMode(this, m)
+                    /* ★ 3.23.64：4 键 ↔ 8 键切换会改槽位行数（4 行 ↔ 8 行），
+                       必须重建这一块，否则设置页还停在上一个版式的行数上。 */
+                    val after = try { WidgetCfg.slotCount(this) } catch (_: Throwable) { 0 }
+                    if (before != after) {
+                        try { findViewById<LinearLayout>(R.id.wsSlotBox)?.removeAllViews(); buildSlotRows() }
+                        catch (_: Throwable) {}
+                    }
+                    sync()
+                    refreshPreview()
+                    CarWidgetProvider.updateAll(this)
+                }
+            } catch (_: Throwable) {}
+        }
+        sync()
+    }
+
+    /**
+     * ★★★ 3.21.45（用户 2026-11-06）：「桌面卡片 能不能也设置一个防误触功能…
+     *   这个不能和APP首页的那个防误触按钮通用 要分开」+「第四颗按钮不是可以自定义吗？所以也得加」。
+     *
+     * 只落 prefs 里的 `confirm_cmd` 一个布尔，**与 App 首页的 `qinl_confirm_cmd` 毫无关系**：
+     * 首页那套是网页 localStorage + JS 弹确认框，这套是原生 prefs + 卡片二次点击，改一边不动另一边。
+     * 改完立刻刷预览 + 推桌面 —— 已经摆在桌面上的卡片当场换行为，不用删了重加。
+     */
+    private fun setupConfirmSection() {
+        val defs = listOf(
+            R.id.wsConfirmOff to false,
+            R.id.wsConfirmOn to true,
+        )
+        fun sync() {
+            val cur = try { WidgetCfg.confirmCmd(this) } catch (_: Throwable) { false }
+            defs.forEach { (id, on) ->
+                try {
+                    findViewById<com.google.android.material.button.MaterialButton>(id).apply {
+                        val sel = cur == on
+                        // 与「卡片版式」同款填充块：选中 = 强调色实底白字，未选中 = 卡片底 + 次级字
+                        cornerRadius = dp(18)
+                        strokeWidth = 0
+                        backgroundTintList = android.content.res.ColorStateList.valueOf(
+                            try { colorAttr(if (sel) R.attr.q_accent else R.attr.q_surface) }
+                            catch (_: Throwable) { android.graphics.Color.TRANSPARENT }
+                        )
+                        setTextColor(
+                            if (sel) android.graphics.Color.WHITE
+                            else try { colorAttr(R.attr.q_text_sub) }
+                            catch (_: Throwable) { android.graphics.Color.GRAY }
+                        )
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+        defs.forEach { (id, on) ->
+            try {
+                findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
+                    WidgetCfg.setConfirmCmd(this, on)
+                    sync()
+                    refreshPreview()
+                    CarWidgetProvider.updateAll(this)
+                    toast(if (on) "已开启：卡片按钮要点两下" else "已关闭：卡片按钮点一下直接执行")
                 }
             } catch (_: Throwable) {}
         }
@@ -440,16 +583,50 @@ class WidgetSettingsActivity : AppCompatActivity() {
 
     // ── ⓪ 预览 ───────────────────────────────────────────────────────
 
-    /** 刷新顶部预览卡：RemoteViews 真布局重建 —— 改背景 / 改功能 / 拖滑条后调用 */
+    /** ★ 3.20.67：预览渲染序号 —— 只画最后一次，防叠层（见 [refreshPreview]）。 */
+    private var previewSeq = 0
+
+    /**
+     * 刷新顶部预览卡：RemoteViews 真布局重建 —— 改背景 / 改功能 / 拖滑条后调用。
+     *
+     * ★★★ 3.20.67（用户 2026-10-30）：「**桌面小组件设置里面预览渲染有问题**」。
+     *   两个真问题，都在这里：
+     *
+     *   ① **叠层**：原来是「先 removeAllViews()，再 box.post { addView() }」。
+     *      连续改设置（拖滑条一秒钟触发十几次）会排十几个 post，每个 post 都 addView 一次
+     *      ⇒ 同一个预览框里叠了十几层 RemoteViews，看着就是花屏 / 半透明重影 / 文字互相压。
+     *      现在用 [previewSeq]：post 里先比对序号，只让最后一次真正上屏。
+     *
+     *   ② **比例不对**：XML 里预览框写死 146dp，而卡片设计值是 4×2 = 320×156dp
+     *      （去 11dp 上下内边距 = 134dp 可用：标题行 20 + 中间区 78 + 按钮行 36）。
+     *      146dp 的框只有 ~124dp 可用，中间区被压到 66dp —— 左栏 5 枚 + 右栏 5 行
+     *      每行只剩 12dp，9sp 的字直接被裁掉一半（用户看到的就是"渲染有问题"）。
+     *      现在按 **320:156 的真实比例**同时设容器高与渲染参数，预览 = 桌面缩小的同一张图。
+     */
     private fun refreshPreview() {
         val box = findViewById<FrameLayout>(R.id.wsPreviewBox) ?: return
-        box.removeAllViews()
-        // ★ 预览也按容器真实尺寸渲染（背景圆角与桌面同一套换算）
+        val seq = ++previewSeq
         box.post {
+            if (seq != previewSeq) return@post   // 后来者已排队，这次直接作废（防叠层）
             try {
+                box.removeAllViews()
                 val den = resources.displayMetrics.density
-                val wDip = if (box.width > 0) (box.width / den).toInt() else 320
-                val hDip = if (box.height > 0) (box.height / den).toInt() else 180
+                val wDip = if (box.width > 0) (box.width / den).toInt()
+                else ((resources.displayMetrics.widthPixels / den).toInt() - 40).coerceAtLeast(240)
+                /* 4×2 卡设计值 320×156 ⇒ 高 = 宽 × 0.4875；容器跟着一起改，
+                   否则 ScrollView 里给的是 XML 的固定高度，内容照样被压。
+                   ★ 3.23.73：8 键版是 4×3（320×208，比例 0.65），再按 0.4875 算
+                     会把它压成 168dp —— 两排按钮的第二排和右栏胎压直接被裁掉一半
+                     （用户上次切到 8 键版时看到的就是这个）。 */
+                val ratio = if (WidgetCfg.is8Key(this)) 208f / 320f else 156f / 320f
+                val hDip = (wDip * ratio).toInt().coerceAtLeast(120)
+                val px = (hDip * den).toInt()
+                box.layoutParams?.let { lp ->
+                    if (lp.height != px) {
+                        lp.height = px
+                        box.layoutParams = lp
+                    }
+                }
                 val pv = CarWidgetProvider.previewView(this, wDip, hDip) ?: return@post
                 box.addView(
                     pv,
@@ -463,12 +640,18 @@ class WidgetSettingsActivity : AppCompatActivity() {
 
     // ── ② 车控功能 1..4 ──────────────────────────────────────────────
 
-    /** 生成 4 行「车控功能N  ›  当前功能名」（行间细分隔线）；行数 = [WidgetCfg.SLOT_N] */
+    /**
+     * 生成「车控功能N  ›  当前功能名」（行间细分隔线）。
+     * ★ 3.23.64：行数 = [WidgetCfg.slotCount]——详情/简约 4 行，8 键版 8 行。
+     */
     private fun buildSlotRows() {
         val box = findViewById<LinearLayout>(R.id.wsSlotBox) ?: return
         slotVals.clear()
-        val ids = try { WidgetCfg.slotIds(this) } catch (_: Throwable) { WidgetCfg.SLOTS_DEF }
-        for (i in 0 until WidgetCfg.SLOT_N) {
+        val n = try { WidgetCfg.slotCount(this) } catch (_: Throwable) { WidgetCfg.SLOT_N }
+        val ids = try { WidgetCfg.slotIds(this) } catch (_: Throwable) {
+            if (n == WidgetCfg.SLOT_N8) WidgetCfg.SLOTS_DEF8 else WidgetCfg.SLOTS_DEF
+        }
+        for (i in 0 until n) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -499,7 +682,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
             })
             row.setOnClickListener { openPicker(i) }
             box.addView(row)
-            if (i < WidgetCfg.SLOT_N - 1) box.addView(divider())
+            if (i < n - 1) box.addView(divider())
         }
     }
 
@@ -508,8 +691,10 @@ class WidgetSettingsActivity : AppCompatActivity() {
      * 「保存」= 落盘 + 回显行文字 + 刷预览 + 推桌面；「取消」/ 返回键 = 关闭不改。
      */
     private fun openPicker(index: Int) {
-        val ids = try { WidgetCfg.slotIds(this) } catch (_: Throwable) { WidgetCfg.SLOTS_DEF }
-        var sel = ids.getOrElse(index) { WidgetCfg.SLOTS_DEF[index] }
+        val n = try { WidgetCfg.slotCount(this) } catch (_: Throwable) { WidgetCfg.SLOT_N }
+        val def = if (n == WidgetCfg.SLOT_N8) WidgetCfg.SLOTS_DEF8 else WidgetCfg.SLOTS_DEF
+        val ids = try { WidgetCfg.slotIds(this) } catch (_: Throwable) { def }
+        var sel = ids.getOrElse(index) { def.getOrElse(index) { def[0] } }
 
         val dlg = Dialog(this)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)

@@ -1,2 +1,4 @@
-# 复制为 local.properties 并把路径改成你本机 Android SDK 位置
-sdk.dir=/path/to/Android/Sdk
+# 复制成 local.properties 后改成你自己机器上的 SDK 路径。
+# ⚠ Windows 下必须用正斜杠 /，用反斜杠会报
+#   java.io.IOException: 文件名、目录名或卷标语法不正确（完全看不出是路径问题）
+sdk.dir=C:/Users/YOUR_NAME/AppData/Local/Android/Sdk

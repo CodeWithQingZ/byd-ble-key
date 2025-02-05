@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.23.95：不自动锁车 「开」态图标（色块徽章 + 白线）。
+     ⚠ 文件名带 _off 是历史包袱：它挂在 BtnDef.iconOff 上，语义是
+       「这一项当前开着时画什么」（点了会关掉），不是"关态"。
+     ⚠ 由 _gen_sw_off.py 生成，改形状请改源图再重跑，别单独改这个文件。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp" android:height="20dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- ★ 3.23.95 开态徽章：饱和色块。有块 = 开，空心 = 关 ——
+         形状差异，不用灰度/透明度区分（3.23.74 的灰+斜杠在 20dp 下糊成一团）。 -->
+    <path
+        android:pathData="M6,0.9 L18,0.9 A5.1,5.1 0 0 1 23.1,6 L23.1,18 A5.1,5.1 0 0 1 18,23.1 L6,23.1 A5.1,5.1 0 0 1 0.9,18 L0.9,6 A5.1,5.1 0 0 1 6,0.9 Z"
+        android:fillColor="@color/w_ico_lock" />
+
+    <path
+        android:pathData="M9,7.5 L15.5,17 L12,20.5 V3.5 L15.5,7 L9,16.5"
+        android:strokeColor="#FFFFFF" android:strokeWidth="1.84"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+</vector>

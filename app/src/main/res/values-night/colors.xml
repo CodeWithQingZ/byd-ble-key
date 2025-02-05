@@ -5,9 +5,13 @@
     <color name="w_bg">#E6141C2A</color>            <!-- 卡片底：深蓝 90% -->
     <color name="w_stroke">#1FFFFFFF</color>        <!-- 卡片描边：白 12% -->
     <color name="w_val">#F2F6FB</color>             <!-- 车况数值：近白 -->
-    <color name="w_label">#8DA0B8</color>           <!-- 车况标签：灰蓝 -->
+    <color name="w_label">#D5EEF0</color>           <!-- 车况标签：灰蓝 -->
     <color name="w_btn_bg">#14FFFFFF</color>        <!-- 按钮底：白 8% -->
     <color name="w_btn_bg_busy">#0AFFFFFF</color>   <!-- 按钮底（控车中）：白 4% -->
+    <!-- ★ 3.21.45 防误触「再点一次」小字 + 待确认按钮底/描边（深色档） -->
+    <color name="w_btn_ask">#5FE8D2</color>
+    <color name="w_btn_confirm_bg">#2600E5C0</color>
+    <color name="w_btn_confirm_stroke">#8000E5C0</color>
     <color name="w_btn_txt">#DCE6F2</color>         <!-- 按钮文字 -->
     <color name="w_btn_txt_busy">#66DCE6F2</color>  <!-- 按钮文字（控车中）40% -->
     <color name="w_refresh">#7E90A8</color>         <!-- 刷新图标 -->
@@ -20,5 +24,7 @@
     <color name="w_ico_flash">#FFC845</color>
     <color name="w_ico_find">#4DD0FF</color>
     <color name="w_ico_start">#FF9A4D</color>
+    <color name="w_ico_near">#A99BFF</color>        <!-- 走近解锁（3.20.31）：靛蓝紫 -->
+    <color name="w_ico_temp">#FF8F73</color>        <!-- 临时下车（3.20.31）：暖赭红 -->
     <color name="w_ico_settings">#7E90A8</color>
 </resources>

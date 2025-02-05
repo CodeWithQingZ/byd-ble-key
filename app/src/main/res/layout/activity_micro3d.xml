@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★★★ 3.21.11（用户 2026-11-04「给我出个测试版本，实时检测 0x3D」）
+     极简诊断面板：顶部状态条 + 中间等宽帧列表 + 底部 4 个按钮。
+     刻意不用 RecyclerView：最多 300 行纯文本，TextView 全量刷新最省事也最不容易出错。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/m3_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#0E1014"
+    android:fitsSystemWindows="true">
+
+    <TextView
+        android:id="@+id/m3_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp"
+        android:paddingTop="12dp"
+        android:paddingBottom="4dp"
+        android:text="0x3D 实时监视"
+        android:textColor="#E8EAED"
+        android:textSize="16sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/m3_state"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp"
+        android:paddingBottom="8dp"
+        android:text="加载中…"
+        android:textColor="#8AB4F8"
+        android:textSize="12sp"
+        android:lineSpacingExtra="2dp" />
+
+    <ScrollView
+        android:id="@+id/m3_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="#12151A"
+        android:paddingLeft="8dp"
+        android:paddingRight="8dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp">
+
+        <TextView
+            android:id="@+id/m3_list"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:textColor="#C8CDD4"
+            android:textSize="10sp"
+            android:lineSpacingExtra="1dp"
+            android:textIsSelectable="true" />
+    </ScrollView>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:padding="8dp">
+
+        <Button
+            android:id="@+id/m3_query"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:layout_marginRight="6dp"
+            android:background="#1F3A5F"
+            android:text="查一次"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/m3_clear"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:layout_marginRight="6dp"
+            android:background="#2A2E35"
+            android:text="清空"
+            android:textAllCaps="false"
+            android:textColor="#E8EAED"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/m3_copy"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:layout_marginRight="6dp"
+            android:background="#2A2E35"
+            android:text="复制"
+            android:textAllCaps="false"
+            android:textColor="#E8EAED"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/m3_close"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:background="#3A2020"
+            android:text="关闭"
+            android:textAllCaps="false"
+            android:textColor="#FFDAD6"
+            android:textSize="13sp" />
+    </LinearLayout>
+</LinearLayout>

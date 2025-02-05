@@ -4,6 +4,7 @@ import android.os.Handler
 import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp
 import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
 import com.qinl.car.pub.CredentialManager
+import com.qinl.car.pub.cloud.WatchChan
 
 /**
  * 与车机做蓝牙认证时用的收发通道（由 BLE 客户端实现）。
@@ -90,17 +91,54 @@ class BleAuthSession(
         const val WAKE_TO_APPRND_MS = 200L       // 唤醒① → AppRnd（参考 postDelayed 200ms）
         const val SECOND_WAKE_TO_VERSION_MS = 400L // 唤醒② → 版本帧（参考 postDelayed 400ms）
         const val RETRY_APPRND_MS = 200L         // keyState≠1 → 换 keyNo 重发 AppRnd 的间隔
+
+        /* ★★★ 3.21.30：**逐帧应答超时**（对应原厂 CommandDurationManager 的帧级预算）。
+           以前每一步的回包都靠 BleDirectSession 那个**全局 5 秒**看门狗兜底 ——
+           丢一帧就白等满 5 秒，然后销毁重建（再 3~8 秒）。弱信号下车机听不见手机时，
+           一轮失败成本 9~16 秒，元Pro 连 4 轮就是 40 秒。
+           现在每发一帧就起一个短表：正常往返 100~200ms，给 900ms 已经很宽松；
+           车机要做运算的那两步（口令 / 认证结果）给 1600ms。
+           超时立刻判失败交回去 → 同一条 GATT 上重跑整套，不重建客户端。 */
+        const val STEP_FAST_MS = 900L            // 版本 / KA / AppRnd 这类纯应答
+        /* ★★★ 3.23.6（用户 2026-11-13）：**老钥匙的版本帧 / KA 帧改用 1600ms**。
+           证据（diag-20261111-085123 / PLATE_0011）：
+           两次都是"版本帧发出 → 约 1 秒后才有回包"，一次落在 900ms 内算过、
+           一次落在 900ms 外算超时。同一台车机、同一个阈值，成败在毫秒级之差。
+           900ms 是按"正常车机 100~200ms 往返"给的余量，对运算慢的车机不够。
+           1600ms 与 DK 的口令帧/认证结果同档 —— 那两步车机也要运算。
+           ⚠ 只放宽这两步：DK 的 AppRnd 仍是 900ms（它是纯应答，快车机就该快）。 */
+        const val STEP_LEGACY_SLOW_MS = 1_600L   // 老钥匙：版本帧 / KA 帧（车机要运算）
+        const val STEP_SLOW_MS = 1_600L          // 口令帧 / DK 认证结果（车机要算）
     }
 
     @Volatile private var cancelled = false
+
+    /** ★ 3.21.30：本条会话是否已交过结论（成功/失败只许一次，防止超时表与正常分支重复回调）。 */
+    @Volatile private var finished = false
+
     private var sessionId = 0
     private var rx: ((ByteArray) -> Unit)? = null
+
+    /* ★★★ 3.20.71（diag-20261030-145204 定案）：**回调代次**。
+       现场：4 轮认证里 3 轮「每一步都发两份帧」（版本→KA→用户ID→口令 全部 ×2），
+       车机只认第一份，第二份把它推到下一格 ⇒ 两边错位 ⇒ 车机不再回包 ⇒ 15s 超时断开。
+       根因不在 CAS（`authStarted` 只挡"开始认证"重入），而在 [attach]：
+         `io.attachRx { handler.post { listener(payload) } }` —— 下行帧被重复上报一次时，
+         两条都**已经 post 进 handler 队列**；`detach()` 只把 `rx` 置空，
+         挡不住队列里已经排好的那一条。等它执行时 listener 还是旧闭包，
+         于是又把状态机推进一步（并且把**下一步刚 attach 的** sink 一起 detach 掉）。
+       ⇒ 每次 attach / detach 都换一代，回调执行时校验代次，过期一律丢弃。
+         同一帧的第二份到达时，第一份已经 detach 过（代次已变）⇒ 第二份无效。 */
+    @Volatile private var rxToken = 0
 
     /** ★ 3.16.2：本次 DK 会话的两个 8 字节随机数
      *  （carRandom8 取自车端 2ad6 应答 payload[3:11]；appRandom8 取自 AppRnd 帧[3:11]）。
      *  认证帧/控制帧要按「软件手表算法」构造时，需要它们与 dk 一起派生会话密钥。 */
     @Volatile var carRnd8: ByteArray? = null
     @Volatile var appRnd8: ByteArray? = null
+
+    /* ★ 3.23.5：原厂 so 帧与 kaKey 帧已删除（113 次尝试 0 次成功），
+       这里不再需要「原厂优先 + 软件回落」的两段式状态。认证帧唯一来源 = 软件手表算法。 */
 
     /** 收到新会话就废弃旧会话。 */
     fun cancel() {
@@ -110,11 +148,37 @@ class BleAuthSession(
     }
 
     private fun detach() {
+        rxToken++            // ★ 3.20.71：让已 post 进 handler 队列的旧回调立即失效
+        cancelStepTimeout()  // ★ 3.21.30：不再等这一步的回包了，短表一起撤
         rx?.let { io.detachRx() }
         rx = null
     }
 
     private fun alive(sid: Int) = !cancelled && sessionId == sid
+
+    /* ★★★ 3.21.30：逐帧应答超时表。
+       语义：**发出这一帧之后，多久之内必须收到对应 type 的回包**。
+       到点没收到 → 直接判这一步失败（fail），由上层决定同连接重跑还是断开。
+       只做超时检测，**不重发** —— 重发会在弱信号抖动时给车机塞两份帧，
+       3.20.71 已经踩过「每一步发两份 → 车机只认第一份 → 两侧错位 → 永不再回包」的坑。 */
+    private var stepTimer: Runnable? = null
+
+    private fun cancelStepTimeout() {
+        stepTimer?.let { handler.removeCallbacks(it) }
+        stepTimer = null
+    }
+
+    private fun armStepTimeout(sid: Int, label: String, timeoutMs: Long) {
+        cancelStepTimeout()
+        val token = rxToken
+        val r = Runnable {
+            stepTimer = null
+            if (!alive(sid) || rxToken != token || cancelled) return@Runnable
+            fail("$label 超时 ${timeoutMs}ms 无车机应答")
+        }
+        stepTimer = r
+        handler.postDelayed(r, timeoutMs)
+    }
 
     /**
      * 发起认证。
@@ -132,6 +196,7 @@ class BleAuthSession(
     ) {
         cancel()
         cancelled = false
+        finished = false
         val sid = ++sessionId
 
         try { BtJniUtils.clearVerifyCode() } catch (_: Throwable) {}
@@ -144,8 +209,80 @@ class BleAuthSession(
         val setVer = try { BtJniUtils.setBluetoothVersion(proto) } catch (_: Throwable) { -999 }
         log("newKey=$newKey authProto=$authProto state=$authProtoState hasDk=${!dkBlank} bleProto=$proto setVerResult=$setVer dkEmpty=$dkBlank")
 
-        if (newKey) sendFirstWakeNewKey(sid, dk!!, empowerKeyNo ?: 0L)
-        else sendFirstWakeOldKey(sid, phone, pwd)
+        if (newKey) {
+            ensureSpDks(dk!!, empowerKeyNo ?: 0L)
+            sendFirstWakeNewKey(sid, dk, empowerKeyNo ?: 0L)
+        } else sendFirstWakeOldKey(sid, phone, pwd)
+    }
+
+    /**
+     * ★★★ 3.21.70：开跑前补齐 spVehiclieBtDKs。
+     *
+     * `createAuthenticationFrame(spVehiclieBtDKs)` 内部要做白盒解密，入参必须是那份
+     * 「纯 base64、长度 4 的倍数」的加密钥匙串。这份件过去只在**扫码授权**时才重建，
+     * 所以从未扫码过（或 3.14.0 之前的老装机）的本机一直是空 → so 解不出密钥 →
+     * 认证帧必废 → 车机 2bd8=60。这正是「原厂帧被拒」的物理原因，跟钥匙域无关。
+     *
+     * 重建是纯本地白盒加密（wb_enc0 + libwbsk_crypto_tool），不联网。
+     */
+    private fun ensureSpDks(dk: String, keyNo: Long) {
+        try {
+            if (BydBleKeyManager.hasRealSpVehicleBtDks()) {
+                // ★ 3.21.71：把 spDks 里真正参与 Algorithm2 派生的三要素打出来。
+                //   原厂帧被 2bd8=60 拒，只剩「spDks 内容与本机 dk/userId 不匹配」这一个未排除变量。
+                dumpSpDks("已就绪")
+                return
+            }
+            val uid = CredentialManager.get(CredentialManager.BLE_WATCH_USER_ID, "").trim()
+                .ifEmpty { CredentialManager.get(CredentialManager.BYD_USERNAME, "").trim() }
+            val vin = CredentialManager.get(CredentialManager.BYD_VIN, "").trim()
+            if (uid.isEmpty() || vin.isEmpty()) {
+                log("⚠ spDks 缺失，且本机缺 userId/vin → 无法重建（仍走软件手表帧）")
+                return
+            }
+            BydBleKeyManager.rebuildSpVehicleBtDks(uid, vin, dk, keyNo)
+            val now = CredentialManager.get(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "").trim()
+            log("✓ spDks 已本地重建：${now.length} 字符（4 的倍数=${now.length % 4 == 0}）")
+            dumpSpDks("重建后")
+        } catch (t: Throwable) {
+            log("⚠ spDks 重建异常：${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    /**
+     * ★ 3.21.71：体检 spDks 的内容 —— 只打指纹，不打明文凭据。
+     *
+     * 目的：原厂帧（Algorithm2）被 2bd8=60 拒之后，剩下的唯一未排除变量就是
+     * 「spDks 里的 userId / keyNumber / dk 是否与本机当前这把钥匙一致」。
+     * so 是拿这份件做白盒解密再派生的，件里写错了，帧就一定对不上车机。
+     */
+    private fun dumpSpDks(tag: String) {
+        try {
+            val enc = CredentialManager.get(CredentialManager.BLE_SP_VEHICLE_BT_DKS, "").trim()
+            val plain = WatchChan.c(enc)
+            val o = org.json.JSONObject(plain)
+            val uid = o.optString("userId")
+            val arr = o.optJSONArray("btDKeyInfoList")
+            val items = StringBuilder()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val e = arr.getJSONObject(i)
+                    val d = e.optString("dk")
+                    val v = e.optString("vin")
+                    items.append("[").append(i).append("] keyNo=")
+                        .append(e.optLong("keyNumber", -1))
+                        .append(" dk指纹=").append(if (d.length >= 6) d.take(6) else d)
+                        .append(" dk长度=").append(d.length)
+                        .append(" vin尾4=").append(if (v.length >= 4) v.takeLast(4) else v)
+                        .append("; ")
+                }
+            }
+            val localDk = CredentialManager.get(CredentialManager.BLE_DK_KEY, "").trim()
+            log("spDks($tag) len=${enc.length} userId=${if (uid.length > 6) uid.take(6) + "…" + uid.takeLast(4) else uid} " +
+                "条目=${arr?.length() ?: 0} ${items}｜本机dk指纹=${localDk.take(6)}")
+        } catch (t: Throwable) {
+            log("⚠ spDks 体检失败：${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
     // ───────────────────────── DK 新钥匙 ─────────────────────────
@@ -158,12 +295,23 @@ class BleAuthSession(
         // 参考：onWriteSuccess → postDelayed(200ms) → createAppRndFrame(keyNo)
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
-            val k = keyNo.coerceIn(0L, 255L).toByte()
-            val appRnd = try { BtJniUtils.createAppRndFrame(k) } catch (t: Throwable) { fail("createAppRndFrame: ${t.message}"); return@postDelayed }
-            if (appRnd == null || appRnd.isEmpty()) { fail("createAppRndFrame null"); return@postDelayed }
-            log("AppRnd len=${appRnd.size} keyNo=${k.toInt() and 0xFF} hex=${hex(appRnd)}")
-            expectNewKeyRandomThenAuth(sid, dk, appRnd, k.toInt() and 0xFF)
+            // ★ =96 死循环根本修复：用「候选列表 + 当前下标」驱动整轮握手。
+            //   keyState≠1 与 认证结果≠1(=96 拒签) 都推进下标换下一 keyNo，
+            //   候选耗尽才判死 —— 不再只在 keyState≠1 时才换槽。
+            val cands = keyNoCandidates(keyNo.toInt())
+            log("DK 候选 keyNo 序列：${cands.joinToString("/")}（存值=${keyNo.toInt() and 0xFF}）")
+            startDkHandshake(sid, dk, cands, 0)
         }, WAKE_TO_APPRND_MS)
+    }
+
+    /** 用候选列表第 [idx] 个 keyNo 发起一轮「AppRnd 交换 → 认证帧」握手。
+     *  失败（keyState≠1 或 认证=96 拒签）由各自回调推进 [idx] 重发下一候选，同连接复用。 */
+    private fun startDkHandshake(sid: Int, dk: String, cands: List<Int>, idx: Int) {
+        val k = cands[idx].coerceIn(0, 255).toByte()
+        val appRnd = try { BtJniUtils.createAppRndFrame(k) } catch (t: Throwable) { fail("createAppRndFrame: ${t.message}"); return }
+        if (appRnd == null || appRnd.isEmpty()) { fail("createAppRndFrame null"); return }
+        log("AppRnd len=${appRnd.size} keyNo=${k.toInt() and 0xFF} hex=${hex(appRnd)}")
+        expectNewKeyRandomThenAuth(sid, dk, cands, idx, appRnd)
     }
 
     /**
@@ -180,12 +328,9 @@ class BleAuthSession(
      *   候选序（全量日志实测的合法槽位）：[存值] → 0 → 1。keyNo=0/1 都验证过能过。
      *   同一 GATT 连接内重发，成功后回写 BLE_KEY_NO 并重建 spDks，下次零成本。
      */
-    private fun expectNewKeyRandomThenAuth(sid: Int, dk: String, appRnd: ByteArray, keyNo: Int) {
+    private fun expectNewKeyRandomThenAuth(sid: Int, dk: String, cands: List<Int>, idx: Int, appRnd: ByteArray) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeExchangeRandom() }
-        val cands = keyNoCandidates(keyNo)
-        var curIdx = 0
-        var curAppRnd = appRnd
-        attach(sid) { payload ->
+        attach(sid, "AppRnd 随机数应答", STEP_FAST_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val resp = RandomExchangeCmdResultResp()
@@ -196,64 +341,81 @@ class BleAuthSession(
             if (!ok || crc != 1) { fail("随机数交换失败 parseOk=$ok crc8=$crc"); return@attach }
             if (ks != 1) {
                 // 车机明确说「这个槽位没有钥匙」→ 换下一个候选 keyNo 再问一次
-                val bad = cands[curIdx]
-                if (curIdx + 1 >= cands.size) {
+                val bad = cands[idx]
+                if (idx + 1 >= cands.size) {
                     fail("钥匙未激活 keyState=0x${ks.toString(16)} —— keyNo 候选 ${cands.joinToString("/")} 全部被车机拒绝")
                     return@attach
                 }
-                curIdx++
-                val next = cands[curIdx]
+                val next = cands[idx + 1]
                 log("⚠ keyState=0x${ks.toString(16)}：keyNo=$bad 车机不认 → 换 keyNo=$next 重发 AppRnd（同连接）")
                 handler.postDelayed({
                     if (!alive(sid)) return@postDelayed
-                    val f = try { BtJniUtils.createAppRndFrame(next.toByte()) } catch (_: Throwable) { null }
-                    if (f == null || f.isEmpty()) { fail("重试 AppRnd 造帧失败"); return@postDelayed }
-                    log("AppRnd(重试) len=${f.size} keyNo=$next hex=${hex(f)}")
-                    curAppRnd = f
-                    io.write(f)
+                    startDkHandshake(sid, dk, cands, idx + 1)
                 }, RETRY_APPRND_MS)
                 return@attach
             }
             detach()
-            if (curIdx > 0) learnKeyNo(dk, cands[curIdx])
-            val goodAppRnd = curAppRnd
+            if (idx > 0) learnKeyNo(dk, cands[idx])
+            val goodAppRnd = appRnd
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
-                // ★★★ 3.16.2（2026-10-15，秦L PLATE_0001 实机日志铁证）：DK 认证帧改回「软件手表算法优先」。
-                //   同一把 dk（指纹 E58434…），两版走出相反结果：
-                //     · 3.15.103 实发「软件手表算法」帧 → 车机 2bd8 payload=[1,255] 通过 → 控车成功；
-                //     · 3.16.1  实发「原厂 so」帧     → 车机 2bd8=60(96) 拒绝。
-                //   扫码授权拿到的是**手表域钥匙**，车端只认手表端算法的帧
-                //   （软件手表算法 = WatchBleCrypto，与官方 watchkit 7/7 向量比对过）。
-                //   原厂 so 保留作对照打印 —— 仅当软件帧造不出来时才用它。
+                /* ★★★ 3.23.5（用户 2026-11-13「原厂帧纯粹没用，直接删除」）：
+                   **原厂 so 帧 + kaKey 帧这两条造帧路径整条删除，只留软件手表算法。**
+
+                   依据是 65 个诊断包、113 次尝试的统计，不是感觉：
+                     · 3.21.70 引入原厂帧之前（3.20.83 ~ 3.21.66）：190 次认证全走软件帧，0 次失败；
+                     · 3.21.70 之后：原厂帧 113 次尝试、**0 次成功**。每一台车的节奏都是
+                       原厂帧 → 2bd8=60(96) → 回落软件帧 → 通过；成功次数与被拒次数一一对应。
+                   它宣称的收益（进手机域拿 0x23/0x26 的 5Hz 推送）**一次也没兑现过** ——
+                   所有包里都没出现过 5Hz 的 0x23。代价倒是实打实：
+                     ① 每次认证多烧 1.6 秒；
+                     ② 96 那一下会把会话关掉，遇到"被拒就关会话"的车机
+                        （realme / PLATE_0022），后手软件帧也一并死 —— 13 分钟 77 轮全灭。
+                   ⇒ 删。以后想再试手机域，另起一条独立实验，不要再挂在认证主路径上。 */
                 val car8 = if (payload.size >= 11) payload.copyOfRange(3, 11) else null
                 val app8 = if (goodAppRnd.size >= 11) goodAppRnd.copyOfRange(3, 11) else null
                 carRnd8 = car8
                 appRnd8 = app8
-                val swFr = try {
+                val authFrame = try {
                     if (car8 != null && app8 != null) WatchBleCrypto.buildAuthFrame(dk, car8, app8) else null
-                } catch (t: Throwable) { log("⚠ 软件手表算法异常：${t.javaClass.simpleName}: ${t.message}"); null }
-                val nativeFr = try { BtJniUtils.createAuthenticationFrame(dk) } catch (_: Throwable) { null }
-                log("认证帧对照（dk指纹=${dk.take(6)}…）：软件手表算法=" +
-                    (swFr?.let { "${it.size}B " + hex(it) } ?: "(null)") +
-                    " ｜ 原厂 so=" + (nativeFr?.let { "${it.size}B " + hex(it) } ?: "(null)"))
-                val auth = swFr?.takeIf { it.isNotEmpty() } ?: nativeFr
-                if (auth == null || auth.isEmpty()) { fail("软件与原厂都没造出认证帧"); return@postDelayed }
-                log("本次实发认证帧来源 = " + (if (swFr?.takeIf { it.isNotEmpty() } != null) "软件手表算法" else "原厂 so"))
-                expectNewKeyAuthResult(sid)
-                io.write(auth)
+                } catch (t: Throwable) {
+                    log("⚠ 软件手表算法异常：${t.javaClass.simpleName}: ${t.message}"); null
+                }
+                if (authFrame == null || authFrame.isEmpty()) {
+                    fail("软件手表算法没造出认证帧"); return@postDelayed
+                }
+                log("认证帧=软件手表算法 ${authFrame.size}B " + hex(authFrame))
+                expectNewKeyAuthResult(sid, dk, cands, idx)
+                io.write(authFrame)
             }, AUTH_INTERVAL_MS)
         }
         io.write(appRnd)
     }
 
-    private fun expectNewKeyAuthResult(sid: Int) {
+    private fun expectNewKeyAuthResult(sid: Int, dk: String, cands: List<Int>, idx: Int) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeNewBtKeyAuth() }
-        attach(sid) { payload ->
+        attach(sid, "DK 认证结果", STEP_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val r = try { BtJniUtils.parseAuthResultFrame(payload) and 0xFF } catch (_: Throwable) { -1 }
-            if (r != 1) { fail("新钥匙认证结果=$r（成功应为 1）"); return@attach }
+            if (r != 1) {
+                // ★ =96 死循环根本修复：认证帧被拒(签名不过) 时也换下一个候选 keyNo 重试，
+                //   不再只在 keyState≠1 时才换槽。槽是活的(keyState=1)但密钥不匹配时，
+                //   必须换 keyNo 让车机用对应槽的密钥验签（C346BEEA7FE2 实测 keyNo=3 死循环、
+                //   keyNo=2 一次过 —— 候选必须覆盖 2/3）。
+                val bad = cands[idx]
+                if (idx + 1 >= cands.size) {
+                    fail("新钥匙认证结果=$r（成功应为 1）—— keyNo 候选 ${cands.joinToString("/")} 全部被车机拒签")
+                    return@attach
+                }
+                val next = cands[idx + 1]
+                log("⚠ 认证结果=$r：keyNo=$bad 车机拒签 → 换 keyNo=$next 重发 AppRnd（同连接）")
+                handler.postDelayed({
+                    if (!alive(sid)) return@postDelayed
+                    startDkHandshake(sid, dk, cands, idx + 1)
+                }, RETRY_APPRND_MS)
+                return@attach
+            }
             detach()
             log("DK 认证通过 parseAuthResultFrame=1")
             ok("DK 认证通过")
@@ -289,7 +451,7 @@ class BleAuthSession(
         if (f == null || f.isEmpty()) { fail("createVersionFrame null"); return }
         log("版本帧 len=${f.size} hex=${hex(f)}")
         val expect = codeOf { BtJniUtils.getBtResponseCodeVersion() }
-        attach(sid) { payload ->
+        attach(sid, "版本帧应答", STEP_LEGACY_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val ver = try { BtJniUtils.parseVersion(payload) } catch (_: Throwable) { -1 }
@@ -308,7 +470,7 @@ class BleAuthSession(
         if (f == null || f.isEmpty()) { fail("createKaFrame null"); return }
         log("KA 帧 len=${f.size} hex=${hex(f)}")
         val expect = codeOf { BtJniUtils.getBtResponseCodeKA() }
-        attach(sid) { payload ->
+        attach(sid, "KA 帧应答", STEP_LEGACY_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val g2 = try { BtJniUtils.parseG2(payload) } catch (_: Throwable) { -1 }
@@ -362,7 +524,7 @@ class BleAuthSession(
         val expectType = codeOf { BtJniUtils.getBtResponseCodeBtKeyUserInfo() }
         val expectCtrl = codeOf { BtJniUtils.getBtReqCodePwdCheck() }
         log("口令帧已发；等认证应答（type 期望 0x${expectType.toString(16)} / ctrl 期望 0x${expectCtrl.toString(16)}）")
-        attach(sid) { payload ->
+        attach(sid, "口令帧认证应答", STEP_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             // ★ 3.16.17：认证阶段把每一帧都记下来 —— 车机认/拒的唯一证据就在这几行。
             log("认证阶段下行 type=0x${type.toString(16)} len=${payload.size}")
@@ -380,13 +542,15 @@ class BleAuthSession(
 
     // ───────────────────────── 工具 ─────────────────────────
 
-    /** keyNo 候选序列：[存值] → 0 → 1（0/1 是实测被车机受理的槽位，见上）。最多 3 次。 */
+    /** keyNo 候选序列：先把存值放最前（零成本命中），再穷举全部合法槽位 0/1/2/3。
+     *  ★ 旧版只列 [存值,0,1]，漏掉 keyNo=2/3 —— 实测有车机的授权槽恰在 2/3
+     *   （C346BEEA7FE2：keyNo=3 恒定拒签、keyNo=2 一次过），导致换槽自愈永远试不到对的槽。
+     *   现在穷举全部 4 槽，任一槽被车机受理即停。 */
     private fun keyNoCandidates(stored: Int): List<Int> {
         val out = LinkedHashSet<Int>()
         out.add(stored.coerceIn(0, 255))
-        out.add(0)
-        out.add(1)
-        return out.toList().take(3)
+        for (s in listOf(0, 1, 2, 3)) out.add(s)
+        return out.toList().take(5)
     }
 
     /**
@@ -412,20 +576,43 @@ class BleAuthSession(
         }
     }
 
-    private fun attach(sid: Int, listener: (ByteArray) -> Unit) {
+    /**
+     * ★ 3.21.30：等回包 + 逐帧超时。
+     * @param label 这一步叫什么（日志用，超时行会带上）
+     * @param timeoutMs 多久没等到对应回包就判这一步失败；<=0 表示不设表（老行为）
+     */
+    private fun attach(
+        sid: Int,
+        label: String,
+        timeoutMs: Long,
+        listener: (ByteArray) -> Unit,
+    ) {
         detach()
         rx = listener
+        val token = ++rxToken
         io.attachRx { payload ->
-            handler.post { if (alive(sid)) listener(payload) }
+            /* ★ 3.20.71：代次校验必须在 handler **执行时**做（不能只在 post 时）——
+               同一帧重复上报的第二份，是在第一份触发 detach 之前就排进队列的。 */
+            handler.post { if (alive(sid) && rxToken == token) listener(payload) }
         }
+        if (timeoutMs > 0) armStepTimeout(sid, label, timeoutMs)
     }
 
     private inline fun codeOf(block: () -> Byte): Int =
         try { block().toInt() and 0xFF } catch (_: Throwable) { -1 }
 
-    private fun ok(detail: String) { onResult(true, detail) }
+    private fun ok(detail: String) {
+        if (finished) return
+        finished = true
+        cancelStepTimeout()
+        onResult(true, detail)
+    }
 
     private fun fail(detail: String) {
+        // ★ 3.21.30：一次会话只允许交一次结论 —— 超时短表和正常失败可能同时到点。
+        if (finished) return
+        finished = true
+        cancelStepTimeout()
         log("认证失败：$detail")
         onResult(false, detail)
     }

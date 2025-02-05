@@ -346,4 +346,5 @@ public class BtJniUtils {
 
     /** 车控命令码 → 完整 20 字节控制帧（走官方默认用户信息）。 */
     public static native byte[] createCtrlCmdFrameLocal(byte cmdCode);
+
 }

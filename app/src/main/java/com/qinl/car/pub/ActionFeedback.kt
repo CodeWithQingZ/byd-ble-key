@@ -40,6 +40,10 @@ import org.json.JSONObject
  *
  * 音效开关存 SharedPreferences("qinl_runtime").sound_enabled（默认开），
  * 主页右上角 🔊/🔇 一键切换（WebBridge.setSoundEnabled）。
+ *   ★★★ 3.20.49（用户：「让它对 APP 所有的音效生效」）：这个开关现在是**全局静音**
+ *   —— 关掉后：本类的官方提示音、自动控车自定义音、前端合成音、
+ *   手动按钮自定义音（WebBridge.playBtnSound，它也同步判本开关）、音效试听——全部不响。
+ *   ⚠ 通知本身不受影响（只是音效开关，不是通知开关；通知开关是 notif_enabled）。
  *
  * 通知走独立渠道 qinl_actions_v2（IMPORTANCE_DEFAULT）：
  *   与前台服务的静默通知（qinl_ble_service_v2，IMPORTANCE_LOW）互不干扰；
@@ -94,7 +98,14 @@ object ActionFeedback {
         "off" -> "熄火"
         "ac_on" -> "开空调"
         "ac_off" -> "关空调"
-        "temp_park_toggle" -> "临时下车"
+        "temp_park_toggle" -> "抑制锁车"
+        // ★ 2026-10-29：开关类动作原来没在这里登记，通知标题会回落成英文 id
+        //   （"near_unlock_toggle" 这种）。顺手补齐，纯文案，不改任何行为。
+        "auto_toggle" -> "自动化"
+        "near_unlock_toggle" -> "走近解锁"
+        "far_lock_toggle" -> "离开锁车"
+        "door_start_toggle" -> "拉门自动上电"
+        "bg_toggle" -> "后台采集"
         else -> action
     }
 
@@ -111,22 +122,327 @@ object ActionFeedback {
         private set
 
     /**
+     * ★★★ 3.20.58：把 [lastUnlockOkAt] 退回「没解锁过」。
+     *
+     * 为什么需要：自动解锁的主链是「先记账、立即反馈」，`report(ok = true)` 会在**帧写出去之前**
+     * 就把这一刻记成"刚解锁成功"。如果协程随后发现帧根本没写出去（断线重连中/未 LIVE），
+     * 台账能改判、通知能改成失败，但这个时刻已经污染了锁车判据 ——
+     * 接下来 8 秒的 [BleScanService.UNLOCK_LOCK_SUPPRESS_MS] 抑制窗凭空生效，车本来锁着也没人判。
+     * ⇒ 判失败时必须一起退回，否则「改判」只改了表面。
+     *
+     * 只清时刻，不动锁车冷却（那是另一条链的状态）。
+     */
+    fun clearLastUnlockOk() {
+        lastUnlockOkAt = 0L
+    }
+
+    /**
      * 统一入口：发通知 + 播音效。
      * @param action  动作标识（unlock/lock/trunk_open/ac_on/near/far…）
      * @param via     通道描述：「蓝牙直控」/「云端」/「蓝牙直控(失败转云端)」…
      * @param ok      是否成功
      * @param detail  补充信息（失败原因/服务器备注）
+     * @param notif   ★ 3.20.20：false = 只播音效不发通知 —— 自动控车「发出」阶段用，
+     *                通知等云端复核结果出来再发（文案与台账同一句结论），过程通知不再刷屏。
+     * @param sound   ★★★ 3.21.88（用户 2026-11-10「**拦截的指令不发送提示音啊** 指令都拦截了，
+     *                为什么要给用户发送提示音呢？」）：
+     *                **"被主动拦下"不是"执行失败"**，不该用失败音提醒。
+     *                拦截 = 判定链自己决定这一步不做（车不在附近 / 车况门控 / 车门验证窗取消 /
+     *                媒体抑制），车和云端都没收到任何指令 —— 播失败音等于告诉用户"你让我干的事失败了"，
+     *                而事实是"我根本没让它发生"。更糟的是自动控车被拦时**人往往已经离开车**，
+     *                这一声毫无信息量，只会在半夜把用户吵醒。
+     *                ⇒ 所有拦截分支传 `sound = false`（通知照发、台账照落，用户能看见"为什么没动"）。
+     *                失败（真发了、车没执行）仍然播失败音，那才是需要用户知道的。
      */
-    fun report(ctx: Context, action: String, ok: Boolean, via: String, detail: String) {
+    fun report(
+        ctx: Context, action: String, ok: Boolean, via: String, detail: String,
+        notif: Boolean = true, sound: Boolean = true,
+    ) {
         // ★ 3.16.44：解锁成功（任何通道）→ 记时刻，供锁车方向的抑制窗用
         if (ok && (action == "unlock" || action == "near")) {
             lastUnlockOkAt = System.currentTimeMillis()
         }
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
-        if (notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
-        // 音效：官方音频优先，失败回退合成音
-        if (soundEnabled(ctx)) playOfficial(ctx, action, ok)
+        if (notif && notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
+        /* 音效：官方音频优先，失败回退合成音。
+           ★★★ 3.20.8（用户 2026-10-25「自定义后还是默认音效+自定义音效」）：
+             手动按键时前端已经用 MediaPlayer 播过**这个按钮的自定义音**了（WebBridge.playBtnSound），
+             这里再播一声比亚迪官方音，用户听到的就是两声叠在一起。
+             ⇒ 同一动作刚播过自定义音 ⇒ 这一声让给自定义音，官方音闭嘴。
+           ★★★ 3.20.15（用户「统一一下音效 让自定义音效完整连接控制」）：
+             自动锁车/自动解锁/桌面卡片/锁屏卡/通知栏这些**没有按钮的场景**，原来永远官方音，
+             自定义音形同虚设。现在：动作先映射到对应按钮（unlock→解锁按钮、lock/far→锁车按钮…），
+             **该按钮配了自定义音就播它**；没配回落官方原声。让位规则不变（手动已播 → 这里闭嘴）。 */
+        /* ★★★ 3.23.7（用户 2026-11-13「音效有时候有问题」）：
+           三处改动，都是"有时候"的来源：
+             ① 失败音**不再被让位规则吞掉**。原来 `!BtnSoundMark.justPlayed(action)` 对成功/失败
+                一视同仁 —— 只要 10 秒内该动作播过自定义音（音效面板试听、或旧版点击音残留），
+                **连失败音也一起被消掉**，用户点了半天"没声也没成"。失败必须能听见。
+             ② 每一次判定落一行日志（见下），下个诊断包能直接分清
+                「没响是因为静音 / 让位 / 文件坏 / 通道静音」。
+             ③ 播放实例统一由 [stopLive] 管，连点不再叠音（见 [playOfficial] / [playCustomForAction]）。 */
+        if (!sound) {
+            // 拦截类（ActionFeedback.blocked）本来就该静默，不刷日志
+        } else if (!soundEnabled(ctx)) {
+            AppLog.add("[音效] $action ok=$ok → **不响：全局静音已开**")
+        } else if (ok && BtnSoundMark.justPlayed(markKey(action))) {
+            AppLog.add("[音效] $action ok=$ok → 不响：10 秒内刚播过该动作的自定义音（让位）")
+        } else {
+            diagSoundRouteOnce(ctx)
+            /* ★★★ 3.21.16（用户 2026-11-04「点击后发送成功是成功音效，失败是失败音效」）：
+               点击时那一声已删（见 app.js 首页按钮），report 成为**唯一**发声点。
+               · 成功 → 该按钮自定义音优先，没配走官方成功音；
+               · 失败 → **一律官方失败音**。自定义音只有一段，成功失败都播它就等于
+                 用户听不出"到底成没成"，违背本次要求。 */
+            if (ok && playCustomForAction(ctx, action)) {
+                // 成功且配了自定义音：只播这一段（播不出来时内部会自己回落官方音）
+            } else {
+                playOfficial(ctx, action, ok)
+            }
+        }
+    }
+
+    /**
+     * ★★★ 3.21.88（用户 2026-11-10）：「拦截的指令不发送提示音」。
+     *   **被主动拦下** 的专用入口 —— 通知照发（用户要知道"为什么没动"）、台账照落、
+     *   但**一声都不响**。与 [report] 的区别只有音效，语义上把"拦截"和"失败"彻底分开：
+     *     · 失败 = 指令发出去了，车/云端没做成 → 该响，用户需要知道；
+     *     · 拦截 = 判定链自己决定不做，车压根没收到 → 不该响，响只会误导成"执行失败"。
+     *   拦截点请一律走这里，不要直接 `report(ok = false)` —— 后者会播失败音。
+     */
+    fun blocked(ctx: Context, action: String, via: String, detail: String) {
+        report(ctx, action, false, via, detail, notif = true, sound = false)
+    }
+
+    /**
+     * ★★★ 3.20.20（用户 2026-10-25 定案）：**自动控车复核结果通知**。
+     *   · 自动控车「发出」阶段不发通知（report(notif=false) 只播音效）；
+     *   · 云端复核结果出来时调这里发**唯一一条**通知，文案与台账 detail 同一句话
+     *     （如「✓ 自动解锁 · 车辆蓝牙解锁成功」）—— 通知栏最后留下的永远是最终结论；
+     *   · 同 id 覆盖（notify 内部固定 ISLAND_NOTIFY_ID），连续动作不堆一排。
+     *   · sound=true（云端直发路径用）：结果出来才播这一声 —— 蓝牙路径发出时已播过，
+     *     保持 false 别叠两声。
+     */
+    fun autoResult(ctx: Context, action: String, ok: Boolean, text: String, sound: Boolean = false) {
+        if (notifEnabled(ctx)) notify(ctx, "自动" + cn(action), ok, "", text)
+        if (sound && soundEnabled(ctx) && !(ok && BtnSoundMark.justPlayed(markKey(action)))) {
+            /* ★ 3.23.7：原来这里不判 ok —— **失败时也会先播该按钮的自定义音**，
+               用户听到的是"和成功一模一样的声音"，根本分不出成没成（与 3.21.16 的口径冲突）。
+               现在与 [report] 同源：只有成功才让自定义音上，失败一律官方失败音。 */
+            if (ok && playCustomForAction(ctx, action)) {
+                // 已播自定义音
+            } else {
+                playOfficial(ctx, action, ok)
+            }
+        }
+    }
+
+    /**
+     * ★★★ 3.20.15：动作 → 按钮自定义音。配了就播（返回 true），没配返回 false 走官方音。
+     *   动作到按钮的映射与 [officialRes] 的语义保持同族：near/unlock 一族、far/lock 一族。
+     *   ac_on / ac_off / auto_toggle / temp_park_toggle 没有对应按钮 → 官方音（不硬凑）。
+     */
+    /**
+     * ★★★ 3.23.46：让位规则的**归一化键**。
+     *
+     * 现场为什么会漏：`WebBridge.playBtnSound` 打的标记是**按钮 act**（`unlock` / `lock` / `find`），
+     * 而 `report()` 收到的是**动作名**（`near` / `far` / `findcar`）。两套名字直接字符串比对，
+     * 只要不一致，让位就失效 ⇒ 自定义音 + 官方音两声叠在一起（再由单槽位互掐成"半截"）。
+     * 统一走 [customActFor] 的同一张映射表，两边永远对得上。
+     */
+    private fun markKey(action: String): String = customActFor(action) ?: action
+
+    private fun customActFor(action: String): String? = when (action) {
+        "unlock", "near", "near_unlock_toggle" -> "unlock"
+        "lock", "far", "far_lock_toggle" -> "lock"
+        "windows" -> "windows"
+        "find", "findcar" -> "find"
+        "flash" -> "flash"
+        "start" -> "start"
+        "off" -> "off"
+        "trunk_open" -> "trunk_open"
+        "trunk_close" -> "trunk_close"
+        else -> null
+    }
+
+    /** 该按钮自定义音的音量（前端音效面板保存时同步过来，`btnsnd.vol.<act>`，缺省 70）。 */
+    private fun customVol(ctx: Context, act: String): Int {
+        val raw = try { com.qinl.car.pub.AdvancedConfig.int("btnsnd.vol.$act") } catch (_: Throwable) { 0 }
+        return if (raw in 1..100) raw else 70
+    }
+
+    private fun customSoundFile(ctx: Context, act: String): java.io.File =
+        java.io.File(ctx.filesDir, "btn_custom_sound__$act")
+
+    /**
+     * ★★★ 3.21.48（用户 2026-11-06「自定义音效 按照用户自定义的文件时长来播放，最长不要超过 10 秒」）：
+     *   自定义音最长可播时长。超过就在这个点强制停（[MediaPlayer.release] 立即静音）。
+     */
+    const val CUSTOM_SOUND_MAX_MS = 10_000L
+
+    /** 播完留一点尾巴再 release，避免卡在最后一帧被截出「咔」声。 */
+    private const val CUSTOM_SOUND_TAIL_MS = 120L
+
+    /**
+     * 从**已 prepare** 的 MediaPlayer 取"该等多久再 release"。
+     *
+     * ★★★ 3.21.48：历史实现是固定 `Thread.sleep(3000)` —— 用户选 5 秒的音，播到 3 秒就被
+     * release 掐断（听感＝"自定义了却只响一下"）；选 1 秒的又白占线程 3 秒。
+     * 现在按文件真实时长走：1~10s 播满，>10s 截到 10s，读不出时长（-1 / 抛异常）回落 3 秒
+     * 与旧行为一致。
+     *
+     * 两个播放点共用本函数（[playCustomForAction] 与 `WebBridge.playBtnSound`），避免漂移。
+     */
+    fun holdMsFor(mp: MediaPlayer): Long {
+        val dur = try { mp.duration.toLong() } catch (_: Throwable) { -1L }
+        return when {
+            dur in 1L..CUSTOM_SOUND_MAX_MS -> dur + CUSTOM_SOUND_TAIL_MS
+            dur > CUSTOM_SOUND_MAX_MS -> CUSTOM_SOUND_MAX_MS
+            else -> 3_000L
+        }
+    }
+
+    /** 自定义音播放池（daemon cached：并行播、线程复用；3.20.15 自查项，与 WebBridge.sndPlayExecutor 同策略）。 */
+    private val customSndExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newCachedThreadPool { r ->
+            Thread(r, "auto-sound").apply { isDaemon = true }
+        }
+
+    /* ═══════════ ★★★ 3.23.7（用户 2026-11-13「音效有时候有问题」）═══════════
+       症状里最"有时候"的一条是**声音叠在一起 / 爆音 / 只听见半截**。
+       根因不是资源坏，是**没有任何并发约束**：这套音效有三条独立播放路径
+       （[playOfficial] 主线程 handler、[playCustomForAction] 缓存线程池、
+       WebBridge.playBtnSound 另一个线程池），各自 new 各自的 MediaPlayer，
+       谁都不管谁。用户连点三下解锁、或者「蓝牙成功 → 云端复核 → 第二次 report」
+       在 1 秒内连着来，就有 2~4 个 MediaPlayer 同时播同一段 mp3
+       ⇒ 相位叠加 = 明显失真，音量翻倍 = 爆音，先结束的那条先 release = 半截。
+       现在统一收口：**同一时刻只允许一条官方音 + 一条自定义音**，
+       新的一声进场就把上一声停掉（掐断而不是排队 —— 排队会让"点了没反应、两秒后才响"）。
+       用 `===` 身份比对后再置空，避免"已经被别人掐掉的实例把新实例的引用清掉"。 */
+    @Volatile private var liveOfficial: MediaPlayer? = null
+    @Volatile private var liveCustom: MediaPlayer? = null
+    @Volatile private var liveTone: ToneGenerator? = null
+
+    /** 安静地停掉 + 释放一个播放实例（任何状态都不许抛）。 */
+    private fun stopLive(mp: MediaPlayer?) {
+        if (mp == null) return
+        try { if (mp.isPlaying) mp.stop() } catch (_: Throwable) {}
+        try { mp.release() } catch (_: Throwable) {}
+    }
+
+    private fun stopLive(tg: ToneGenerator?) {
+        if (tg == null) return
+        try { tg.stopTone() } catch (_: Throwable) {}
+        try { tg.release() } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★ 3.23.7：给 `WebBridge.playBtnSound`（第三条播放路径）用 ——
+     *   把它的实例也登记进同一个「自定义音槽位」，否则手动试听与自动控车同时响时照样叠音。
+     */
+    internal fun beginCustomSound(mp: MediaPlayer) {
+        stopLive(liveCustom)
+        liveCustom = mp
+    }
+
+    internal fun endCustomSound(mp: MediaPlayer?) {
+        if (mp != null && liveCustom === mp) liveCustom = null
+    }
+
+    /* ═══════════ ★★★ 3.23.7：为什么"明明没静音却没声音" ═══════════
+       全工程音效统一用 `USAGE_NOTIFICATION_RINGTONE`（3.20.90 定案，为的是跟官方 App
+       一样从"铃声"出声，而不是媒体流）。代价是：**它受手机铃声音量和静音/勿扰开关管辖**。
+       现场最常见的一条误解 ——
+         · 用户把铃声音量拖到 0（但媒体音量正常）⇒ App 一声不响，用户判定"音效坏了"；
+         · 开着「勿扰 / 静音模式」⇒ 同样一声不响；
+         · 连着蓝牙耳机/车机时，铃声流会被路由走（车机在放歌时尤其难分辨）。
+       这不是代码能绕的（改走媒体流就会跟用户正在放的歌混在一起，且违背"和官方一致"）。
+       ⇒ 第一次真要发声时打一行自检，把当时的铃声通道状态记进日志。
+         下个诊断包里一眼能分辨「代码没响」还是「系统把铃声关了」。 */
+    @Volatile private var routeDiagLogged = false
+
+    private fun diagSoundRouteOnce(ctx: Context) {
+        if (routeDiagLogged) return
+        routeDiagLogged = true
+        Thread {
+            try {
+                val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val vol = am.getStreamVolume(AudioManager.STREAM_RING)
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_RING)
+                val mute = try { am.isStreamMute(AudioManager.STREAM_RING) } catch (_: Throwable) { false }
+                val dnd = try {
+                    (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                        .currentInterruptionFilter
+                } catch (_: Throwable) { -1 }
+                AppLog.add(
+                    "[音效] 通道自检：铃声音量=$vol/$max 静音=$mute 勿扰过滤=$dnd" +
+                        "（音效走铃声道 ⇒ 铃声为 0 或勿扰时不会响，属系统行为）"
+                )
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
+    /**
+     * 播该动作对应按钮的**自定义音**。线程无关（MediaPlayer 不设 listener，播完定时释放，
+     * 与 [com.qinl.car.pub.wui.WebBridge.playBtnSound] 同款手法）—— report 的调用方
+     * 有主线程（桌面卡片）也有 BLE 协程，这里都不能挑线程。
+     */
+    private fun playCustomForAction(ctx: Context, action: String): Boolean {
+        val act = customActFor(action) ?: return false
+        /* ★★★ 3.20.83（用户：「自定义音效点了『默认』不恢复」）：
+           以前只看「文件在不在」—— 用户在音效面板点了「默认」后，文件若残留
+           （旧版本升级 / delBtnSound 删除失败），自动控车 / 锁屏卡片 / 通知栏就一直播自定义音。
+           现在先问原生偏好：该按钮明确选了「默认」（qinl_btnsnd id.<act> 存在且 ≠ custom）
+           ⇒ 直接回落官方音。偏好为空（老用户 / 旧版本）保持原判：文件在就播。 */
+        val pid = try {
+            ctx.getSharedPreferences("qinl_btnsnd", android.content.Context.MODE_PRIVATE)
+                .getString("id.$act", "")
+        } catch (_: Throwable) { null } ?: ""
+        if (pid.isNotEmpty() && pid != "custom") return false
+        val f = customSoundFile(ctx, act)
+        if (!f.isFile || f.length() <= 0L) return false
+        val v = customVol(ctx, act) / 100f
+        customSndExecutor.execute {
+            var mp: MediaPlayer? = null
+            var holdMs = 3_000L
+            var started = false
+            try {
+                /* ★ 3.23.7：进场先掐掉上一声自定义音（连点/多路径叠加的爆音源）。 */
+                stopLive(liveCustom)
+                liveCustom = null
+                mp = MediaPlayer()
+                mp.setDataSource(f.absolutePath)
+                mp.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                mp.setVolume(v, v)
+                mp.prepare()
+                mp.start()
+                liveCustom = mp
+                started = true
+                // ★ 3.21.48：按用户文件的实际时长播（最长 10 秒），不再固定 3 秒。
+                holdMs = holdMsFor(mp)
+                AppLog.add("[音效] $action → 自定义音($act) 音量=${(v * 100).toInt()} 时长=${holdMs}ms")
+            } catch (t: Throwable) {
+                /* ★★★ 3.23.7：**自定义音播不出来时必须回落官方音**。
+                   原来这里 `catch (_: Throwable) {}` 全吞 —— 用户传了一个解码器不认的格式
+                   （ape/flac/采样率异常）、文件被系统清了一半、或音频通道被占，
+                  结果就是「这个按钮从此永远没声音」，而且一条日志都没有，
+                   报告上来只能描述成"音效有时候有问题"。 */
+                AppLog.add("[音效] $action 自定义音**播不出来**（${t.javaClass.simpleName}: ${t.message}）→ 回落官方音")
+            }
+            if (started) {
+                try { Thread.sleep(holdMs) } catch (_: Throwable) {}
+            }
+            if (liveCustom === mp) liveCustom = null
+            try { mp?.release() } catch (_: Throwable) {}
+            if (!started) playOfficial(ctx, action, true)
+        }
+        return true
     }
 
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */
@@ -148,26 +464,62 @@ object ActionFeedback {
      * ⚠ 必须主线程：MediaPlayer 的回调（onCompletion / onError）投到当前线程 Looper，
      *   BLE 回调线程没有 Looper → 回调永远不来 → 实例泄漏。这里统一 post。
      */
-    private fun playOfficial(ctx: Context, action: String, ok: Boolean) {
-        // ★★★ 3.15.94（用户）：自定义音效 / 内置音效库已整删 —— 只播比亚迪官方原声，失败回落合成音。
+    internal fun playOfficial(ctx: Context, action: String, ok: Boolean) {
+        // ★★★ 3.20.90（用户「默认的控制提示音还是走媒体通道，自定义没问题」）：
+        //   根因 = **顺序错了**。原来写的是
+        //       mp = MediaPlayer.create(ctx, resId)   // create() 内部已经把实例 prepare 完了
+        //       mp.setAudioAttributes(...RINGTONE)    // 对已 prepare 的实例**不生效**
+        //   Android 要求 setAudioAttributes 必须在 prepare 之前 ⇒ 它一直保持 create 时的默认
+        //   属性 USAGE_MEDIA，所以官方音全部走媒体通道；而自定义音那条是用
+        //   `new MediaPlayer() → setDataSource → setAudioAttributes → prepare`，顺序对，所以正常。
+        //   现在照自定义音的手工顺序重写，两条路都落在铃声道。
         val resId = officialRes(action, ok)
         Handler(Looper.getMainLooper()).post {
             var mp: MediaPlayer? = null
             try {
-                mp = MediaPlayer.create(ctx.applicationContext, resId)
-                if (mp == null) { playTone(ctx, action, ok); return@post }
-                mp.setAudioStreamType(AudioManager.STREAM_MUSIC)
-                mp.setOnCompletionListener { p ->
+                /* ★★★ 3.23.46：**失败音必须听得见**。
+                   手动点的自定义音最长可播 10 秒（`CUSTOM_SOUND_MAX_MS`）。如果动作在它播完之前
+                   就失败（蓝牙 1~3 秒就有结论），官方失败音会和它叠在同一个铃声通道上 ——
+                   「低-降」的否定音被盖住，用户听到的是一团糊，判定为"音效又坏了"。
+                   成功音不掐：成功音和自定义音本来就是同一个意思，交给槽位互掐即可。 */
+                if (!ok) {
+                    stopLive(liveCustom)
+                    liveCustom = null
+                }
+                /* ★ 3.23.7：进场先掐掉上一声官方音（连点/联动/两条 report 相邻时的叠音源）。 */
+                stopLive(liveOfficial)
+                liveOfficial = null
+                mp = MediaPlayer()
+                // ① 先定属性（必须在 setDataSource / prepare 之前）
+                mp.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                // ② 再挂数据源。用 openRawResourceFd 而不是 android.resource:// URI ——
+                //    后者要走 ContentResolver，个别 ROM 上对 raw 的映射不稳。
+                val afd = ctx.applicationContext.resources.openRawResourceFd(resId)
+                if (afd == null) { mp.release(); playTone(ctx, action, ok); return@post }
+                val mine = mp
+                afd.use { mine.setDataSource(it.fileDescriptor, it.startOffset, it.length) }
+                mine.setOnCompletionListener { p ->
+                    if (liveOfficial === p) liveOfficial = null
                     try { p.release() } catch (_: Throwable) {}
                 }
-                mp.setOnErrorListener { p, _, _ ->
+                mine.setOnErrorListener { p, _, _ ->
+                    if (liveOfficial === p) liveOfficial = null
                     try { p.release() } catch (_: Throwable) {}
                     playTone(ctx, action, ok)          // 官方音播不出来 → 合成音兜底
                     true
                 }
-                mp.start()
-            } catch (_: Throwable) {
+                mine.prepare()
+                mine.start()
+                liveOfficial = mine
+                AppLog.add("[音效] $action ok=$ok → 官方音 res=0x${Integer.toHexString(resId)}")
+            } catch (t: Throwable) {
                 try { mp?.release() } catch (_: Throwable) {}
+                AppLog.add("[音效] $action 官方音**播不出来**（${t.javaClass.simpleName}: ${t.message}）→ 合成音兜底")
                 playTone(ctx, action, ok)
             }
         }
@@ -207,9 +559,11 @@ object ActionFeedback {
                 return
             }
 
+            // ★ 3.20.20：via 为空 = 不加「（通道）」括号 —— 复核结果通知直接就是结论句
+            //   （「✓ 自动解锁 · 车辆蓝牙解锁成功」），与台账同一句话（用户定案）。
             val text = StringBuilder()
                 .append(if (ok) "✓ " else "✗ ").append(name)
-                .append("（").append(via).append("）")
+                .apply { if (via.isNotBlank()) append("（").append(via).append("）") }
                 .append(if (detail.isBlank()) "" else " · $detail")
                 .toString()
             val n: Notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
@@ -450,7 +804,13 @@ object ActionFeedback {
         Thread {
             var tg: ToneGenerator? = null
             try {
-                tg = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+                /* ★ 3.23.7：ToneGenerator 同样会叠 —— 两个实例同时播会破音，
+                   而且进程内 ToneGenerator 句柄有限，连点几十次后新实例会直接抛异常（"没声了"）。
+                   进场先掐掉上一声。 */
+                stopLive(liveTone)
+                liveTone = null
+                tg = ToneGenerator(AudioManager.STREAM_RING, 80)
+                liveTone = tg
                 fun beep(tone: Int, ms: Int, gap: Long = 160) {
                     tg?.startTone(tone, ms)
                     Thread.sleep(ms + gap)
@@ -483,8 +843,10 @@ object ActionFeedback {
                     }
                     else -> beep(ToneGenerator.TONE_PROP_ACK, 200)  // 其余动作：普通确认
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                AppLog.add("[音效] $action 合成音兜底也失败（${t.javaClass.simpleName}: ${t.message}）")
             } finally {
+                if (liveTone === tg) liveTone = null
                 try { tg?.release() } catch (_: Throwable) {}
             }
         }.start()

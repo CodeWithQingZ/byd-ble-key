@@ -42,31 +42,57 @@ import android.util.Log
 class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        // 只认我们声明过的开机类广播（避免被别的 action 串进来）
+        // 只认我们声明过的广播（避免被别的 action 串进来）
         val action = intent?.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED &&
-            action != "android.intent.action.QUICKBOOT_POWERON" &&
-            action != "com.htc.intent.action.QUICKBOOT_POWERON"
-        ) return
+        val isBoot = action == Intent.ACTION_BOOT_COMPLETED ||
+                action == "android.intent.action.QUICKBOOT_POWERON" ||
+                action == "com.htc.intent.action.QUICKBOOT_POWERON"
+        // ★★★ 3.16.62（照抄 DriveLinkPro v1.4.1 的两条唤醒通道）：
+        //   · MY_PACKAGE_REPLACED —— 覆盖安装/升级后系统会发，等于"升级即自启"。
+        //     没有它，用户每次更新完都得手动点开一次，否则后台是死的。
+        //   · ACTION_POWER_CONNECTED —— **充电即拉起**。
+        //     电源广播在隐式广播豁免名单里，**不受厂商「自启动」开关限制**，
+        //     是目前性价比最高的一条唤醒通道（ChargeReceiver 也在收，各干各的，不冲突）。
+        //     节流 5 分钟，避免插拔充电器把闹钟阶梯打爆。
+        val isUpgrade = action == Intent.ACTION_MY_PACKAGE_REPLACED
+        val isPower = action == Intent.ACTION_POWER_CONNECTED
+        if (!isBoot && !isUpgrade && !isPower) return
 
         // ⚠ 后台广播里抛异常会被系统记账（累计会限制该 App 的广播投递），整段包住。
         try {
-            // ★ 落一笔「本次开机我们收到广播了」—— 这是界面判定「自启动是否生效」的**唯一依据**
-            //   （见 [KeepAliveHelper.autoStartState]：华为三开关没有公开 API，只能靠
-            //   "本机这次开机后我们有没有被叫起来"反推）。
-            KeepAliveHelper.markBootReceived(context)
-            AppLog.add("开机自启：收到 $action → 排闹钟拉起蓝牙守护服务")
+            if (isPower) {
+                val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val now = System.currentTimeMillis()
+                if (now - sp.getLong(KEY_LAST_POWER, 0L) < 5 * 60_000L) return
+                sp.edit().putLong(KEY_LAST_POWER, now).apply()
+            }
+
+            if (isBoot) {
+                // ★ 落一笔「本次开机我们收到广播了」—— 这是界面判定「自启动是否生效」的**唯一依据**
+                //   （见 [KeepAliveHelper.autoStartState]：华为三开关没有公开 API，只能靠
+                //   "本机这次开机后我们有没有被叫起来"反推）。
+                KeepAliveHelper.markBootReceived(context)
+            }
+
+            AppLog.add("保活唤醒：收到 $action → 排闹钟拉起蓝牙守护服务")
             // 第一发：5 秒后（等开机那一波系统初始化过去）
             ServiceWatchdogReceiver.schedule(context, 5_000L)
             // 兜底：三级阶梯（15s / 60s / 180s）—— 一发不成不代表不行
             ServiceWatchdogReceiver.scheduleLadder(context)
+            /* ★★★ 3.21.37：重启后 AlarmManager 里所有闹钟都被系统清空 ⇒
+             *   「每天 6:00 / 19:00 检查服务器更新」必须在这里重新排上，否则重启一次就哑了。 */
+            if (isBoot) DailyCheckReceiver.schedule(context)
+            // ★★★ 3.21.83：备车闹钟同样被系统清空 ⇒ 重启后必须重排，否则「每周备车」重启一次就永久失效。
+            if (isBoot) CarPrep.schedule(context)
         } catch (t: Throwable) {
-            AppLog.add("开机自启：拉起失败 → " + (t.message ?: t.javaClass.simpleName))
+            AppLog.add("保活唤醒：拉起失败 → " + (t.message ?: t.javaClass.simpleName))
             Log.w(TAG, "onReceive 失败", t)
         }
     }
 
     companion object {
         private const val TAG = "QinlBoot"
+        private const val PREFS = "qinl_boot_prefs"
+        private const val KEY_LAST_POWER = "last_power_at"
     }
 }

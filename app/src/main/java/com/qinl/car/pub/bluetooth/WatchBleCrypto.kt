@@ -150,17 +150,21 @@ object WatchBleCrypto {
         return build5bb5(dkHex, carRandom8, appRandom8, data)
     }
 
-    /** 车控帧：DATA = e5 ‖ cmd ‖ counter(BE16) ‖ ff×8。 */
+    /** 车控帧：DATA = e5 ‖ cmd ‖ counter(BE16) ‖ payload8（默认 ff×8）。 */
     fun buildCtrlFrame(
         dkHex: String, carRandom8: ByteArray, appRandom8: ByteArray,
-        cmd: Int, counter: Int
+        cmd: Int, counter: Int, payload8: ByteArray? = null
     ): ByteArray {
         val data = ByteArray(12)
         data[0] = 0xe5.toByte()
         data[1] = (cmd and 0xff).toByte()
         data[2] = ((counter ushr 8) and 0xff).toByte()
         data[3] = (counter and 0xff).toByte()
-        for (i in 4 until 12) data[i] = 0xff.toByte()
+        if (payload8 != null && payload8.size >= 8) {
+            System.arraycopy(payload8, 0, data, 4, 8)
+        } else {
+            for (i in 4 until 12) data[i] = 0xff.toByte()
+        }
         return build5bb5(dkHex, carRandom8, appRandom8, data)
     }
 

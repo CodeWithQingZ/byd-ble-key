@@ -47,6 +47,9 @@ internal object BydCar {
         "trunk_close" to ("CLOSETRUNK" to null),
         "booking_air" to ("BOOKINGAIR" to null),
         "BOOKINGAIR" to ("BOOKINGAIR" to null),
+        // ★★★ 3.21.83：座椅加热 / 座椅通风 / 方向盘加热（`VENTILATIONHEATING`）。
+        //   枚举值来自官方 App dex 的 RemoteCommand（pyBYD 同名），参数见 [seatParams]。
+        "seat_climate" to ("VENTILATIONHEATING" to null),
     )
 
     /**
@@ -153,7 +156,7 @@ internal object BydCar {
      *     · `/control/remoteControlResult` 的响应**永远是 `code=0 4字段`**（163 次），
      *       这 4 个键里**不含** `controlState` / `res`（否则上一行就该有命中）；
      *     · ⇒ 原来 8 轮里，**第 2~8 轮 100% 白等**：`d` 非空 → 取不到状态 → `return@repeat`。
-     *     · 实测每步耗时（成功链的 `锁车联动：… 完成` 行，`FAD01F2C52DE` / `unbound-anon0005`）：
+     *     · 实测每步耗时（成功链的 `锁车联动：… 完成` 行，`FAD01F2C52DE` / `unbound-anon0006`）：
      *       **11~12 秒/步**，四步 ≈ 48 秒 —— 用户报的「1 分钟」就是它，且**几乎全是空等**。
      *
      *   ⇒ 压到 2 轮（300 + 800ms ≈ 1.1 秒）：真给出终态时第 1 轮就能拿到（语义不变），
@@ -284,6 +287,31 @@ internal object BydCar {
      * - ★ **没有风量字段** —— 整包 2272 个中文串里"风量"零命中，协议层不可写。
      */
     @Suppress("UNUSED_PARAMETER")
+    /**
+     * 空调参数集（`controlParamsMap`）。
+     *
+     * ★★★ 3.21.93（用户 2026-11-10 实车：设 24℃、车上只到 22℃ + 日志报失败）：
+     *   **回到官方参考实现的 5 键集**。证据（`linshu分析-云端远控链路.md:192`，
+     *   对应官方 APK `de`）：
+     *
+     *     `{"mainSettingTemp":t-16, "copilotSettingTemp":t-16, "cycleMode":2,
+     *       "remoteMode":4, "timeSpan":1}`，t 限 16–30℃
+     *
+     *   三个关键结论（上一版全都错了）：
+     *     ① **timeSpan 是档位码 1~5**（1=10min 2=15 3=20 4=25 5=30），
+     *        不是分钟数。官方即时开写死 `timeSpan=1`；
+     *        我们之前发 20 → 超出 1~5 → 整包被判非法 → 温度/循环全部被丢，
+     *        车机按**默认 22℃** 开了空调 —— 正是用户截图那个 22℃。
+     *        （旧注释称"实车对拍=分钟数"，那条是在一个并未真正验证时长的实验里得出的，不如官方代码可信。）
+     *     ② **airConditioningMode / airAccuracy / airSet 一个都不能带**。
+     *        官方 OPENAIR 只有上面 5 个键。我在 3.21.89 按一个实验脚本
+     *        （`ac_final.py`）补了这三个，实证不但没解决循环，还让整包更容易被拒。
+     *     ③ **温度 scale = ℃ - 16**（这个原本就对）。合法区间 **17–33℃** ——
+     *        3.21.93 曾按 `de.java` 注释改成 16–30，与官方常量
+     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud）冲突，
+     *        且用户 3.21.87 明确要求过 17–33。3.21.96 统一回 17–33，
+     *        三个地方（前端滑条 / Params.from / 这里）不再各说各话。
+     */
     fun acParams(
         tempC: Double? = null,
         minutes: Int? = null,
@@ -291,22 +319,69 @@ internal object BydCar {
         bookingTime: Long? = null,
         wind: Any? = null,
         cycle: Any? = null,
+        windLevel: Int? = null,
+        bookingId: Long? = null,
     ): LinkedHashMap<String, Any?> {
         val t = (tempC ?: DEFAULT_TEMP_C).coerceIn(17.0, 33.0)
         val scale = (pyRound(t) - 16).coerceIn(1, 17)
-        val m = (minutes ?: DEFAULT_MINUTES).coerceIn(1, 60)   // ★ timeSpan = 分钟数
+        val m = (minutes ?: DEFAULT_MINUTES).coerceIn(1, 60)
+        val scheduled = remoteMode != 4
+
         val p = BydJson.obj(
             "mainSettingTemp" to scale,
             "copilotSettingTemp" to scale,
             "cycleMode" to 2,
             "remoteMode" to remoteMode,
-            "timeSpan" to m,
+            /* 即时开用档位码（官方口径）；预约分支保留分钟数（3.14 实车有效版本就是这么发的） */
+            "timeSpan" to if (scheduled) m else spanCode(m),
         )
-        // ★ 2026-10-01：`wind` 参数保留在签名里（老调用方仍会传），但**一律不下发** ——
-        //   比亚迪空调协议里没有风量字段，塞 firstWind 只会让云端判报文非法。
         if (bookingTime != null) p["bookingTime"] = bookingTime
         val c = cycle?.toString()?.trim()?.toIntOrNull()
         if (c == 1 || c == 2) p["cycleMode"] = c
+        if (!scheduled && windLevel != null) p["windLevel"] = windLevel.coerceIn(1, 7)
+        if (bookingId != null) p["bookingId"] = bookingId
+        return p
+    }
+
+    /** 分钟数 → 官方档位码：1=10min 2=15 3=20 4=25 5=30（不足 10 按 10 算）。 */
+    fun spanCode(minutes: Int): Int = when {
+        minutes <= 10 -> 1
+        minutes <= 15 -> 2
+        minutes <= 20 -> 3
+        minutes <= 25 -> 4
+        else -> 5
+    }
+
+    /**
+     * ★★★ 3.21.83：座椅 / 方向盘加热参数（功能码 `VENTILATIONHEATING`）。
+     *
+     * 照 `pyBYD:SeatClimateParams` 逐字段复刻。三个要点：
+     *   ① **必须整包下发** —— 云端要求所有座位字段一次带全，漏一个判非法；
+     *   ② 命令档位与状态回读**方向相反**：1=高 2=低 3=关，`0` 表示"该车无此功能"；
+     *   ③ `chairType` 决定本次改哪个座位（"1"主驾 / "2"副驾 / "5"方向盘）。
+     */
+    fun seatParams(opt: SeatOptions?): LinkedHashMap<String, Any?> {
+        val o = opt ?: SeatOptions()
+        /* ★★★ 3.22.04（用户 diag-20261110「座椅通风测试是加热 / 加热档位不可靠」）：
+           逐字段对齐 pyBYD `SeatClimateParams` 的**默认值**，别自己发挥：
+             加热通道（mainHeat / copilotHeat / steeringWheelHeatState）默认 **3 = 关**；
+             通风通道（mainVentilation / copilotVentilation）默认 **0 = 这一路不参与**；
+             后排四路默认 **0**（原来 lrHeat/rrHeat 写的 3，等于每次都替用户关后排）。
+           3 和 0 不是同义词：3 是"去关它"，0 是"别动它"。发错就会顺手改掉用户没要求的东西。 */
+        val p = BydJson.obj(
+            "mainHeat" to (o.mainHeat ?: 3).coerceIn(0, 3),
+            "mainVentilation" to (o.mainVent ?: 0).coerceIn(0, 3),
+            "copilotHeat" to (o.copilotHeat ?: 3).coerceIn(0, 3),
+            "copilotVentilation" to (o.copilotVent ?: 0).coerceIn(0, 3),
+            "lrSeatHeatState" to (o.lrHeat ?: 0).coerceIn(0, 3),
+            "lrSeatVentilationState" to (o.lrVent ?: 0).coerceIn(0, 3),
+            "rrSeatHeatState" to (o.rrHeat ?: 0).coerceIn(0, 3),
+            "rrSeatVentilationState" to (o.rrVent ?: 0).coerceIn(0, 3),
+            "steeringWheelHeatState" to (o.swHeat ?: 3).coerceIn(0, 3),
+            "remoteMode" to 1,
+        )
+        val ct = o.chairType?.trim()
+        if (!ct.isNullOrEmpty()) p["chairType"] = ct
         return p
     }
 
@@ -623,6 +698,45 @@ internal object BydCar {
         val bookingTime: Long? = null,
         val wind: Any? = null,
         val cycle: Any? = null,
+        /** ★★★ 3.21.83：预约模式 —— 1=新建 2=改签(需 bookingId) 3=取消(需 bookingId)。 */
+        val bookingMode: Int = 1,
+        /** ★★★ 3.21.83：风量档位（0~7，0=不吹）。null = 不下发，保持旧行为。 */
+        val windLevel: Int? = null,
+        /** ★★★ 3.21.83：预约单号 —— `remoteMode=2/3` 的修改/取消必须带。 */
+        val bookingId: Long? = null,
+        /** ★★★ 3.21.83：座椅/方向盘参数，走 `VENTILATIONHEATING`。 */
+        val seat: SeatOptions? = null,
+    )
+
+    /**
+     * ★★★ 3.21.83（用户 2026-11-09 定案「全做」）：**座椅加热 / 座椅通风 / 方向盘加热**。
+     *
+     * 参数取自开源实现 `rosswhitfield/pyBYD` 的 `SeatClimateParams`（MIT），
+     * 与官方 App dex 里的字段名一一对应：
+     *   `mainHeat / mainVentilation / copilotHeat / copilotVentilation /
+     *    lrSeatHeatState / lrSeatVentilationState / rrSeatHeatState / rrSeatVentilationState /
+     *    steeringWheelHeatState / chairType`
+     *
+     * ── 取值语义（注意与「状态回读」相反）──
+     *   命令侧：**1=高档 2=低档 3=关**，`0` = 该车没有这个功能（不是"关"）。
+     *   所以「没传」不能当 0 发，必须显式发 3（关）。
+     *
+     * ── 必须整包下发 ──
+     *   云端要求**每次**把所有座位字段带全，漏一个就判参数非法。
+     *   因此这里对所有未指定的字段给「关」的默认值，而不是省略。
+     */
+    data class SeatOptions(
+        /** 本次要改哪个座位：`"1"`=主驾 `"2"`=副驾 `"5"`=方向盘。 */
+        val chairType: String? = null,
+        val mainHeat: Int? = null,
+        val mainVent: Int? = null,
+        val copilotHeat: Int? = null,
+        val copilotVent: Int? = null,
+        val lrHeat: Int? = null,
+        val lrVent: Int? = null,
+        val rrHeat: Int? = null,
+        val rrVent: Int? = null,
+        val swHeat: Int? = null,
     )
 
     /**
@@ -653,11 +767,16 @@ internal object BydCar {
         // ★ 2026-10-01：`options.wind` 不再参与任何路由判定 —— 比亚迪空调协议里没有风量字段，
         //   既不能靠它改道 BOOKINGAIR，也不能塞进参数集。（保留入参只为兼容老调用方。）
         val params: LinkedHashMap<String, Any?>? = when (commandType) {
-            "OPENAIR" -> acParams(options.tempC, options.minutes, 4, null, options.wind, options.cycle)
-            "BOOKINGAIR" -> acParams(
-                options.tempC, options.minutes, 1,
-                bookingTime ?: (nowMs / 1000 + 5), options.wind, options.cycle
+            "OPENAIR" -> acParams(
+                options.tempC, options.minutes, 4, null,
+                options.wind, options.cycle, options.windLevel, null
             )
+            "BOOKINGAIR" -> acParams(
+                options.tempC, options.minutes, options.bookingMode,
+                bookingTime ?: (nowMs / 1000 + 5), options.wind, options.cycle,
+                options.windLevel, options.bookingId
+            )
+            "VENTILATIONHEATING" -> seatParams(options.seat)
             else -> null
         }
 
@@ -667,6 +786,21 @@ internal object BydCar {
         out["ok"] = true
         out["cmd"] = name
         out["params"] = params
+
+        /* ★★★ 3.21.89（用户 2026-11-10「内外循环照样没用」）：
+           把**真正发出去的 controlParamsMap** 原样落一行日志。
+           空调参数这事已经来回改了三版，每次都在猜"发了什么、云端认不认"——
+           直接打出来，下次用户贴日志就能一眼对拍（`cycleMode=2` 到底发没发出去、
+           `airConditioningMode` 在不在、`timeSpan` 是 20 还是 3）。 */
+        if (params != null) {
+            try {
+                com.qinl.car.pub.AppLog.add(
+                    "控车参数 $commandType → " + params.entries.joinToString(",") {
+                        "${it.key}=${it.value ?: "null"}"
+                    }
+                )
+            } catch (_: Throwable) {}
+        }
 
         // ── 1) 校验控车 PIN（★★★ 3.14.182 改法 A+B）────────────────────
         //   A：**10 分钟免密缓存**（照官方 `BydControl PIN_TTL_MS=600000`）——

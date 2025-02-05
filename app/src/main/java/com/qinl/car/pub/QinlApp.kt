@@ -16,10 +16,85 @@ import android.os.Bundle
  */
 class QinlApp : Application() {
 
+    private val LBL_MEM = "启动⓪·内存：系统回收 onTrimMemory="
+    private val LBL_PROC = "启动⓪·进程：本机第 "
+
+    /** ★★★ 3.21.34：“进程卡顿”核对之二 —— 系统内存回收等级。
+     *
+     *   进程被 lowmemorykiller 杀掉之前，系统几乎一定会先来 onTrimMemory。
+     *   记下等级与时刻，就能分辨“内存压力被杀”与“厂商/用户清理” ——
+     *   3.21.32 现场没有这条信息，只能看到进程反复冷启动。
+     *
+     *   ⚠ 限频 60 秒，且仅记 TRIM_MEMORY_RUNNING_LOW（15）以上的等级 ——
+     *     onTrimMemory 可能连续回调，每条都记会把日志刷没。
+     */
+    @Volatile private var lastTrimLogAt = 0L
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        try {
+            if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return
+            val now = System.currentTimeMillis()
+            if (now - lastTrimLogAt < 60_000L) return
+            lastTrimLogAt = now
+            val note = when (level) {
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "（临界，随时可能被杀）"
+                else -> "（偏低）"
+            }
+            AppLog.add(LBL_MEM + level + note)
+            /* ★★★ 3.23.47：内存压力 = 被 lowmemorykiller 干掉的前奏，趁还能跑把现场落盘。
+               （见 [DeathSnapshot]：只留最后一次，覆盖写，下次冷启动并入日志后即删。） */
+            try { DeathSnapshot.save(this, "内存回收 onTrimMemory=$level$note") } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        appContext = this
         CrashHandler.install(this)
+        // ★★★ 3.21.03：主线程卡顿看门狗 —— 卡住超过 2.5 秒就把主线程调用栈写进日志，
+        //   下次「界面不刷新、点不动」时不用再猜，导出诊断日志直接看卡在哪个方法。
+        try { MainThreadWatchdog.start() } catch (_: Throwable) {}
+
+        /* ★★★ 3.22.23：保活记账 —— 区分「被冻」/「深睡」/「被杀」。
+           放在 Application 里：任何入口（服务/界面/广播）拉起进程时都会先结算上一次空档，
+           漏一拍就等于丢一次证据（被杀的那次尤其只能靠这条补记）。 */
+        try { FreezeWatch.init(this) } catch (_: Throwable) {}
+
+        /* ★★★ 3.21.35：媒体蓝牙状态变化 → 当场重判停采。
+         *
+         *   「临时下车 + 媒体蓝牙连着」会让采集睡眠（AutoPause）。睡眠期间**没有任何轮询在跑** ——
+         *   能把它叫醒的只有两条路：① 这里的广播回调（即时）；② 10 分钟保底复核（慢）。
+         *   车主实测：**车一熄火媒体蓝牙立马断开** —— 所以这个回调就是「车熄火了，该恢复正常判定了」的信号。
+         *   ⚠ 连上的方向也要重判（本来在开采，这时勾着临时下车就该睡眠），所以两个方向都调。 */
+        try {
+            MediaBtProbe.onLinkLost = {
+                try {
+                    AutoPause.sync(this, "媒体蓝牙状态变化")
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
         // 版本号供日志使用（AppLog 里不能直接用 BuildConfig：AGP 8 默认关闭 buildConfig）
+        /* ★★★ 3.21.37（用户 2026-11-06）：
+         *   「更新日志不内置固定死，每次打开 APP 拉一下」「Q&A 也放服务器」
+         *   「每天早上 6 点、晚上 7 点，定时检查一次服务器更新」。
+         *   · 文档：每次进程起来拉一次（失败不清缓存，前端按状态显示"故障"或"上次的内容"）；
+         *   · 闹钟：这里兜一次（装机后第一次打开就把两颗钟排上），重启后由 BootReceiver 再排。 */
+        try { DocsStore.refreshAll(this, "启动", 10 * 60_000L) } catch (_: Throwable) {}
+        try { DailyCheckReceiver.schedule(this) } catch (_: Throwable) {}
+        /* ★★★ 3.22.04：**这一句必须挪到 CredentialManager.init() 之后**，见下方。
+           3.21.83 起它写在这里（init 之前），于是每次冷启动 `plans()` 读到的永远是空表 ——
+           `CredentialManager.get()` 在 prefs 未初始化时静默返回默认值 ""，
+           ⇒ schedule() 每一轮都打「备车：没有待执行的计划 → 不排闹钟」，
+           ⇒ **备车定时从 3.21.83 到今天一次都没真正排上过闹钟**。
+           诊断包 diag-20261110-133537 / 134141 两包的日志第一行就是这条，且它出现在
+           「启动⓪：加密通道 已就绪」「Application 就绪」**之前** —— 顺序即铁证。
+           用户原话「后台预约没启动」，根因就在这里，与云端、与权限都无关。 */
+
         try {
             @Suppress("DEPRECATION")
             AppLog.appVersion = packageManager.getPackageInfo(packageName, 0).versionName ?: "未知"
@@ -53,6 +128,47 @@ class QinlApp : Application() {
             AdvancedConfig.init(this)
         } catch (_: Throwable) {
         }
+        // ★★★ 3.22.04：一键备车 —— 进程每次起来都按当前计划重排一次闹钟。
+        //   AlarmManager 的闹钟在**重启 / 强杀**后会丢，这里与 BootReceiver 两处兜底；
+        //   没有计划时 schedule() 自己会记一行「不排闹钟」并返回，代价可以忽略。
+        //   ⚠ 位置有讲究：必须在 `CredentialManager.init()` 之后（见文件顶部那段说明），
+        //     否则 `plans()` 恒为空，备车永远排不上闹钟。
+        try { CarPrep.schedule(this) } catch (_: Throwable) {}
+        // ★★★ 3.20.65：桌面入口自愈。图标切换靠 activity-alias 的启用状态，
+        //   一旦三个别名全被禁用，这个包在桌面上就**彻底没有入口**（用户连 App 都找不到）。
+        //   只在真正异常（0 个 / 多个启用）时才动手，正常状态下是纯读，一次 PackageManager 查询。
+        try {
+            com.qinl.car.pub.IconSwitcher.selfHeal(this)
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.20.66（用户 2026-10-30）：「每次 APP 清除数据或者卸载重装，都先从这个里面
+        //   扫一下配置」。先看 /sdcard/Download/qinl-car-conf.json。
+        //   ★ 3.20.67 改判据（用户：「app 首次安装第一次启动自动读取备份」）：
+        //     不再是"加密库里没认过车"，而是 **本机第一次启动**（prefs 没有 conf_first_boot_at）——
+        //     清数据 / 卸载重装 prefs 清零 ⇒ 下次启动立刻自动读取；正常跑过的机器不会再读。
+        //   后台线程：要读文件 + 解密写回，不能卡启动。
+        try {
+            val app = this
+            Thread({
+                try { com.qinl.car.pub.cloud.ConfFile.autoRestore(app) } catch (_: Throwable) {}
+                /* ★★★ 3.21.38（用户 2026-11-06「授权了文件管理，卸载之后配置还是不可以恢复」）：
+                   上次没恢复成功（当时没权限 / 文件还没同步过来 / 读取出错）时再来一次。
+                   3.21.24 之前这种情况会被当成"真的没有备份"写死 done，之后再授权也不重试。 */
+                try { com.qinl.car.pub.cloud.ConfFile.retryIfPending(app) } catch (_: Throwable) {}
+                /* ★ 3.21.38：从 3.21.37 及更早升级上来的机器，Android/media 那份还不存在。
+                   这里补建一次，否则"升级后没改任何设置就卸载"仍然会丢。 */
+                try { com.qinl.car.pub.cloud.ConfFile.ensureMediaCopy(app) } catch (_: Throwable) {}
+            }, "conf-restore").start()
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.20.11：云控「结果确认」的 Context + WatchCloud 会话上下文。
+        //   云控队列（CloudCmdQueue）本身不持有 Context，而确认要写台账、要拉车况，
+        //   所以在这里登记一次 —— 锁屏卡 / 通知按钮那条路径（MainActivity 都没起来）
+        //   也能正常做确认。
+        try {
+            CloudAckConfirm.attach(this)
+        } catch (_: Throwable) {
+        }
         // ★ 3.16.x：蓝牙手表算法自检（回归哨兵，原设计「装好第一件事」缺的挂载点在此补上）。
         //   失败仅 Log.w 一条带返回值；成功不打日志（别刷屏）。
         try {
@@ -60,9 +176,11 @@ class QinlApp : Application() {
             if (wq != null) android.util.Log.w("QinlApp", "WatchBleCrypto.selfTest FAIL: " + wq)
         } catch (_: Throwable) {
         }
-        // ★ 2026-09-29 本地化：日志**不再上云**（服务器 /applog 端点没了），
-        //   改成按天写进 App 私有目录 filesDir/logs/，界面上可以翻、可以整段复制。
-        //   用户要日志是为了排障，能力保留、落点换成本机。
+        // ★★★ 3.21.76（用户 2026-11-09）：「取消日志自动上传，取消日志自动保存，
+        //   清理用户手机上历史的日志…只保留导出诊断日志」。
+        //   ⇒ 这里现在**只做清理**：把历代版本攒在 filesDir/logs/ 下的 app-*.txt 全删掉
+        //     （旧版按天写、保留 7 天，重度用户能攒到几十 MB）。
+        //     本版起日志只存在 AppLog 的内存数组里，退出即清。
         try {
             LogUploader.start(this)
         } catch (_: Throwable) {
@@ -74,6 +192,115 @@ class QinlApp : Application() {
         //   让"小爱控车"不依赖蓝牙守护是否在岗。
         try {
             com.qinl.car.pub.cloud.BemfaMqtt.start(this)
+        } catch (_: Throwable) {
+        }
+        // ★★★ 客户需求（2026-10-29）「巴法云同步」：
+        //   用户：「用户卸载重装之后，每次都要重新配置、重新训练小爱」。
+        //   本机配置（勾了哪几张卡 / 自定义卡表）**只存在本机**，卸载即丢；
+        //   云端那 12 张卡不丢（小爱训练绑的是设备名），丢的是"App 该订阅谁、每张自定义卡干嘛"。
+        //   ⇒ 这里在启动后补推一次存档（幂等、失败静默）：
+        //     升级上来的老用户本机早有配置、云端还没存档，不补这一次，他将来重装就白丢。
+        //   ⚠ 延迟 40 秒：避开启动瞬间的登录 / 车况拉取，别抢网络。
+        //   ★ 3.20.50：首推之后再挂一条 15 分钟心跳。因为**界面设置**（主题 / 防误触 /
+        //     每个按钮的音效 id 与音量 / 车牌隐藏）只活在前端 localStorage，
+        //     原生不知道它什么时候变了 —— 前端每 30 秒把快照丢进本地 prefs，
+        //     这里定时把它一起推到云端；不挂心跳，用户改完界面设置当天就重装 = 白改。
+        try {
+            Thread({
+                try {
+                    Thread.sleep(40_000)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                while (true) {
+                    try {
+                        val uid = com.qinl.car.pub.cloud.BemfaCards.uid()
+                        if (uid.isNotEmpty()) com.qinl.car.pub.cloud.BemfaSync.push(this, uid)
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        Thread.sleep(15 * 60_000L)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                }
+            }, "bemfa-archive-boot").start()
+        } catch (_: Throwable) {
+        }
+        // ★ 3.20.51（用户）：「连接特定 WiFi 停止后台扫描」+「定时启停后台扫描」。
+        //   判定在 BleRuntime（bgPaused 追加 WiFi/时段条件），这里是**状态翻转的执行者**：
+        //   ① 进程起来先校准一次（兜底：进程死了期间条件变化的，回来时扳正）；
+        //   ② WiFi 网络 available/lost 回调里再校准（连上名单 SSID → 停；断开 → 恢复）。
+        //   ⚠ onAvailable 时 transportInfo 里的 SSID 可能还没就绪，延 3 秒再判；
+        //     onLost 不需要 SSID，立刻判。
+        try {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            if (cm != null) {
+                val req = android.net.NetworkRequest.Builder()
+                    .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                cm.registerNetworkCallback(req, object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            // ★ 3.21.61：网络真的变了 ⇒ 作废 WiFi 读取缓存（否则要等 10 秒 TTL）
+                            try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
+                            try { AutoPause.sync(applicationContext, "WiFi 连上") } catch (_: Throwable) {}
+                        }, 3000L)
+                    }
+
+                    override fun onLost(network: android.net.Network) {
+                        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
+                        try { AutoPause.sync(applicationContext, "WiFi 断开") } catch (_: Throwable) {}
+                    }
+
+                    /**
+                     * ★★★ 3.20.63（用户 2026-10-29 23:42「Wifi启停加入信号值判定」）：
+                     * 停扫现在还要看**信号值** —— 而信号是渐变量，没有"连上/断开"这种事件。
+                     * 人从客厅走到楼道，WiFi 还连着、SSID 没变，只有 RSSI 从 -55 掉到 -78；
+                     * 没有这条回调，就得等下一次网络事件才会重判 ⇒ 走出来这一路后台一直是停的。
+                     * 所以这里在能力变化（含 RSSI 更新）时也校准一次。
+                     * ⚠ 节流 20 秒：`bgPaused` 会被服务/看门狗/卡片点击反复调，sync 虽然幂等，
+                     *   但每个 RSSI 跳变都去读 prefs + 系统服务没有意义；20 秒足够跟上一个
+                     *   人走路的速度（走出覆盖区要几十秒）。
+                     */
+                    private val lastCapSyncAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+                    override fun onCapabilitiesChanged(
+                        network: android.net.Network,
+                        caps: android.net.NetworkCapabilities
+                    ) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val prev = lastCapSyncAt.get()
+                        if (now - prev < 20_000L) return
+                        if (!lastCapSyncAt.compareAndSet(prev, now)) return
+                        // ★ 3.21.61：RSSI 变了 ⇒ 缓存必须作废，否则 10 秒 TTL 内判的是旧信号
+                        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
+                        try { AutoPause.sync(applicationContext, "WiFi 信号变化") } catch (_: Throwable) {}
+                    }
+                })
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            AutoPause.sync(this, "进程启动校准")
+        } catch (_: Throwable) {
+        }
+        // ★ 3.20.72：进程被杀期间若刚好处于 WiFi 停扫，复核闹钟可能随进程一起没了。
+        //   每次进程起来都补一道（幂等，仅当 WiFi 仍在停扫才排），保证「走出 WiFi 覆盖区
+        //   → 后台扫描恢复」这条恢复路径不中断；否则只能等用户重新打开 App 才有反应。
+        try {
+            if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(this)) {
+                com.qinl.car.pub.AutoPause.scheduleWifiRecheck(this)
+            }
+        } catch (_: Throwable) {
+        }
+        // ★★★ 3.20.68（用户 2026-10-30「把运动检测给放出来」）：
+        //   停扫期间进程被任何原因拉起来（复核广播 / 闹钟 / 用户开 App），都**顺手重新武装**
+        //   显著运动监听 —— `TriggerEventListener` 的注册活在进程里，进程一旦被杀就没了，
+        //   所以每个进程启动点都得补一次，否则"人走到车旁能醒"只在进程恰好活着时成立。
+        //   （内部自带判断：没在停扫就直接返回，正常使用零影响。）
+        try {
+            MotionWake.armIfPaused(this)
         } catch (_: Throwable) {
         }
         // ★ 2026-09-26：把 Context 交给设备指纹模块。
@@ -125,7 +352,37 @@ class QinlApp : Application() {
             AppLog.add("启动⓪：加密通道初始化异常 " + (e.message ?: e.javaClass.simpleName))
         }
         // ★ 启动打点（2026-09-26）：见 MainActivity 里的 ①②③④ 与 CrashHandler。
+        /* ★★★ 3.23.47：把**上一个进程的死前现场**并入日志（读完即删）。
+           必须放在「Application 就绪」之前 —— 那次死亡的时间线要排在本进程启动之前，
+           位置对了，导出诊断时一眼看得出"上一段活到哪、最后在干什么"。
+           ⚠ 前置条件：AdvancedConfig 已 init（tail 要用 log.maxLines）、AppLog 可用。 */
+        try { DeathSnapshot.consumeInto(this) } catch (_: Throwable) {}
         AppLog.add("启动⓪：Application 就绪 v" + AppLog.appVersion)
+
+        /* ★★★ 3.21.34：“进程卡顿”核对之一 —— 进程级启动计数 + 上个进程活了多久。
+         *
+         *   现场依据（diag-20261105-220229）：95 分钟里进程冷启动 17 次、服务创建 18 次，
+         *   最短间隔只有 9 秒。但日志里**没有任何一条能说明上一个进程活了多久** ——
+         *   因为进程被杀时内存里的 AppLog 全部丢失，只剩 flush 到磁盘的残片。
+         *   把启动时刻持久化到 prefs，下次冷启动一算差值，就能直接读出存活时长。
+         *   ⚠ 单独一行，不与“Application 就绪 v…”合并 —— 那行是现有分析脚本的版本判据，一个字符都不动。 */
+        try {
+            val sp = getSharedPreferences("qinl_runtime", MODE_PRIVATE)
+            val nowMs = System.currentTimeMillis()
+            val lastAt = sp.getLong("proc_boot_at", 0L)
+            val n = sp.getInt("proc_boot_count", 0) + 1
+            sp.edit().putLong("proc_boot_at", nowMs).putInt("proc_boot_count", n).apply()
+            if (lastAt > 0L && nowMs > lastAt) {
+                val lived = (nowMs - lastAt) / 1000
+                AppLog.add(
+                    LBL_PROC + n + " 次冷启动｜上一个进程活了 ${lived}s" +
+                        if (lived < 120) "（⚠ 存活不足 2 分钟，属反复重建）" else ""
+                )
+            } else {
+                AppLog.add(LBL_PROC + n + " 次冷启动（无历史时刻）")
+            }
+        } catch (_: Throwable) {
+        }
 
         // ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：
         //   **机型 + 保活体检**。单独一行、**不与上面那行合并** —— 上面「Application 就绪 v…」
@@ -189,5 +446,38 @@ class QinlApp : Application() {
         } catch (_: Throwable) {
         }
 
+        // ★★★ 3.20.73（用户「不论如何，用什么方式获取车况后，把桌面小卡片同步更新一下」）：
+        //   桌面小组件只读 qinl_runtime/last_brief，本进程内所有取车况的路径最终都会写它
+        //   （WebBridge.saveBrief 云端刷新 / mergeBleBrief 蓝牙直读 / 后台扫码轮询等）。
+        //   这里挂一个**常驻**监听器，key 一变就推一次小组件重绘 ——
+        //   这样即便某个取数路径忘了显式 updateAll，或后台场景下 WebBridge 的 act 为 null
+        //   导致 saveBrief 内的 updateAll 被 catch 吞掉，小组件也能跟着刷新，做到"不论何种方式"。
+        try {
+            val rt = getSharedPreferences("qinl_runtime", MODE_PRIVATE)
+            val l = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == "last_brief") {
+                    try { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(this) } catch (_: Throwable) {}
+                }
+            }
+            rt.registerOnSharedPreferenceChangeListener(l)
+            widgetBriefListener = l
+        } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        /**
+         * ★★★ 3.21.50：全局 Application Context。
+         *
+         * 给**不依赖 Activity/WebView** 的后台路径用（典型：[BleBriefSink] 在 BLE notify 回调里
+         * 收到 0x3D 后要落盘 + 刷卡片，那条线程拿不到任何界面对象）。
+         * 存 Application 实例不会泄漏 —— 它本来就与进程同生命周期。
+         */
+        @Volatile
+        var appContext: android.content.Context? = null
+
+        /** 常驻引用，避免被 SharedPreferences 的弱引用收掉（见 onCreate 内的注册） */
+        @Volatile
+        var widgetBriefListener: android.content.SharedPreferences.OnSharedPreferenceChangeListener? = null
     }
 }

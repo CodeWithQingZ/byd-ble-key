@@ -707,10 +707,10 @@ internal object BydCloud {
         //   现在：22 且无载荷 → 按会话失效抛出，交给 BydLocal.withSession 自动重登一次再试。
         //   带载荷的 22 仍然照常走下面的解密分支，不受影响。
         if (code == "22" && BydJson.str(response, "respondData").isEmpty()) {
-            AppLog.add("[云] ⚠ code=22 且**无载荷** → 会话已被新登录顶掉，自动重登一次再试")
+            AppLog.add("[云] ⚠ code=22 且**无载荷** → 会话已被新会话顶掉，自动重建一次再试")
             throw BydException(
                 "22", endpoint,
-                "会话已被新登录顶掉（code=22 无载荷）：云端要求重新登录后请求才生效"
+                "会话已失效，请重新扫码授权（code=22 无载荷：会话已被新会话顶掉，云端要求重建会话后请求才生效）"
             )
         }
 

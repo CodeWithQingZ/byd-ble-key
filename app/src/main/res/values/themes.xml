@@ -246,6 +246,32 @@
     </style>
 
     <!-- ══════════════════ Manifest 注册用（默认 = 午夜蓝）══════════════════ -->
+
+    <!-- ══════════════ ★★★ 3.23.72：桌面卡片设置页专用主题 ══════════════
+         为什么单独一套：桌面卡片已经锁成 V8.10 的深青霓虹（#0B1220 底 + #5FE8D2 亮青），
+         而设置页原本跟随 App 主体主题（可能是白底 Daylight），
+         左边深色卡片预览、右边白底设置表，观感直接割裂。
+         这里只覆盖颜色 attr，控件样式（QinLCardSection 等）全部复用 ——
+         所以"改一套皮肤"不会牵动其它页面。
+         ⚠ 只给 WidgetSettingsActivity 用（setTheme 在 super.onCreate 之前），
+           不要写进 manifest 的 application theme。 -->
+    <style name="Theme.QinL.Card" parent="Theme.QinL.Midnight">
+        <item name="q_bg">#08111A</item>
+        <item name="q_surface">#0F1D26</item>
+        <item name="q_surface2">#162832</item>
+        <item name="q_stroke">#1F3A46</item>
+        <item name="q_text">#EAF4F2</item>
+        <item name="q_text_sub">#9BB3B8</item>
+        <item name="q_text_muted">#6F8890</item>
+        <item name="q_accent">#5FE8D2</item>
+        <item name="q_accent_soft">#15332F</item>
+        <item name="q_accent_on">#04211C</item>
+        <item name="q_ok">#5FE8D2</item>
+        <item name="colorPrimary">#5FE8D2</item>
+        <item name="android:colorBackground">#08111A</item>
+        <item name="android:windowBackground">#08111A</item>
+    </style>
+
     <style name="Theme.QinL" parent="Theme.QinL.Midnight" />
 
     <!-- ══════════════════ 通用组件样式（颜色一律走 attr）══════════════════ -->
@@ -283,14 +309,19 @@
         <item name="android:layout_marginBottom">8dp</item>
     </style>
 
+    <!-- ★★★ 3.21.26（用户 2026-11-04「桌面卡片设置里也采用…圆角、去除边框」）：
+         原生卡片统一成"无描边 + 大圆角"，与桌面小组件、与前端「青简」美化层保持同一套观感。
+         · strokeWidth 1dp → 0dp：去掉那圈细边，卡片靠底色与页面背景的层次区分；
+         · cardCornerRadius 16dp → 22dp：与小组件的 26dp 同族（原生卡片更小，取略小一档）。
+         全局生效（设置页 / 关于页 / 小组件设置页都用这个样式），视觉一次对齐。 -->
     <style name="QinLCardSection" parent="Widget.MaterialComponents.CardView">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="cardBackgroundColor">?attr/q_surface</item>
         <item name="cardElevation">0dp</item>
-        <item name="strokeColor">?attr/q_stroke</item>
-        <item name="strokeWidth">1dp</item>
-        <item name="cardCornerRadius">16dp</item>
+        <item name="strokeColor">@android:color/transparent</item>
+        <item name="strokeWidth">0dp</item>
+        <item name="cardCornerRadius">22dp</item>
     </style>
 
     <style name="QinLCardBody">

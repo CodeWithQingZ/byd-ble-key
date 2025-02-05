@@ -161,13 +161,18 @@ object UpdateChecker {
      *               false = 自动检查：受节流与"已忽略"约束，**条件不满足时直接不回调**。
      * @param cb 结果 JSON（见下方注释）
      */
-    fun check(ctx: Context, manual: Boolean, cb: (JSONObject) -> Unit) {
+    /**
+     * ★ 3.21.37：加 [force] —— 「每天 6:00 / 19:00 定时检查」必须能绕过 24 小时节流，
+     *   否则晚上 7 点那次永远被早上 6 点那次挡掉（两次间隔只有 13 小时）。
+     *   force 只影响节流判断，其余按「自动检查」处理（同版本不会重复打扰）。
+     */
+    fun check(ctx: Context, manual: Boolean, force: Boolean = false, cb: (JSONObject) -> Unit) {
         val app = ctx.applicationContext
         val curVc = currentVersionCode(app)
         val curVn = currentVersionName(app)
 
         val now = System.currentTimeMillis()
-        if (!manual) {
+        if (!manual && !force) {
             // 自动检查的节流：24 小时内查过就不再查（失败也计时 —— 网络差时别每开一次 App 都打）
             val last = try { prefs(app).getLong(K_LAST_CHECK, 0L) } catch (_: Throwable) { 0L }
             if (now - last < AUTO_INTERVAL_MS) return
@@ -183,7 +188,15 @@ object UpdateChecker {
         try {
             exec.execute {
                 var obj: JSONObject? = null
-                for (u in urls) { obj = fetchJson(u); if (obj != null) break }
+                /* ★ 3.21.80（用户「服务器更新老是不稳定」）：服务端排查无故障（YOUR_SERVER_IP
+                   负载 0.08、本机回环 1.3ms、无入侵痕迹），服务端日志里的失败全是
+                   「客户端中途断流」（弱网/基站切换）⇒ 弱网下单次握手常超时。
+                   改成两轮轮询：所有地址各试一遍，全失败再补一轮；自动检查有 24h 节流，
+                   多一轮不会造成请求风暴。 */
+                for (round in 0 until 2) {
+                    for (u in urls) { obj = fetchJson(u); if (obj != null) break }
+                    if (obj != null) break
+                }
                 val out = JSONObject()
                 when {
                     obj == null -> {

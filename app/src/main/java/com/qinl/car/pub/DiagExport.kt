@@ -184,12 +184,18 @@ object DiagExport {
         sb.appendLine("── 蓝牙车控码（官方 so 运行时真值）────────────────────────")
         sb.appendLine(bleCodeTableText())
         sb.appendLine()
+        sb.appendLine("── 保活诊断（冻结 / 深睡 / 被杀）──────────────────────────")
+        sb.appendLine(runCatching { FreezeWatch.reportText() }.getOrElse { " （读取失败）" })
+        sb.appendLine()
         sb.appendLine("── 这个包里有什么 ─────────────────────────────────────────")
         sb.appendLine(" 1) 本文件                 ：环境 + 你的设置（含每项说明）+ 运行日志")
         if (pngName.isNotEmpty()) {
             sb.appendLine(" 2) $pngName ：导出那一刻示波器的真实画面")
             sb.appendLine("    对图用：横轴 = 时间（见下方「示波器画面参数」），纵轴 = 信号强度 dBm。")
-            sb.appendLine("    蓝色实线 = App 判定用的净化值；橙点 = 每次真实收到的广播采样；")
+            sb.appendLine("    蓝色实线 = App 判定用的净化值（**图上唯一的连线**）；")
+            sb.appendLine("    蓝灰点 = 每次真实采样；橙点 = 车外增强信标自己的读数（没配就不出现）；")
+            sb.appendLine("    ★ 3.23.83 起采样只画点不连线 —— 两个采样时刻之间没有测到任何东西，")
+            sb.appendLine("      连线等于凭空编一段信号出来，会把噪声画成尖刺。")
             sb.appendLine("    绿/橙横虚线 = 靠近/离开阈值；竖虚线 = 那次自动解锁/锁车。")
         }
         sb.appendLine()
@@ -233,20 +239,17 @@ object DiagExport {
         sb.appendLine("════════════════════════════════════════════════════════════")
         sb.appendLine(" 四、运行日志（按时间正序，越靠后越新）")
         sb.appendLine("════════════════════════════════════════════════════════════")
-        // ★ 3.16.83：默认值与 AdvancedConfig 的 log.maxLines 对齐（500 → 8000，约 20~40 分钟）。
-        //   这里若还写 500，参数读失败时会悄悄退回旧窗口 —— 正是用户抱怨"日志看不到东西"的成因之一。
-        val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(8000)
-        val logText = try {
-            LogUploader.flushAsync()
-            Thread.sleep(180)   // 让 flush 落盘（flushAsync 是异步的，不等就可能读到旧文件）
-            LogUploader.readRecent(maxLines.coerceIn(200, 20000))
-        } catch (_: Throwable) {
-            runCatching { AppLog.recent(8000) }.getOrDefault("")
-        }
+        // ★★★ 3.21.76（用户 2026-11-09）：日志**只存内存**，不再落盘 ⇒
+        //   这里直接读 AppLog 的环形数组，不再 flush + sleep 等文件。
+        //   （旧的 `flushAsync(); Thread.sleep(180)` 现在是纯浪费 —— 那 180ms 白等。）
+        val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(2000)
+        val logText = runCatching {
+            AppLog.recent(maxLines.coerceIn(100, 20_000))
+        }.getOrDefault("")
         if (logText.isBlank()) {
-            sb.appendLine("（没有日志 —— 可能刚清空过，或日志服务未启动）")
+            sb.appendLine("（内存里暂无日志 —— 可能刚清空过，或服务还没跑起来）")
         } else {
-            sb.appendLine("（共 ${logText.lines().size} 行；本机日志文件保留 ${runCatching { AdvancedConfig.int("log.keepDays") }.getOrDefault(7)} 天）")
+            sb.appendLine("（共 ${logText.lines().size} 行；日志只存在内存，退出 App 即清空）")
             sb.appendLine()
             sb.appendLine(logText)
         }
@@ -329,7 +332,9 @@ object DiagExport {
         }
         val autoNear = runCatching { com.qinl.car.pub.wui.BleRuntime.autoNear(ctx) }.getOrDefault(true)
         val autoFar = runCatching { com.qinl.car.pub.wui.BleRuntime.autoFar(ctx) }.getOrDefault(true)
-        val tempPark = runCatching { com.qinl.car.pub.wui.BleRuntime.tempPark(ctx) }.getOrDefault(false)
+        // ★ 3.23.9：这颗已并入「媒体抑制·上锁」，诊断包必须读同一份真值，
+        //   否则包里写「临时下车=关」而实际拦着锁，排查时必然被误导。
+        val tempPark = runCatching { com.qinl.car.pub.MediaBtProbe.suppressLock() }.getOrDefault(false)
         val trend = runCatching { com.qinl.car.pub.wui.BleRuntime.nearTrend(ctx) }.getOrDefault(false)
         val trendWin = runCatching { com.qinl.car.pub.wui.BleRuntime.nearTrendWinMs(ctx) / 1000L }.getOrDefault(0L)
 
@@ -337,8 +342,8 @@ object DiagExport {
             "开 = 判定“人走近了”就自动发解锁。关掉后波形照画、只显示不控车（排查时建议关掉，避免它真的动车）。")
         row("离开自动锁车", onOff(autoFar),
             "开 = 判定“人走远了”就自动熄火/关窗/锁车（按下面的联动步骤）。关掉后不会自动锁。")
-        row("临时下车", onOff(tempPark),
-            "开 = 暂停**自动锁车**（人在车边临时下车买水这类场景）。★ 只拦锁车方向，走近照样解锁。")
+        row("媒体抑制·上锁", onOff(tempPark),
+            "选中 = 连着车机音频时**不自动锁车**（原「临时下车」并入此键，3.23.9 起卡片那颗按钮也切这里）。★ 只拦锁车方向，走近照样解锁。")
         row("趋势解锁", onOff(trend),
             "开 = 解锁改用“形状判定”（看信号是不是一路走近的坡，绕路比 R ≤ 上限），不要求涨够多少 dB，速度无关。关 = 回到固定阈值判定（曲线穿过靠近阈值线即解锁）。")
         row("趋势跨度", "$trendWin 秒",
@@ -348,8 +353,42 @@ object DiagExport {
         row("连接方式", "纯直连（固定）",
             "App 直接连车机蓝牙并完成认证，用连接态信号强度判走近 / 离开；控车与车况都走这一条连接。" +
                 "广播扫描只在**未绑定车机地址**时用于认车，绑定后整条停掉。")
-        row("媒体蓝牙抑制", onOff(runCatching { MediaBtProbe.enabled() }.getOrDefault(false)),
-            "开 = 车机媒体蓝牙（音乐/电话）连着时不自动解锁（人在车里听歌、手机在兜里晃，别把车反复解锁）。★ 只抑制解锁，不抑制锁车。")
+        run {
+            val u = runCatching { MediaBtProbe.suppressUnlock() }.getOrDefault(false)
+            val l = runCatching { MediaBtProbe.suppressLock() }.getOrDefault(false)
+            val sel = buildList {
+                if (u) add("解锁")
+                if (l) add("上锁")
+            }.joinToString("+").ifEmpty { "关" }
+            row("媒体抑制", sel,
+                "两颗选择按钮（可多选）：解锁 = 车机蓝牙连着时不自动解锁；上锁 = 连着时不自动锁车；" +
+                    "两颗全选时额外「停止采样」。判据只有**连接状态**（绑定的那台车机连没连），" +
+                    "不分媒体音频/通话音频、不看信号；没绑定车机蓝牙则空转。" +
+                    "★ 3.22.16 起「通话」那颗已删除。")
+        }
+
+        // ★ 3.21.81：「启动/熄火突然不试蓝牙了」必须能在这张表里一眼看到原因
+        run {
+            val seen3d = runCatching { com.qinl.car.pub.wui.BleRuntime.cond3dSeen(ctx) }.getOrDefault(false)
+            val su = runCatching { com.qinl.car.pub.wui.BleRuntime.bleStartUnsupported(ctx) }.getOrDefault(false)
+            val of = runCatching { com.qinl.car.pub.wui.BleRuntime.bleOffUnsupported(ctx) }.getOrDefault(false)
+            row("启动/熄火自学", "见过0x3D=${if (seen3d) 1 else 0}｜不支持蓝牙启动=${if (su) 1 else 0}｜不支持蓝牙熄火=${if (of) 1 else 0}",
+                "见过 0x3D = 新车机认码 ⇒ 永不参与学习（学习分支第一行就退出）。" +
+                    "「不支持」= 连续 3 次「写出去了但车机无回执、且动作前车况未达成」，之后该动作直接走云端、不再试蓝牙；" +
+                    "蓝牙成功一次会自动清零并撤销。换车/换钥匙会重新学（resetPowerLearn）。")
+        }
+
+        // ★★★ 3.20.65：「切了图标桌面没看到」最容易扯皮 —— 这里把三套别名的**系统状态**和
+        //   系统报告的入口数一起写出来：入口数=1 说明包是有图标的（桌面自己没刷新/没放回去），
+        //   入口数=0 说明组件真被禁光了（App 会在下次启动自愈）。
+        sb.appendLine()
+        sb.appendLine("【桌面图标】")
+        runCatching {
+            row("图标入口", com.qinl.car.pub.IconSwitcher.stateText(ctx),
+                "三套图标靠 activity-alias 的启用状态切换，同一时刻只该有 1 个启用。" +
+                    "「系统入口数」是问系统这个包有几个桌面入口：1 = 正常（桌面没显示就是桌面没刷新，从应用列表拖回即可）；" +
+                    "0 = 组件全被禁用（下次启动 App 会自动恢复）；>1 = 重复，自愈时会只留当前那套。")
+        }
 
         sb.appendLine()
         sb.appendLine("【判定阈值】")
@@ -359,11 +398,47 @@ object DiagExport {
             "净化值升到这条线以上 = 认为车在附近。数值越大（越接近 0）= 要求越近才认。")
         row("离开阈值", "$ex dBm",
             "净化值掉到这条线以下并持续若干秒 = 认为人走远。数值越小 = 要求离得更远才锁。")
+        // ★★★ 3.20.62：口袋遮挡补偿 —— 上面两条是**基准值**，实际判定用的是"基准 − 补偿"。
+        //   现场复盘「日志里写着阈值 -70，为什么 -78 就开门了」时，答案就在这里。
+        runCatching {
+            val pocketDb = com.qinl.car.pub.PocketSense.offsetDb()
+            row("口袋遮挡补偿",
+                if (pocketDb > 0) "-$pocketDb dB（基准 $en/$ex → 实际判定 ${en - pocketDb}/${ex - pocketDb} dBm）"
+                else "0 dB（当前未生效）",
+                "手机揣兜/放包里（息屏 + 距离传感器被挡）时把两条阈值一起下移。下移量自动学习（基准见「固定补偿量」，0=自动）。状态：" +
+                    com.qinl.car.pub.PocketSense.stateLabel())
+        }
+        // ★★★ 3.20.63：后台停扫（WiFi 信号门槛）—— 排查「到家了怎么还在扫/怎么不扫了」必看。
+        runCatching {
+            val st = com.qinl.car.pub.wui.BleRuntime
+            val cfg = st.bgWifiSsids(ctx)
+            val thr = st.bgWifiRssi(ctx)
+            val link = st.wifiLink(ctx)
+            val on = st.wifiPauseActive(ctx)
+            val sig = when {
+                link == null -> "未连 WiFi"
+                !link.rssiKnown -> "信号值不可读"
+                else -> "${link.rssi} dBm"
+            }
+            row("后台停扫（WiFi）",
+                if (cfg.isEmpty()) "未设置"
+                else "名单=$cfg ｜ 当前=${link?.ssid ?: "-"}（$sig）｜ 门槛 $thr（退出 ${thr - com.qinl.car.pub.wui.BleRuntime.BG_WIFI_RSSI_HYST}）｜ " +
+                    (if (on) "正在停扫" else "照常扫描"),
+                "连上名单里的 WiFi 且信号不弱于门槛才停后台扫描（省电）。WiFi 边缘（还连着但信号已弱）不停 —— 那通常是人正往车那边走，停了会让自动解锁整段失效。")
+            if (st.wifiVerdict.isNotEmpty()) sb.appendLine("  · 判定 = ${st.wifiVerdict}")
+        }
         sb.appendLine()
         sb.appendLine("【锁车联动步骤】（锁车指令必发，下面这些是附加动作）")
         val steps = runCatching { CredentialManager.lockSteps() }.getOrDefault(emptyList())
         sb.appendLine("  · 当前 = ${if (steps.isEmpty()) "只锁车（不做附加动作）" else steps.joinToString(" + ")}")
         sb.appendLine("      说明：勾了哪几项，每次（蓝牙/云端/小爱任一路）锁车都会顺带做。熄火与“关空调熄火”互斥。")
+        // ★★★ 3.20.39：**实际执行顺序**也打出来 —— 顺序可调后，"勾了什么"已经不足以复盘，
+        //   排查「先锁车还是先熄火」必须看这一行（关车窗永远最后）。
+        val seq = runCatching { CredentialManager.lockChainOrder() }.getOrDefault(listOf("lock"))
+        val cn = mapOf("lock" to "锁车", "off" to "熄火", "ac_off" to "熄火候选", "windows" to "关车窗")
+        sb.appendLine("  · 执行顺序 = " + seq.map { cn[it] ?: it }.joinToString(" → ") +
+            "（用户设置：${if (runCatching { CredentialManager.lockOrder() }.getOrDefault("lock") == "off") "先熄火" else "先锁车"}" +
+            "；关车窗固定最后）")
         return sb.toString()
     }
 
@@ -394,9 +469,9 @@ object DiagExport {
     private fun readme(stamp: String): String = """
         秦L 车机助手 · 诊断包（$stamp）
         ─────────────────────────────────────
-        diag-$stamp.txt   诊断正文：环境 / 你的设置（含每项说明）/ 运行日志
-        scope-$stamp.png  导出那一刻示波器的真实画面
-                          （蓝线=判定值，橙点=真实采样，横虚线=阈值，竖虚线=自动动作）
+        diag-$stamp.txt     诊断正文：环境 / 你的设置（含每项说明）/ 运行日志
+        scope-$stamp.png    导出那一刻示波器的真实画面
+                            （蓝线=过滤后的判定值，点是采样，横虚线=阈值，竖虚线=自动动作）
 
         怎么用：把这两个文件（或整个 zip）发给 AI，说清现象即可。
         例：『14:02 那段 1 分钟的下坡，人一直在车上，为什么锁了车？』

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 经典风格 胶囊徽章（正常）：半透明白底，压深底卡片 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#1FF2F6FB" />
+    <corners android:radius="99dp" />
+</shape>

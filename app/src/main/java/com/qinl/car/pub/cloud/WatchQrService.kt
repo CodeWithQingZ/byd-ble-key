@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
@@ -598,7 +599,7 @@ object WatchQrService {
         if (boundMac.isNotEmpty()) {
             if (CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim().isEmpty()) {
                 CredentialManager.put(CredentialManager.BLE_TARGET_MAC, boundMac)
-                AppLog.add("[扫码] ✓ 已按云端权威值绑定车机 $boundMac（未绑定时直绑，与登录直取同源）")
+                AppLog.add("[扫码] ✓ 已按云端权威值绑定车机 $boundMac（未绑定时直绑，与本机凭据同源）")
             }
             if (CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY).trim().isEmpty()) {
                 CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, boundMac)
@@ -669,6 +670,15 @@ object WatchQrService {
         )
     }
 
+    /** 安全读取已落盘会话 JSON。即使 SESSION_KEY 缺失 / 存了空串 / 内容损坏，也返回空对象而非抛异常。 */
+    private fun sessionObj(): JSONObject {
+        val s = CredentialManager.get(SESSION_KEY, "{}")
+        if (s.isBlank()) return JSONObject()
+        return try { JSONObject(s) } catch (_: Throwable) { JSONObject() }
+    }
+
+    private fun sessionStr(field: String): String = sessionObj().optString(field, "")
+
     private fun sessionJson(c: WatchApiClient, vin: String): String {
         val o = JSONObject()
         fun p(k: String, v: Any?) {
@@ -707,16 +717,16 @@ object WatchQrService {
 
     /** 车况/云控三件套的取用顺序：本次扫码解析值 → 已落盘会话值（兼容旧会话重存）。 */
     private fun autoTypeOf(): String = lastBasic.optString("autoType", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("auto_type", "") }
+        .ifEmpty { sessionStr("auto_type") }
     private fun energyTypeOf(): String = lastBasic.optString("energyType", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("energy_type", "") }
+        .ifEmpty { sessionStr("energy_type") }
     private fun tboxVersionOf(): String = lastBasic.optString("tboxVersion", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("tbox_version", "") }
+        .ifEmpty { sessionStr("tbox_version") }
     // ★ 3.15.113：车牌/车型（同三件套的取用顺序）
     private fun plateOf(): String = lastBasic.optString("plate", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("plate", "") }
+        .ifEmpty { sessionStr("plate") }
     private fun modelOf(): String = lastBasic.optString("model", "")
-        .ifEmpty { JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("model", "") }
+        .ifEmpty { sessionStr("model") }
 
     /** OPENAIR 的 remoteMode 依据：vehicleBasic.airType（取不到返回空串 → 调用方按 0 处理）。 */
     private fun airTypeOf(): String {
@@ -725,7 +735,7 @@ object WatchQrService {
         // 兼容嵌套形态 airConditionSet.airType（官方 readVehicleAirType 同款兜底）
         val nested = lastBasic.optJSONObject("airConditionSet")?.optString("airType", "")
         if (!nested.isNullOrEmpty()) return nested
-        return JSONObject(CredentialManager.get(SESSION_KEY, "{}")).optString("air_type", "")
+        return sessionStr("air_type")
     }
 
     // ───────────────────────── 静默刷新（免再扫）─────────────────────────
@@ -734,7 +744,17 @@ object WatchQrService {
      * 用已托管会话直接拉最新 dk（不弹窗、不扫码）。
      * @return (成功?, 说明)
      */
-    suspend fun refreshSilently(ctx: Context): Pair<Boolean, String> {
+    suspend fun refreshSilently(ctx: Context): Pair<Boolean, String> =
+        withContext(Dispatchers.IO) { refreshSilentlyBlocking(ctx) }
+
+    /**
+     * ★★★ 3.21.03（用户 2026-11-04「界面没有刷新也点不了」）：
+     *   本函数的调用方 [com.qinl.car.pub.wui.WebBridge] 的 scope 是 **Dispatchers.Main**，
+     *   而函数体里 fetchKeyMaterial 会真发网络请求 —— 原来**没有切线程**，
+     *   等于把 HTTP 直接压在主线程上：快则几百毫秒、慢则几秒，期间整个 WebView
+     *   既不刷新也不响应点击。现在入口处 withContext(IO)，原逻辑一行不动。
+     */
+    private suspend fun refreshSilentlyBlocking(ctx: Context): Pair<Boolean, String> {
         WatchChan.init(ctx)
         if (!WatchChan.isReady) return false to ("加密通道不可用：" + WatchChan.lastError)
 
@@ -794,8 +814,13 @@ object WatchQrService {
      * ⚠ 不清蓝牙钥匙（dk 单独存放在 CredentialManager 的 BLE 键里，与本会话解耦）。
      */
     fun clearSession() {
-        CredentialManager.put(SESSION_KEY, "")
-        AppLog.add("[扫码] 会话已失效被清除（云端 9001：其他设备登录）")
+        // ★ 3.20.79 修复：之前是 put(SESSION_KEY, "")，会把键**留下一个空字符串值**。
+        //   之后 saveKey→sessionJson→autoTypeOf 读 SESSION_KEY 时，get(key,"{}") 因为键「存在」而返回 ""，
+        //   随即 new JSONObject("") 抛「End of input at character 0 of 」——整个扫码流程在最后一步崩掉，
+        //   表现就是「扫码授权失败」（9001 顶号后任何一次重扫都必崩）。
+        //   正确做法是真正删除键，让 get 回落到默认 "{}"。
+        CredentialManager.remove(SESSION_KEY)
+        AppLog.add("[扫码] 会话已失效被清除（云端 9001：其他设备取过钥匙）")
     }
 
     // ───────────────────────── 二维码 ─────────────────────────

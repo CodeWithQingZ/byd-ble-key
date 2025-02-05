@@ -369,6 +369,49 @@ object BemfaCards {
         }
     }
 
+    /**
+     * ★ 客户需求（2026-10-29）「巴法云双向」：只确保**状态上报 topic** 存在。
+     *
+     * 为什么单独一个方法：[enable] 要求 `want` 非空（它是"用户勾了哪几张卡就建哪几张"），
+     * 而"打开状态回传"这个动作没有任何勾选 —— 直接调 enable(emptyList()) 会被它挡回来。
+     * 这里只建这一张、不探针、不动任何其它卡（幂等：已存在直接返回 true）。
+     */
+    fun ensureStateTopic(uid: String): Boolean {
+        if (uid.isEmpty()) return false
+        return try {
+            val cloud = cloudTopics(uid) ?: return false
+            if (BemfaState.TOPIC in cloud) return true
+            val ok = create(uid, BemfaState.TOPIC, "车辆状态")
+            AppLog.add("小爱卡片：${if (ok) "已建立" else "建立失败"}「车辆状态」(${BemfaState.TOPIC})")
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 确保某条 topic 在账号里存在（幂等；不探针、不删任何卡、不动其它设备）。
+     *
+     * ★ 客户需求（2026-10-29）「巴法云同步」用的：配置存档主题 `qinlcarconf`
+     *   既不是车控卡、也不是状态卡，不属于任何一张表，所以单独走这个入口建。
+     * @return 建成功或本来就有 = true
+     */
+    fun ensureTopic(uid: String, topic: String, name: String): Boolean {
+        if (uid.isEmpty()) return false
+        return try {
+            val cloud = cloudTopics(uid) ?: return false
+            if (topic in cloud) return true
+            val ok = create(uid, topic, name)
+            AppLog.add("小爱卡片：${if (ok) "已建立" else "建立失败"}「$name」（$topic）")
+            ok
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 建卡（[create] 的公开包装，给 [BemfaSync] 在已有云端列表时省一次查询用）。 */
+    fun createTopic(uid: String, topic: String, name: String): Boolean = create(uid, topic, name)
+
     private fun create(uid: String, topic: String, name: String): Boolean {
         val body = JSONObject()
             .put("uid", uid).put("topic", topic).put("type", 1).put("name", name)
@@ -404,13 +447,26 @@ object BemfaCards {
         }
         // 固定卡 + 自定义卡的**统一取名**入口（建卡时写进巴法云的就是这个字符串）
         val customMap = customs(ctx).associateBy { it.topic }
+        // ★ 客户需求（2026-10-29）：状态上报 topic 不在 [ALL] 里（它不是"点了会动作"的开关卡），
+        //   但建卡时要给它一个中文名 —— 巴法云控制台里看到的是这个。
         fun nameOf(t: String): String? = byTopic(t)?.name ?: customMap[t]?.name
+            ?: if (t == BemfaState.TOPIC) "车辆状态" else null
         val cloud = cloudTopics(uid)
         if (cloud == null) {
             onStep("", "读不到云端卡片列表 —— 巴法云 UID 是否正确？网络通不通？", false, 0, total)
             return false
         }
         val missing = want.filter { it !in cloud }
+        /* ★★★ 客户需求（2026-10-29）「巴法云要双向」：
+           状态上报用的 topic 必须**在巴法云账号里真实存在**，publish 才不会被丢弃。
+           它不放进 [ALL]（那是"点了会控车"的开关卡清单，车辆状态不是可触发设备，
+           混进去等于让用户在勾选列表里看到一张点了没反应的卡），
+           这里**单独静默建**，也不占用户的勾选进度（否则进度会显示 13/12）。 */
+        if (BemfaState.TOPIC !in cloud) {
+            val okState = try { create(uid, BemfaState.TOPIC, "车辆状态") } catch (_: Throwable) { false }
+            AppLog.add("小爱卡片：状态 topic ${if (okState) "已建立" else "建立失败"}（${BemfaState.TOPIC}，状态回传用）")
+            try { Thread.sleep(350) } catch (_: InterruptedException) {}
+        }
         onStep("", "云端已有 ${cloud.size} 张，本次需新建 ${missing.size} 张", true, 0, total)
 
         // ★ 3.14.102：先清掉**已废弃的旧 topic**（改名前的窗帘型「解锁」= cardoor009），

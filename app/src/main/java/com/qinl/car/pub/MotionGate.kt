@@ -66,7 +66,14 @@ object MotionGate {
 
     private val stepListener = object : SensorEventListener {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-        override fun onSensorChanged(event: SensorEvent?) = noteMotion("步数")
+        override fun onSensorChanged(event: SensorEvent?) {
+            /* ★★★ 3.23.54：每一步同时喂「人在车内/车外」状态机。
+               ⚠ 走这里、**不走 [noteMotion]** —— 那条路有 [MIN_GAP_MS] 节流（连走 3 秒只叫一次），
+                 用来数步数会把绝大多数步数吃掉。
+               口径只做「走动 ⇒ 车外」，见 CabinPresence.onStep 的注释。 */
+            try { CabinPresence.onStep() } catch (_: Throwable) {}
+            noteMotion("步数")
+        }
     }
 
     private val trigger = object : TriggerEventListener() {

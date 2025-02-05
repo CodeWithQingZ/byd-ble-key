@@ -129,6 +129,53 @@ class MainActivity : AppCompatActivity() {
         }
         // ⚠ file:// 页面之间跳转必须自己拦，否则点任何链接都会拉起系统浏览器
         web.webViewClient = object : WebViewClient() {
+            /**
+             * ★★★ 3.21.02（用户 2026-11-04，用户反馈「有问题，会死机」「软件卡死」「点不动」）：
+             *   WebView 的**渲染进程**被系统回收 / 崩溃时，页面还留在屏幕上、JS 却全停了 ——
+             *   表现就是「界面在、点什么都没反应」。原来没接这个回调：
+             *     · 不处理 ⇒ 系统可能直接杀掉整个 App（闪退）；
+             *     · 或 WebView 变成一具尸体，用户只能强杀重开。
+             *   现在：移除并销毁这具 WebView，然后重建 Activity（localStorage 里的主题/采样都还在）。
+             *   1 分钟内连续崩 3 次就不再重建（防止无限重开），改为明确提示用户。
+             *   返回 true = 已自行处理，告诉系统别再插手。
+             */
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: android.webkit.RenderProcessGoneDetail?,
+            ): Boolean {
+                val crashed = try { detail?.didCrash() ?: false } catch (_: Throwable) { false }
+                AppLog.add("WebView 渲染进程${if (crashed) "崩溃" else "被系统回收"} → 准备重建界面")
+                try { (view?.parent as? android.view.ViewGroup)?.removeView(view) } catch (_: Throwable) {}
+                try { view?.destroy() } catch (_: Throwable) {}
+
+                var rebuild = true
+                try {
+                    val sp = getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
+                    val now = System.currentTimeMillis()
+                    val last = sp.getLong("webview_crash_at", 0L)
+                    val within = last > 0 && now - last < 60_000L
+                    val n = if (within) sp.getInt("webview_crash_n", 0) + 1 else 1
+                    sp.edit().putInt("webview_crash_n", n).putLong("webview_crash_at", now).apply()
+                    if (within && n >= 3) {
+                        rebuild = false
+                        AppLog.add("WebView 一分钟内第 $n 次崩溃 → 停止自动重建，提示用户手动重开")
+                    }
+                } catch (_: Throwable) {}
+
+                if (rebuild) {
+                    try { recreate() } catch (_: Throwable) {}
+                } else {
+                    try {
+                        android.widget.Toast.makeText(
+                            this@MainActivity,
+                            "界面渲染连续出错，请退出后台重新打开本 App",
+                            android.widget.Toast.LENGTH_LONG,
+                        ).show()
+                    } catch (_: Throwable) {}
+                }
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean {
                 val u = url ?: return false
                 if (u.startsWith("file://")) return false   // 包内页面之间跳转，交给 WebView 自己走
@@ -192,6 +239,10 @@ class MainActivity : AppCompatActivity() {
 
         // ★★★ 2026-10-03：启动自动同步蓝牙钥匙已删除（登录直下发整条链路移除）。
         //   蓝牙钥匙唯一来源 = 扫码授权，不再在启动时用账号态去直查主域。
+
+        // ★ 3.20.83：启动即按「隐藏最近任务卡片」开关落一遍（云备份恢复的开关系开机就生效，
+        //   不必等首次切后台；避免「开关开着却还能在最近任务看到卡片」的窗口）。
+        if (com.qinl.car.pub.IconSwitcher.isHideRecents(this)) setRecentsHidden(true)
     }
 
     private fun toastShort(s: String) {
@@ -282,14 +333,28 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeRequestBgLocation(manual: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        // ★★★ 3.16.71（用户 2026-10-21「定位权限不需要就去掉」）：**车机已绑定 ⇒ 彻底不要定位**。
-        //   后台定位只为「熄屏后广播扫描继续投递」服务；而 3.16.70 起已绑定用户的扫描
-        //   整条停掉（判定 = 直连 RSSI），这条权限对他没有作用 —— 连「始终允许」都不该问。
-        //   只在**还没认车**（要靠扫描找车）时才继续下面的申请流程。
+        /* ★★★ 3.21.64（用户 2026-11-07「Wifi 的定位权限恢复到 50 版本」）：
+           **恢复 3.21.50 的模型：12+ 也需要「始终允许」。**
+           为什么：位置权限三档里，只有「始终允许」允许 App 在**没有可见界面**时访问
+           位置敏感字段；而 WiFi 名（SSID）正是位置敏感字段。3.21.61 砍掉这条声明后，
+           12+ 连"始终允许"这个选项都不存在 ⇒ 划掉后台必读不到名字 ⇒ WiFi 停扫失效；
+           一打开 App 有可见界面就恢复 —— 与实测现象完全一致。
+           ⚠ 仍然只在**已配 WiFi 停扫场景**时才提，没配的人不打扰。 */
+        val wifiSceneNeeded = try {
+            com.qinl.car.pub.BgScene.wifi(this).any { it.usable }
+        } catch (_: Throwable) {
+            false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !wifiSceneNeeded) {
+            if (manual) AppLog.add("后台定位权限：Android 12+ 只服务「WiFi 停扫」，当前没配场景 → 跳过")
+            return
+        }
+        // ★★★ 3.16.71：11 及以下，车机已绑定（纯直连不扫描）时这条权限没有作用，不必问。
+        //   12+ 不能跳过 —— 它现在服务的是 WiFi 名，与 BLE 扫描无关。
         val bound = try {
             CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim().isNotEmpty()
         } catch (_: Throwable) { false }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && bound) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && bound) {
             if (manual) AppLog.add("后台定位权限：车机已绑定 + 纯直连不扫描 → 不需要定位权限，跳过申请")
             return
         }
@@ -312,13 +377,24 @@ class MainActivity : AppCompatActivity() {
                 setBgAskCount(count + 1)
                 AppLog.add(
                     "后台定位权限：已自动申请 $BG_LOCATION_MAX_ASK 次仍未获得「始终允许」→ 停止自动申请。" +
-                        "（不影响前台使用；要后台/熄屏自动解锁，请到 系统设置 → 应用 → BYD 控车 → " +
+                        "（不影响前台使用；要后台/熄屏自动解锁或 WiFi 停扫，请到 系统设置 → 应用 → BYD 控车 → " +
                         "权限 → 位置，选「始终允许」）"
                 )
             }
             return
         }
         setBgAskCount(count + 1)
+        /* ★★★ 3.21.64：Android 11+ 对 ACCESS_BACKGROUND_LOCATION **不再弹窗** ——
+           requestPermissions 会立刻回 denied（系统只允许用户自己去设置页选）。
+           所以 12+ 不调 launcher，只留一条带路径的日志；11 及以下照旧走弹窗。 */
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AppLog.add(
+                "后台定位权限：Android 12+ 需要手动改成「始终允许」才读得到 WiFi 名 —" +
+                    "→ 系统设置 → 应用 → BYD 控车 → 权限 → 位置 → 始终允许" +
+                    "（第 ${count + 1}/$BG_LOCATION_MAX_ASK 次提示，不跳系统页）"
+            )
+            return
+        }
         AppLog.add(
             "后台定位权限：申请「始终允许」第 ${count + 1}/$BG_LOCATION_MAX_ASK 次" +
                 "（后台/熄屏扫描的硬前提，Android 10+ 必须单独弹）"
@@ -375,9 +451,41 @@ class MainActivity : AppCompatActivity() {
                     != PackageManager.PERMISSION_GRANTED
                 ) need.add(Manifest.permission.BLUETOOTH_CONNECT)
             }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            /* ★★★ 3.21.63（用户 2026-11-07「确实没有抑制，再核实一下定位权限到底能不能取消」）：
+               **核实结论：不能取消**（依据见 AndroidManifest 里 ACCESS_FINE_LOCATION 那段注释）。
+               但可以做到「只在真用得上时才要」，这比旧版「启动就无条件要」和 3.21.61「彻底不要」
+               都更准确：
+                 · Android 11 及以下：BLE 扫描本身就要定位，无条件要；
+                 · Android 12+：**只有用户已经配了 WiFi 停扫场景**才要 ——
+                   没配场景的人永远见不到定位框（BLE 扫描 12+ 已与定位脱钩）。 */
+            val wifiSceneNeeded = try {
+                com.qinl.car.pub.BgScene.wifi(this).any { it.usable }
+            } catch (_: Throwable) {
+                false
+            }
+            /* ★★★ 3.23.97：用户开了「不限 WiFi 名（只判断是否连着 WiFi）」，就别再要定位了。
+               这条分支能成立的前提是 Android 12+（BLE 扫描已与定位脱钩，见 Manifest 注释）；
+               11 及以下仍然走上面那个无条件分支 —— 那些机型不给定位直接扫不到车。 */
+            val wifiAnyMode = try {
+                com.qinl.car.pub.wui.BleRuntime.bgWifiAny(this)
+            } catch (_: Throwable) {
+                false
+            }
+            if ((Build.VERSION.SDK_INT < Build.VERSION_CODES.S || (wifiSceneNeeded && !wifiAnyMode)) &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED
             ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            /* ★★★ 3.21.63（更正 3.20.94 的错误认知）：
+               `NEARBY_WIFI_DEVICES` **不能替代定位去读 SSID** —— 官方文档里它的适用清单只有
+               「连接已知 SSID / 热点 / Wi-Fi Aware / P2P / RTT」，读取当前连接的名字不在其中；
+               `WifiInfo#getSSID` 明确要求与 `getScanResults()` 同级的权限，而后者在 13+ 仍要
+               ACCESS_FINE_LOCATION。所以这里**不再把它当成"读名字的门票"**，
+               只在用户确实配了 WiFi 场景时随批量一起要（同属「附近的设备」组，无额外打扰），
+               它的作用降级为诊断对照。 */
+            if (wifiSceneNeeded && !wifiAnyMode && Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, "android.permission.NEARBY_WIFI_DEVICES")
+                != PackageManager.PERMISSION_GRANTED
+            ) need.add("android.permission.NEARBY_WIFI_DEVICES")
             // ★★★ 3.16.86（用户 2026-10-22「计步唤醒进程」）：运动识别权限。
             //   只有它能让「计步器」在后台被系统投递（Android 10 / API 29 起是运行时权限）。
             //   不给也没关系 —— MotionGate 会自动退回「显著运动」传感器，功能不缺失、只是灵敏度低一档；
@@ -494,6 +602,19 @@ class MainActivity : AppCompatActivity() {
         //     权限齐 + 服务没在跑 → 拉一次；start() 本身幂等，重复调无害。
         //     权限缺 → 只记一条（按缺失清单节流），方便用户上传日志后一眼定位。
         try {
+            // ★★★ 3.21.21（用户 2026-11-04「拔掉充电后很久都没连上」）：
+            //   **回到前台先重判一次停采条件**，再去补拉服务。
+            //
+            //   现场（diag-20261104-203510）：20:13:03 手机插着电 → 「充电时停采」把服务真停了。
+            //   用户拔线后 `ACTION_POWER_DISCONNECTED` **没送到**（小米 Android 16，日志里
+            //   一条 ChargeReceiver 记录都没有），于是只剩 15 分钟一次的兜底复核；
+            //   20:28:03 那次复核时还在充电 ⇒ 又推后 10 分钟。
+            //   20:34:22 用户手动打开 App 回到前台 —— 这里补拉服务时被 bg_paused 直接挡回去，
+            //   **前台这个最可靠的"用户就在手机边"信号完全没被用来重判停采**。
+            //
+            //   AutoPause.sync 是实时重算（chargePauseActive = 开关 && 当前在充电），
+            //   条件真解除了它会把服务拉起来；仍该停就什么都不做。幂等、无副作用。
+            try { com.qinl.car.pub.AutoPause.sync(this, "回到前台") } catch (_: Throwable) {}
             val missing = com.qinl.car.pub.BleScanService.missingPermissions(this)
             if (missing.isEmpty()) {
                 lastMissingPermsKey = ""
@@ -570,6 +691,43 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    /**
+     * ★★★ 3.20.81（用户）：「隐藏最近任务卡片」改为运行时处理。
+     *
+     * 开启后，用户**一切到后台**（按 Home / 多任务 / 通知跳去别的 App / 锁屏）就把自己从多任务
+     * 列表移除 —— 卡片不再出现、也无法从最近任务划掉（正好堵住「划掉后保活拉不起来」）。
+     *
+     * 为什么不用 3.20.80 的 excludeFromRecents 隐藏 alias：
+     *   ① 切换 alias 会禁用当前运行的组件 → 点开开关 App 直接关闭；
+     *   ② 部分 ROM 切到隐藏入口后报告 launcherCount=0 → [IconSwitcher.sync] 回退把开关重置成关
+     *      → 于是「切后台依旧有卡片」。
+     *
+     * ★ 3.20.83（用户「隐藏最近任务卡片开启后划到主界面黑屏」）：用 AppTask.setExcludeFromRecents 隐藏，
+     *   不再 finishAndRemoveTask（那个会在上滑回桌面的过场里抽走任务快照 → MIUI/HyperOS/ColorOS 黑屏）。
+     *   本方法只改任务在「最近任务」里的可见性，**不结束 Activity、不杀进程、不动前台保活服务**，
+     *   因此既隐藏了卡片、又不会黑屏；hide=false 时恢复可见（支持开关双向即时生效）。
+     */
+    private fun setRecentsHidden(hide: Boolean) {
+        try {
+            val am = getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+            for (t in am.appTasks) t.setExcludeFromRecents(hide)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isChangingConfigurations) return
+        try {
+            // ★ 3.20.82：系统选择器（选音效/选图/选图标）是独立 activity，拉起时会触发本回调；
+            //   选择器打开期间 bridge?.isPicking()==true，跳过（避免把选文件途中打断）。
+            // ★ 3.20.83：隐藏=写入 excludeFromRecents=true（不结束任务）；未隐藏=写入 false（恢复可见，开关可双向即时生效）。
+            val hide = com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true
+            setRecentsHidden(hide)
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onDestroy() {
         bridge?.detachBleLog()
         bridge?.destroy()
@@ -584,12 +742,30 @@ class MainActivity : AppCompatActivity() {
     /** 返回键：界面在非首页时先回首页，首页时退到后台（不退出，保住后台服务） */
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        /* ★★★ 3.23.84（模拟器实测：设置页按返回键 → 直接退到桌面，像被杀了）
+           返回键的"关哪一层"逻辑整体搬进 app.js 的 `Q.backLayer()`：
+             · 二次确认框（id=cfmSheet，不以 sheet 开头，原来通配匹配不到）
+             · 普通弹层（[id^=sheet]）
+             · 设置页（不在底栏四格里，nav-item.active 留着上一个标签）
+             · 其它非首页标签 → 回首页
+           原生这边只做一件事：返回 '0' 才真的退后台（保活服务继续跑）。
+           集中在一处的好处：以后新增弹层只要进 backLayer 的名单，不用再改 Kotlin。 */
         web.evaluateJavascript(
-            "(function(){var a=document.querySelector('.nav-item.active');" +
-                "if(a&&a.dataset.page!=='home'){document.querySelector('.nav-item[data-page=\"home\"]').click();return '1';}" +
-                "var s=document.getElementById('sheetQr');if(s&&!s.hidden){s.hidden=true;return '1';}return '0';})();"
+            "(function(){try{if(window.Q&&window.Q.backLayer){return window.Q.backLayer();}}catch(e){}" +
+                "return '0';})();"
         ) { r ->
-            if (r == null || !r.contains("1")) {
+                if (r == null || !r.contains("1")) {
+                // ★ 3.20.81：开启「隐藏最近任务卡片」时，退回后台同样要把任务从多任务列表移除，
+                //   否则按返回键退到后台仍会留在最近任务里、与「隐藏」开关矛盾。
+                //   onUserLeaveHint 只在用户手势离开时触发，按返回键走的是这里，所以要单独处理。
+                // ★ 3.20.82：选择器打开时（bridge?.isPicking()）不在此移除任务，避免把选文件途中打断。
+                // ★ 3.20.83：隐藏=写入 excludeFromRecents=true（不结束任务，避免黑屏）；未隐藏=写入 false（恢复可见）。
+                //   无论哪种都 moveTaskToBack 退到后台、保留进程与保活服务。
+                if (com.qinl.car.pub.IconSwitcher.isHideRecents(this) && bridge?.isPicking() != true) {
+                    setRecentsHidden(true)
+                } else {
+                    setRecentsHidden(false)
+                }
                 moveTaskToBack(true)
             }
         }

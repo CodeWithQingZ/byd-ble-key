@@ -3,8 +3,10 @@ package com.qinl.car.pub.bluetooth
 import android.content.Context
 import android.util.Log
 
+import com.qinl.car.pub.AdvancedConfig
 import com.qinl.car.pub.CredentialManager
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -140,6 +142,28 @@ object BleLinkage {
         }
 
     /**
+     * ★★★ 3.20.26（用户 2026-10-26）：「联动 500 毫秒间隔」+「加个自定义输入框，
+     *   让用户根据他自己的车辆去自定义。默认就是二五版本的」—— **步骤之间的间隔**（ms，0 = 不等）。
+     *
+     * 为什么需要它（2026-10-25 07:28 本车 pub-logs 硬证据，同一台车同样车况）：
+     *   · 0x07 锁车 result=1 → **40ms** 后发 0x09 熄火 → **结果=65（0x41「车端操作失败」）**
+     *   · 锁车后隔 **2 秒** 再发 0x09 → **结果=1**，随后 0x3D 车况 READY 1→0，**车真熄火**
+     * ⇒ 车机执行完一条指令有个处理窗口，紧跟的第二条会被直接拒，与“锁车后不许熄火”无关。
+     *   窗口长短逐车型不同（有的几百毫秒够，有的要 1.5~2 秒），所以不写死，交给用户按自己的车填。
+     *   ★ 3.20.33（用户 2026-10-27「把联动延时默认值改成 500ms」）：**默认改为 500**。
+     *   3.20.25~3.20.32 的默认 0（背靠背连写）在PLATE_0004 上让后面的步骤容易被车机丢掉；
+     *   500ms 给车机留出执行窗口，整链只多花 (步数-1)×500ms。
+     *
+     * 配置：`AdvancedConfig.linkage.stepGapMs`（0~3000，默认 500；界面在设置页「锁车动作」卡，
+     * 桥方法 setLockGap / st.lockGapMs）。**每轮现读** ⇒ 改完下一次锁车即生效，不用重启。
+     */
+    fun lockStepGapMs(): Long = try {
+        AdvancedConfig.long("linkage.stepGapMs").coerceIn(0L, 3_000L)
+    } catch (_: Throwable) {
+        500L
+    }
+
+    /**
      * ★★★ 3.16.35：**这条失败是不是「链路级」**（连不上 / 握手不过 / 服务发现失败 / 超时 / 断开）。
      *
      * 只有链路级失败才值得短路后续步骤 —— 链路都不通，后面每步都要重新建连握手，
@@ -192,41 +216,31 @@ object BleLinkage {
      *     （开 = 全勾，关 = 只锁车）。老配置里遗留的 `ac_off` 会在那里被自动过滤掉。
      */
     fun lockChain(): List<Step> {
-        val steps = CredentialManager.lockSteps()
+        // ★★★ 3.20.39（用户 2026-10-27）：「锁车和熄火的顺序做成可调的，让用户可以选择先做哪个，
+        //   但最后一步一定是关车窗。用户改完之后云端和蓝牙都要做出相对应的变化。」
+        //   ⇒ 顺序**不再在这里写死**，统一由 [CredentialManager.lockChainOrder] 给出，
+        //   云端 [com.qinl.car.pub.CloudLockChain.chain] / 小爱 BemfaMqtt 读的是同一个函数，
+        //   三通道不可能各跑各的。
+        //   · "lock"（默认）：锁车 → 熄火 → 关车窗（= 3.16.87 起的老行为）
+        //   · "off"         ：熄火 → 锁车 → 关车窗
+        val order = CredentialManager.lockChainOrder()
         return buildList {
-            // ★★★ 3.16.87（用户 2026-10-22 定案）：**锁车提到第一步**。
-            //
-            //   原顺序「熄火 → 熄火候选 → 关窗 → 锁车」的致命问题是**锁车排最后**：
-            //   整链只有 3 秒预算，前面的可选项各吃掉 400~700ms，留给锁车的常常只剩
-            //   600~900ms（`remainingMs.coerceIn(LOCK_MIN_MS, …)`），而车机回 0x24 执行
-            //   结果帧通常要 1.2~3 秒 ⇒ 锁车步必然超时 ⇒ `锁车✗`。
-            //   更糟的是「复用长连接失败 → 新建连接重发」要求 `stepBudgetMs >= 1600`，
-            //   900ms 连重发的资格都没有（见下方 runLockChain 里的判据）。
-            //
-            //   锁车是链里**唯一"不做就出事"**的一步（可选项失败只是少做了点收拾），
-            //   把它排第一 ⇒ 它拿满 3 秒独立预算，再也不会被前面的步骤挤掉。
-            //   用户原话：「先锁车。后熄火。最后再关窗。这样就不涉及到时长了。」
-            //
-            // ★★★ 3.16.74：锁车码用「官方 so 优先」。实车已验证闪灯用 so 的码（0x16）能成功，
-            //   而手工标定表里同一项写的是 0x0a（错）⇒ 0x07「锁车」同样可疑
-            //   （实车：解锁/熄火/上电/闪灯全过，唯独锁车永远无 0x24 回执）。
-            add(Step("lock", "锁车", codeOf("LOCK") ?: 0x07))     // ★ 必选：永远在，且永远第一
-            // ★ 3.14.194：`ac_off`（关空调）曾从链里移除（"熄火即关空调"）。
-            // ★ 3.15.11 起的旧注释保留背景：部分车在**已熄火**时对熄火帧(0x09)零应答
-            //   （同会话 0x05/0x0c/0x07 都秒回），会显示「熄火失败」。
-            // ★ 3.16.37（用户）：不再用宽容去掩盖 —— 没回执就记失败；不连坐后续靠 isLinkLevelFail。
-            if (steps.contains("off")) codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
-            // ★★★ 3.15.62（用户 2026-10-11「部分车型熄火命令执行不了，只有关空调命令才能熄火」）：
-            //   恢复 `ac_off` 这一步，界面显示名「熄火候选」—— 发的仍是**关空调**蓝牙码（TURN_OFF_AC）。
-            if (steps.contains("ac_off")) codeOf("TURN_OFF_AC")?.let {
-                // ★★★ 3.16.36（用户质疑「返回值是不是一样」后撤回上版改动）：
-                //   上一版（3.16.35）给这一步加了 tolerantNoAck，前提是「车已熄火时车机零回执」。
-                //   实机打脸：车已熄火时有的车**回 65(0x41) 车端操作失败**，不是不回；
-                //   拿"没回执"或"非 1 的码"推"已熄火"都是错的 ⇒ **不加宽容**，如实报。
-                //   关车窗不再被连坐，靠的是下面 isLinkLevelFail 的短路收紧（那条与返回码无关）。
-                add(Step("ac_off", "熄火候选", it))
+            for (id in order) {
+                when (id) {
+                    // ★ 必选：永远在（位置由 lockChainOrder 决定）
+                    "lock" -> add(Step("lock", "锁车", codeOf("LOCK") ?: 0x07))
+                    // ★ 3.16.37（用户）：不再用宽容去掩盖 —— 没回执就记失败；
+                    //   不连坐后续靠 isLinkLevelFail。
+                    "off" -> codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
+                    // ★ 3.15.62（用户 2026-10-11「部分车型熄火命令执行不了，只有关空调命令才能熄火」）：
+                    //   界面显示名「熄火候选」—— 发的仍是**关空调**蓝牙码（TURN_OFF_AC）。
+                    //   ★ 3.16.36：不加宽容 —— 车已熄火时有的车回 65(0x41) 车端操作失败，如实报。
+                    "ac_off" -> codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "熄火候选", it)) }
+                    "windows" -> codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
+                }
             }
-            if (steps.contains("windows")) codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
+            // 兜底：lockChainOrder 永远含 lock；万一码表异常导致一步都没加，至少把锁车补上。
+            if (isEmpty()) add(Step("lock", "锁车", codeOf("LOCK") ?: 0x07))
         }
     }
 
@@ -251,6 +265,14 @@ object BleLinkage {
         //   ★ 3.16.74：码值改取官方 so（见 lockChain 里同款说明）。
         val lockCode = codeOf("LOCK") ?: 0x07
         val chain = if (manual) listOf(Step("lock", "锁车", lockCode)) else lockChain()
+        // ★★★ 3.20.26（用户 2026-10-26）：步骤间隔（用户可填 0~3000，见 [lockStepGapMs]）。
+        //   ★ 3.20.33（用户 2026-10-27）：默认从 0 改为 **500ms** —— 背靠背连写时后面的步骤
+        //     容易被车机丢掉（PLATE_0004 实测），留半秒执行窗口。
+        //   ⚠ 只有多步链才有意义；单条锁车（手动点锁车）不受影响。
+        val gapMs = lockStepGapMs()
+        if (chain.size > 1 && gapMs > 0L) {
+            onStep?.invoke("联动链：${chain.size} 步，步骤间隔 ${gapMs}ms（设置里可改，0 = 不等待）")
+        }
         val client = BydBleSignClient.getInstance(ctx)
         var okCount = 0
         var lockOk = false
@@ -304,7 +326,18 @@ object BleLinkage {
                 // 能走到这里 = aborted 且这一步是「锁车」：前面虽然放弃了，锁车单独再试一次。
                 onStep?.invoke("锁车：（前面步骤已放弃）锁车是必选步，仍单独再试一次")
             }
+            // ★★★ 3.20.26（用户 2026-10-26「联动 500 毫秒间隔」）：**步骤之间加回可配置的等待**。
+            //
+            //   3.14.104 当时去掉的是写死的 3 秒 —— 那会儿每步都要「新建连接 + 握手」，
+            //   本身就有天然间隔，再空等纯属白慢。
+            //   3.16.69 起整链复用同一条长连接、每步只写一帧 ⇒ 两步间隔变成**几十毫秒**，
+            //   车机来不及处理，紧跟的第二条被直接拒（0x41 车端操作失败）。
+            //   ⇒ 间隔从"写死 0"改成"用户可填"，**默认仍是 0**（= 3.20.25 行为，见 [lockStepGapMs]）；
+            //   谁的车会被拒，谁自己填 1000~2000。
+            //   ⚠ 只在**真正要发**的步骤前等：被 aborted 跳过的步骤不占时间。
+            if (i > 0 && gapMs > 0L) delay(gapMs)
             // ★ 3.14.104（用户：「联动指令中间不要加延时了」）：**步骤间不再等待**。
+            //   ⚠ 3.20.26 起有 [gapMs] 的可配置间隔（默认 0，即不等待），这句描述的就是它的默认值。
             //   顺序仍严格保证 —— 每步是独立 GATT 会话，且 executeSignedCommand 会等到
             //   车端回执行结果帧（最长 3 秒）才返回，所以下一步天然排在上一步之后，
             //   不会并发、不会乱序，只是不再额外空等。
@@ -312,10 +345,21 @@ object BleLinkage {
             // ★★★ 3.16.84：现在还要守住 **整链 3 秒**（见文件头常量说明）。
             //   每步的等待预算从这里分配；中间步"发完就不剩时间锁车"时直接跳过。
             val isLockStep = step.action == "lock"
-            // ★★★ 3.16.85（方案 A）：**中间步在长连接上不等回执**（见文件头 3.16.85 说明）。
-            //   前提是长连接此刻真的活着 —— 链路不活时只能走"新建连接 + 认证"，
-            //   那条路必须等到车端结果帧才回来，没法 fire-and-forget。
-            val fireAndForget = !isLockStep && BleDirectSession.isLive()
+            // ★★★ 3.20.41（用户 2026-10-28 定案：「蓝牙不等回执 只发送」「取消蓝牙回执」）：
+            //   **锁车步也 fire-and-forget** —— 长连接活着就写帧即算发出，不再等那 3 秒回执。
+            //
+            //   为什么现在能这样（3.16.85 当时留锁车步等回执，是因为还要用它判"锁没锁上"）：
+            //     · 自动锁车：链结果 3.20.19 起就丢弃不判，成败由云端复核说；
+            //     · 手动锁车：3.20.41 起 WebBridge 也只认"帧有没有写出去"，不做云端复核。
+            //   ⇒ 回执在**两条路径上都不再是判据**，继续等就只剩代价：
+            //     diag-20261027-223653 铁证（22:12 / 22:20 两次）：
+            //       0x07 等回执占住 `cmdBusy` + GATT 会话 3 秒 ⇒ 后面的熄火/关窗写帧 `write=false`（6 次），
+            //       而回执一到"收工"又把写失败的熄火/关窗一起吞掉 ⇒ 锁上了、没熄火、没关窗、永不补发。
+            //
+            //   判据降级为「帧真的交给蓝牙栈了」（[BleDirectSession.writeFrame] 的返回值）——
+            //   车机受不受理由车况证明（0x3D 被动推 / 云端），不靠回执。
+            //   ⚠ 链路不活时仍走"新建连接 + 认证"，那条路本身就要等车端结果帧，没法 fire-and-forget。
+            val fireAndForget = BleDirectSession.isLive()
             val stepCostMs = if (fireAndForget) FIRE_COST_MS else STEP_WAIT_MS
             // ★★★ 3.16.87（用户 2026-10-22 定案「先锁车。后熄火。最后再关窗。这样就不涉及到时长了」）：
             //
@@ -341,34 +385,18 @@ object BleLinkage {
                 //   本来就该由**车况**来判（熄火没熄火 / 窗关没关），5 秒复核会查。
                 //   把省下的 1.4 秒全部让给锁车：它才是必须等回执的那一步。
                 withTimeoutOrNull(FIRE_WAIT_MS) { BleDirectSession.sendCommandNoWait(step.code) }
-                    ?.map { "已发出（不等回执，以车况复核为准）" }
+                    // ★ 3.20.41：文案不再提"车况复核" —— 手动锁车这条路根本不复核，
+                    //   说"看复核"就是假消息。复核与否由上层（自动/手动）各自决定。
+                    ?.map { "已发出（不等回执）" }
                     ?: Result.failure(Exception("写帧超时（${FIRE_WAIT_MS}ms 内没写出去）"))
             } else try {
-                // ★ 3.16.84：单步整体也套预算 —— 新建连接那条路（executeSignedCommand）自带
-                //   45 秒超时，没有这层它会把"3 秒链"变成"45 秒链"。
+                // ★★★ 3.20.42（用户 2026-10-28「车机只能有一条连接呀」）：
+                //   锁车步**不再"新建连接 + 重跑认证"**。`executeSignedCommand` 现在只做三件事：
+                //   催主长连接重连 → 等它到 LIVE（≤6s）→ 写帧（只发送不等回执）。
+                //   等不到就如实失败，由云端复核/补发接手 —— 绝不另开第二条把车机那条连接踢掉。
+                //   单步预算仍然套着：它保证整链不会因为"等重连"被拖长。
                 withTimeoutOrNull(stepBudgetMs) {
-                    // ★★★ 3.16.69（用户「纯直连 + 蓝牙验证」）：直连会话已认证 ⇒ 整链复用同一条连接，
-                    //   每步只写一帧、只看蓝牙回执（parseCtrlCmdResult==1），不再每步建连+认证，
-                    //   也不等云端确认。整条锁车链从「N 次握手」变成「N 次写帧」。
-                    // ★★★ 3.16.77（2026-10-21 21:17:40 铁证：cmd=0x07 写出后零下行帧）：
-                    //   复用长连接**只在它真的活着**时才划算。车机只接受一条 BLE 连接，任何
-                    //   "新建连接"的动作（手动解锁/闪灯/寻车/关窗）都会把它踢掉，而本进程不一定
-                    //   收得到断开回调 ⇒ isLive() 可能还在撒谎。所以：**复用失败就立刻改用
-                    //   "新建连接 + 认证"重发同一码**（那条路本次会话里 4 个动作全部实测成功）。
-                    //   代价最坏多一次 1.5s 握手，换"锁车一定发得出去"。
-                    // ★ 3.16.84：重发一次要 1.5s 握手，预算不足 1.6s 时**不再重发** ——
-                    //   发不出去就如实失败，让 5 秒复核 + 云端兜底接手，别把链拖过 3 秒。
-                    val directFirst = BleDirectSession.isLive()
-                    var rr = if (directFirst) BleDirectSession.sendCommand(step.code, stepBudgetMs)
-                    else client.executeSignedCommand(mac, step.code)
-                    if (directFirst && rr.isFailure && stepBudgetMs >= 1_600L) {
-                        val why0 = rr.exceptionOrNull()?.message ?: "未知"
-                        onStep?.invoke("${step.label}：复用长连接失败（$why0）→ 改走新建连接重发一次")
-                        rr = client.executeSignedCommand(mac, step.code)
-                    } else if (directFirst && rr.isFailure) {
-                        onStep?.invoke("${step.label}：复用长连接失败（预算 ${stepBudgetMs}ms 不够新建连接，不重发）")
-                    }
-                    rr
+                    client.executeSignedCommand(mac, step.code)
                 } ?: Result.failure(Exception("预算内未完成（本步上限 ${stepBudgetMs}ms）"))
             } catch (t: Throwable) {
                 Result.failure(t)
@@ -390,7 +418,7 @@ object BleLinkage {
                     // ★ 3.16.85：中间步只是"发出去了"，别在控制台/通知里说成"完成"
                     //   （用户最烦的就是"提示成功但其实没做"）。
                     onStep?.invoke(
-                        if (fireAndForget) "${step.label} 已发出（不等回执，看车况复核）"
+                        if (fireAndForget) "${step.label} 已发出（不等回执）"
                         else "${step.label} 完成"
                     )
                 }

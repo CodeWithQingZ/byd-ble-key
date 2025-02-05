@@ -38,12 +38,26 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
         const val ACTION_HEARTBEAT = "com.qinl.car.pub.HEARTBEAT"
         private const val REQUEST_CODE = 1001
 
+        /** ★ 3.23.84：精确闹钟未授权的完整堆栈只打一次，避免 logcat 被刷屏。 */
+        @Volatile private var exactWarned = false
+
         /**
          * ★★★ 3.16.79：远期兜底心跳的 requestCode。
          *   必须与 [REQUEST_CODE] 不同 —— `PendingIntent` 的相等性包含 requestCode，
          *   用同一个码会互相覆盖，兜底就变成"把主心跳往后推"，反而更糟。
          */
         private const val BACKUP_REQUEST_CODE = 1002
+
+        /**
+         * ★★★ 3.20.76（用户 2026-11-01「划掉后台有时候拉不起来保活」）：**划掉后台即时复活**。
+         *   与 [REQUEST_CODE]/[BACKUP_REQUEST_CODE] 不同的 requestCode，三条独立 PendingIntent 互不覆盖。
+         *   用 `setAlarmClock` —— 它是 Android 上**唯一不被 Doze / 电池优化 / 后台限制**影响的闹钟类型，
+         *   划掉后台的瞬间立刻排一个 ~1.5s 后的 FGS 闹钟，系统到点必定把前台服务拉回。
+         *   兜底仍走 [schedule]（setExactAndAllowWhileIdle）+ [scheduleLadder]（15/60/180s 三级），
+         *   本方法只是把"划完那一下的断档"从几秒压到 1~2 秒，且更抗 ROM 后台清理。
+         *   ⚠ setAlarmClock 会在状态栏显示一次闹钟图标（仅 1.5s，基本无感）；若系统版本过低则回退精确闹钟。
+         */
+        private const val RESPAWN_REQUEST_CODE = 1003
 
         /**
          * ★★★ 3.14.47：阶梯重试（15s / 60s / 180s）。
@@ -63,6 +77,12 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          *   对「看门狗」这个用途完全够用，我们本来就不要求毫秒级准时。
          */
         fun schedule(ctx: Context, delayMs: Long) {
+            // ★★★ 3.21.22：**只看用户总开关**，不再用 bgPaused。
+            //   bgPaused 包含 WiFi / 定时 / 充电三种「自动停采」——那三种现在是
+            //   「服务常驻 + 采集休眠」，服务仍可能被系统杀掉，杀掉后正需要这条闹钟把它请回来
+            //   （请回来后再进休眠）。跟着 bgPaused 一起掐掉，等于自动停采期间丢了保活链。
+            //   只有用户亲手关掉总开关（明确要求彻底安静）才一条都不排。
+            if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val pi = pendingIntent(ctx, REQUEST_CODE, ACTION_HEARTBEAT) ?: return
@@ -71,7 +91,16 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
                     try {
                         am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
                     } catch (e: SecurityException) {
-                        Log.i(TAG, "精确闹钟未授权，回退到非精确唤醒", e)
+                        /* ★ 3.23.84：只在**第一次**打完整堆栈。
+                           原来每次 schedule（半小时一次 + 各种重排）都 Log.i 一整段
+                           SecurityException 栈，logcat 里 QinlWatchdog 刷屏，
+                           真正有用的心跳行反而被埋掉。后续只留一行摘要。 */
+                        if (!exactWarned) {
+                            exactWarned = true
+                            Log.w(TAG, "精确闹钟未授权，回退到非精确唤醒（本机只需看到这一次）", e)
+                        } else {
+                            Log.w(TAG, "精确闹钟仍未授权，继续用非精确唤醒")
+                        }
                         am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
                     }
                 } else {
@@ -97,6 +126,8 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          * 服务本身是幂等的（已在跑只会多走一次 onStartCommand 自检），多起几次无害。
          */
         fun scheduleLadder(ctx: Context) {
+            // ★ 3.21.22：同 [schedule] —— 只认用户总开关（自动停采期间仍要保住服务）
+            if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
             try {
                 val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 val now = System.currentTimeMillis()
@@ -112,6 +143,30 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
                 AppLog.add("阶梯重试：已排 $ok/3 级（15s / 60s / 180s）拉起蓝牙服务")
             } catch (t: Throwable) {
                 Log.w(TAG, "scheduleLadder 失败", t)
+            }
+        }
+
+        /**
+         * ★★★ 3.20.76：划掉后台的**即时复活**通道（见 [RESPAWN_REQUEST_CODE] 说明）。
+         *   优先 setAlarmClock（最抗清理），低版本回退 setExactAndAllowWhileIdle。
+         */
+        fun scheduleRespawnNow(ctx: Context, delayMs: Long = 1500L) {
+            if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) return
+            try {
+                val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val pi = pendingIntent(ctx, RESPAWN_REQUEST_CODE, ACTION_HEARTBEAT) ?: return
+                val triggerAt = System.currentTimeMillis() + delayMs
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, pi), pi)
+                } else {
+                    try {
+                        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    } catch (_: SecurityException) {
+                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "scheduleRespawnNow 失败", t)
             }
         }
 

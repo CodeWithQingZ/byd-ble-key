@@ -30,17 +30,17 @@
             android:textColor="?attr/q_text_sub"
             android:textSize="13sp" />
 
-        <!-- ① 小组件实时预览（九改，用户：「把小组件卡片放到设置页最上方，改车控功能后同步更新」）：
-             wsPreviewBox 由 WidgetSettingsActivity.refreshPreview 用 CarWidgetProvider.previewView
-             （RemoteViews 真布局 apply）填充 —— 与桌面小组件同源，改功能/透明度即所见即所得。
-             高度 146dp ≈ 4×2 槽典型高；⚠ 预览里按钮不可点（防在设置页误触控车）。 -->
+        <!-- ★ 3.20.67（用户「桌面小组件设置里面预览渲染有问题」）：
+             高度不再写死 146dp —— 由 WidgetSettingsActivity.refreshPreview 按 320:156
+             （4×2 真卡比例）算出来设置；写死会把中间区压扁、9sp 的字被裁掉。
+             预览里按钮不可点（防在设置页误触控车）。 -->
         <TextView style="@style/SectionHeader"
             android:text="小组件预览" />
 
         <FrameLayout
             android:id="@+id/wsPreviewBox"
             android:layout_width="match_parent"
-            android:layout_height="146dp" />
+            android:layout_height="wrap_content" />
 
         <!-- ② 卡片背景（★★★ 2026-10-16 用户：「卡片背景要能自定义替换」）：
              ⓵ 背景图片 —— 从相册选一张图铺满卡片（底层 ImageView，代码裁圆角）；
@@ -50,7 +50,8 @@
         <TextView style="@style/SectionHeader"
             android:text="卡片背景" />
 
-        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/wsAlphaCard" style="@style/QinLCardSection">
             <LinearLayout style="@style/QinLCardBody">
 
                 <!-- ⓵ 背景图片：状态 + 「选择图片」主按钮 + 「恢复默认」次按钮 -->
@@ -203,9 +204,12 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- ②c 卡片主题（★ 用户 2026-10-17：「做两套主题 白色和黑色」）：
-             背景（纯色档/图片遮罩）与文字色绑成一套，保证任何背景下文字都看得清。 -->
-        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+        <!-- ②c 卡片风格（★★★ 3.23.73 用户 2026-11-15：「风格做成两套 一套是之前我们自己
+             做的风格 另外一套是现在这个风格」）：
+             两套皮肤各有一整套布局 + 一整套 drawable（经典 * _cls.xml / 霓虹 * .xml），
+             切风格只换渲染资源 —— 已配好的数据格 / 4·8 颗控车键 / 背景图 全部保留、不会重置。 -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/wsStyleCard" style="@style/QinLCardSection">
 
             <LinearLayout
                 style="@style/QinLCardBody"
@@ -214,7 +218,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="卡片主题"
+                    android:text="卡片风格"
                     android:textColor="?attr/q_text"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -226,32 +230,22 @@
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/wsThemeAuto"
+                        android:id="@+id/wsStyleClassic"
                         style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:layout_weight="1"
-                        android:text="跟随系统"
+                        android:text="经典"
                         android:textSize="13sp" />
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/wsThemeLight"
-                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginEnd="6dp"
-                        android:layout_weight="1"
-                        android:text="白色"
-                        android:textSize="13sp" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/wsThemeDark"
+                        android:id="@+id/wsStyleNeon"
                         style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="黑色"
+                        android:text="霓虹"
                         android:textSize="13sp" />
                 </LinearLayout>
 
@@ -259,13 +253,141 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="白色 = 白底深字；黑色 = 黑底白字。背景与文字一起切换，任何背景下车况文字都看得清。"
+                    android:text="经典 = 深蓝底 + 大图标按钮，App 一直以来的样子；霓虹 = 深青发光外框 + 斜角数据框 + 图标带文字。切风格不影响数据格、按钮、背景图。"
                     android:textColor="?attr/q_text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
-        <!-- ④ 车控功能（八改：4 个固定键位 —— 「车控功能1..4」四行，点行弹窗单选；
-             行与分隔线由 WidgetSettingsActivity.buildSlotRows 按 WidgetCfg.SLOT_N 动态生成） -->
+
+        <!-- ②d 卡片版式（★★★ 3.21.08 用户 2026-11-04：「做一个选择按钮 简约版/详情版」）
+             版式是独立开关，**其余配置两版共用** —— 切版式不会重置已配好的数据格 / 按钮 / 背景。 -->
+        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+
+            <LinearLayout
+                style="@style/QinLCardBody"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="卡片版式"
+                    android:textColor="?attr/q_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsModeSimple"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="简约版"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsModeDetail"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="详情版"
+                        android:textSize="13sp" />
+
+                    <!-- ★★★ 3.23.64（用户 2026-11-15）：「把桌面卡片布局这个融入进去
+                         卡片设置里面选这个布局的时候 后面想出个角标说明作者 抖音id 1057740224 提供」
+                         ⇒ 8 键版（4×3，两排 × 4 颗控车键）。角标在下面 wsMode8KeyBy。 -->
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsMode8Key"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="8 键版"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <!-- 8 键版作者角标：选中 8 键版时变亮，其余版式下是暗色说明 -->
+                <TextView
+                    android:id="@+id/wsMode8KeyBy"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="end"
+                    android:text="8 键版布局：作者 抖音id 1057740224 提供"
+                    android:textColor="?attr/q_text_muted"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="简约版：去掉左边 5 个状态和右边胎压，中间四个车况放大横排。\n详情版：左边状态 + 中间四格 + 右边胎压（原来的样子）。\n8 键版：4×3 卡片，顶部横排状态胶囊 + 中间数据/车模/胎压 + 两排共 8 颗控车键。\n上面配好的数据格、车控按钮、背景、风格各版通用，切换不会丢。"
+                    android:textColor="?attr/q_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- ②e 按钮防误触（★★★ 3.21.45 用户 2026-11-06：「桌面卡片 能不能也设置一个防误触功能…
+             这个不能和APP首页的那个防误触按钮通用 要分开」+「第四颗按钮不是可以自定义吗？所以也得加」）
+             只作用于**桌面卡片上的全部控车键**（4 键版 4 颗 / 8 键版 8 颗），与 App 首页「执行前确认」各存各的配置，互不影响。 -->
+        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+
+            <LinearLayout
+                style="@style/QinLCardBody"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="按钮防误触"
+                    android:textColor="?attr/q_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsConfirmOff"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="关闭"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsConfirmOn"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="开启"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="开启后：点卡片上的按钮，第一下只是让它变亮并冒出「再点一次」，3 秒内再点同一颗才真的执行；超过 3 秒或去点了别的按钮，这一下就作废，什么都不会发。\n卡片上的控车键全部生效（4 键版 4 颗、8 键版 8 颗；走近解锁、临时下车这些本机开关也算）。\n和 App 首页那个「执行前确认」是两套，开这边不影响那边。"
+                    android:textColor="?attr/q_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <TextView style="@style/SectionHeader"
             android:text="车控功能" />
 
@@ -286,7 +408,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="4dp"
             android:layout_marginTop="10dp"
-            android:text="点击「车控功能 1-4」为小组件下排的四个按键分别选择功能，改动立即生效。带「（智能）」的项会随车况自动切换图标与命令。"
+            android:text="点「车控功能 1-8」给卡片按键分别选功能（4 键版用前 4 条，8 键版 8 条全用），改动立即生效。带「（智能）」的项会随车况自动切换图标与命令。"
             android:textColor="?attr/q_text_muted"
             android:textSize="12sp" />
     </LinearLayout>

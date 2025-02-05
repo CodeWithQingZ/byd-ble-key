@@ -1,33 +1,103 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.qinl.car.pub">
 
-    <!-- ★★★ 2026-09-22 修复（用户小米15 点扫描无反应）：
-         neverForLocation 在小米 HyperOS 上有兼容性 bug —— 权限管理里不显示「附近的设备」，
-         requestPermissions 也不弹窗，导致 BLUETOOTH_SCAN 永远拿不到、点扫描静默无反应。
-         已去掉 neverForLocation，并恢复 ACCESS_FINE_LOCATION（去掉 maxSdkVersion=30），
-         因为去掉 neverForLocation 后 Android 12+ 的 BLE 扫描又需要定位权限了。
-         现在 Android 12+ 正常弹「附近的设备(蓝牙扫描/连接)」+「位置」两组权限。 -->
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <!-- ★★★ 3.21.61（用户 2026-11-07「把这个定位权限完全取消」）：
+         **Android 12(API 31) 及以上，本 App 不再声明、不再申请、不再需要任何定位权限。**
+         · BLUETOOTH_SCAN 恢复 neverForLocation ⇒ 系统不再把 BLE 扫描当定位能力；
+         · 三条定位权限全部 `maxSdkVersion="30"` ⇒ 12+ 安装包里**根本不存在**这三条声明，
+           权限列表看不到、系统设置里也不会显示、运行时申请更不会弹。
+         ⚠ Android 11 及以下为什么不删：平台硬限制，BLE 扫描**必须** ACCESS_FINE_LOCATION，
+           删掉 = 老机型/车机（Android 10）彻底扫不到车。这不是我们的选择，是系统规则。
+         历史（2026-09-22）：曾因小米 HyperOS 不显示「附近的设备」去掉过 neverForLocation，
+         现在恢复，代价是 12+ 小米要重新验证一次扫描（见 3.21.61 发版说明）。 -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="31" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- ★★★ 车机 Android 10（API 29）的 BLE connectGatt 需要旧权限 BLUETOOTH/BLUETOOTH_ADMIN
          （Android 12+ 才用 BLUETOOTH_SCAN/CONNECT）。maxSdkVersion=30 封顶，避免 Android 12+ 冗余。 -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-    <!-- ★ 定位权限全版本保留（去掉 maxSdkVersion）：Android 11- 强制、Android 12+ 去掉
-         neverForLocation 后同样需要。 -->
+    <!-- ★★★ 3.21.63（用户 2026-11-07「确实没有抑制，再核实一下定位权限到底能不能取消」）：
+         **核实结论：不能取消。**（三条官方依据，不是猜测）
+           ① developer.android.com/develop/connectivity/wifi/wifi-permissions：
+              「Even when your app targets Android 13 or higher, several Wi-Fi APIs require
+                the ACCESS_FINE_LOCATION permission. Examples: getScanResults(), startScan().」
+           ② WifiInfo#getSSID：
+              「In the connected state, access to location sensitive fields requires the same
+                permissions as WifiManager.getScanResults. If such access is not allowed,
+                getSSID() will return WifiManager.UNKNOWN_SSID.」
+           ③ 官方 NEARBY_WIFI_DEVICES 的适用清单里只有「热点 / Wi-Fi Aware / P2P / RTT /
+              连接已知 SSID」，**没有「读取当前 SSID」**。
+         ⇒ 「当前 WiFi 名」在 Android 12+ 属位置敏感字段，唯一钥匙就是 ACCESS_FINE_LOCATION。
+           不给它 = 永久 `<unknown ssid>` = WiFi 停扫永远匹配不上场景（这就是"确实没有抑制"）。
+         ⇒ **但它可以「平时不申请」**：声明保留，申请时机挪到 MainActivity ——
+           只有用户**已经配了 WiFi 停扫场景**时才弹一次；没配的人永远见不到定位框。
+         （旧版 3.21.61 把声明整个删掉，等于连"用户自愿给"这条路都堵死了。） -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <!-- ★★★ 3.14.43（用户报「切后台/熄屏扫描压根不动作」根因②）：
-         去掉 neverForLocation 后，BLE 扫描吃定位权限；而定位权限在**后台**必须
-         「始终允许」（ACCESS_BACKGROUND_LOCATION）才生效 —— 只有「仅使用期间」时，
-         App 一进后台系统就把扫描结果整个丢弃，表现 = 前台正常、后台不动作。
-         运行时申请见 MainActivity.maybeRequestBgLocation()（Android 10+ 必须单独弹）。 -->
+    <!-- ★★★ 3.21.63（用户 2026-11-07「照提示开了『附近的设备→WiFi』还是不给名字」）：
+         **`NEARBY_WIFI_DEVICES` 整条删除** —— 3.20.94 加它是基于一个错误认知，
+         以为它 + neverForLocation 能替代定位去读 SSID。官方文档明确否定：
+           · developer.android.com/develop/connectivity/wifi/wifi-permissions：
+             「Even when your app targets Android 13 or higher, several Wi-Fi APIs require
+               the ACCESS_FINE_LOCATION permission. Examples: getScanResults(), startScan().」
+           · WifiInfo#getSSID：
+             「access to location sensitive fields requires the same permissions as
+               WifiManager.getScanResults ... getSSID() will return WifiManager.UNKNOWN_SSID.」
+         ⇒ 它覆盖的是「连接已知 SSID / Wi-Fi Aware / P2P / 热点 / RTT」，**不覆盖读 SSID**；
+           留着只会让用户在系统设置里看到一个"开了也没用"的开关。
+         ⚠ 后果（须知）：Android 12+ 上读不到 WiFi 名 ⇒ WiFi 停扫场景无法匹配。
+           这不是 bug，是平台硬限制；要么接受（用定时/充电停扫替代），要么单独申请定位。
+         ⚠ 保留 ACCESS_WIFI_STATE：它是 normal 权限，不影响隐私，但少了连 RSSI 都读不到。 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- ★★★ 3.21.64（用户「Wifi 的定位权限恢复到 50 版本」）：
+         `NEARBY_WIFI_DEVICES` **严格对齐 3.21.50** —— 带回 `neverForLocation`。
+         3.21.63 曾把它去掉（理由是"它对读 SSID 零帮助，留着是误导"），这个判断在功能上没错，
+         但既然要回到 50 的权限模型做对比，就先把变量减到最少：**声明与 50 完全一致**。
+         ⚠ 读 WiFi 名真正靠的是 ACCESS_FINE_LOCATION + ACCESS_BACKGROUND_LOCATION，
+           这条只影响"附近的设备"组里 WiFi 子项是否显示，不改变能不能读到名字。 -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="33" />
+    <!-- ★ 3.20.66：配置备份写 /sdcard/Download。
+         Android 10（API 29）起走 MediaStore.Downloads，**完全不需要权限**；
+         这里只为 API 28 及以下留一条，maxSdkVersion 卡住，新系统上不会申请。 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <!-- ★★★ 3.21.24（用户 2026-11-04「卸载重装没恢复配置，又生成了一个新文件」的真根因）：
+         走 MediaStore.Downloads 写的文件，`owner_package_name` 就是本包 ——
+         **卸载时系统会把它连同文件一起清掉**（MediaProvider 的 orphaned 清理），
+         所以"卸载重装后从 Download 自动恢复"这条路在 Android 10+ 上根本不可能成立。
+         唯一能让文件在卸载后活下来的办法：**不用 MediaStore 写**，直接用 File API 写公共目录。
+         那需要「所有文件访问」权限（MANAGE_EXTERNAL_STORAGE）。
+         · 已授权 ⇒ 直写 /sdcard/Download/qinl-car-conf.json，owner 不是本包，卸载不删，
+           重装后开机就能读到 → 真正实现"卸载重装也能恢复"；
+         · 未授权 ⇒ 自动退回 MediaStore（清数据能恢复，卸载不能），行为与 3.21.23 一致。
+         ⚠ 这是敏感权限，只在设置页给一个按钮引导用户自己去开，不在启动时骚扰。
+         ⚠ 本 App 是自用 sideload，不走应用商店，不涉及上架审核问题。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <!-- ★★★ 3.21.64（用户 2026-11-07「Wifi 的定位权限恢复到 50 版本」）：
+         **恢复 3.21.50 的声明：全版本保留，不设 maxSdkVersion。**
+         为什么 12+ 也必须声明 —— 划掉后台后 `getSSID()` 返回 `<unknown ssid>` 的原因就在这里：
+           · 位置权限的三档是「不允许 / 仅在使用时允许 / 始终允许」；
+           · 只有「始终允许」才允许 App 在**没有可见界面**时访问位置敏感字段；
+           · 而 3.21.61 把这条声明砍掉之后，12+ 连"始终允许"这个选项都不会出现
+             ⇒ 划掉后台必然读不到 WiFi 名 ⇒ WiFi 停扫失效（重新打开 App 又正常，
+               因为一有可见界面系统就按"使用中"放行 —— 现象与实测完全吻合）。
+         ⚠ 申请时机仍受控：只有**已配 WiFi 停扫场景**时才引导（见 MainActivity.maybeRequestBgLocation），
+           没配场景的人不会看到这一项。 -->
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- ★★★ 3.20.73：精确闹钟权限。AutoPause.scheduleWifiRecheck / scheduleResume 已改用
+         setExactAndAllowWhileIdle（Doze 下也准时唤醒）；Android 12 自动授予，Android 13+ 需在
+         「设置→应用→闹钟和提醒」里允许，未授予时代码已回退 setAndAllowWhileIdle，行为不变（仅被延迟）。 -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- ★★★ 3.14.196（用户 2026-10-09：「**运动检测要灵敏**」）：
          **活动识别**权限 —— Android 10(API 29) 起，计步器（TYPE_STEP_DETECTOR）归
@@ -98,7 +168,7 @@
     <application
         android:name=".QinlApp"
         android:allowBackup="false"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher_white"
         android:label="BYD 控车"
         android:theme="@style/Theme.QinL"
         android:networkSecurityConfig="@xml/network_security_config">
@@ -111,11 +181,98 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="BYD 控车">
+        </activity>
+
+        <!-- ★★★ 3.20.64（用户 2026-10-30）：「更换图标为白色这个，把其他两个内置，设置里可以更换」。
+             桌面图标运行时改不了，唯一官方做法 = 挂多个 activity-alias（同一入口、不同 icon），
+             用 PackageManager.setComponentEnabledSetting 只留一个。见 IconSwitcher.kt。
+             ⚠ 白色（默认）enabled=true，黑/蓝两个 false。切换后桌面上旧图标会消失、新图标出现，
+                这是系统行为，不是装了两个 App。顺序上原生先启用目标、再禁用其它，避免出现"零入口"瞬间。 -->
+        <activity-alias
+            android:name=".IconWhite"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="true"
+            android:icon="@mipmap/ic_launcher_white"
+            android:label="BYD 控车">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconBlack"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:icon="@mipmap/ic_launcher_black"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconNeon"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:icon="@mipmap/ic_launcher_neon"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- ★★★ 3.20.80（用户）：「保活设置里加个按钮，隐藏最近任务卡片」。
+             三套内置图标的「隐藏入口」镜像：与上面三套同 icon / 同 label / 同 target，
+             唯一区别是 excludeFromRecents=true。开启「隐藏最近任务卡片」时由 IconSwitcher
+             启用对应这套、禁用普通那套 —— App 启动后不进多任务列表，用户无法从最近任务划掉它。
+             ⚠ 默认全部 disabled，与 IconWhite 互斥，运行时只会有 1 个 LAUNCHER 入口生效。 -->
+        <activity-alias
+            android:name=".IconWhiteHidden"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher_white"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconBlackHidden"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher_black"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconNeonHidden"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="false"
+            android:excludeFromRecents="true"
+            android:icon="@mipmap/ic_launcher_neon"
+            android:label="BYD 控车">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- ★ 2026-09-25 清理：蓝牙解锁测试页（BleUnlockTestActivity）与林枢协议云端远控页
              （CloudRemoteActivity）已整体删除，不再保留这两个模块：
@@ -156,6 +313,32 @@
             android:stopWithTask="false"
             android:exported="false" />
 
+        <!-- ★★★ 3.16.62：**无障碍保活服务**（照抄 DriveLinkPro v1.4.1 的核心手段）。
+             这是目前所有保活路线里唯一一条「进程被杀后由**系统**主动重启」的通道：
+             普通 Service / 前台服务只能靠 START_STICKY 或闹钟，都有延迟和成功率问题。
+
+             exported 必须为 true：绑定方是 system_server 的 AccessibilityManagerService。
+             permission 必须是 BIND_ACCESSIBILITY_SERVICE，缺了系统不认。
+
+             实现见 keepalive/KeepAliveA11yService.kt：
+               · onServiceConnected 挂一个 1×1 的 TYPE_ACCESSIBILITY_OVERLAY 窗口
+                 （2032 专供无障碍服务，**不需要悬浮窗权限**）—— 作用是抬高进程优先级；
+               · canRetrieveWindowContent=false，事件只收窗口切换，处理函数空实现 ⇒ **不读屏幕**。
+             ⚠ 用户必须手动在「设置 → 无障碍」里打开，App 无法自己开启 ⇒
+               设置页必须配套引导（见 KeepAliveHelper.issues / app.js 的 #btnA11y）。 -->
+        <service
+            android:name=".keepalive.KeepAliveA11yService"
+            android:exported="true"
+            android:label="@string/keep_alive_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/keep_alive_a11y_config" />
+        </service>
+
         <!-- ★ 2026-10-09 废弃清理：此处原注册 `.bluetooth.LegacyProbeService`
              （3.14.160 老钥匙凭据校验的 :probe 独立进程入口）。
              ★ 该类在工程里**已不存在**，且触发点也已不在（全工程零引用）——
@@ -184,6 +367,48 @@
             android:name=".ServiceWatchdogReceiver"
             android:exported="false" />
 
+        <!-- ★★★ 3.20.68（用户 2026-10-30）：「APP 最耗电的是 CPU 唤醒，能不能在限制的情况下
+             把 CPU 也降低？」—— **WiFi 停扫期间的轻量复核**。
+
+             原来复核用的是 `PendingIntent.getForegroundService(BleScanService)`：每 5 分钟把
+             整个前台服务拉起来跑一遍 onCreate（恢复状态 / 建通知 / 扫描看门狗 / MQTT / 凭据）
+             再 stopSelf —— 为了一个布尔判断先把 App 启动一遍。
+
+             换成这个静态接收器：闹钟由 `PendingIntent.getBroadcast` 投递，进程拉起后只跑
+             onReceive，不建服务、不进通知栏、不连 MQTT。exported=false 足够：投递方是本应用
+             自己创建的 PendingIntent，以本应用身份投递。 -->
+        <receiver
+            android:name=".BgRecheckReceiver"
+            android:exported="false" />
+
+        <!-- ★★★ 3.21.37（用户 2026-11-06）：「每天早上 6 点、晚上 7 点，定时检查一次服务器更新」。
+             到点只做三件事：拉更新清单 / 拉更新日志 / 拉常见问题；不建服务、不进通知栏。
+             闹钟由本应用自己的 PendingIntent 投递 ⇒ exported=false 足够。 -->
+        <receiver
+            android:name=".DailyCheckReceiver"
+            android:exported="false" />
+
+        <!-- ★★★ 3.21.83（用户 2026-11-09）：「一键备车」的闹钟落点。
+             到「预约时刻 - 10 分钟」把计划交给云端（BOOKINGAIR）；闹钟是非精确的
+             （setAndAllowWhileIdle），晚几分钟无妨 —— 准点执行由云端负责。 -->
+        <receiver
+            android:name=".CarPrepReceiver"
+            android:exported="false" />
+
+        <!-- ★★★ 3.21.15（用户 2026-11-04）：**插拔充电器** —— 「充电时停止采集」的即时开关。
+
+             POWER_CONNECTED / DISCONNECTED 在 Android 8+ 隐式广播豁免名单里，静态注册能收到。
+             停采期间服务已被 stop，服务里的动态接收器都不在，所以必须静态注册。
+             只做一次 AutoPause.sync（幂等），不建服务、不联网。 -->
+        <receiver
+            android:name=".ChargeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+                <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
+
         <!-- ★★★ 3.14.174：**开机自启接收器**（工程里此前从未有过）。
 
              exported 必须为 true —— 投递方是系统（system_server），不是本应用。
@@ -201,6 +426,11 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <!-- ★ 3.16.62：覆盖安装/升级后自启（升级完不点开 App 也是活的） -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <!-- ★ 3.16.62：充电即拉起。电源广播在隐式广播豁免名单里，
+                     不受厂商「自启动」开关限制；与 ChargeReceiver 各干各的，不冲突。 -->
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
             </intent-filter>
         </receiver>
 
@@ -262,6 +492,22 @@
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:label="小组件设置" />
+
+        <!-- ★★★ 3.23.70：桌面卡片离线预览（远程排查用，不对外）。
+             桌面卡片是 RemoteViews，WebView 预览那套跑不了；这个 Activity 在本进程
+             inflate 同一份 layout + 同一份 snap 数据，adb 一启动就能截图对比。
+             用法见 WidgetPreviewActivity.kt 顶部注释（am start 带 mode 参数）。 -->
+        <activity
+            android:name=".widget.WidgetPreviewActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar"
+            android:label="卡片预览" />
+
+        <!-- ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
+             Micro3dActivity 已删除（前端按钮与 openMicro3d 桥一并移除）。
+             0x3D 判定链路 MicroSwitchGate / Micro3dMonitor 保留不动。 -->
 
         <!-- ══════════════════════════════════════════════════════════════════
              ★★★ 3.16.42（用户 2026-10-18）：「做一个导出日志的按钮…用户可以直接

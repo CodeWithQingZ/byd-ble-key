@@ -774,8 +774,13 @@ html[data-theme] .scope-legend .lg i{
   background:currentColor;opacity:.85;
   box-shadow:none;
 }
-html[data-theme] .scope-legend .lg-raw i{background:#9C8E75;opacity:.55;height:1px}
+/* ★★★ 3.23.83：采样在图上已经是**点**不再是线（用户「采样他就是点 我们只需要连接的是
+   过滤后的波形」），图例符号得跟着变，否则看着像还有两条线。小圆点 = 采样。 */
+html[data-theme] .scope-legend .lg-raw i{background:#96B4DC;opacity:.95;width:6px;height:6px;border-radius:50%}
 html[data-theme] .scope-legend .lg-sig i{background:#4C8A7A;height:2px}
+/* ★★★ 3.23.78/3.23.83：车外增强信标 —— 它也是采样，图例同样是圆点
+   （与 app.js 里 scopeDraw 的 rgba(255,159,64,.95) 同色） */
+html[data-theme] .scope-legend .lg-bcn i{background:#FF9F40;width:6px;height:6px;border-radius:50%}
 html[data-theme] .scope-legend .lg-enter i{background:#3F6E82}   /* 石青 = 进入阈值 */
 html[data-theme] .scope-legend .lg-exit i{background:#A9741E;height:2px}  /* 赭黄 = 离开阈值 */
 html[data-theme="dark"] .scope-legend .lg-sig i{background:#7FBFA6}

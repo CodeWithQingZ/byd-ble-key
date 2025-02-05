@@ -116,24 +116,13 @@ class ProximityRssiFilter {
         val cur = ema
         ema = if (cur == null) raw.toDouble() else cur + a * (raw - cur)
         var v = ema!!.roundToInt()
-        // ★★★ 3.16.x（用户定案「曲率加在示波器过滤上」）：**曲率并入净化层**。
-        //   新点 v 与已输出的前两点 (v1, v0) 构成的弯折 d2y = v - 2*v1 + v0 超过
-        //   [prox.curvFilterDb] ⇒ 判为急拐（突变），把这一步向 v1 回拉（只保留 CURV_PULL
-        //   比例的越界步长）⇒ 曲线本身被抹平，示波器上不再出现尖峰。
-        //   ⚠ 与判定层的「平滑穿越准入」是两个层次：这里是**改波形**（净化），
-        //     那边是**判动作**（解锁/锁车）。先滤平，再判；两处门限独立可调。
-        //   ⚠ 只在常规路径做，「连续野值强制接受」那条早退路径**不做** —— 那正是
-        //     「确认是真突变」的时刻，不该再压。
-        if (slopeWin.size >= 2) {
-            val v1 = slopeWin.last().dbm
-            val v0 = slopeWin[slopeWin.size - 2].dbm
-            val d2 = v - 2 * v1 + v0
-            val guard = AdvancedConfig.int("prox.curvFilterDb").coerceAtLeast(1)
-            if (abs(d2) > guard) {
-                ema = v1 + (v - v1) * CURV_PULL
-                v = ema!!.roundToInt()
-            }
-        }
+        /* ★★★ 3.22.22（用户 2026-11-12「曲率判定 趋势解锁取消 代码删除」）：
+           净化层的「曲率回拉」整段删除。
+           它原来在 `prox.curvEnable` 打开时把急拐点向 v1 回拉，抹平波形尖峰；
+           曲率关掉时它本来也不执行，所以删掉**对当前行为零影响**，
+           只是让「曲率」在这条链上彻底不存在（不再读两个已删的参数）。
+           ⚠ 与它无关的两层保护继续保留：判定层的单步跳变闸（prox.stepJumpDb）、
+             以及连续野值上限（prox.maxReject）—— 那两个是抗干扰，不是曲率。 */
         slopeFeed(now, v)
         minFeed(now, v)               // ★ 3.16.21：喂近期最小值窗（供「相对提升量」判据）
         return v

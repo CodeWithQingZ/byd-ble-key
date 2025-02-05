@@ -4,8 +4,13 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 凭据管理器 —— 比亚迪账号/巴法云/硅基流动 API Key 全部用 Android Keystore 加密存储
@@ -43,6 +48,19 @@ object CredentialManager {
     //   （这正是「代码改了、用户那儿还是老样子」的经典陷阱）。
     const val BYD_CAP_TRUNK_RULE = "byd_cap_trunk_rule" 
 
+    // ★★★ 3.21.83（用户 2026-11-09）：「低频扫描 这个是 BLE5 强制开启，和普通用户有什么关系？」
+    //   **车机的广播世代**（不是用户选项）：
+    //     "5" = 扫到的是 BLE5 扩展广播（`ScanRecord.isLegacy == false`）
+    //           或服务 UUID 里带 `00003008-427D-…`（BYD_SERVICE_UUID_NEW）
+    //     ""  = 传统广播（BLE4）/ 还没判定过
+    //   由 [com.qinl.car.pub.BleScanService] 在**认出本车那一刻**落盘（扫码绑定时就会触发）。
+    //   用途：BLE5 车机必须常挂一路低频扫描喂活进程，否则息屏后进程被冻、靠近解锁第一帧丢失
+    //   ⇒ 这类车**强制开启**「keepalive.lowScan」，界面上不给关闭入口。
+    const val BLE_CAR_GEN = "ble_car_gen"
+
+    /** ★ 3.21.83：本车是否 BLE5（扩展广播）。未知/传统一律 false —— 普通用户完全不受影响。 */
+    fun isBle5Car(): Boolean = get(BLE_CAR_GEN, "").trim() == "5"
+
     // ★★★ 2026-10-11（用户规格）：「登录」= **四步全部走完**才算数：
     //   ① 登录（账号/密码/控制密码）② 判定账户身份（主/授权）③ 取 VIN ④ 取蓝牙钥匙。
     //   "1" = 四步全绿 → 界面按钮切成「退出登录」；空 = 未完成 → 按钮仍是「保存账户并测试」。
@@ -70,6 +88,12 @@ object CredentialManager {
     //   本机首建后写这里（加密存储），由 syncUp 随凭据一起上传 → 服务器写回 /dev/shm。
     const val DEVICE_FP = "device_fp"
 
+    // ★★★ 2026-10-29（用户：「Ai api？？？」—— 他翻配置存档说明时看到这三个字，问哪儿来的 AI）：
+    //   ⚠ 下面三个常量是**死代码**。App 里**没有任何 AI 功能** ——
+    //     全工程 grep 零读取者（只有本文件的声明 + BemfaSync 的过滤表），
+    //     界面上也没有任何输入框，所以它们永远是空值。
+    //   留着不删只是因为「删常量」属于额外改动，没经用户批准不动；
+    //   但**不许**再往任何备份/白名单里引用它们（2026-10-29 已经误引过一次，已删）。
     // AI：不绑定任何厂商，Base URL / Key / 模型名 全部可配（OpenAI 兼容格式）
     const val AI_BASE_URL = "ai_base_url"
     const val AI_API_KEY = "ai_api_key"
@@ -117,6 +141,16 @@ object CredentialManager {
     // ★ 3.14.79：蓝牙协议选择。空/"legacy" = 老钥匙（账号+密码，零扫码）；"dk" = 旧的手表 DK 路径。
     const val BLE_PROTO_MODE = "ble_proto_mode"
 
+    // ★★★ 3.21.06（用户 2026-11-04「未认证都是停扫/定时过后启动第一次」）：
+    //   上次**认证成功**的那个 uid 候选序号（`LegacyBleFrames.uidCandidates()` 的下标）。
+    //   以前这个序号只在内存里、且认证成功就被归零 ⇒ 进程每次重建（停扫恢复 / 系统回收 /
+    //   定时重启）都从"候选 0"重新开打。候选 0 只是**云端下发顺序的第一条**，对授权账号、
+    //   或云端还没同步回 shared_bt_phone 的冷启动瞬间，它并不是车机认的那个号 ⇒ 40。
+    //   日志实证（2026-11-01~04 全量）：冷启动后首次认证 40 率 14~15%，常规只有 8~9%。
+    //   落盘后冷启动直接命中上次成功的号，不再先撞一轮 40（每轮 = 断连重连 1.5~3s +
+    //   吃车机「未认证连接 24s 清理墙」的配额）。
+    const val BLE_UID_GOOD_IDX = "ble_uid_good_idx"
+
     // ★★★ 3.14.87：官方手机端「登录后下发」的 DK 材料（主域 getWatchBlueInfo/register/state/syn 返回）。
     //   全部是**新增键**，绝不覆盖 dk 相关旧键（守 3.14.78 铁律）。
     const val BLE_DK_KA_KEY = "ble_dk_ka_key"           // kaKey（DK 认证 KA 密钥）
@@ -130,8 +164,71 @@ object CredentialManager {
     //   防误触发交给 ProximityRssiFilter 的净化 + 曲率 + 单步跳变拦截）。
     //   老用户 prefs 里残留的这两个键**不再被任何代码读取**，无需清理。
 
-    // 媒体蓝牙闭环校验总开关（2026-10-04 定案）。1=开，0=关（默认关 —— 设置页那一行手动开）
+    /**
+     * 媒体抑制三选按钮里的「解锁」（1=选中）。**沿用 2026-10-04 的旧 key** —— 3.21.78 把
+     * 「蓝牙音频抑制」单一开关改成 通话/解锁/上锁 三颗选择按钮，存量开着抑制的用户
+     * 升级后自动落在「解锁」这颗上，行为零变化。
+     */
     const val CAR_BT_SUPPRESS = "car_bt_suppress"
+    /**
+     * ★★★ 3.21.78（用户 2026-11-09）：媒体抑制三选按钮里的「上锁」，**默认 0 = 不选**。
+     * 选中 = 连着车机音频时**拦自动锁车**（与「解锁」那颗对称，见 [MediaBtProbe.suppressLock]）。
+     */
+    const val CAR_BT_SUP_LOCK = "car_bt_sup_lock"
+    /**
+     * ★★★ 3.23.10（用户 2026-11-13）：「重新在解锁和上锁中加入磁力选择 如果开启 就显示自定义磁力阈值输入框
+     *   默认关闭 只允许蓝牙 不允许云端指令」。
+     *
+     *   「解锁」方向上的**磁力**子选项（1=开，默认 0）。开启后额外多一条判据：
+     *   磁力判定"在车内" ⇒ 不自动解锁。阈值见 [CAR_BT_SUP_MAG_UNLOCK_UT]。
+     *
+     *   ⚠ 作用域硬约束：**只拦自动链路，不拦云端/手动指令** —— 磁力是本地传感器读数，
+     *     用来判断"该不该自动动手"，不能反过来妨碍用户明确下发的控车命令。
+     */
+    const val CAR_BT_SUP_MAG_UNLOCK = "car_bt_sup_mag_unlock"
+    /** 「上锁」方向上的磁力子选项（1=开，默认 0）。语义同上，作用在自动锁车。 */
+    const val CAR_BT_SUP_MAG_LOCK = "car_bt_sup_mag_lock"
+    /** 磁力解锁阈值（μT，默认 30）：与"车外基线"的偏差 ≥ 本值 ⇒ 判在车内。 */
+    const val CAR_BT_SUP_MAG_UNLOCK_UT = "car_bt_sup_mag_unlock_ut"
+    /** 磁力上锁阈值（μT，默认 30）。 */
+    const val CAR_BT_SUP_MAG_LOCK_UT = "car_bt_sup_mag_lock_ut"
+
+    /* ★★★ 3.23.14（用户 2026-11-13）：真正的「磁力解锁 / 磁力上锁」—— 磁力翻转**触发**控车，
+       与上面四个 CAR_BT_SUP_MAG_*（抑制语义）完全独立。默认关。 */
+    const val CAR_BT_MAG_TRIG_UNLOCK = "car_bt_mag_trig_unlock"
+    const val CAR_BT_MAG_TRIG_LOCK = "car_bt_mag_trig_lock"
+    /* ★★★ 3.23.23（用户 2026-11-13）：「用户如果选择磁力解锁和上锁，它下面就会出现一个
+       自定义输入框，解锁和上锁通用一个数值。如果磁力值瞬间超过了预设值，
+       就说明用户想要解锁和上锁」⇒ 一个阈值管两个方向，默认 1000 μT。 */
+    const val CAR_BT_MAG_TRIG_UT = "car_bt_mag_trig_ut"
+    /**
+     * ★★★ 3.23.92（用户 2026-11-16「磁力的所有自定义的值应该做成跳变值才对」）：
+     *   阈值口径从「绝对 μT 电平」改成「200ms 内的跳变幅度」。
+     *
+     *   为什么换 key 而不是原地改默认值：老盘上存的是**电平语义**的 1000，
+     *   在新口径下"200ms 里变化 1000 μT"几乎只有用力磕碰才够 —— 直接沿用等于
+     *   把老用户的手势功能废掉。换一个新 key，读不到就走默认 200，老值自然失效。
+     *   默认 200 的推导见 `InCarProbe.JP_WIN_MS` 那段注释。
+     */
+    const val CAR_BT_MAG_TRIG_UT_DELTA = "car_bt_mag_trig_ut_delta"
+    /**
+     * ★★★ 3.21.75（用户 2026-11-09）：「通话音频（HFP）也算连着」，**默认 0 = 不算**。
+     *
+     *   作用域 = **两处同时生效**（用户原话：「既然都放在一起了，这个通话肯定这两个都同时生效的呀」）：
+     *     ① 「临时下车」的停采进入判据（tempParkLinked）
+     *     ② 「蓝牙音频抑制」的解锁判据（inCar）
+     *
+     *   为什么需要它：部分手机/车机只建立通话音频、媒体音频压根不连
+     *   （diag-20261107-194733：A2DP 连接=[空]，车机屏幕显示"已连接"），
+     *   只认 A2DP 时这两个功能都永远认不出车。
+     *
+     *   ⚠ 默认关的原因（3.21.54 的现场教训 diag-20261107-122233）：车机熄火后
+     *     A2DP 瞬间断、HFP 却常挂很久。打开这条 ⇒ 熄火后只要 HFP 还挂着就**不会自动解锁**。
+     *     这是用户明确要的行为，代价写在设置页文案里。
+     *
+     *   ★ 3.21.70 曾引入同名键，但当时只作用于停采；当天回退 3.21.64 时一并删除。本次恢复并扩大作用域。
+     */
+    const val CAR_BT_HFP = "car_bt_hfp"
     // ★★★ 2026-10-04（「做成可调的。但是直接不显示界面…连点5次就出现微调界面」）：
     //   闭环校验的三个微调项，藏在设置页的隐藏微调面板里，普通用户看不到。
     const val CAR_BT_RETRY_MAX = "car_bt_retry_max"      // 重试上限（默认 5 次）
@@ -200,6 +297,18 @@ object CredentialManager {
     //     · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
     const val LOCK_STEPS = "lock_steps"
 
+    // ★★★ 3.20.39（用户 2026-10-27）：「把锁车和熄火的顺序做成可调的，让用户可以选择先做哪个。
+    //   但最后一步一定是关车窗。这个顺序用户改完之后，云端和蓝牙都要做出相对应的变化。」
+    //
+    //   值：`"lock"`（默认）= 锁车 → 熄火 → 关车窗；`"off"` = 熄火 → 锁车 → 关车窗。
+    //   · **关车窗永远是最后一步** —— 云端关车窗有前置校验（车必须已熄火，否则固定回 code=283），
+    //     而且它是"收尾"动作，排在中间会让后续步骤重新把车唤醒。
+    //   · 两个值之外的一律回落 `"lock"`（默认 = 3.16.87 起的老行为，老用户升级体感不变）。
+    //   · 三条通道共用：蓝牙 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain] /
+    //     云端 [CloudLockChain.chain] / 小爱 [com.qinl.car.pub.cloud.BemfaMqtt.lockChainActs]
+    //     全部经 [lockChainOrder] 取顺序，不存在"界面改了、某条通道还按老顺序跑"。
+    const val LOCK_ORDER = "lock_order"
+
     /* ★ 3.15.17（#228）：原 LOCK_ALARM_SOUND（锁车失败告警音）常量已删除 ——
        整条「锁车告警」链路（60 秒云端复核 + 循环铃 + 告警通知）都不要了，见 BleScanService。 */
 
@@ -240,23 +349,111 @@ object CredentialManager {
      *     用户明确要求「所有资料必须加密保存，不许存明文」，
      *     所以宁可存不下（并写日志告知），也不明文落盘。
      */
+    @Synchronized
     fun init(context: Context) {
         if (::prefs.isInitialized && initError == null) return   // 幂等
-        try {
+        val firstErr: Throwable = try {
             prefs = create(context)
             initError = null
             return
         } catch (t: Throwable) {
-            AppLog.add("⚠ 加密存储初始化失败，尝试重建：" + (t.message ?: t.javaClass.simpleName))
+            t
         }
+        AppLog.add("⚠ 加密存储初始化失败，尝试重建：" + (firstErr.message ?: firstErr.javaClass.simpleName))
+        /* ★★★ 3.21.62（用户 2026-11-07「为什么重启会掉授权？」）：
+           以前这里只打一行 `t.message`（就是 "BadPaddingException" 五个字），
+           **分不清是密钥被换掉、还是 xml 被外部还原过** —— 现场没有栈，等于没证据。
+           现在把完整栈也落进日志（截 1200 字符，避免把日志冲爆）。
+           BadPaddingException 在此处的唯一含义：xml 里的 keyset 密文，不是当前
+           Keystore 里那把 master key 加密的（`MasterKey.build()` 在 alias 不存在时
+           会**静默新建一把**，所以"key 丢了"的表现就是 BadPadding，而不是"key 不存在"）。 */
+        AppLog.add("⚠ 失败栈：" + Log.getStackTraceString(firstErr).take(1200))
+        /* ★★★ 3.21.62：**先原样重试一次再判死罪**。
+           Keystore 在设备刚开机/刚解锁的瞬间会偶发 "KeyStoreException: 未知错误"，
+           一次抖动就删库的代价是「账号 + 密码 + 控制密码 + VIN + dk/ka + 车机 MAC + 全部开关」
+           一次性归零 —— 这个代价必须用一次重试来换。 */
+        try {
+            prefs = create(context)
+            initError = null
+            AppLog.add(
+                "加密存储二次打开成功（首次失败：" +
+                    (firstErr.message ?: firstErr.javaClass.simpleName) +
+                    "）→ 未删库，数据完好"
+            )
+            return
+        } catch (_: Throwable) {
+        }
+        /* ★★★ 3.21.62：**删库之前必须先留证**。
+           原代码直接 `deleteSharedPreferences(PREFS_NAME)` —— 一次解密失败就把整库物理删除，
+           我们连现场都拿不到（diag-20261107-215715 就是这么丢掉授权的）。
+           现在把损坏的 xml 复制到 filesDir/secure_broken/（只留最近 3 份），
+           并把损坏次数/时间写进**普通** prefs（不受加密库牵连），供下次核对与界面提示。 */
+        val kept = stashBrokenStore(context)
         try {
             context.deleteSharedPreferences(PREFS_NAME)
             prefs = create(context)
             initError = null
-            AppLog.add("加密存储已重建成功（原文件损坏，已清除）")
+            AppLog.add(
+                "加密存储已重建成功（原文件损坏，已清除）" +
+                    (if (kept != null) "；原库已留证 → $kept" else "；原库为空或读不到，无可留证")
+            )
+            markBroken(context, firstErr, kept)
         } catch (t2: Throwable) {
             initError = t2.message ?: t2.javaClass.simpleName
             AppLog.add("✗ 加密存储不可用：填写的资料无法保存（绝不落明文）。原因：" + initError)
+            markBroken(context, t2, kept)
+        }
+    }
+
+    /** 损坏库的留证目录（App 私有目录，随卸载一起消失；不进任何备份）。 */
+    private const val BROKEN_DIR = "secure_broken"
+    /** 最多留几份 —— 只为核对，不做无限堆积。 */
+    private const val BROKEN_KEEP = 3
+
+    /**
+     * ★★★ 3.21.62：把损坏的加密库文件复制一份出来。返回描述串（进日志），失败返回 null。
+     *
+     * 复制的是**密文原文**（xml 里全是 keyset 与密文值），不涉及任何明文泄露 ——
+     * 它的用途只有一个：下次出问题时能直接看出「文件多大、什么时候被改过、是不是半截」。
+     */
+    private fun stashBrokenStore(ctx: Context): String? = try {
+        val src = File(ctx.applicationInfo.dataDir, "shared_prefs/$PREFS_NAME.xml")
+        if (!src.exists() || src.length() <= 0L) {
+            null
+        } else {
+            val dir = File(ctx.filesDir, BROKEN_DIR)
+            if (!dir.exists()) dir.mkdirs()
+            val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+            val dst = File(dir, "$PREFS_NAME-$ts.xml")
+            src.copyTo(dst, overwrite = true)
+            // 只留最近 BROKEN_KEEP 份（按修改时间倒序，多出来的删掉）
+            dir.listFiles()?.sortedByDescending { it.lastModified() }
+                ?.drop(BROKEN_KEEP)?.forEach { it.delete() }
+            "$BROKEN_DIR/${dst.name}（${src.length()} 字节，" +
+                "原文件改于 " +
+                SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(src.lastModified())) + "）"
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * ★★★ 3.21.62：把「加密库损坏重建」这件事记到**普通** prefs（`qinl_runtime`）里。
+     *
+     * 为什么不记在自己库里：出事的正是这个库 —— 记进去等于没记（重建后是空库）。
+     * 记到普通 prefs 后，界面/诊断可以读出 `secure_broken_count` 与 `secure_broken_at`，
+     * 至少能回答用户那句「我怎么又要重新登录了」。
+     */
+    private fun markBroken(ctx: Context, err: Throwable?, kept: String?) {
+        try {
+            val sp = ctx.getSharedPreferences("qinl_runtime", Context.MODE_PRIVATE)
+            sp.edit()
+                .putLong("secure_broken_at", System.currentTimeMillis())
+                .putInt("secure_broken_count", sp.getInt("secure_broken_count", 0) + 1)
+                .putString("secure_broken_err", err?.javaClass?.simpleName ?: "")
+                .putString("secure_broken_kept", kept ?: "")
+                .apply()
+        } catch (_: Throwable) {
         }
     }
 
@@ -265,6 +462,8 @@ object CredentialManager {
 
     fun put(key: String, value: String) { p()?.edit()?.putString(key, value)?.apply() }
     fun get(key: String, default: String = ""): String = p()?.getString(key, default) ?: default
+    /** 真正删除一个键（与 put(key,"") 不同：后者会留一个空字符串值，会让「存在性」判据误判）。 */
+    fun remove(key: String) { p()?.edit()?.remove(key)?.apply() }
     fun putInt(key: String, value: Int) { p()?.edit()?.putInt(key, value)?.apply() }
     fun getInt(key: String, default: Int = 0): Int = p()?.getInt(key, default) ?: default
 
@@ -349,6 +548,46 @@ object CredentialManager {
     }
 
     /**
+     * ★★★ 3.20.39（用户 2026-10-27）：锁车联动里「锁车」与「熄火」谁先。
+     *
+     *   返回 `"lock"`（默认，锁车在前）或 `"off"`（熄火在前）。
+     *   脏值 / 空值一律回落 `"lock"` —— 那是 3.16.87 定案的既有行为，
+     *   老用户升级后不看这个设置也不会变。
+     */
+    fun lockOrder(): String {
+        val v = get(LOCK_ORDER, "lock").trim().lowercase()
+        return if (v == "off") "off" else "lock"
+    }
+
+    fun putLockOrder(v: String) {
+        put(LOCK_ORDER, if (v.trim().lowercase() == "off") "off" else "lock")
+    }
+
+    /**
+     * ★★★ 3.20.39：**含必选 lock 的完整执行序列**（三条锁车通道唯一取顺序的入口）。
+     *
+     *   两种顺序，**关车窗永远在最后**：
+     *     · `lock`（默认）：锁车 → 熄火 → 关车窗
+     *     · `off`         ：熄火 → 锁车 → 关车窗
+     *
+     *   「熄火」与「熄火候选」互斥（见 [lockSteps]），所以中间最多只有一步。
+     *   都没勾 ⇒ 只有 `["lock"]`。
+     *
+     *   ⚠ 为什么关车窗必须最后：云端关车窗前置校验要求整车已熄火，排在熄火之前会固定回
+     *     code=283；而且关窗是"收拾完"的收尾动作，夹在中间等于把刚睡下的车又叫起来。
+     */
+    fun lockChainOrder(): List<String> {
+        val picked = lockSteps()                       // 已按 off → ac_off → windows 固定序清洗
+        val offPart = picked.filter { it == "off" || it == "ac_off" }
+        val winPart = picked.filter { it == "windows" }
+        return if (lockOrder() == "off") {
+            offPart + "lock" + winPart
+        } else {
+            listOf("lock") + offPart + winPart
+        }
+    }
+
+    /**
      * ★ 3.14.150（3.14.177 起改由 [lockSteps] 推导）：锁车**联动**是否开启。
      *
      * 语义 = 「锁车时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
@@ -389,6 +628,30 @@ object CredentialManager {
         val state = get(BLE_AUTH_PROTO_STATE).trim()
         val dk = get(BLE_KA_KEY).trim()
         return proto == "1" && state == "1" && dk.isNotEmpty()
+    }
+
+    /**
+     * ★★★ 3.23.63（用户 2026-11-15：「覆盖安装的用户已经反映识别到错误的问题」）
+     *   **钥匙类型三态**，给界面文案 / 磁力手势 / 老钥匙分支用。
+     *
+     *   为什么不能直接用 [explicitlyLegacy]：它的兜底是 `!isNewBtKeyAuthMode()`，
+     *   于是「压根没授权过的新装机用户」也会被判成老钥匙 —— 那恰恰是这次用户报的错。
+     *
+     *   · "dk"      ：显式 mode=dk，或三条件全中（proto=1 && state=1 && dk 非空）
+     *   · "legacy"  ：显式 mode=legacy，或三条件不全中但**确实授权过**（proto/state/dk 任一有值）
+     *   · "unknown" ：三样全空 —— 没扫过码 / 没登录过，此时没有资格谈新老钥匙
+     *
+     *   值都在 SharedPreferences 里，**覆盖安装不丢**，所以升级用户能立刻拿到正确类型。
+     */
+    fun keyFamily(): String {
+        val mode = get(BLE_PROTO_MODE).trim()
+        if (mode.equals("dk", ignoreCase = true)) return "dk"
+        if (mode.equals("legacy", ignoreCase = true)) return "legacy"
+        if (isNewBtKeyAuthMode()) return "dk"
+        val proto = get(BLE_AUTH_PROTO).trim()
+        val state = get(BLE_AUTH_PROTO_STATE).trim()
+        val dk = get(BLE_KA_KEY).trim()
+        return if (proto.isNotEmpty() || state.isNotEmpty() || dk.isNotEmpty()) "legacy" else "unknown"
     }
 
     /**

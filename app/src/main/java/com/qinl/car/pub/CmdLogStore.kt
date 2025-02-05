@@ -29,6 +29,29 @@ object CmdLogStore {
     private const val KEY = "items"
     private const val MAX = 200
 
+    /**
+     * ★★★ 3.20.66（用户 2026-10-30）：「**媒体卡片或者桌面卡片。点击按钮 控制日志必须同步显示**。
+     *   然后反映个别按钮点击执行后控制日志没有显示。」
+     *
+     * 台账一变就通知界面重渲染（WebBridge 在构造时挂上来、destroy 时摘掉）。
+     * 改之前控制日志面板只在「进设置页 / 手动点刷新」时读一次 ⇒ 桌面卡片、锁屏媒体卡、
+     * 通知栏这些**不经过界面的入口**点了以后，面板里一直看不到新记录，观感就是"没执行"。
+     * 挂回调而不是让 CmdLogStore 直接依赖 WebView：本类在包根、要保持可被任何入口调用。
+     */
+    @Volatile
+    private var onChange: (() -> Unit)? = null
+
+    fun setOnChange(cb: (() -> Unit)?) {
+        onChange = cb
+    }
+
+    private fun fireChange() {
+        try {
+            onChange?.invoke()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 一条控制记录 */
     data class Item(
         val ts: Long,          // 完成时刻（毫秒）
@@ -127,6 +150,36 @@ object CmdLogStore {
         }
     } catch (_: Throwable) { "未知" }
 
+    /**
+     * ★★★ 3.22.01：**就地改判**一条已有记录（按 ts 匹配）。
+     *
+     * 为什么需要：手动「启动」发出去时只能知道"帧交给蓝牙栈了"，车到底起没起，
+     * 要 2~3 秒后拉一次车况才知道。以前的做法是再补一条记录 —— 一条指令变两条，
+     * 用户看到的台账就乱了（用户：「你做的不符合的这个逻辑太乱了」）。
+     * 现在：发出时落一条（成功），后台复核发现没生效就**把这一条改判**，
+     * 台账始终一条指令一行。
+     */
+    fun updateByTs(
+        ctx: Context,
+        ts: Long,
+        ok: Boolean,
+        detail: String,
+        uncertain: Boolean = false,
+    ) {
+        try {
+            val list = load(ctx).toMutableList()
+            val i = list.indexOfFirst { it.ts == ts }
+            if (i < 0) return
+            list[i] = list[i].copy(ok = ok, detail = detail, uncertain = uncertain)
+            val arr = JSONArray()
+            for (x in list) arr.put(x.toJson())
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY, arr.toString()).apply()
+            fireChange()
+            AppLog.add("[台账] 复核改判 ts=$ts → ${if (ok) "成功" else "未生效"}：$detail")
+        } catch (_: Throwable) {}
+    }
+
     fun add(ctx: Context, item: Item) {
         try {
             val list = load(ctx).toMutableList()
@@ -167,6 +220,7 @@ object CmdLogStore {
                     "${item.detail.take(120)}｜${item.costMs}ms｜信号 ${rssiTxt}｜${item.trigger}｜${item.phone}"
             )
         } catch (_: Throwable) {}
+        fireChange()
     }
 
     fun load(ctx: Context): List<Item> {
@@ -197,8 +251,10 @@ object CmdLogStore {
      * @param ok     最终结论
      * @param via    最终通道（如「蓝牙联动→云端兜底」）
      * @param detail 最终说明
+     * @param costMs ★ 3.20.20（用户 2026-10-25 定案）：耗时改判 —— 自动复核链路的耗时
+     *   是「蓝牙指令发出 → 云端复核结果落笔」全程；传 -1 = 不更新（旧调用方行为不变）。
      */
-    fun revise(ctx: Context, ts: Long, ok: Boolean, via: String, detail: String) {
+    fun revise(ctx: Context, ts: Long, ok: Boolean, via: String, detail: String, costMs: Long = -1L) {
         try {
             val list = load(ctx).toMutableList()
             val idx = list.indexOfFirst { it.ts == ts }
@@ -206,6 +262,7 @@ object CmdLogStore {
             val old = list[idx]
             list[idx] = old.copy(
                 ok = ok, via = via, detail = detail,
+                costMs = if (costMs >= 0) costMs else old.costMs,
                 uncertain = false, skipped = false,
             )
             val arr = JSONArray()
@@ -216,12 +273,68 @@ object CmdLogStore {
                 AppLog.add("[控制·复核] ${old.cn}｜$via｜${if (ok) "成功" else "失败"}｜${detail.take(100)}")
             } catch (_: Throwable) {}
         } catch (_: Throwable) {}
+        fireChange()
+    }
+
+    /**
+     * ★★★ 3.20.11（用户 2026-10-25：「云端操作什么都是未回执，改」）：
+     *   **按「动作 + 时间窗」改判**，不需要调用方预先知道那条记录的 `ts`。
+     *
+     * 为什么需要它（与 [revise] 的分工）：
+     *   · [revise] 要求传**精确的 ts** —— 调用方自己写台账时顺手把 ts 存下来（BleScanService
+     *     的自动复核就是这种：`logTs` 一直在手边）。
+     *   · 而云控的台账是**各调用方在 onDone 回调里各自写的**（CarActionRunner / WebBridge /
+     *     BleScanService 三条路，ts 是它们各自 `System.currentTimeMillis()`），
+     *     队列拿不到那个 ts ⇒ 只能按「动作 + 时间窗」反查。
+     *
+     * 时间窗取 `[onDone-50ms, onDone+3s]`：台账必然是 onDone **之后**几毫秒内写的；
+     * 3 秒的余量覆盖慢机器 / 主线程排队的极端情况。窗口内**取最新一条**（list 是倒序存的，
+     * 第一个命中的就是最新的），所以「1 秒内连点两次同动作」也不会改错到上一条。
+     *
+     * @return true = 真改到了一条；false = 窗口内没找到（调用方据此决定要不要再等一轮）
+     */
+    fun reviseRecent(
+        ctx: Context,
+        action: String,
+        fromTs: Long,
+        toTs: Long,
+        ok: Boolean,
+        via: String,
+        detail: String,
+        uncertain: Boolean = false,
+    ): Boolean {
+        return try {
+            val list = load(ctx).toMutableList()
+            val idx = list.indexOfFirst {
+                it.action == action && it.ts in fromTs..toTs
+            }
+            if (idx < 0) return false
+            val old = list[idx]
+            list[idx] = old.copy(
+                ok = ok, via = via, detail = detail,
+                uncertain = uncertain && !ok, skipped = false,
+            )
+            val arr = JSONArray()
+            for (i in list) arr.put(i.toJson())
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY, arr.toString()).apply()
+            try {
+                val resTxt = when {
+                    ok -> "成功"
+                    uncertain -> "未确认"
+                    else -> "失败"
+                }
+                AppLog.add("[控制·复核] ${old.cn}｜$via｜$resTxt｜${detail.take(100)}")
+            } catch (_: Throwable) {}
+            true
+        } catch (_: Throwable) { false }
     }
 
     fun clear(ctx: Context) {
         try {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
         } catch (_: Throwable) {}
+        fireChange()
     }
 
     /** 给前端的 JSON（界面直接翻这个） */

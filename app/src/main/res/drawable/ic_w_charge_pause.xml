@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.23.72：桌面卡片新功能图标 —— 充电暂停
+     线条风格与 ic_w_unlock 一致（24 viewport / stroke 1.6 / 色走 @color/w_ico_charge_pause），
+     在 13~16dp 下仍能分辨。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp" android:height="20dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path
+        android:pathData="M12.5,3.5 L7.5,13 h4 l-1.5,7.5 L17,10.5 h-4 z"
+        android:strokeColor="@color/w_ico_charge_pause" android:strokeWidth="1.6"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M19.5,17 v4"
+        android:strokeColor="@color/w_ico_charge_pause" android:strokeWidth="1.6"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M22,17 v4"
+        android:strokeColor="@color/w_ico_charge_pause" android:strokeWidth="1.6"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+</vector>

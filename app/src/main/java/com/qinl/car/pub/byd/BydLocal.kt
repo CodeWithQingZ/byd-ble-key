@@ -467,8 +467,32 @@ object BydLocal {
         }
     }
 
-    /** 目标状态是否已达成（字段 null = 未上报，不算达成）。 */
-    private fun stateReached(what: String, b: Map<String, Any?>): Boolean {
+    /**
+     * 云端「主驾驶门」探测结果。
+     *
+     * @param open     读到过 `leftFrontDoor == 1`（门开）
+     * @param powered   命中那一帧里的上电状态：true = 已上电（powerGear==3）/ false = 未上电 /
+     *                  null = 没上报 —— 用于保住 3.20.22 的「已上电不补发 0x02」安全闸。
+     * @param polls     实际读了几次报文（1..maxPolls），失败/未命中时也如实返回
+     */
+    data class DoorProbeResult(val open: Boolean, val powered: Boolean?, val polls: Int)
+
+    /* ★ 用户 2026-10-26（诊断 diag-20261026-235333）：**这里的 `awaitDriverDoorOpen` 已整条删除**。
+       原因：它走的是账户域 `withSession`（要求填比亚迪账号 / 密码），而本 App 的产品前提就是
+       **不要账号、只有扫码会话**（3.16.32 定案）。现场六次全是
+       `云端判据异常：还没填比亚迪账号 / 密码`，同一分钟 `[WatchCloud] 车况 OK：106 字段` 却是通的。
+       云端判据已改到 `com.qinl.car.pub.cloud.WatchCloud.awaitDriverDoorOpen()`（watch 域 / 扫码线）。
+       ⚠ 不许再在账户线上加一条「拉门判据」——那是给一条永远走不通的路留入口。
+       `DoorProbeResult` 保留（扫码线共用同一个返回类型）。 */
+
+    /**
+     * 目标状态是否已达成（字段 null = 未上报，不算达成）。
+     *
+     * ★ 3.22.21：`private` → `internal`。扫码线 [com.qinl.car.pub.cloud.WatchCloud.awaitState]
+     * 要复用同一套判定口径 —— brief 是 `toAppBrief` 产出的**同构 Map**，字段名与账户线一字不差，
+     * 判定逻辑没有任何理由写两遍（写两遍就一定会有一天两边不一致）。
+     */
+    internal fun stateReached(what: String, b: Map<String, Any?>): Boolean {
         // ★★★ 3.16.31：空壳车况（onlineStatus=-1 / 全零占位）一律不算达成 ——
         //   否则「锁车联动」会拿 REQUEST 的占位报文判「已熄火 / 已关窗」并跳过下发。
         if (b["stale"] == true) return false
@@ -664,6 +688,12 @@ object BydLocal {
     @Volatile private var vehModel: String = ""
     @Volatile private var vehAt: Long = 0L
     @Volatile private var vehOk: Boolean = false
+    /** 上次「空调开/关」判定链，用于日志去重（3.20.87）。 */
+    @Volatile private var lastAcJudge: String = ""
+    /** HVAC 字段清单是否已记过一次（3.20.89，只记一次，别刷屏）。 */
+    @Volatile private var hvacKeysLogged: Boolean = false
+    /** ★ 3.22.11：座椅/方向盘原始值上一次的快照 —— 值变了才打日志，避免每轮刷屏。 */
+    @Volatile private var lastSeatDump: String = ""
     private const val VEH_TTL_OK = 60 * 60_000L      // 成功：1 小时
     private const val VEH_TTL_FAIL = 5 * 60_000L     // 失败：5 分钟内不重试（别拖慢每次刷新）
 
@@ -1190,24 +1220,148 @@ object BydLocal {
         //   已删除。该字段实测**恒为 0**（开双闪也不变）⇒ 云端不上报双闪状态，留着无用。
 
         // ── 空调 / 座舱（hvac 拿不到就整组 null，界面显示"未上报"，不写"已关闭"）──
-        // ⚠ 空调开关的编码（2026-09-16 实测，SKILL 里有记录）：**1 = 关 / 2 = 开**。
-        //   写成 ==1 会把空调状态整个反过来（车里空调明明开着，界面显示已关）。
-        val acSwitch = hvacNum("ac_switch", "acSwitch", "airRunState")
-        out["air_on"] = if (acSwitch == null) null else (acSwitch.toInt() == 2)
-        out["in_car_temp"] = saneTemp(hvacNum("temp_in_car", "tempInCar", "tempInCarAccuracy"))
-        out["out_car_temp"] = saneTemp(hvacNum("temp_out_car", "tempOutCar", "tempOutCarAccuracy"))
-        out["ac_set_temp"] = saneTemp(hvacNum("main_setting_temp_new", "mainSettingTempNew",
+        // ★★★ 3.20.89：判据全部收回到 **HVAC 子树**，并改用官方模型里的真实字段名。
+        //   依据 pybyd_china/models/hvac.py（官方对照分析的权威模型）：
+        //     · `status`               HvacOverallStatus      **ON=1 / OFF=2** ← 空调总开关（库函数 is_ac_on 读它）
+        //     · `air_conditioning_mode` AirConditioningMode   **OFF=0 / AUTO=1 / MANUAL=2**
+        //     · `wind_position`        HvacWindPosition       **OFF=0 / POSITION_1..7** ← 风量档位（0=没吹）
+        //     · `ac_switch`            AcSwitch              枚举只定义 UNKNOWN=-1（语义不明，只作末位兜底）
+        //   两个致命坑（都是这次"空调关着却显示开"的嫌疑）：
+        //   ① 官方 `HvacStatus._unwrap_status_now()` 明写：**真正 HVAC 数据在 `statusNow` 子树里**。
+        //      顶层若还有 `status`，那是**业务状态码（1=成功）** —— 拿它判空调必然恒「开」。
+        //      ⇒ 只在「确认含 HVAC 专属字段」的节点里取 status。
+        //   ② `firstWind` 是**控制指令**里的设定风量（关空调后仍保留上次档位），不是状态；
+        //      状态侧要用 `wind_position`（OFF=0）。
+        //   ③ `air_run_state` 官方语义是 AirCirculationMode（内外循环），**永远不参与开关判定**。
+        val hvacNode: Map<*, *>? = when {
+            hvac == null -> null
+            hvac["statusNow"] is Map<*, *> -> hvac["statusNow"] as Map<*, *>
+            hvac["raw"] is Map<*, *> -> hvac["raw"] as Map<*, *>
+            else -> hvac
+        }
+        val hvacMarkKeys = listOf(
+            "wind_position", "windPosition", "ac_switch", "acSwitch",
+            "air_conditioning_mode", "airConditioningMode", "cycle_choice", "cycleChoice",
+            "main_setting_temp", "mainSettingTemp", "temp_in_car", "tempInCar",
+        )
+        val nodeHasHvac = hvacNode != null && hvacMarkKeys.any { hvacNode.containsKey(it) }
+        fun nodeNum(vararg ks: String): Double? {
+            if (hvacNode == null) return null
+            for (k in ks) {
+                val v = hvacNode[k] ?: continue
+                val d = when (v) { is Number -> v.toDouble(); is String -> v.trim().toDoubleOrNull(); else -> null }
+                if (d != null && d.isFinite()) return d
+            }
+            return null
+        }
+        /** HVAC 子树优先，取不到再回落到顶层 hvac（兼容两种返回层级）。 */
+        fun acNum(vararg ks: String): Double? = nodeNum(*ks) ?: hvacNum(*ks)
+
+        val hStatus = if (nodeHasHvac) nodeNum("status") else null
+        val hMode = nodeNum("air_conditioning_mode", "airConditioningMode")
+        val hWindPos = nodeNum("wind_position", "windPosition")
+        val hAcSw = nodeNum("ac_switch", "acSwitch")
+        out["air_on"] = when {
+            hStatus == 1.0 -> true
+            hStatus == 2.0 -> false
+            hMode == 0.0 -> false
+            hMode != null && hMode >= 1.0 && hMode <= 2.0 -> true
+            hWindPos == 0.0 -> false
+            hWindPos != null && hWindPos >= 1.0 && hWindPos <= 7.0 -> true
+            hAcSw == 1.0 -> false
+            hAcSw == 2.0 -> true
+            else -> null
+        }
+        // 判定链留痕（结论变化才记一条）+ 首次把 HVAC 键名摊开 —— 再不对就不用猜了，直接看日志。
+        run {
+            val tag = "status=$hStatus mode=$hMode windPos=$hWindPos acSwitch=$hAcSw hasHvac=$nodeHasHvac → air_on=${out["air_on"]}"
+            if (tag != lastAcJudge) {
+                lastAcJudge = tag
+                AppLog.add("空调判定：$tag")
+                if (hvacNode != null && !hvacKeysLogged) {
+                    hvacKeysLogged = true
+                    AppLog.add("空调字段清单（${hvacNode.size} 项）：" + hvacNode.keys.joinToString(","))
+                }
+            }
+        }
+        out["in_car_temp"] = saneTemp(acNum("temp_in_car", "tempInCar", "tempInCarAccuracy"))
+        out["out_car_temp"] = saneTemp(acNum("temp_out_car", "tempOutCar", "tempOutCarAccuracy"))
+        out["ac_set_temp"] = saneTemp(acNum("main_setting_temp_new", "mainSettingTempNew",
             "main_setting_temp", "mainSettingTemp", "tempMainSettingTempAccuracy"))
-        out["ac_wind_pos"] = hvacNum("wind_position", "windPosition")
-        out["ac_cycle"] = hvacNum("cycle_choice", "cycleChoice")
-        out["ac_front_defrost"] = hvacNum("front_defrost_status", "frontDefrostStatus")
-        // 真实风量档（1-7）：接口放在 hvac 的 raw 里。**只在 1~7 之间才算真值**
-        //（0 表示"没开风"，-1 之类是哨兵，都不能当档位显示）
-        val hvacRaw = hvac?.get("raw") as? Map<*, *>
-        val wind = listOf("firstWind", "secondWind").firstNotNullOfOrNull { hvacRaw?.get(it) }
-            ?: hvacNum("firstWind", "windLevel")
-        out["ac_wind"] = (wind as? Number)?.toDouble()?.takeIf { it >= 1.0 && it <= 7.0 }
-            ?: (wind?.toString()?.trim()?.toDoubleOrNull()?.takeIf { it >= 1.0 && it <= 7.0 })
+        out["ac_wind_pos"] = acNum("wind_position", "windPosition")
+        out["ac_cycle"] = acNum("cycle_choice", "cycleChoice")
+        out["ac_front_defrost"] = acNum("front_defrost_status", "frontDefrostStatus")
+        // 风量档（1-7）显示值；0 / 越界 / null 都不当档位显示（判定已在上面 air_on 用 wind_position）
+        out["ac_wind"] = hWindPos?.takeIf { it >= 1.0 && it <= 7.0 }
+
+        /* ★★★ 3.22.04（用户「加热档位不可靠 应该是代码问题」）：
+           把座椅 / 方向盘**回读值**带出来。命令侧与状态侧的方向是相反的
+           （命令 1=高 2=低 3=关；状态 1=关 2=低 3=高），所以只要能看到这三个数，
+           就能一眼判断"我发了高档、车上到底是高档还是关了"——不用再靠体感猜。
+           取不到就不给这个键（界面/日志按"未上报"处理，不编造）。 */
+        out["seat_heat"] = acNum("main_seat_heat_state", "mainSeatHeatState")
+        out["seat_vent"] = acNum("main_seat_ventilation_state", "mainSeatVentilationState")
+        out["sw_heat"] = acNum("steering_wheel_heat_state", "steeringWheelHeatState")
+
+        /* ★★★ 3.22.11（2026-11-11 用户「座椅通风不支持的，为什么不写：没有此功能 方向盘不支持的写了」）：
+           **主驾座椅的"当前档位"在云端根本不存在。**
+           证据：diag-20261105-135445 的「空调字段清单（66 项）」里，座椅相关只有
+             mainSeatType / copilotSeatType / lrSeatType / rrSeatType          ← 四个**能力类型**
+             lrSeatHeatState / rrSeatHeatState                                ← 只有**后排**有状态
+             lrSeatVentilationState / rrSeatVentilationState
+             lr/rrThreeRowSeatHeatState / ...VentilationState（三排）
+             steeringWheelHeatState                                            ← 方向盘有状态
+           逐项核对：**没有** mainSeatHeatState、也没有 mainSeatVentilationState（官方 dex 里
+           这两个字符串出现 0 次，只有 getMainSeatHeatType / getMainSeatVentilationType 这类
+           取"能力"的方法）。⇒ 上面那两行 `acNum("main_seat_heat_state", …)` 永远取不到值，
+           主驾座椅加热/通风的档位**任何 App 都读不回来**（官方自己也只能靠"我刚发了什么"回显）。
+
+           能读的只有「支不支持」：`mainSeatType`。所以这里把它单独带出去，
+           界面据此区分「该车没有这个功能」和「有功能但车机不报当前档位」——
+           前者写「无此功能」，后者写「未上报」，不再一律显示 "--"。
+           ⚠ `mainSeatType` 的**具体编码**还没定（0=无？位图？），代码里只按
+             「存在且 > 0 ⇒ 这台车有主驾座椅模块」这一条最保守的判据用，不猜档位语义。 */
+        out["seat_type"] = acNum("mainSeatType")
+        out["copilot_seat_type"] = acNum("copilotSeatType")
+
+        /* 座椅/方向盘原始值一次性摊开（值变化才打一条）—— 下一份诊断就能把
+           mainSeatType 的编码、以及后排状态到底有没有值定死，不用再猜。 */
+        run {
+            val dump = listOf(
+                "mainSeatType" to "mainSeatType",
+                "copilotSeatType" to "copilotSeatType",
+                "lrSeatType" to "lrSeatType",
+                "rrSeatType" to "rrSeatType",
+                "lrSeatHeatState" to "lrSeatHeatState",
+                "rrSeatHeatState" to "rrSeatHeatState",
+                "lrSeatVentilationState" to "lrSeatVentilationState",
+                "rrSeatVentilationState" to "rrSeatVentilationState",
+                "steeringWheelHeatState" to "steeringWheelHeatState"
+            ).joinToString("｜") { (k, _) ->
+                k + "=" + (acNum(k)?.let { if (it == Math.floor(it)) it.toInt().toString() else it.toString() }
+                    ?: "无此字段")
+            }
+            if (dump != lastSeatDump) {
+                lastSeatDump = dump
+                AppLog.add("座椅/方向盘原始值：$dump")
+            }
+        }
+
+        // ★★★ 3.21.83（用户 2026-11-09）：「首先要确认车辆支不支持这些功能 不支持的显示灰色不可选」。
+        //   座椅加热 / 座椅通风 / 方向盘加热 **没有**能力位可查（functionNo 表里没有已知对应码，
+        //   硬猜会把不支持的车点亮成可用）。这里用最保守、可自证的判据：
+        //   **云端车况里是否真的带回了座椅/方向盘相关的状态字段**。
+        //     有 ⇒ 这台车有该模块，界面可点；
+        //     没有 ⇒ 整块置灰，文案写「车辆未上报」（不编造"支持"）。
+        //   `seatbelt`（安全带）不算 —— 它跟座椅加热不是一回事。
+        val seatKeyNames = (r.keys.map { it.toString() } +
+            (hvac?.keys?.map { it.toString() } ?: emptyList()))
+            .filter { k ->
+                val l = k.lowercase().replace("_", "")
+                (l.contains("seat") && !l.contains("seatbelt")) ||
+                    l.contains("chair") || l.contains("steering")
+            }
+        out["seat_cap"] = seatKeyNames.isNotEmpty()
 
         // 车牌 / 车型：车况接口不给 —— 来自「车辆列表」的 autoPlate / modelName（见 refreshVehicleInfo）。
         //   取不到才退回本机手填值（老版本可能在设置页填过）。两者都没有就 null（界面显示"——"）。
@@ -1243,6 +1397,29 @@ object BydLocal {
                         ?: args["booking_time"]?.trim()?.takeIf { it.isNotEmpty() }?.toLongOrNull(),
                     wind = args["wind"]?.trim()?.takeIf { it.isNotEmpty() },
                     cycle = args["cycle"]?.trim()?.takeIf { it.isNotEmpty() },
+                    // ★★★ 3.21.83：风量 / 预约单号 / 预约模式 / 座椅
+                    windLevel = args["windLevel"]?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull()
+                        ?: args["wind_level"]?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull(),
+                    bookingId = args["bookingId"]?.trim()?.takeIf { it.isNotEmpty() }?.toLongOrNull()
+                        ?: args["booking_id"]?.trim()?.takeIf { it.isNotEmpty() }?.toLongOrNull(),
+                    bookingMode = args["bookingMode"]?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull()
+                        ?: args["booking_mode"]?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull()
+                        ?: 1,
+                    seat = args.takeIf { it["chairType"] != null || it["heat"] != null || it["vent"] != null }
+                        ?.let { a ->
+                            BydCar.SeatOptions(
+                                chairType = a["chairType"],
+                                mainHeat = a["heat"]?.toIntOrNull(),
+                                mainVent = a["vent"]?.toIntOrNull(),
+                                copilotHeat = a["copilotHeat"]?.toIntOrNull(),
+                                copilotVent = a["copilotVent"]?.toIntOrNull(),
+                                lrHeat = a["lrHeat"]?.toIntOrNull(),
+                                lrVent = a["lrVent"]?.toIntOrNull(),
+                                rrHeat = a["rrHeat"]?.toIntOrNull(),
+                                rrVent = a["rrVent"]?.toIntOrNull(),
+                                swHeat = a["swHeat"]?.toIntOrNull(),
+                            )
+                        },
                 ),
             )
         }

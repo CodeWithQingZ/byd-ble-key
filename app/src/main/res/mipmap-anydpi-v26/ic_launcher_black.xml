@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ 3.20.64：黑金赛事。黑底红 BYD + 白色车线。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_bg_black"/>
+    <foreground android:drawable="@drawable/ic_fg_black"/>
+</adaptive-icon>
