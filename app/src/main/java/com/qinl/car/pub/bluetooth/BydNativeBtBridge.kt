@@ -40,18 +40,39 @@ object BydNativeBtBridge {
      */
     fun getCommandCodes(): Map<String, Int> {
         if (!isLoaded) return emptyMap()
+        /* ★★★ 3.24.24（静态分析 so 实证）：**0xFF 是指令码的「无效」哨兵值，不是命令**。
+         *
+         *   每个 `getCtrlCode*` / `getCtrl*` 的静态分析都是同一个形状（以
+         *   `getCtrlCodeRiseAutoWindow @0x58f50` 为准）：
+         *     ```
+         *     adrp x8, #0x10f000 ; ldr x8,[x8,#0xf20]   ; 全局 appValid 指针
+         *     ldr  w9, [x8]                              ; appValid
+         *     cbnz w9, .valid
+         *     mov  w8, #0xff                             ; ← appValid==0 → 返回 0xFF
+         *   .valid:
+         *     mov  w8, #0x0c                             ; ← 真码 0x0C（升窗）
+         *     ```
+         *   全表 42 个 getCtrlCode* 的真值都在 0x01~0xC0 区间（静态分析逐个验过），
+         *   **没有任何一条指令是 0xFF** ⇒ 0xFF 可以安全地当"取不到"。
+         *
+         *   为什么必须归一：进程刚起 / so 已 dlopen 但 native 还没 init 时 appValid=0，
+         *   这一瞬间取到的码**全是 0xFF**。调用方原来用 `in 1..0xFF` 判有效，
+         *   0xFF 会被当成合法指令发出去（车机收到未知码，最坏触发相反动作）。
+         *   ⇒ 这里统一在源头转成 -1，调用方再判 1..0xFE，双保险。
+         */
+        fun g(f: () -> Int): Int = runCatching { f() }.getOrDefault(-1).let { if (it == 0xFF) -1 else it }
         return mapOf(
-            "TURN_ON_AC" to (runCatching { BtJniUtils.getCtrlTurnOnAC() }.getOrDefault(-1)),
-            "TURN_OFF_AC" to (runCatching { BtJniUtils.getCtrlTurnOffAC() }.getOrDefault(-1)),
-            "LOCK" to (runCatching { BtJniUtils.getCtrlCodeLock() }.getOrDefault(-1)),
-            "UNLOCK_FOUR_DOORS" to (runCatching { BtJniUtils.getCtrlCodeUnlockFourDoors() }.getOrDefault(-1)),
-            "OPEN_REAR_DOOR" to (runCatching { BtJniUtils.getCtrlCodeOpenEleRearDoor() }.getOrDefault(-1)),
-            "CLOSE_REAR_DOOR" to (runCatching { BtJniUtils.getCtrlCodeCloseEleRearDoor() }.getOrDefault(-1)),
-            "RISE_AUTO_WINDOW" to (runCatching { BtJniUtils.getCtrlCodeRiseAutoWindow() }.getOrDefault(-1)),
-            "FLASH_LIGHT" to (runCatching { BtJniUtils.getCtrlCodeFlashLight() }.getOrDefault(-1)),
-            "SEARCH_AUTO" to (runCatching { BtJniUtils.getCtrlCodeSearchAuto() }.getOrDefault(-1)),
-            "START_ENGINE" to (runCatching { BtJniUtils.getCtrlCodeStartEngineNotToDrive() }.getOrDefault(-1)),
-            "STALL_VEHICLE" to (runCatching { BtJniUtils.getCtrlVehicleStalling() }.getOrDefault(-1))
+            "TURN_ON_AC" to g { BtJniUtils.getCtrlTurnOnAC() },
+            "TURN_OFF_AC" to g { BtJniUtils.getCtrlTurnOffAC() },
+            "LOCK" to g { BtJniUtils.getCtrlCodeLock() },
+            "UNLOCK_FOUR_DOORS" to g { BtJniUtils.getCtrlCodeUnlockFourDoors() },
+            "OPEN_REAR_DOOR" to g { BtJniUtils.getCtrlCodeOpenEleRearDoor() },
+            "CLOSE_REAR_DOOR" to g { BtJniUtils.getCtrlCodeCloseEleRearDoor() },
+            "RISE_AUTO_WINDOW" to g { BtJniUtils.getCtrlCodeRiseAutoWindow() },
+            "FLASH_LIGHT" to g { BtJniUtils.getCtrlCodeFlashLight() },
+            "SEARCH_AUTO" to g { BtJniUtils.getCtrlCodeSearchAuto() },
+            "START_ENGINE" to g { BtJniUtils.getCtrlCodeStartEngineNotToDrive() },
+            "STALL_VEHICLE" to g { BtJniUtils.getCtrlVehicleStalling() }
         )
     }
 
@@ -70,7 +91,7 @@ object BydNativeBtBridge {
         dumped = true
         val m = getCommandCodes()
         val body = m.entries.joinToString(" ") { (k, v) ->
-            if (v in 1..0xFF) "$k=0x%02x".format(v) else "$k=--"
+            if (v in 1..0xFE) "$k=0x%02x".format(v) else "$k=--"
         }
         Log.i(TAG, "车控码表（$why）：$body")
         try {

@@ -585,6 +585,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         uiResumed = true   // ★ 3.14.152：电池授权页的自动跳转只在前台时执行（见 ensureBatteryWhitelist）
 
+        /* ★★★ 3.24.48（用户 2026-11-19「只有 APP 在前台的时候小爱才唤不醒」）：
+           界面在前台时，把无障碍那个 1×1 覆盖层摘掉 —— 前台本身就有最高优先级，
+           覆盖层在这里没有收益，却可能是干扰系统级语音助手的那一个窗口。 */
+        try { com.qinl.car.pub.keepalive.KeepAliveA11yService.setUiForeground(true) } catch (_: Throwable) {}
+
         // ★★★ 3.14.155（用户 2026-10-07：「改了之后现在 APP 为什么连接不到蓝牙呀」）：
         //   **把「权限齐了就补拉蓝牙服务」补成每次回到前台都兜底一次**。
         //
@@ -684,6 +689,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         uiResumed = false   // ★ 3.14.152：离开前台后，电池授权页的延迟跳转不再执行
+        // ★ 3.24.48：退到后台（含锁屏）⇒ 无障碍覆盖层挂回去，保活强度不降
+        try { com.qinl.car.pub.keepalive.KeepAliveA11yService.setUiForeground(false) } catch (_: Throwable) {}
         // ★ 3.16.x 耗电修复：无条件 detach —— WebView 已 pause，diagMode 期间继续推
         //   onBleState 也是白推（采样由原生 scopeAddPoint 落盘不丢，回前台 onResume
         //   重新 attach + 补推，示波器波形照常完整）。

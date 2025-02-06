@@ -313,7 +313,7 @@
             android:stopWithTask="false"
             android:exported="false" />
 
-        <!-- ★★★ 3.16.62：**无障碍保活服务**（照抄 DriveLinkPro v1.4.1 的核心手段）。
+        <!-- ★★★ 3.16.62：**无障碍保活服务**（参照 DriveLinkPro v1.4.1 的核心手段）。
              这是目前所有保活路线里唯一一条「进程被杀后由**系统**主动重启」的通道：
              普通 Service / 前台服务只能靠 START_STICKY 或闹钟，都有延迟和成功率问题。
 
@@ -469,16 +469,74 @@
              系统的 APPWIDGET_UPDATE 由 system uid 投递，同样不受限。 -->
         <receiver
             android:name=".widget.CarWidgetProvider"
-            android:label="BYD 控车"
+            android:label="BYD 控车 4×2"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="com.qinl.car.pub.widget.REFRESH" />
                 <action android:name="com.qinl.car.pub.widget.CMD" />
+                <!-- ★ 3.24.35：亮屏 5 秒节拍（用户「手机亮屏 5 秒一次刷新」）。
+                     ⚠ 3.24.41 更正：SCREEN_ON/OFF 是隐式广播，在 Android 8+ **清单注册收不到**
+                       —— 这两条留作旧系统兼容，真正生效的是进程内动态注册
+                       （CarWidgetProvider.ensureScreenReceiver，由常驻服务与卡片广播兜底挂载）。
+                     SCREEN_ON/OFF 是受保护广播，只有系统 uid 能发，exported=false 不受影响。 -->
+                <action android:name="android.intent.action.SCREEN_ON" />
+                <action android:name="android.intent.action.SCREEN_OFF" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/car_widget_info" />
+        </receiver>
+
+        <!-- ★★★ 2026-11-20（用户「拆成 4×2、4×3 还有 4×1。4×1 的话就只显示按钮」）：
+             三个**独立入口**，添加时的占格数由各自 info xml 的 targetCell* 决定：
+               · CarWidgetProvider      4×2 —— 简约版 / 详情版（跟随设置页「版式」）
+               · CarWidgetProvider4x3   4×3 —— 固定 8 键版
+               · CarWidgetProvider4x1   4×1 —— 只有一排 4 颗按钮
+             三套共用同一份渲染代码，按**组件名**判定版式（CarWidgetProvider.kindOf），
+             不靠 prefs —— 这样同时摆 4×1 和 4×3 也不会互相串版。
+             按钮的 PendingIntent 仍然指向基类 receiver（ACTION_CMD 由它统一处理），
+             所以这两个入口的 intent-filter 只需要 APPWIDGET_UPDATE。
+             exported=false 同理：控车广播绝不对外暴露。 -->
+        <receiver
+            android:name=".widget.CarWidgetProvider4x3"
+            android:label="BYD 控车 4×3（8 键）"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/car_widget_info_4x3" />
+        </receiver>
+        <receiver
+            android:name=".widget.CarWidgetProvider4x1"
+            android:label="BYD 控车 4×1（按钮）"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/car_widget_info_4x1" />
+        </receiver>
+
+        <!-- ★★★ 3.24.71（用户 2026-11-21「桌面卡片再加个 1×1 的。用户添加一个就默认第一个按钮，
+             添加两个就第一个按钮和第二个按钮。以此类推。」）：
+             第四个独立入口 —— 一张卡一颗按钮，第 N 个实例自动用设置页「车控功能」的第 N 颗。
+             ⚠ 同样是独立 receiver：多张 1×1 靠 appWidgetId 区分（见 slotIndexFor1x1），
+               不能省成基类的一个入口，否则拿不到"这是第几张"。
+             点击仍走基类 receiver 的 ACTION_CMD（cmdPi），这里只需 APPWIDGET_UPDATE。 -->
+        <receiver
+            android:name=".widget.CarWidgetProvider1x1"
+            android:label="BYD 控车 1×1（单键）"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/car_widget_info_1x1" />
         </receiver>
 
         <!-- ★★★ 2026-10-16：小组件设置页（背景图 / 不透明度 / 车控功能 1..4）——

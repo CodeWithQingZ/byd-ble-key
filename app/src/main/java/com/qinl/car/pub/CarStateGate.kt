@@ -504,61 +504,81 @@ object CarStateGate {
     }
 
     /**
-     * ★★★ 3.21.16（用户 2026-11-04 定案）——**锁车门验证等待窗**。
-     * ★★★ 3.21.18（用户 2026-11-04 追加定案）**取消 10 秒上限，改成"一直判"**：
-     *   「取消10秒 没有锁车就一直判定 每2秒一次 上穿就取消 信号丢失2秒后直接上锁」
+     * ★★★ 3.24.75（用户 2026-11-21 定案）——**锁车被门态拦下后的「3 分钟布防补锁」**。
      *
-     *   为什么不能立刻拦截：门控读的是**记忆**，「刚关好门、车况还没刷新」是常态 ——
-     *   一看到旧值就取消，用户体感就是「门明明关了却锁不上」。
+     * 原话：「这个被拦截一次后 做布防 3分钟 每次 dk钥匙用0x3d 老钥匙用云端
+     *        检测到门关或者后备箱关后10秒处于上锁线下方就补发锁车」
      *
-     *   现在的循环（每 [stepMs]=2 秒一轮，直到出结果）：
-     *     · [shouldAbort] 命中（信号回到上锁阈值以上，人回来了）→ [DoorWait.ABORTED]；
-     *     · [forceLock] 命中（信号已丢失 ≥2 秒，人走远了/蓝牙断了）→ [DoorWait.FORCE_LOCK]
-     *       —— **直接锁，不再等门状态**；
-     *     · 四门 + 后备箱都确认关闭 → [DoorWait.CLOSED]；
-     *     · 跑到 [maxMs] 安全上限（默认 10 分钟，防协程永挂）→ [DoorWait.TIMEOUT]。
+     * 每一轮（[stepMs]，默认 5 秒）：
+     *   · [forceLock] 命中（信号丢失 ≥2 秒 = 人已走远）→ [DoorWait.FORCE_LOCK] 直接锁；
+     *   · 看门态：DK 读 0x3D（[useBle]=true，车机主动推的真值）；
+     *     老钥匙 0x3D 恒无 ⇒ [useBle]=false，每轮现拉一次云端（[refresh]）；
+     *   · 四门 + 后备箱都**明确读到关闭** ⇒ 再等 [afterClosedMs]（10 秒）：
+     *       - 仍在上锁线下方（[isBelowLockLine]）⇒ [DoorWait.CLOSED]（调用方补发锁车）；
+     *       - 回到线上方 ⇒ [DoorWait.ABORTED]（人在车边，不补）；
+     *   · 跑满 [maxMs]（3 分钟）⇒ [DoorWait.TIMEOUT]（调用方按"门没关好"记账/报警）。
      *
-     *   ⚠ 只认**明确读到关闭**：`null`（从没上报 / 记忆过期 / 现拉失败）不算关，继续下一轮。
-     *
-     * @param stepMs      采样间隔，默认 2000ms
-     * @param maxMs       安全上限，默认 10 分钟（不是业务窗口，只是防"永远不结束"）
-     * @param shouldAbort 每轮询问：信号是否已回到上锁阈值以上
-     * @param forceLock   每轮询问：信号是否已丢失 ≥2 秒（丢了就直接锁）
-     * @param refresh     每轮刷新车况（调用方传现拉云端）
+     * ⚠ 手动路径传 [requireBelowLockLine]=false、[afterClosedMs]=0、[maxMs]=30s：
+     *   人就站在车边点按钮，不能因为"信号没掉下去"就不补。
+     * ⚠ 只认**明确读到关闭**：`null`（没上报 / 记忆过期 / 现拉失败）不算关，继续下一轮。
      */
     suspend fun awaitDoorsClosed(
-        stepMs: Long = 2_000L,
-        maxMs: Long = 600_000L,
-        shouldAbort: () -> Boolean = { false },
+        stepMs: Long = 5_000L,
+        maxMs: Long = 180_000L,
+        useBle: Boolean = true,
+        /**
+         * ★ 3.24.75：`useBle=true`（DK 读 0x3D）时，**判不出门态就现拉一次云端**再判。
+         *
+         *   为什么需要：DK 的 0x3D 只在蓝牙连着时才推。人走远、链路一断，0x3D 就停 ——
+         *   而「布防补锁」要解决的恰恰就是「人走了、别人把门关上」这件事。
+         *   没有这条回落，DK 车上布防会 3 分钟全程「车门=判不出」，形同虚设。
+         *   0x3D 有真值就绝不去打扰云端（主通道仍是车机主动帧）。
+         */
+        refreshIfUnknown: Boolean = false,
+        afterClosedMs: Long = 10_000L,
+        requireBelowLockLine: Boolean = true,
+        isBelowLockLine: () -> Boolean = { true },
         forceLock: () -> Boolean = { false },
         refresh: suspend () -> Unit = {},
     ): DoorWait {
-        val step = stepMs.coerceAtLeast(200L)
+        val step = stepMs.coerceAtLeast(500L)
         var elapsed = 0L
         var round = 0
         while (elapsed < maxMs) {
             kotlinx.coroutines.delay(step)
             elapsed += step
             round++
-            if (shouldAbort()) {
-                AppLog.add("[车门验证] ✗ 第 ${round} 轮（${elapsed / 1000}s）前中止：判定信号已回到上锁阈值以上（人在车边）")
-                return DoorWait.ABORTED
-            }
             if (forceLock()) {
                 AppLog.add("[车门验证] ⚡ 第 ${round} 轮（${elapsed / 1000}s）：信号已丢失 ≥2 秒 → 不再等门状态，直接上锁")
                 return DoorWait.FORCE_LOCK
             }
-            try { refresh() } catch (_: Throwable) {}
-            val doorOpen = anyDoorOpenKnown()          // true=开 / false=关 / null=判不出
-            val trunkOpen = trunkOpenKnown()
-            if (doorOpen == false && trunkOpen == false) {
-                AppLog.add("[车门验证] ✓ 第 ${round} 轮（${elapsed / 1000}s）：四门与后备箱均已确认关闭 → 继续锁车")
-                return DoorWait.CLOSED
+            /* DK 走 0x3D（车机主动推，已在 store 里）；老钥匙 0x3D 恒无 ⇒ 每轮现拉一次云端。 */
+            if (!useBle) { try { refresh() } catch (_: Throwable) {} }
+            var doorOpen = anyDoorOpenKnown()          // true=开 / false=关 / null=判不出
+            var trunkOpen = trunkOpenKnown()
+            if (useBle && refreshIfUnknown && (doorOpen == null || trunkOpen == null)) {
+                AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s）：0x3D 判不出门态" +
+                    "（链路可能已断）→ 现拉一次云端再判")
+                try { refresh() } catch (_: Throwable) {}
+                doorOpen = anyDoorOpenKnown()
+                trunkOpen = trunkOpenKnown()
             }
-            AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s）：" +
+            AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s，源=${if (useBle) "0x3D" else "云端"}）：" +
                 "车门=${when (doorOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}" +
-                " 后备箱=${when (trunkOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}" +
-                " → 2 秒后再看")
+                " 后备箱=${when (trunkOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}")
+            if (doorOpen == false && trunkOpen == false) {
+                /* ★ 用户口径：关好之后再看 10 秒 —— 人可能只是把门带上又走回来。 */
+                if (afterClosedMs > 0L) {
+                    kotlinx.coroutines.delay(afterClosedMs)
+                    elapsed += afterClosedMs
+                }
+                if (!requireBelowLockLine || isBelowLockLine()) {
+                    AppLog.add("[车门验证] ✓ 门/箱已关 + ${afterClosedMs / 1000}s 后仍在上锁线下方 → 补发锁车")
+                    return DoorWait.CLOSED
+                }
+                AppLog.add("[车门验证] ✗ 门/箱已关，但信号回到上锁线上方（人在车边）→ 不补发锁车")
+                return DoorWait.ABORTED
+            }
         }
         AppLog.add("[车门验证] ✗ 已跑满安全上限 ${maxMs / 1000}s 仍未确认关好 → 取消本次锁车")
         return DoorWait.TIMEOUT
@@ -719,6 +739,16 @@ object CarStateGate {
      * @return [Decision.Pass]（放行）/ [Decision.Block]（运行中拒绝）/ [Decision.Done]（已达成跳过）
      */
     fun gate(action: String): Decision {
+        /* ★★★ 3.24.75（用户 2026-11-21，两句话合起来才是定案）：
+             · 「不管是老钥匙还是新钥匙。只要上穿就解锁、下穿就上锁。**不加云端判定**，
+                除非抑制拦截」→ **解锁方向全部放开**；
+             · 「**后备箱 门态锁车逻辑不能删**。拦截的控制日志要显示，警告正常发」
+                → **锁车方向保留门/箱拦截**（安全方向，宁可少锁一次也不能夹着门锁）。
+
+           ⇒ 这里只短路 unlock；lock 继续走下面的「后备箱 / 四门开着 → Block」。
+           ⚠ 车道「已锁就跳过」那条仍然是删掉的（2026-10-17 指令），别加回来。 */
+        if (action == "unlock") return Decision.Pass
+
         val now = System.currentTimeMillis()
 
         // ★★★ 3.15.50（用户 2026-10-11「后备箱开启的状态。不进行锁车指令」）：
@@ -758,7 +788,7 @@ object CarStateGate {
              *   为什么用长记忆而不是 20 秒新鲜窗：要拦的正是「开门下车、人已走远」那一刻，
              *   车况缓存必然早过期，用新鲜窗这条拦截对自动锁车等于不存在。
              *
-             *   同时照抄后备箱 3.16.82 的**新鲜优先**规则：记忆说开着、但 20 秒内的车况
+             *   同时参照后备箱 3.16.82 的**新鲜优先**规则：记忆说开着、但 20 秒内的车况
              *   明确说四门全关 ⇒ 以新鲜为准放行。否则用户「关好门站在车边锁车」会被旧值
              *   拦到 15 分钟，体感就是"门明明关了锁不上"。
              */

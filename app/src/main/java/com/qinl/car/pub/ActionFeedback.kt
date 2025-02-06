@@ -45,26 +45,45 @@ import org.json.JSONObject
  *   手动按钮自定义音（WebBridge.playBtnSound，它也同步判本开关）、音效试听——全部不响。
  *   ⚠ 通知本身不受影响（只是音效开关，不是通知开关；通知开关是 notif_enabled）。
  *
- * 通知走独立渠道 qinl_actions_v2（IMPORTANCE_DEFAULT）：
- *   与前台服务的静默通知（qinl_ble_service_v2，IMPORTANCE_LOW）互不干扰；
+ * 通知走独立渠道 qinl_actions_v3（IMPORTANCE_DEFAULT）：
+ *   与前台服务的通知（qinl_ble_service_v4，IMPORTANCE_LOW）互不干扰；
  *   ⚠ 不能用 MIN —— MIN 在部分 ROM 上直接不显示，违背「必须看得见」的要求。
  *
  * ★★★ 2026-10-02（用户：「锁屏界面显示的也要加上」）：
  *   锁屏上要看得见解锁/锁车结果，要同时满足三件事，缺一条就看不见：
  *     ① 通知本身 visibility=PUBLIC（下面 notify() 里设了）；
- *     ② **渠道** lockscreenVisibility=PUBLIC —— 这是关键，渠道属性一经创建
- *        便不可修改（importance / lockscreenVisibility 均为 immutable），
- *        所以只能换渠道 id：qinl_actions → qinl_actions_v2，并把旧渠道删掉。
- *     ⚠ 沿用 BleScanService 3.14.30 的同一手法（qinl_ble_service → _v2）。
- *     ③ 系统「设置 → 通知 → 锁屏通知」允许显示内容（用户侧开关，无法代劳）。
- *   ⇒ 只在「新建渠道」这一条路能改，原地更新旧渠道在 MIUI 上不可靠。
+ *     ② 系统「设置 → 通知 → 锁屏通知」允许显示内容（用户侧开关，App 改不了，只能读）。
+ *     ③ 通知渠道没被系统/用户关掉（importance != NONE）。
+ *
+ * ★★★ 3.24.80（2026-11-21，**推翻了 3.24.76 的前提**）：
+ *   一直以为「渠道的 lockscreenVisibility=PUBLIC 是锁屏可见的关键，只能靠换渠道 id 写进去」。
+ *   这是错的。AOSP `NotificationChannel.java`（API 26~35 一致）对该方法的注释是：
+ *     > Sets whether notifications posted to this channel appear on the lockscreen...
+ *     > **Only modifiable by the system and notification ranker.**
+ *   即：App 调 `setLockscreenVisibility()` 只是改本进程里的字段，服务端建渠道时会把它
+ *   归一成 `VISIBILITY_NO_OVERRIDE`。实测（Android 14 模拟器，本文件同款代码）：
+ *   写 PUBLIC、读回来恒为 **-1000**，换多少个渠道 id 都一样。
+ *   ⇒ 渠道这一层**从 API 26 起就不是 App 能控制的东西**；换 id 只解决"渠道被用户关掉"，
+ *     解决不了锁屏可见性。真正决定锁屏显示的是系统两个开关（见 [diagChannelOnce] 读数）。
+ *   ⚠ 代码里仍然保留 lockscreenVisibility=PUBLIC（对未来 ROM / 旧 API 无害），
+ *     但**绝不能拿它的读数判断"锁屏能不能看"** —— 那是误报。
+ *
+ * ★★★ 3.24.76（用户 2026-11-21：「所有通知，为什么我给了锁屏通知权限 为什么还是锁屏界面
+ *   显示不了？」）：
+ *   渠道 id 从 _v2 升到 _v3 —— 换 id 真实解决的问题是：渠道被用户/ROM 关成 IMPORTANCE_NONE
+ *   后，App 无法把它改回来（immutable），只能重建一个干净的渠道。
+ *
+ *   同时去掉通知上的 `setSilent(true)`（改成 `setOnlyAlertOnce(true)`）：
+ *   声音本来由渠道 `setSound(null,null)` 掐掉，`setSilent` 是多余的；而 MIUI/HyperOS
+ *   会把「sound=null 且 vibrate=null」的通知归进「静默通知」分组，锁屏默认折叠 ——
+ *   这条是有效的，保留。
  */
 object ActionFeedback {
 
-    const val CHANNEL_ID = "qinl_actions_v2"
+    const val CHANNEL_ID = "qinl_actions_v3"
 
-    /** 旧渠道 id（3.14.98 及以前）：创建新渠道时顺手删掉，免得设置里留脏项。 */
-    private const val CHANNEL_ID_OLD = "qinl_actions"
+    /** 旧渠道 id：创建新渠道时顺手删掉，免得设置里留脏项（含 3.24.76 前的 _v2）。 */
+    private val CHANNEL_ID_OLD = arrayOf("qinl_actions", "qinl_actions_v2")
     private const val PREFS = "qinl_runtime"
     private const val KEY_SOUND = "sound_enabled"
     private const val KEY_NOTIF = "notif_enabled"
@@ -90,6 +109,8 @@ object ActionFeedback {
         "lock", "far" -> "锁车"
         "trunk_open" -> "开后备箱"
         "trunk_close" -> "关后备箱"
+        // ★ 3.24.36：预约充电（账户域设置型动作，不走 CloudCmdQueue）
+        "charge_booking" -> "预约充电"
         "find", "findcar" -> "寻车"
         "flash" -> "闪灯"
         "windows" -> "关车窗"
@@ -106,6 +127,9 @@ object ActionFeedback {
         "far_lock_toggle" -> "离开锁车"
         "door_start_toggle" -> "拉门自动上电"
         "bg_toggle" -> "后台采集"
+        // ★ 3.24.02：卡片「临时下车」开关（10 分钟窗口）。老的空壳 temp_park_toggle 仍映射成
+        //   "抑制锁车" 不动 —— 那是历史文案，只在老配置点下去时才会出现。
+        "temp_away_toggle" -> "临时下车"
         else -> action
     }
 
@@ -119,6 +143,18 @@ object ActionFeedback {
      */
     @Volatile
     var lastUnlockOkAt: Long = 0L
+        private set
+
+    /**
+     * ★★★ 3.24.44（用户 2026-11-19 21:11 现场）：最近一次**锁车成功**的时刻
+     *   （任何通道：自动离开锁车 / 卡片 / 小爱 / 主界面手动）。0 = 本进程内还没锁过车。
+     *
+     *   用途：给 [MediaBtProbe.mediaLostMuteActive] 当**因果**判据 ——
+     *   熄火下车时「断开」一定发生在锁车之前；锁车之后才记到的断开，
+     *   只能是广播迟到或缓存抖动，不是「人正在下车」。用因果，不用时间窗口。
+     */
+    @Volatile
+    var lastLockOkAt: Long = 0L
         private set
 
     /**
@@ -162,6 +198,10 @@ object ActionFeedback {
         if (ok && (action == "unlock" || action == "near")) {
             lastUnlockOkAt = System.currentTimeMillis()
         }
+        // ★ 3.24.44：锁车成功（任何通道）→ 记时刻，供「媒体断开闸」的场景判据用
+        if (ok && (action == "lock" || action == "far")) {
+            lastLockOkAt = System.currentTimeMillis()
+        }
         val name = cn(action)
         // 通知（后台线程无要求，NotificationManager 随便哪个线程都能发）
         if (notif && notifEnabled(ctx)) notify(ctx, name, ok, via, detail)
@@ -204,6 +244,21 @@ object ActionFeedback {
     }
 
     /**
+     * ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
+     * 进 / 出临时下车各响一次 —— 只播用户自定义的那段（act = temp_away，进出共用）。
+     * 没配就**一声不响**：这不是控车动作，硬塞官方「叮」只会让人以为车锁了 / 开了。
+     */
+    fun playTempAway(ctx: Context) {
+        if (!soundEnabled(ctx)) {
+            AppLog.add("[音效] temp_away → 不响：全局静音已开")
+            return
+        }
+        if (!playCustomForAction(ctx, "temp_away")) {
+            AppLog.add("[音效] temp_away → 未配自定义音（静默）")
+        }
+    }
+
+    /**
      * ★★★ 3.21.88（用户 2026-11-10）：「拦截的指令不发送提示音」。
      *   **被主动拦下** 的专用入口 —— 通知照发（用户要知道"为什么没动"）、台账照落、
      *   但**一声都不响**。与 [report] 的区别只有音效，语义上把"拦截"和"失败"彻底分开：
@@ -225,6 +280,13 @@ object ActionFeedback {
      *     保持 false 别叠两声。
      */
     fun autoResult(ctx: Context, action: String, ok: Boolean, text: String, sound: Boolean = false) {
+        /* ★ 3.24.44：自动锁车**确认成功**的另一条出口。
+           「走远自动锁车 · 蓝牙不可用 ⇒ 整链云端」这条路不发 [report]，
+           只调这里（BleScanService.reportGate 的 far 分支）——
+           少了这一笔，锁车成功时刻就只剩蓝牙直控那条路有记录。 */
+        if (ok && (action == "lock" || action == "far")) {
+            lastLockOkAt = System.currentTimeMillis()
+        }
         if (notifEnabled(ctx)) notify(ctx, "自动" + cn(action), ok, "", text)
         if (sound && soundEnabled(ctx) && !(ok && BtnSoundMark.justPlayed(markKey(action)))) {
             /* ★ 3.23.7：原来这里不判 ok —— **失败时也会先播该按钮的自定义音**，
@@ -263,6 +325,8 @@ object ActionFeedback {
         "off" -> "off"
         "trunk_open" -> "trunk_open"
         "trunk_close" -> "trunk_close"
+        // ★ 3.24.19：临时下车提示音（进/出共用同一个 act，用户只选一段声）
+        "temp_away" -> "temp_away"
         else -> null
     }
 
@@ -280,6 +344,9 @@ object ActionFeedback {
      *   自定义音最长可播时长。超过就在这个点强制停（[MediaPlayer.release] 立即静音）。
      */
     const val CUSTOM_SOUND_MAX_MS = 10_000L
+
+    /** ★ 3.24.41：`qinl_btnsnd/id.<act>` = 内置音效时，值的前缀（后接 res/raw 资源名）。 */
+    const val BUILTIN_PREFIX = "builtin:"
 
     /** 播完留一点尾巴再 release，避免卡在最后一帧被截出「咔」声。 */
     private const val CUSTOM_SOUND_TAIL_MS = 120L
@@ -399,6 +466,16 @@ object ActionFeedback {
             ctx.getSharedPreferences("qinl_btnsnd", android.content.Context.MODE_PRIVATE)
                 .getString("id.$act", "")
         } catch (_: Throwable) { null } ?: ""
+        /* ★★★ 3.24.41（用户「内置音效库」）：id 形如 `builtin:qinl_f01` ⇒ 播 res/raw 里的内置音。
+           与自定义文件走同一个槽位（[liveCustom]），叠音约束/音量口径完全一致。 */
+        if (pid.startsWith(BUILTIN_PREFIX)) {
+            val rn = pid.substring(BUILTIN_PREFIX.length)
+            val ok = playBuiltinRes(ctx, rn, customVol(ctx, act) / 100f, action)
+            if (!ok) {
+                AppLog.add("[音效] $action 内置音不存在（$rn）→ 回落官方音")
+            }
+            return ok
+        }
         if (pid.isNotEmpty() && pid != "custom") return false
         val f = customSoundFile(ctx, act)
         if (!f.isFile || f.length() <= 0L) return false
@@ -444,6 +521,79 @@ object ActionFeedback {
         }
         return true
     }
+
+    /**
+     * ★★★ 3.24.41（用户「所有的自定义音效，能不能加入我们内置音效」）：
+     *   **内置音效的唯一播放入口** —— 自动控车（[playCustomForAction]）与面板试听
+     *   （WebBridge.playBuiltinSound）都走这里，音量/叠音/时长口径与自定义音完全一致。
+     *
+     * @param resName res/raw 资源名（`qinl_f01` 这种）
+     * @return true = 已交给播放线程；false = 资源不存在（调用方回落官方音）
+     */
+    fun playBuiltinRes(ctx: Context, resName: String, vol01: Float, action: String = "preview"): Boolean {
+        val rid = builtinResId(ctx, resName)
+        if (rid == 0) return false
+        val v = vol01.coerceIn(0f, 1f)
+        customSndExecutor.execute {
+            var mp: MediaPlayer? = null
+            var holdMs = 3_000L
+            var started = false
+            try {
+                /* ★ 3.23.7：进场先掐掉上一声自定义音（与文件播放同一条约束）。 */
+                stopLive(liveCustom)
+                liveCustom = null
+                mp = MediaPlayer()
+                val p: MediaPlayer = mp
+                p.setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                /* 走 openRawResourceFd 才能保住铃声通道（MediaPlayer.create 会退回媒体通道）；
+                   wav 在 APK 里默认不压缩，fd 可用；个别机型/压缩包回落 create。 */
+                var fdOk = false
+                try {
+                    ctx.resources.openRawResourceFd(rid)?.use { afd ->
+                        p.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                        fdOk = true
+                    }
+                } catch (_: Throwable) {}
+                if (!fdOk) {
+                    try { p.release() } catch (_: Throwable) {}
+                    val p2 = MediaPlayer.create(ctx.applicationContext, rid)
+                        ?: throw IllegalStateException("create 返回 null")
+                    mp = p2
+                    try { p2.setVolume(v, v) } catch (_: Throwable) {}
+                    p2.start()
+                    liveCustom = p2
+                    started = true
+                    holdMs = holdMsFor(p2)
+                    AppLog.add("[音效] $action → 内置音($resName, create) 音量=${(v * 100).toInt()}")
+                } else {
+                    p.setVolume(v, v)
+                    p.prepare()
+                    p.start()
+                    liveCustom = p
+                    started = true
+                    holdMs = holdMsFor(p)
+                    AppLog.add("[音效] $action → 内置音($resName) 音量=${(v * 100).toInt()} 时长=${holdMs}ms")
+                }
+            } catch (t: Throwable) {
+                AppLog.add("[音效] $action 内置音**播不出来**（$resName / ${t.javaClass.simpleName}: ${t.message}）")
+            }
+            if (started) {
+                try { Thread.sleep(holdMs) } catch (_: Throwable) {}
+            }
+            if (liveCustom === mp) liveCustom = null
+            try { mp?.release() } catch (_: Throwable) {}
+        }
+        return true
+    }
+
+    /** 内置音效资源名 → raw 资源 id（0 = 不存在）。 */
+    fun builtinResId(ctx: Context, resName: String): Int =
+        try { ctx.resources.getIdentifier(resName, "raw", ctx.packageName) } catch (_: Throwable) { 0 }
 
     /** 动作 → 比亚迪官方音效资源；返回 0 表示没有专属音（走 succeed 兜底） */
     private fun officialRes(action: String, ok: Boolean): Int {
@@ -529,19 +679,33 @@ object ActionFeedback {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                // ★ 3.14.99：渠道属性 immutable（importance / lockscreenVisibility 创建后改不了），
-                //   要「锁屏也显示」只能换新渠道；旧渠道删掉避免设置里出现两个同名项。
-                try { nm.deleteNotificationChannel(CHANNEL_ID_OLD) } catch (_: Throwable) {}
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "控车动作反馈", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                        description = "每次解锁/锁车/空调等操作完成后提示结果（锁屏可见）"
-                        setSound(null, null)   // 声音自己播（官方音频），不走渠道铃声
-                        enableVibration(true)
-                        // ★★★ 2026-10-02：锁屏可见的关键开关（缺这条，锁屏上只有"隐藏内容"）。
-                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                        setShowBadge(true)
-                    }
-                )
+                // ★ 3.14.99：渠道属性 immutable，要「锁屏也显示」只能换新渠道；旧渠道删掉
+                //   避免设置里出现两个同名项。
+                // ★ 3.24.76：旧渠道有两个（qinl_actions / qinl_actions_v2），一起清。
+                // ★ 3.24.80：**纠正** —— lockscreenVisibility 是系统保留字段（AOSP 注释：
+                //   Only modifiable by the system and notification ranker），App 写不进
+                //   服务端，读回恒 -1000。换 id 真正解决的是"渠道被关掉后无法恢复"，
+                //   不是锁屏可见性；锁屏可见靠 [setVisibility(PUBLIC)] + 系统两个开关。
+                try { CHANNEL_ID_OLD.forEach { nm.deleteNotificationChannel(it) } } catch (_: Throwable) {}
+                // ★★★ 3.24.76：**只在渠道不存在时创建**（原来每次 notify 都 delete+create）。
+                //   为什么改：MIUI 对「删了立刻重建同名渠道」是按「更新已有渠道」处理的，
+                //   immutable 属性（importance）会被静默忽略。渠道 id 已升到 _v3，第一次创建
+                //   才能真写进去；之后用户若自己去系统里关掉，那是他的明确选择，不该每次
+                //   控车又被覆盖回来。
+                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                    nm.createNotificationChannel(
+                        NotificationChannel(CHANNEL_ID, "控车动作反馈", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                            description = "每次解锁/锁车/空调等操作完成后提示结果（锁屏可见）"
+                            setSound(null, null)   // 声音自己播（官方音频），不走渠道铃声
+                            enableVibration(true)
+                            // ★★★ 2026-10-02 / 3.24.80 注：这一行是**系统保留字段**，
+                            //   写进去也不会被采纳（读回 -1000）。保留仅为兼容旧 ROM，
+                            //   不要再用它判断锁屏可见性 —— 见类头注释。
+                            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                            setShowBadge(true)
+                        }
+                    )
+                }
             }
             // Android 13+ 通知权限没给 ⇒ 这条通知发不出去。
             // ★★★ 3.14.196（用户 2026-10-09：「**息屏状态下的解锁和锁车都要在通知栏里面显示。
@@ -572,7 +736,11 @@ object ActionFeedback {
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setSmallIcon(android.R.drawable.stat_sys_warning)
                 .setAutoCancel(true)
-                .setSilent(true)          // 提示音自己播，别让通知铃声跟音效叠一起
+                // ★★★ 3.24.76：原来是 `.setSilent(true)` —— 提示音本来就不走通知铃声
+                //   （渠道 setSound(null,null) + 自己播官方音），这条是多余的；
+                //   而 MIUI/HyperOS 会把 sound=null & vibrate=null 的通知归进「静默通知」分组，
+                //   锁屏默认折叠。换成 setOnlyAlertOnce = 同一条 id 只提醒一次，语义等价、不进静默组。
+                .setOnlyAlertOnce(true)
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
                 // ★★★ 2026-10-02（用户：「锁屏界面显示的也要加上」）：
                 //   ① setVisibility(PUBLIC) —— 通知本体允许在锁屏展示（内容不做遮蔽）；
@@ -632,7 +800,7 @@ object ActionFeedback {
      *   + 常见 Q&A 明文要求）。本 App 是第三方自签名应用，**没有开通该服务**，`param_island`
      *   的字段（islandProperty/bigIslandArea/imageTextInfoLeft…）也是在**没有官方模板库的情况下自拟的**
      *   ⇒ 系统对这条通知的「岛参数」校验不通过 ⇒ **整条通知被丢弃**（既不上岛、也不进通知栏）。
-     *   对照：前台服务通知（`qinl_ble_service_v2`）**不带** focus.param，一直显示正常 —— 这正好
+     *   对照：前台服务通知（`qinl_ble_service_v4`）**不带** focus.param，一直显示正常 —— 这正好
      *   坐实了「带 focus.param 就没了」。
      *
      * ⇒ 结论：**先保证「控车结果一定出现在通知栏」这条底线**，恢复为标准普通通知。
@@ -781,18 +949,44 @@ object ActionFeedback {
     /**
      * 渠道自检（限频一次）：确认「控车动作反馈」渠道确实创建成功、且未被系统/用户封禁。
      * 下次若又出现「控车通知看不到」，这条日志能一眼分辨是「渠道被禁」还是「岛参数吞了通知」。
+     *
+     * ★★★ 3.24.80：补上**真正决定锁屏看不看得到**的三个读数（原来只读了渠道的
+     *   lockscreenVisibility，而那是系统保留字段，恒 -1000，看了只会误导）：
+     *     · `lock_screen_show_notifications`      —— 锁屏通知总开关（1 开 / 0 关）
+     *     · `lock_screen_allow_private_notifications` —— 锁屏是否显示内容（1 显示 / 0 隐藏）
+     *     · POST_NOTIFICATIONS 运行时权限（Android 13+ 没给就一条都发不出去）
      */
     private fun diagChannelOnce(ctx: Context) {
         if (channelDiagLogged) return
         channelDiagLogged = true
         Thread {
             try {
+                // minSdk 25：Android 7.1 没有通知渠道，getNotificationChannel 是 API 26 方法。
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    AppLog.add("控车通知自检：Android 7.x 无渠道概念，跳过渠道读数")
+                    return@Thread
+                }
                 val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val ch = nm.getNotificationChannel(CHANNEL_ID)
+                fun sec(k: String): Int = try {
+                    android.provider.Settings.Secure.getInt(ctx.contentResolver, k, -1)
+                } catch (_: Throwable) { -1 }
+                val lsShow = sec("lock_screen_show_notifications")
+                val lsPriv = sec("lock_screen_allow_private_notifications")
+                val postPerm = if (Build.VERSION.SDK_INT >= 33) {
+                    ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                } else true
                 AppLog.add(
                     "控车通知自检：渠道=$CHANNEL_ID 存在=${ch != null} " +
                         "重要级=${ch?.importance ?: -1} " +
                         "封禁=${ch?.importance == NotificationManager.IMPORTANCE_NONE} " +
+                        "通知权限=${if (postPerm) "已授" else "未授（Android 13+ 必须，去 设置→保活 补授）"} " +
+                        "锁屏通知开关=$lsShow（1=显示 0=不显示 -1=ROM 查不到）" +
+                        "锁屏显示内容=$lsPriv（1=显示 0=隐藏敏感内容 -1=ROM 查不到）" +
+                        "通知总开关=${nm.areNotificationsEnabled()} " +
+                        "渠道锁屏值=${ch?.lockscreenVisibility ?: -1}" +
+                        "（系统保留字段，App 写不进，-1000 是正常值，别拿它当判据）" +
                         "超级岛注入=$SUPER_ISLAND_ENABLED"
                 )
             } catch (_: Throwable) {}

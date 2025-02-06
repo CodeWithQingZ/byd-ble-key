@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -85,10 +86,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object WidgetPreviewForce {
     @Volatile var locked: Boolean? = null
     @Volatile var airOn: Boolean? = null
+    /** ★ 3.24.01：智能启动两态用（false = 已熄火，true = 已上电） */
+    @Volatile var engineOn: Boolean? = null
+    /** ★ 3.24.13：智能后备箱两态用（false = 关着，true = 开着） */
+    @Volatile var trunkOpen: Boolean? = null
+    /** ★ 3.24.13：智能车窗两态用 —— 车机真的上报了车窗状态时，有没有窗开着 */
+    @Volatile var winOpen: Boolean? = null
     @Volatile var toggleOn: Boolean? = null
 }
 
-class CarWidgetProvider : AppWidgetProvider() {
+open class CarWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_REFRESH = "com.qinl.car.pub.widget.REFRESH"
@@ -159,8 +166,21 @@ class CarWidgetProvider : AppWidgetProvider() {
         private const val ACT_SUPMAG_U = "supmag_unlock_toggle"
         private const val ACT_SUPMAG_L = "supmag_lock_toggle"
 
+        /**
+         * ★★★ 3.24.02：临时下车（卡片开关）。
+         *
+         * 与老的 [CarActionRunner.ACTION_TEMP_PARK]（`temp_park_toggle`）**不是一个动作** ——
+         * 那个是 3.23.10 移除「磁力上锁」留下的空壳，点下去只回一句「已移除」。
+         * 这里用新名字，老卡片配置与新卡片各走各的，互不干扰。
+         */
+        private const val ACT_TEMP_AWAY = "temp_away_toggle"
+
+        /** ★ 3.24.30：原硬编码「卡片点击 = 10 分钟」已删 —— 改读设置页「临时下车·时长」
+         *  （[com.qinl.car.pub.InCarProbe.tempMinutes]，磁力触发同一个值），两入口一个来源。 */
+
         private val TOGGLE_ROUTE = setOf(
             CarActionRunner.ACTION_NEAR,      // near_unlock_toggle
+            CarActionRunner.ACTION_FAR,       // far_lock_toggle（★ 3.24.80：卡片「离开自动锁车」）
             CarActionRunner.ACTION_TEMP_PARK, // temp_park_toggle
             CarActionRunner.ACTION_DOOR_START, // door_start_toggle（拉门自动上电）
             CarActionRunner.ACTION_BG_TOGGLE,  // bg_toggle（后台采集 开/关）
@@ -172,6 +192,8 @@ class CarWidgetProvider : AppWidgetProvider() {
                  硬塞进去会被当成未知动作），由 [localToggle] 直接落到各自模块。 */
             ACT_MAG_U, ACT_MAG_L, ACT_CHARGE_PAUSE,
             ACT_SUP_U, ACT_SUP_L, ACT_SUPMAG_U, ACT_SUPMAG_L,
+            // ★ 3.24.02：临时下车（10 分钟窗口，纯本机状态，同样不发控车命令）
+            ACT_TEMP_AWAY,
         )
 
         /**
@@ -270,20 +292,231 @@ class CarWidgetProvider : AppWidgetProvider() {
                     updateAllPending = false
                     lastUpdateAllAt.set(android.os.SystemClock.elapsedRealtime())
                     updateAllNow(app)
+                    // ★ 3.24.35：尾随合并渲染也算"真渲染"，节拍同样重新计时
+                    resetScreenTick()
                 }, wait)
                 return
             }
             lastUpdateAllAt.set(now)
             updateAllNow(app)
+            // ★ 3.24.35：这次渲染是真的（车况到了 / 用户点了）—— 亮屏节拍从现在重新数 5 秒，
+            //   别让节拍紧跟在车况渲染后面又跑一遍。
+            resetScreenTick()
         }
 
         private fun updateAllNow(ctx: Context) {
             try {
                 val mgr = AppWidgetManager.getInstance(ctx) ?: return
-                val ids = mgr.getAppWidgetIds(ComponentName(ctx, CarWidgetProvider::class.java))
-                if (ids == null || ids.isEmpty()) return
+                val ids = allIds(ctx, mgr)
+                if (ids.isEmpty()) return
                 for (id in ids) render(ctx, mgr, id)
             } catch (_: Throwable) {}
+        }
+
+        // ── ★★★ 3.24.35：亮屏 5 秒节拍（用户「手机亮屏 5 秒一次刷新；
+        //     车况刷新桌面卡片刷新的时候，自动清除时间重新计时」）────────────
+        //
+        //   电量预算（≤2mAh/天 的账）：
+        //     · 节拍只在**亮屏期**跑（灭屏一条都不跑）—— 大头被掐死；
+        //     · 每跳 = 读 last_brief 字符串拼指纹 → **没变化就 return**（零渲染、零 Binder）；
+        //       指纹 = brief 原文 + 「更新时间 HH:mm」（时间变了也要把卡片上的钟走起来）；
+        //     · 变了才走 updateAll（自带 800ms 合并窗）。亮屏 8 小时、车况 30s 一刷的
+        //       假设下 ≈ 5760 次指纹比对（微秒级）+ ≤960 次真实渲染，实测毫瓦级。
+        //
+        //   「车况刷新时重新计时」：[updateAll] 的两条触发路（saveBrief / prefs 监听器）
+        //   都会走到 [resetScreenTick] —— 把已排的那一跳撤掉，从现在重新数 5 秒，
+        //   避免「车况刚渲染完、节拍又立刻渲染一遍」的重复。
+
+        private const val SCREEN_TICK_MS = 5_000L
+
+        /** 亮屏节拍开关（灭屏=false，节拍循环自灭） */
+        @Volatile private var screenTickOn = false
+
+        /** ApplicationContext（SCREEN_ON 广播进来时缓存，节拍循环用） */
+        @Volatile private var screenTickCtx: Context? = null
+
+        /** 上一跳的指纹（brief 原文+分钟）；null = 下一跳必渲染 */
+        @Volatile private var screenTickKey: String? = null
+
+        private val screenHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        private val screenTickRunnable = Runnable { screenTick() }
+
+        // ── ★★★ 3.24.41（用户「桌面卡片亮屏的时候自动刷新」）──────────────
+        //
+        //   3.24.35 的亮屏节拍只做「读缓存 → 指纹比对 → 重渲染」，**从不联网**：
+        //   息屏期间云端推不动，亮屏第一眼看到的还是几小时前那份数据。
+        //   现在补上真正的数据刷新：
+        //     · 亮屏时若缓存已超过 [SCREEN_STALE_MS] → 主动 refreshBrief 拉一次；
+        //     · 两次自动拉取之间至少隔 [SCREEN_REFRESH_GAP_MS]（失败也计，防脱网时反复重试）；
+        //     · 没授权 / 桌面没放卡片 → 静默跳过（不许亮屏一次弹一次红字）；
+        //     · 主动刷新仍走 refreshBrief：互斥、转圈、超时自愈全套复用，不另开一条链路。
+
+        /** 缓存超过这个年龄，亮屏才值得联网 */
+        private const val SCREEN_STALE_MS = 60_000L
+
+        /** 两次「亮屏自动拉取」的最小间隔（成功/失败都算） */
+        private const val SCREEN_REFRESH_GAP_MS = 60_000L
+
+        /** 上次亮屏自动拉取的时刻 */
+        @Volatile private var screenRefreshAt: Long = 0L
+
+        private fun screenOn(app: Context) {
+            val ctx = app.applicationContext ?: app
+            /* ★★★ 3.24.47（用户 2026-11-19）：「桌面卡片亮屏定时刷新，做成一个可选项，默认关闭」。
+               关着就**什么都不排** —— 不挂 5 秒节拍、不联网拉车况。
+               ⚠ 关掉不等于卡片不刷新：车况真推过来（saveBrief / 手动点刷新 / 控车返回）
+                 照样更新，只是不再按节拍重渲染、不再自己联网。 */
+            if (!WidgetCfg.screenRefresh(ctx)) {
+                screenTickOn = false
+                screenHandler.removeCallbacks(screenTickRunnable)
+                return
+            }
+            screenTickCtx = ctx
+            screenTickKey = null                 // 刚亮屏：立刻渲染一帧，不等 5s
+            if (!screenTickOn) {
+                screenTickOn = true
+                scheduleScreenTick(0L)
+            }
+            autoRefreshOnScreen(ctx)
+        }
+
+        /**
+         * ★ 3.24.47：设置页改完「亮屏自动刷新」后调用，让新值**当场**生效。
+         * 关 ⇒ 立刻掐掉已排的节拍（否则最多还会再跳一次）；开 ⇒ 若此刻正亮屏，马上补一帧。
+         */
+        fun applyScreenRefresh(ctx: Context) {
+            val app = ctx.applicationContext ?: ctx
+            if (!WidgetCfg.screenRefresh(app)) {
+                screenTickOn = false
+                screenHandler.removeCallbacks(screenTickRunnable)
+                try { AppLog.add("桌面小组件：亮屏自动刷新已关闭 → 5s 节拍与亮屏联网全部停止") } catch (_: Throwable) {}
+                return
+            }
+            try {
+                val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                if (pm?.isInteractive == true) screenOn(app)
+                try { AppLog.add("桌面小组件：亮屏自动刷新已开启") } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
+        }
+
+        /** 亮屏拉一次真车况（缓存足够新 / 没授权 / 没卡片时静默跳过） */
+        private fun autoRefreshOnScreen(app: Context) {
+            val now = System.currentTimeMillis()
+            if (now - screenRefreshAt < SCREEN_REFRESH_GAP_MS) return
+            // 桌面没放卡片就不花这份流量和电
+            val placed = try {
+                val mgr = AppWidgetManager.getInstance(app) ?: return
+                allIds(app, mgr).isNotEmpty()
+            } catch (_: Throwable) { false }
+            if (!placed) return
+            // 缓存还新鲜：一次网络往返都不做
+            val lastAt = try { prefs(app).getLong("last_brief_at", 0L) } catch (_: Throwable) { 0L }
+            if (lastAt > 0L && now - lastAt < SCREEN_STALE_MS) return
+            // 未授权静默退出 —— 交给用户点刷新/进 App，别在桌面上刷红字
+            val authed = try {
+                BydLocal.isConfigured() || WatchCloud.hasSession()
+            } catch (_: Throwable) { false }
+            if (!authed) return
+            screenRefreshAt = now
+            try {
+                AppLog.add("桌面小组件：亮屏自动刷新（缓存 " +
+                    (if (lastAt > 0L) "${(now - lastAt) / 1000}s 前" else "无") + "）")
+            } catch (_: Throwable) {}
+            refreshBrief(app)
+        }
+
+        private fun screenOff() {
+            screenTickOn = false
+            screenHandler.removeCallbacks(screenTickRunnable)
+        }
+
+        // ── ★★★ 3.24.41：屏幕广播**动态注册** ────────────────────────────
+        //
+        //   3.24.35 把 SCREEN_ON/OFF 写在 AndroidManifest 的 receiver intent-filter 里 ——
+        //   这条在 Android 8.0+ **永远收不到**：SCREEN_ON/OFF 属于隐式广播，
+        //   不在系统「隐式广播例外清单」内，清单注册一律被丢弃（targetSdk≥26）。
+        //   所以亮屏节拍从来没启动过，用户看到的就是「亮屏不刷新」。
+        //
+        //   现在由进程内动态注册（RECEIVER_NOT_EXPORTED，只收系统投递）兜住；
+        //   清单那两条留着不碍事（旧系统 / 个别 OEM 仍可能投递，重复回调已被幂等吸收）。
+        //   进程生命周期：App 有常驻前台服务，[ensureScreenReceiver] 在服务 onCreate 与
+        //   卡片任意一次广播里都会补挂，进程重建后自动恢复。
+
+        private val screenDynRegistered = AtomicBoolean(false)
+
+        /** 幂等挂载屏幕广播（服务启动 / 卡片任意广播时调用；失败允许下次重试） */
+        fun ensureScreenReceiver(ctx: Context) {
+            if (!screenDynRegistered.compareAndSet(false, true)) return
+            val app = ctx.applicationContext ?: ctx
+            try {
+                val f = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                }
+                val rc = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(c: Context?, i: Intent?) {
+                        when (i?.action) {
+                            Intent.ACTION_SCREEN_ON -> screenOn(app)
+                            Intent.ACTION_SCREEN_OFF -> screenOff()
+                        }
+                    }
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    app.registerReceiver(rc, f, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    app.registerReceiver(rc, f)
+                }
+                // 注册瞬间可能本来就是亮屏（服务/进程刚起来，SCREEN_ON 事件已经过去了）——
+                // 补一次，否则要等用户下次灭屏再亮屏才恢复。
+                try { AppLog.add("桌面小组件：屏幕监听已挂载（亮屏自动刷新 + 5s 节拍生效）") } catch (_: Throwable) {}
+                try {
+                    val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                    if (pm?.isInteractive == true) screenOn(app)
+                } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                screenDynRegistered.set(false)
+                try { AppLog.add("桌面小组件：屏幕广播注册失败（${t.javaClass.simpleName}）→ 亮屏自动刷新失效") } catch (_: Throwable) {}
+            }
+        }
+
+        /** **先撤后排** —— 任何时刻最多只有一颗定时器（车况渲染/节拍跳互相重置不会叠罗汉） */
+        private fun scheduleScreenTick(delay: Long) {
+            screenHandler.removeCallbacks(screenTickRunnable)
+            screenHandler.postDelayed(screenTickRunnable, delay)
+        }
+
+        /** 亮屏节拍的一跳：指纹比对 → 没变化不渲染 */
+        private fun screenTick() {
+            if (!screenTickOn) return
+            val app = screenTickCtx
+            if (app == null) { screenTickOn = false; return }
+            /* ★ 3.24.47：选项被关掉（或数据被清）就自灭，不再续排下一跳。 */
+            if (!WidgetCfg.screenRefresh(app)) { screenTickOn = false; return }
+            try {
+                val brief = prefs(app).getString("last_brief", "").orEmpty()
+                val mm = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                    .format(java.util.Date())
+                val key = brief.length.toString() + "@" + (brief.hashCode()) + "#" + mm
+                if (key != screenTickKey) {
+                    screenTickKey = key
+                    updateAll(app)               // 里面 800ms 合并窗 + render
+                }
+            } catch (_: Throwable) {}
+            scheduleScreenTick(SCREEN_TICK_MS)
+        }
+
+        /** 车况刷新把卡片渲染过之后：**清除时间重新计时**（撤掉已排的跳，从现在数 5s） */
+        private fun resetScreenTick() {
+            if (!screenTickOn) return
+            val app = screenTickCtx
+            /* ★ 3.24.47：选项关着就别再续排 —— 否则「关掉之后又来一次车况推送」
+               会把节拍偷偷复活。 */
+            if (app != null && !WidgetCfg.screenRefresh(app)) {
+                screenTickOn = false
+                screenHandler.removeCallbacks(screenTickRunnable)
+                return
+            }
+            scheduleScreenTick(SCREEN_TICK_MS)
         }
 
         // ── 渲染 ─────────────────────────────────────────────────────────
@@ -344,7 +577,8 @@ class CarWidgetProvider : AppWidgetProvider() {
         }
 
         private fun render(ctx: Context, mgr: AppWidgetManager, id: Int) {
-            val v = buildViews(ctx, preview = false, size = widgetSize(ctx, mgr, id))
+            val v = buildViews(ctx, preview = false, size = widgetSize(ctx, mgr, id),
+                kind = kindOf(ctx, mgr, id), wid = id)
             try { mgr.updateAppWidget(id, v) } catch (_: Throwable) {}
         }
 
@@ -422,12 +656,13 @@ class CarWidgetProvider : AppWidgetProvider() {
          *   直接 inflate + 手动填值最稳；数据取自与桌面**同一个** [snap] ⇒ 两边显示口径不漂移。
          * 预览不挂任何点击（点按钮不该真控车）；w_root 是 match_parent，由调用方放进定高容器。
          */
-        fun previewView(ctx: Context, wDip: Int = 320, hDip: Int = 180): android.view.View? = try {
-            val s = snap(ctx, wDip, hDip)
+        fun previewView(ctx: Context, wDip: Int = 320, hDip: Int = 180,
+                        kind: Int = KIND_2X): android.view.View? = try {
+            val s = snap(ctx, wDip, hDip, slotCountOf(ctx, kind))
             // ★ 3.21.08：简约版用另一份布局（左右两栏没有，中间 4 格横排放大）——
             //   预览必须与桌面同一份 layout，否则"设置里看着是详情版、桌面上是简约版"。
             // ★ 3.23.64：三套版式（详情 / 简约 / 8 键）—— 预览必须与桌面同一份 layout
-            val lay = layoutOf(ctx)
+            val lay = layoutOf(ctx, kind)
             val root = android.view.LayoutInflater.from(ctx).inflate(lay, null)
             root.findViewById<android.widget.TextView>(R.id.w_title)?.run {
                 text = s.title; setTextColor(s.valColor)
@@ -506,9 +741,12 @@ class CarWidgetProvider : AppWidgetProvider() {
                     if (i == 0 && s.tireBad) WidgetCfg.capsuleAlertRes(ctx) else capResP
                 )
             }
+            val tireShortP = is8Of(ctx, kind)
             for (i in tireIdsP.indices) {
                 root.findViewById<android.widget.TextView>(tireIdsP[i])?.run {
-                    text = s.tire4.getOrElse(i) { "--" }
+                    // ★ 3.24.26：8 键版四角胶囊只放数字（见 buildViews 同名注释）
+                    val t = s.tire4.getOrElse(i) { "--" }
+                    text = if (tireShortP) t.substringAfter(' ', t) else t
                     setTextColor(s.valColor)
                 }
             }
@@ -523,6 +761,20 @@ class CarWidgetProvider : AppWidgetProvider() {
                     text = s.vals[i]; setTextColor(s.valColor)
                 }
             }
+            /* ★ 3.24.22：翼框水波 —— 预览和桌面用**同一份** [Snap.waveL]/[Snap.waveR] 与
+               同一个 [waveBmp]，所以设置页里看到的水位就是桌面上的水位。 */
+            root.findViewById<android.widget.ImageView>(R.id.w_wave_left)?.run {
+                val bmp = waveBmp(true, s.waveL)
+                if (bmp != null) {
+                    setImageBitmap(bmp); visibility = android.view.View.VISIBLE
+                } else visibility = android.view.View.INVISIBLE
+            }
+            root.findViewById<android.widget.ImageView>(R.id.w_wave_right)?.run {
+                val bmp = waveBmp(false, s.waveR)
+                if (bmp != null) {
+                    setImageBitmap(bmp); visibility = android.view.View.VISIBLE
+                } else visibility = android.view.View.INVISIBLE
+            }
             root.findViewById<android.widget.ImageView>(R.id.w_refresh)?.run {
                 setImageResource(R.drawable.ic_w_refresh)
                 imageAlpha = if (s.refreshing) 90 else 255
@@ -533,20 +785,36 @@ class CarWidgetProvider : AppWidgetProvider() {
                 } else visibility = android.view.View.GONE
             }
             root.findViewById<android.view.View>(R.id.w_card)?.setBackgroundResource(s.bgRes)
-            val bgIds = btnBgIds(ctx)
-            val icoIds = btnIcoIds(ctx)
+            val bgIds = btnBgIds(is8Of(ctx, kind))
+            val icoIds = btnIcoIds(is8Of(ctx, kind))
             /* ★ 3.23.72：预览也要打按钮文字 —— 设置页看到的必须和桌面一致，
                否则"设置里明明写着解锁、桌面上却是个锁图标"这类口径漂移会再来一次。 */
-            val btnLabIdsP = btnLabIds(ctx)
-            val askIds = btnAskIds(ctx)
-            val slotIdsP = try { WidgetCfg.slotIds(ctx) } catch (_: Throwable) { emptyList() }
-            for (i in 0 until WidgetCfg.slotCount(ctx)) {
+            val btnLabIdsP = btnLabIds(is8Of(ctx, kind))
+            val askIds = btnAskIds(is8Of(ctx, kind))
+            val slotIdsP = try { WidgetCfg.slotIds(ctx, slotCountOf(ctx, kind)) }
+                           catch (_: Throwable) { emptyList() }
+            for (i in 0 until slotCountOf(ctx, kind)) {
                 if (i >= bgIds.size || i >= icoIds.size) break
                 val askP = s.ask.getOrElse(i) { false }
                 if (i < btnLabIdsP.size) {
                     root.findViewById<android.widget.TextView>(btnLabIdsP[i])?.run {
-                        text = WidgetCfg.labelOf(slotIdsP.getOrElse(i) { "" })
-                        setTextColor(if (askP) 0xFFFFFFFF.toInt() else 0xFF5FE8D2.toInt())
+                        /* ★ 3.24.13：与桌面同一套取名口径 —— 图标翻两态，文字跟着翻。
+                           ★ 3.24.22：直接取 [Snap.lab]（snap 里与图标同源算好），
+                              保证「设置页预览」和「桌面」永远同一个字，不会一边翻一边不翻。 */
+                        val sid = slotIdsP.getOrElse(i) { "" }
+                        val act = s.cmd.getOrElse(i) { "" }
+                        val fallback = when {
+                            sid == "temp_park" && com.qinl.car.pub.InCarProbe.tempAwayActive() -> "关闭"
+                            act.isEmpty() -> WidgetCfg.labelOf(sid)
+                            else -> WidgetCfg.actLabelOf(act)
+                        }
+                        text = s.lab.getOrNull(i)?.takeIf { it.isNotEmpty() } ?: fallback
+                        // ★ 3.24.22：与桌面同口径 —— 图片底/经典版一律白字，只有霓虹纯色底用青绿
+                        setTextColor(
+                            if (askP) 0xFFFFFFFF.toInt()
+                            else if (WidgetCfg.isNeon(ctx) && s.bgBmp == null) 0xFF5FE8D2.toInt()
+                            else 0xFFFFFFFF.toInt()
+                        )
                     }
                 }
                 if (i < askIds.size) {
@@ -614,6 +882,27 @@ class CarWidgetProvider : AppWidgetProvider() {
              * 放在**末尾**：工厂用位置参数构造，插中间会顶掉后面所有实参。
              */
             val ask: BooleanArray = BooleanArray(WidgetCfg.SLOT_N),
+            /**
+             * ★★★ 3.24.22：每颗按钮要显示的**文字**（与 [ico] 同源、同一次计算）。
+             *
+             * 之前文字是在渲染时（buildViews / 预览）各自拿 `cmd` 再算一遍，
+             * 那条路只能看到"要执行什么"，看不到"这个开关现在是开还是关"——
+             * 于是 TOGGLE 类永远写功能名（「后台采集」），图标翻了两态、字不翻。
+             * 现在在 [snap] 里算好（那里同时有 swOn），两个渲染入口共用同一份，口径不会分叉。
+             */
+            val lab: Array<String> = emptyArray(),
+            /**
+             * ★★★ 3.24.22（用户 2026-11-17「左侧翼…做电量的水波纹显示，
+             * 右边…做…车内温度水波纹填充显示」）：
+             * 左右翼框的水位百分比 0~100；**-1 = 这一侧不画**（没取到数）。
+             *
+             * 只有 8 键版布局有翼框，其他版式取到了也不会用。
+             * 口径：左翼 = `battery`；右翼 = `in_car_temp` 按 -10~50℃ 映射 0~100%。
+             * 温度那侧必须过 sane 判断（`-999` 是车机"没读到"的哨兵值，
+             * 直接算会得到 0% —— 画出来就是"车里 -10 度"，纯属编数据）。
+             */
+            val waveL: Int = -1,
+            val waveR: Int = -1,
         )
 
         /**
@@ -638,9 +927,13 @@ class CarWidgetProvider : AppWidgetProvider() {
             val iconGood: Int = 0,
         )
 
-        private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180): Snap {
+        private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180,
+                         slotN: Int = WidgetCfg.slotCount(ctx)): Snap {
             val json = try { prefs(ctx).getString("last_brief", "") ?: "" } catch (_: Throwable) { "" }
             val b = try { if (json.isBlank()) null else JSONObject(json) } catch (_: Throwable) { null }
+            // ★ 3.24.64：盘上可能存着被裸 put 压成字符串的数组（tires/doors/windows）——
+            //   就地还原，否则胎压恒为 "--"（见 BleBriefSink 的 3.24.64 注释）。
+            if (b != null) try { com.qinl.car.pub.BleBriefSink.heal(b) } catch (_: Throwable) {}
 
             // ① 车型名（★ 3.20.55 用户：「卡片年份是什么鬼」「车型显示就是车型显示，
             //    车牌号显示就是车牌号，不要车型里面带车牌号」）
@@ -696,11 +989,27 @@ class CarWidgetProvider : AppWidgetProvider() {
             //   现在 val/lab 两色与背景**绑成一套**：黑底=白系字、白底=深蓝黑字（与 night/day 原值一致）。
             // ★★★ 3.23.87：有自定义背景图时，字色改跟**图的明暗**走（见 [bgLuminance]）——
             //   系统深色模式 + 白底车照会让白字全部糊掉，图是用户自选的，只能让字适应图。
+            /* ★★★ 3.24.22（用户 2026-11-17）：「**桌面卡片更换背景后 字显示不出来** 修复一下」。
+               现场（PLATE_0001，雪地+猫的照片底）：整图平均亮度落在 0.55 以下 ⇒ 走"深色"分支，
+               文字用 #8DA0B8（淡蓝灰）——压在照片的浅灰雪地 / 猫毛上几乎看不见；
+               按钮文字还是霓虹青绿 #5FE8D2，同样糊在亮处。**平均亮度对"一半亮一半暗"的照片
+               天然失准**，靠它二选一永远有一块读不出来。
+               ⇒ 有自定义图时不再赌明暗，改用**照片底的标准做法**：字全走白系 + 图片压到 92%
+                 不透明（透出一点深色玻璃底，白字就有底了）。纯色模式一个字都不动。 */
+            val hasImg = try { WidgetCfg.hasCustomBg(ctx) } catch (_: Throwable) { false }
             val bgLum = bgLuminance(ctx)
             val dark = if (bgLum != null) bgLum < 0.55f
                        else try { WidgetCfg.isDark(ctx) } catch (_: Throwable) { false }
-            val valColor = if (dark) 0xFFF2F6FB.toInt() else 0xFF1B2A41.toInt()
-            val labelColor = if (dark) 0xFF8DA0B8.toInt() else 0xFF55677E.toInt()
+            val valColor = when {
+                hasImg -> 0xFFFFFFFF.toInt()
+                dark -> 0xFFF2F6FB.toInt()
+                else -> 0xFF1B2A41.toInt()
+            }
+            val labelColor = when {
+                hasImg -> 0xFFDCE6F2.toInt()
+                dark -> 0xFF8DA0B8.toInt()
+                else -> 0xFF55677E.toInt()
+            }
             val timeTxt: String
             val timeColor: Int
             when {
@@ -725,14 +1034,34 @@ class CarWidgetProvider : AppWidgetProvider() {
                 ?: if (b == null || b.isNull("locked")) null else b.optBoolean("locked")
             val airOn = WidgetPreviewForce.airOn
                 ?: if (b == null || b.isNull("air_on")) null else b.optBoolean("air_on")
+            /* ★ 3.24.01：智能启动要读上电状态。原来这行在 837 行（车况胶囊那段），
+               拿不到——挪到按钮渲染之前。false = 已熄火，true = 已上电。 */
+            val engineOn = WidgetPreviewForce.engineOn
+                ?: if (b == null || b.isNull("engine_on")) null else b.optBoolean("engine_on")
+            /* ★ 3.24.13：智能后备箱要读尾门状态（蓝牙 0x3D 的 doorRearDoor / 云端 OPENTRUNK）。
+               true = 开着（点它=关），false = 关着（点它=开），null = 没取到（按开处理）。 */
+            val trunkOpen = WidgetPreviewForce.trunkOpen
+                ?: if (b == null || b.isNull("trunk_open")) null else b.optBoolean("trunk_open")
+            /* ★★★ 3.24.13：智能车窗要读车窗状态。
+               `windows_known` = 车机真的上报了几扇（0~4），`windows_open_n` = 其中明确"开着"的扇数。
+               known 必须 >0 才算数 —— 四窗全 0（未上报）时 open 也是 0，直接当"全关"会误判成关窗方向。
+               ⇒ known>0 且 open>0 → true（有窗开着，点它=关窗）；其余（全关 / 未知）→ false（点它=透气）。 */
+            val winOpen = WidgetPreviewForce.winOpen
+                ?: if (b == null || b.isNull("windows_known")) false
+                else {
+                    val known = (b.opt("windows_known") as? Number)?.toInt() ?: 0
+                    val opened = (b.opt("windows_open_n") as? Number)?.toInt() ?: 0
+                    known > 0 && opened > 0
+                }
             /* ★ 3.23.64：槽位数跟着版式走（4 键两套 = 4，8 键版 = 8）。
                以前这里全写死 SLOT_N，8 键版第 5~8 颗按钮会没有数据。 */
-            val slotN = WidgetCfg.slotCount(ctx)
-            val slotIds = try { WidgetCfg.slotIds(ctx) } catch (_: Throwable) {
+            val slotIds = try { WidgetCfg.slotIds(ctx, slotN) } catch (_: Throwable) {
                 if (slotN == WidgetCfg.SLOT_N8) WidgetCfg.SLOTS_DEF8 else WidgetCfg.SLOTS_DEF
             }
             val ico = IntArray(slotN)
             val cmd = Array(slotN) { "" }
+            /* ★ 3.24.22：按钮文字与图标同一次算好 —— 见 [Snap.lab] 的说明。 */
+            val labArr = Array(slotN) { "" }
             val busyArr = BooleanArray(slotN)
             for (i in 0 until slotN) {
                 val def = WidgetCfg.byId(slotIds.getOrElse(i) { "" }) ?: continue
@@ -781,8 +1110,35 @@ class CarWidgetProvider : AppWidgetProvider() {
                         if (airOn == true) "ac_off" else "ac_on",
                         busy == "ac_on" || busy == "ac_off",
                     )
-                    WidgetCfg.Kind.FIXED -> Triple(def.icon, def.cmd ?: "off", busy == def.cmd)
-                    // ★ 3.20.31 本机开关：cmd 就是执行器动作名。
+                    /* ★★ 3.24.01 智能启动（远程启动 / 熄火 二合一）—— 同样遵守"画目标状态"：
+                          已上电 → 画电源键 ic_w_off（点它=熄火）
+                          已熄火 / 未知 → 画闪电 ic_w_start（点它=启动）
+                       ★ 3.20.56 起 start 与 door_start_toggle 已分图（闪电 vs 门+闪电），
+                         所以这里用 ic_w_start 不会和「拉门上电」那颗开关混。 */
+                    WidgetCfg.Kind.SMART_START -> Triple(
+                        if (engineOn == true) R.drawable.ic_w_off else R.drawable.ic_w_start,
+                        if (engineOn == true) "off" else "start",
+                        busy == "start" || busy == "off",
+                    )
+                    /* ★★★ 3.24.13 智能后备箱（开 / 关 二合一）—— 同样「画目标状态」：
+                          后备箱开着 → 画关箱图标（点它=关）
+                          关着 / 未知 → 画开箱图标（点它=开）
+                       车况来自 `trunk_open`（蓝牙 0x3D 尾门位 / 云端 OPENTRUNK）。 */
+                    WidgetCfg.Kind.SMART_TRUNK -> Triple(
+                        if (trunkOpen == true) R.drawable.ic_w_trunk_close else R.drawable.ic_w_trunk,
+                        if (trunkOpen == true) "trunk_close" else "trunk_open",
+                        busy == "trunk_open" || busy == "trunk_close",
+                    )
+                    /* ★★★ 3.24.13 智能车窗（关窗 / 透气 二合一）—— 同样「画目标状态」：
+                          有窗开着 → 画关窗图标（点它=关窗）
+                          全关 / 未上报 → 画透气图标（点它=降缝透气）
+                       车况来自 `windows_known` + `windows_open_n`（蓝牙四窗百分比 / 云端四窗编码）。 */
+                    WidgetCfg.Kind.SMART_WINDOW -> Triple(
+                        if (winOpen) R.drawable.ic_w_windows else R.drawable.ic_w_air_vent,
+                        if (winOpen) "windows" else "air_vent",
+                        busy == "windows" || busy == "air_vent",
+                    )
+                    WidgetCfg.Kind.FIXED -> Triple(def.icon, def.cmd ?: "off", busy == def.cmd)                    // ★ 3.20.31 本机开关：cmd 就是执行器动作名。
                     //   读的是 BleRuntime 同一份 prefs，与车辆页那几个开关**同源**，不会各说各话。
                     //   图标画"点了会变成的样子"：当前开着 → 灰+斜杠（点了关）；
                     //   当前关着 → 彩色原图（点了开）。iconOff 由 3.23.74 生成。
@@ -792,13 +1148,24 @@ class CarWidgetProvider : AppWidgetProvider() {
                     )
                 }
                 ico[i] = ic; cmd[i] = cm; busyArr[i] = bs
+                /* ★ 3.24.22：文字也按「点下去会做什么」取 —— TOGGLE 看 swOn，其余按 cm。
+                   未知槽位（cmd 为空）回落到功能名，绝不打出空字符串。 */
+                labArr[i] = if (def.kind == WidgetCfg.Kind.TOGGLE)
+                    WidgetCfg.toggleActLabelOf(cm, swOn)
+                else if (cm.isEmpty()) WidgetCfg.labelOf(slotIds.getOrElse(i) { "" })
+                else WidgetCfg.actLabelOf(cm)
             }
 
             // ④.5 背景（有图 = 图片底，alpha 由滑条直给；无图 = 纯色档，与旧版一致）
             //      ★ 3.16.32：图片模式不再压"遮罩画布"，滑条 = 图片自身不透明度。
             val bgBmp = try { if (WidgetCfg.hasCustomBg(ctx)) bgBitmap(ctx, wDip, hDip) else null } catch (_: Throwable) { null }
             val bgRes = try { WidgetCfg.bgResOf(ctx) } catch (_: Throwable) { R.drawable.widget_bg }
-            val imgA = try { WidgetCfg.imgAlpha(ctx) } catch (_: Throwable) { 255 }
+            /* ★ 3.24.22：图片最多 92% 不透明 —— 留 8% 深色玻璃底透出来，白字才有衬底。
+               用户滑条调得更高也按 235 封顶；调低（想更淡）照旧生效。 */
+            val imgA = try {
+                val a = WidgetCfg.imgAlpha(ctx)
+                if (bgBmp != null) a.coerceAtMost(235) else a
+            } catch (_: Throwable) { 255 }
 
             // ④.6 胶囊徽章列（3.20.54）+ 每枚一枚小图标（3.20.56）。
             //      铁律不变：**brief 里没有的字段一枚都不显示** —— 宁可少一枚，也不编一个"已关门"。
@@ -834,7 +1201,7 @@ class CarWidgetProvider : AppWidgetProvider() {
                 }
                 null -> {}
             }
-            val engineOn = if (b == null || b.isNull("engine_on")) null else b.optBoolean("engine_on")
+            // ★ 3.24.01：engineOn 已在按钮渲染前声明，这里直接用
             when (engineOn) {
                 // ★ 3.20.86（用户）：正常态浅绿、异常态红 —— 已熄火 = 正常（浅绿）；
                 //   已上电 / 启动 = 异常醒目（红），对应「没熄火」「启动状态」要红色。
@@ -869,6 +1236,22 @@ class CarWidgetProvider : AppWidgetProvider() {
                 }
             } catch (_: Throwable) {}
 
+            /* ④.9 ★ 3.24.22 翼框水波水位（仅 8 键版有翼框，其他版式算出来也没人用）。
+               · 左翼 = 电量：**0% 也是合法值**（真跑空了），所以判据是 `in 0..100`，
+                 不能用 `> 0`（以前 dataCell 就是这么写的，0% 会显示 "--"，那是另一个 bug 的口径）；
+               · 右翼 = 车内温度：`-10℃ ~ 50℃` 映射 0~100%。车机的 `-999` 哨兵值必须挡掉，
+                 否则会画成"零下十度"，看着像真有数据。 */
+            val waveBatt = try {
+                val v = b?.optDouble("battery", -1.0) ?: -1.0
+                if (v >= 0.0 && v <= 100.0) v.toInt().coerceIn(0, 100) else -1
+            } catch (_: Throwable) { -1 }
+            val waveTemp = try {
+                val t = b?.optDouble("in_car_temp", -999.0) ?: -999.0
+                if (t > -50.0 && t < 80.0) {
+                    (((t + 10.0) / 60.0) * 100.0).toInt().coerceIn(0, 100)
+                } else -1
+            } catch (_: Throwable) { -1 }
+
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
                 vals, labs, bgRes, bgBmp,
@@ -878,6 +1261,9 @@ class CarWidgetProvider : AppWidgetProvider() {
                 plate, linkBle,
                 tireSt, tireBad, tire4,
                 askArr,
+                labArr,
+                waveBatt,
+                waveTemp,
             )
         }
 
@@ -918,6 +1304,9 @@ class CarWidgetProvider : AppWidgetProvider() {
         private fun toggleOn(ctx: Context, action: String): Boolean = try {
             when (action) {
                 CarActionRunner.ACTION_NEAR -> BleRuntime.autoNear(ctx)
+                /* ★ 3.24.80：卡片「离开自动锁车」读的就是主闸本身（与设置页同一份 prefs）。
+                   swOn=true = 离开会自动锁 → 按钮画「不自动锁车」。 */
+                CarActionRunner.ACTION_FAR -> BleRuntime.autoFar(ctx)
                 // ★ 3.23.10：「磁力上锁」这格已从卡片目录删除（见 WidgetCfg），
                 //   这里不再回显；老配置命中时按「关」处理（待几天自然消失）。
                 CarActionRunner.ACTION_DOOR_START -> BleRuntime.doorStart(ctx)
@@ -942,6 +1331,11 @@ class CarWidgetProvider : AppWidgetProvider() {
                 ACT_SUP_L -> com.qinl.car.pub.MediaBtProbe.suppressLock()
                 ACT_SUPMAG_U -> com.qinl.car.pub.MediaBtProbe.magSuppressUnlock()
                 ACT_SUPMAG_L -> com.qinl.car.pub.MediaBtProbe.magSuppressLock()
+
+                /* ★ 3.24.02：临时下车读的是**运行时窗口**（InCarProbe 内存态），不是 prefs ——
+                   磁力碰出来的窗口与手动开的窗口同一个判据，所以磁力触发时卡片也显示「关闭」。
+                   进程重启后这个值归 0（窗口本身也只在内存里），显示回到「临时下车」是对的。 */
+                ACT_TEMP_AWAY -> com.qinl.car.pub.InCarProbe.tempAwayActive()
                 else -> false
             }
         } catch (_: Throwable) { false }
@@ -962,6 +1356,19 @@ class CarWidgetProvider : AppWidgetProvider() {
                     try { b?.optString("consumption", "").orEmpty() } catch (_: Throwable) { "" })
                 "in_car_temp" -> "车内温度" to
                     (if (num("in_car_temp") > -50.0) "${num("in_car_temp").toInt()}°" else "--")
+                /* ★★★ 3.24.76（用户 2026-11-21）：「桌面卡片自定义显示中加入冷却液显示」。
+                   ★ 判据比车内温度严一档：**必须真有这个键**（`has` + 非 NULL）才取值 ——
+                     `optDouble(k, -1.0)` 在键缺失时给的是 -1，而 -1 > -50 会让缺数据的车
+                     （纯电无发动机冷却液）显示成「-1°」，那是在编数。
+                   取值范围 -40~150℃ 之外一律当无效（`saneTemp` 上游已剔 -100~200 的脏值，
+                   这里再兜一层，防止别的链路塞进哨兵值）。 */
+                "coolant" -> "冷却液" to run {
+                    val v = try {
+                        if (b != null && b.has("coolant_temp") && !b.isNull("coolant_temp"))
+                            b.optDouble("coolant_temp", Double.NaN) else Double.NaN
+                    } catch (_: Throwable) { Double.NaN }
+                    if (!v.isNaN() && v > -40.0 && v < 150.0) "${v.toInt()}°" else "--"
+                }
                 // ★ 3.20.56：`tires` 从这里撤掉 —— 胎压已固定占最右一整块（见 [tireFour] /
                 //   [tireStatus]），不再是可以挑的数据格。WidgetCfg.DATA_CATALOG 里也删了它。
                 "energy_smart" -> {
@@ -1024,6 +1431,7 @@ class CarWidgetProvider : AppWidgetProvider() {
             }
         }
 
+
         /* ══════════════════ ★★★ 3.23.64：8 键版（4×3）支持 ══════════════════
            用户 2026-11-15：「把桌面卡片布局这个融入进去 卡片设置里面选这个布局的时候
            后面想出个角标说明作者 抖音id 1057740224 提供」
@@ -1032,17 +1440,113 @@ class CarWidgetProvider : AppWidgetProvider() {
            下面四个 helper 是"版式 → 布局/控件 id"的**唯一出处** —— 桌面渲染、设置页预览、
            局部刷新（转圈）三处都走它们，不再各写一份 if。 */
 
-        /** 当前「风格 × 版式」的 layout id（3.23.73 起交给 WidgetCfg.layoutOf 统一判定） */
-        fun layoutOf(ctx: Context): Int = WidgetCfg.layoutOf(ctx)
+        /* ══════════════════ ★★★ 2026-11-20：三个独立入口 ══════════════════
+
+           用户：「拆成 4×2、4×3 还有 4×1。4×1 的话就只显示按钮。」
+
+           · 4×2 = 本类（CarWidgetProvider）—— 简约 / 详情，跟随设置页「版式」；
+           · 4×3 = [CarWidgetProvider4x3] —— 恒 8 键；
+           · 4×1 = [CarWidgetProvider4x1] —— 只有一排 4 颗按钮。
+
+           版式**不写 prefs**：三个入口各自是独立的 <receiver>，组件名天然互斥，
+           同时摆 4×1 和 4×3 也不会互相串版（这是拆入口和单纯改 mode 的本质差别）。
+           ⚠ 别把这里改成"读设置页 mode 推断" —— 那样一张卡切版式，另一张跟着变。 */
+
+        /** 4×2 入口（简约 / 详情） */
+        const val KIND_2X = 0
+
+        /** 4×3 入口（8 键） */
+        const val KIND_3X = 1
+
+        /** 4×1 入口（一排按钮） */
+        const val KIND_1X = 2
+
+        /**
+         * ★★★ 3.24.71（用户 2026-11-21）：「桌面卡片再加个 1×1 的。用户添加一个就默认第一个按钮，
+         *   添加两个就第一个按钮和第二个按钮。以此类推。」
+         *
+         * 1×1 入口（一颗按钮）。**哪一颗 = 这张卡在本机 1×1 实例里的序号**：
+         * 第 0 个 → 槽 0、第 1 个 → 槽 1 … 见 [slotIndexFor1x1]。
+         */
+        const val KIND_11 = 3
+
+        /** 某个卡片实例属于哪个入口：provider 组件名 → kind；查不到按 4×2 */
+        fun kindOf(ctx: Context, mgr: AppWidgetManager, id: Int): Int = try {
+            when (mgr.getAppWidgetInfo(id)?.provider?.className) {
+                CarWidgetProvider4x3::class.java.name -> KIND_3X
+                CarWidgetProvider4x1::class.java.name -> KIND_1X
+                CarWidgetProvider1x1::class.java.name -> KIND_11
+                else -> KIND_2X
+            }
+        } catch (_: Throwable) { KIND_2X }
+
+        /**
+         * ★★★ 3.24.71：**这张 1×1 卡该显示哪一颗按钮**（槽位下标，0 起）。
+         *
+         * 口径 = 本机所有 1×1 实例按 widgetId 升序排，取自己的位置。系统分配的 id 单调递增，
+         * 所以升序 ≈ 添加顺序：摆第 1 个就是第 1 颗，摆第 2 个就是第 2 颗。
+         *
+         * ⚠ 已知边界（必须说清，免得当成 bug 报）：
+         *   · 删掉中间某个实例，后面的会**前移**（第 3 个变第 2 个）—— 这是"按当前顺序分配"
+         *     的必然结果，不是记错了绑定；
+         *   · 超过槽位数按取模循环（第 5 个 → 槽 0）。
+         */
+        private fun slotIndexFor1x1(
+            ctx: Context, mgr: AppWidgetManager, id: Int, slotCount: Int,
+        ): Int = try {
+            val n = slotCount.coerceAtLeast(1)
+            val ids = mgr.getAppWidgetIds(ComponentName(ctx, CarWidgetProvider1x1::class.java))
+            if (ids == null || ids.isEmpty()) 0
+            else {
+                val sorted = ids.clone(); sorted.sort()
+                val i = sorted.indexOf(id)
+                (if (i < 0) 0 else i) % n
+            }
+        } catch (_: Throwable) { 0 }
+
+        /** 三个入口的卡片 id 全收 —— 刷新 / 转圈 / 亮屏节拍必须一次覆盖三套 */
+        private fun allIds(ctx: Context, mgr: AppWidgetManager): IntArray {
+            val out = ArrayList<Int>()
+            for (cls in arrayOf(
+                CarWidgetProvider::class.java,
+                CarWidgetProvider4x3::class.java,
+                CarWidgetProvider4x1::class.java,
+                CarWidgetProvider1x1::class.java,
+            )) {
+                try {
+                    mgr.getAppWidgetIds(ComponentName(ctx, cls))?.let { out.addAll(it.toList()) }
+                } catch (_: Throwable) {}
+            }
+            return out.toIntArray()
+        }
+
+        /** 当前「风格 × 入口」的 layout id（4×2 仍交给 WidgetCfg.layoutOf 判简约 / 详情） */
+        fun layoutOf(ctx: Context, kind: Int = KIND_2X): Int = when (kind) {
+            KIND_11 -> if (WidgetCfg.isNeon(ctx)) R.layout.car_widget_1x1
+                       else R.layout.car_widget_1x1_cls
+            KIND_1X -> if (WidgetCfg.isNeon(ctx)) R.layout.car_widget_1row
+                       else R.layout.car_widget_1row_cls
+            KIND_3X -> if (WidgetCfg.isNeon(ctx)) R.layout.car_widget_8key
+                       else R.layout.car_widget_8key_cls
+            else -> WidgetCfg.layoutOf(ctx)
+        }
+
+        /** 这颗卡片要不要按 8 键排：4×3 入口恒是；4×2 入口看设置页「版式」 */
+        private fun is8Of(ctx: Context, kind: Int): Boolean =
+            kind == KIND_3X || (kind == KIND_2X && WidgetCfg.is8Key(ctx))
+
+        /** 槽位数（4 或 8）—— 与 [is8Of] 同一口径 */
+        private fun slotCountOf(ctx: Context, kind: Int): Int =
+            if (is8Of(ctx, kind)) WidgetCfg.SLOT_N8 else WidgetCfg.SLOT_N
 
         /** 按钮（整颗）id 数组，按当前版式给 4 个或 8 个 */
-        private fun btnBgIds(ctx: Context): IntArray = if (WidgetCfg.is8Key(ctx)) intArrayOf(
+        private fun btnBgIds(is8: Boolean): IntArray = if (is8) intArrayOf(
             R.id.w_btn_1, R.id.w_btn_2, R.id.w_btn_3, R.id.w_btn_4,
             R.id.w_btn_5, R.id.w_btn_6, R.id.w_btn_7, R.id.w_btn_8,
         ) else intArrayOf(R.id.w_btn_1, R.id.w_btn_2, R.id.w_btn_3, R.id.w_btn_4)
 
         /** 按钮图标 id 数组 */
-        private fun btnIcoIds(ctx: Context): IntArray = if (WidgetCfg.is8Key(ctx)) intArrayOf(
+        private fun btnIcoIds(is8: Boolean): IntArray = if (is8) intArrayOf(
             R.id.w_btn_1_ico, R.id.w_btn_2_ico, R.id.w_btn_3_ico, R.id.w_btn_4_ico,
             R.id.w_btn_5_ico, R.id.w_btn_6_ico, R.id.w_btn_7_ico, R.id.w_btn_8_ico,
         ) else intArrayOf(
@@ -1050,7 +1554,7 @@ class CarWidgetProvider : AppWidgetProvider() {
         )
 
         /** 「再点一次」小字 id 数组（防误触） */
-        private fun btnAskIds(ctx: Context): IntArray = if (WidgetCfg.is8Key(ctx)) intArrayOf(
+        private fun btnAskIds(is8: Boolean): IntArray = if (is8) intArrayOf(
             R.id.w_btn_1_ask, R.id.w_btn_2_ask, R.id.w_btn_3_ask, R.id.w_btn_4_ask,
             R.id.w_btn_5_ask, R.id.w_btn_6_ask, R.id.w_btn_7_ask, R.id.w_btn_8_ask,
         ) else intArrayOf(
@@ -1069,8 +1573,13 @@ class CarWidgetProvider : AppWidgetProvider() {
         /* ★ 3.23.73：经典风格布局里**没有** `w_btn_N_lab`（那颗按钮是"大图标居中、无文字"）。
            这里返回空数组，渲染循环里的 `if (i < slotLabIds.size)` 会整段跳过，
            不会往不存在的 id 上 setText —— 那种情况 RemoteViews 是**整张卡静默不更新**。 */
-        private fun btnLabIds(ctx: Context): IntArray =
-            if (!WidgetCfg.isNeon(ctx)) intArrayOf() else if (WidgetCfg.is8Key(ctx)) intArrayOf(
+        /* ★★★ 3.24.17（用户 2026-11-17）：「**图标现在显示是正常的，但是按钮文字信息你没有改**，
+           所以用户只能通过一个小图标来区分当前按钮是用来做什么的」。
+           ⇒ 3.24.13 只给霓虹版做了「图标 + 文字」，经典版（cls）布局里**压根没有 lab 控件**，
+             桌面上就是一颗 20dp 图标孤零零摆着 —— 智能车窗那种两态按钮根本分不出去别。
+           现在经典版两套布局（4 键 / 8 键）都补了 `w_btn_N_lab`，这里不再按皮肤拦截。 */
+        private fun btnLabIds(is8: Boolean): IntArray =
+            if (is8) intArrayOf(
                 R.id.w_btn_1_lab, R.id.w_btn_2_lab, R.id.w_btn_3_lab, R.id.w_btn_4_lab,
                 R.id.w_btn_5_lab, R.id.w_btn_6_lab, R.id.w_btn_7_lab, R.id.w_btn_8_lab,
             ) else intArrayOf(
@@ -1078,17 +1587,39 @@ class CarWidgetProvider : AppWidgetProvider() {
             )
 
         /** 构建一份完整的 RemoteViews（桌面 [render] 用；数据与设置页预览共用 [snap]） */
+        /**
+         * ★ 3.24.22：翼框水波位图。`pct < 0` ⇒ null（这一侧没数，不画）。
+         *
+         * 尺寸 128×224 是**故意压小**的：RemoteViews 走 Binder，单事务上限 1MB，
+         * 两翼各 ~115KB 还有富余；按 density 真像素生成会直接摸到限制，
+         * 超了的表现是**整张卡静默不更新**（不是画错），排查起来极难。
+         * 水波是柔和渐变，放大 1.5~2 倍看不出颗粒。
+         */
+        private fun waveBmp(left: Boolean, pct: Int): android.graphics.Bitmap? =
+            if (pct < 0) null else try {
+                WidgetWave.make(
+                    left, pct,
+                    if (left) WidgetWave.C_BATT_TOP else WidgetWave.C_TEMP_TOP,
+                    if (left) WidgetWave.C_BATT_BOT else WidgetWave.C_TEMP_BOT,
+                    128, 224,
+                )
+            } catch (_: Throwable) { null }
+
         private fun buildViews(
             ctx: Context, preview: Boolean,
             size: Pair<Int, Int> = 320 to 180,
+            kind: Int = KIND_2X,
+            /** ★ 3.24.71：卡片实例 id —— 只有 1×1 入口用它算"该显示第几颗按钮"。预览传 0。 */
+            wid: Int = 0,
         ): RemoteViews {
             // ★★★ 3.21.08：两套版式，**同一份快照、同一份配置** ——
             //   简约版（car_widget_simple.xml）只是没有左右两栏、4 个数据格横排放大；
             //   下面所有 setTextViewText / setInt 都按 id 打，简约版布局里缺的 id
             //   RemoteViews 会自己跳过（ReflectionAction 对 findViewById==null 直接 return），
             //   所以不需要给每一处再套 if。
-            val v = RemoteViews(ctx.packageName, layoutOf(ctx))
-            val s = snap(ctx, size.first, size.second)
+            val v = RemoteViews(ctx.packageName, layoutOf(ctx, kind))
+            val is8 = is8Of(ctx, kind)
+            val s = snap(ctx, size.first, size.second, slotCountOf(ctx, kind))
             /* ★ 3.16.90 修订（用户）：「启用开关 + 显示项自定义」撤销 —— 卡片是用户自己添加的，
                开关无意义；显示布局固定，不自定义。恒按完整布局渲染。 */
             try { v.setTextColor(R.id.w_time, s.timeColor) } catch (_: Throwable) {}
@@ -1208,10 +1739,31 @@ class CarWidgetProvider : AppWidgetProvider() {
                 } catch (_: Throwable) {}
             }
             val tireViewIds = intArrayOf(R.id.w_tire_v1, R.id.w_tire_v2, R.id.w_tire_v3, R.id.w_tire_v4)
+            /* ★★★ 3.24.26（用户 2026-11-18 截图「字体车模等全部堆到一起了」）：
+               8 键版把 4 个胎压胶囊摆在车模四角，中栏只有 ~93dp 宽、~40dp 高。
+               而 `tire4` 是给「竖排单列」写的格式（3.20.59，「左前 265」一行一个轮子），
+               塞进 36dp 的胶囊里必然折行 ⇒ 四个胶囊各自撑成两行、横向互相压住，
+               把中间的车模整个盖掉（截图就是这个形态）。
+               ⇒ 8 键版**只取数字**：`左前 265` → `265`，配 9sp/36dp 单行正好放下。
+                 4 键版 / 简约版仍是竖排单列，格式保持原样。
+               ⚠ 两处渲染路径（这里 + `root` 那条）必须同改，否则局部刷新会把文字改回去。 */
+            val tireShort = is8
             for (i in tireViewIds.indices) {
-                v.setTextViewText(tireViewIds[i], s.tire4.getOrElse(i) { "--" })
+                val t = s.tire4.getOrElse(i) { "--" }
+                v.setTextViewText(tireViewIds[i], if (tireShort) t.substringAfter(' ', t) else t)
                 try { v.setTextColor(tireViewIds[i], s.valColor) } catch (_: Throwable) {}
             }
+            /* ★★★ 3.24.26：被拉成 4×2（≈146dp）时中栏只剩十几 dp ——
+               车模 fitCenter 后小到看不见，四角胶囊也会压到左右两栏上。
+               ⇒ 高度 < 150dp 时整块收起（车模框 + 四个胶囊），只留「胎压状态」那一枚；
+                  左右两栏的数字有 autoSize，自己会缩到放得下。
+               `w_car_box` 只在 8 键版布局里存在，其它版式 RemoteViews 静默跳过。 */
+            try {
+                val tiny = size.second in 1..149
+                val vis = if (tiny) android.view.View.GONE else android.view.View.VISIBLE
+                v.setViewVisibility(R.id.w_car_box, vis)
+                for (id in tireViewIds) v.setViewVisibility(id, vis)
+            } catch (_: Throwable) {}
             // 胎压异常那一行是红底 ⇒ 字必须是白的（与左栏异常胶囊一致）
             try {
                 if (s.tireBad) v.setTextColor(R.id.w_tire_state, 0xFFFFFFFF.toInt())
@@ -1224,29 +1776,74 @@ class CarWidgetProvider : AppWidgetProvider() {
                 R.id.w_lab_energy, R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage,
             )) { try { v.setTextColor(id, s.labColor) } catch (_: Throwable) {} }
 
+            /* ★★★ 3.24.22 翼框水波（用户「左侧翼…电量水波纹，右边…车内温度水波纹」）。
+               只有 8 键版布局有这两块斜角框；4 键 / 简约版没有这两个 id，
+               RemoteViews 打不存在的 id 会静默跳过，但**生成位图的开销是实打实的**，
+               所以先按版式短路。
+               没数据时显式 INVISIBLE —— launcher 会复用 view 树，上一帧的水位不擦掉就会一直挂着。 */
+            try {
+                /* 条件必须两样都满足：8 键版（`car_widget_8key.xml` 才有翼框）
+                   + 霓虹风（经典风 8 键 `car_widget_8key_cls.xml` 是 2×2 平铺、没有翼框）。
+                   少判一个就会白生成两张位图往 Binder 里塞。 */
+                if (is8 && WidgetCfg.isNeon(ctx)) {
+                    val bl = waveBmp(true, s.waveL)
+                    if (bl != null) {
+                        v.setImageViewBitmap(R.id.w_wave_left, bl)
+                        v.setViewVisibility(R.id.w_wave_left, android.view.View.VISIBLE)
+                    } else v.setViewVisibility(R.id.w_wave_left, android.view.View.INVISIBLE)
+                    val br = waveBmp(false, s.waveR)
+                    if (br != null) {
+                        v.setImageViewBitmap(R.id.w_wave_right, br)
+                        v.setViewVisibility(R.id.w_wave_right, android.view.View.VISIBLE)
+                    } else v.setViewVisibility(R.id.w_wave_right, android.view.View.INVISIBLE)
+                }
+            } catch (_: Throwable) {}
+
             /* ★ 3.23.64：8 键版是两排 × 4 颗（w_btn_1..8），4 键版仍只有前四个 id。
                三个数组由 helper 按当前版式拼，循环上界改成快照里的实际槽位数。 */
-            val slotViewIds = btnBgIds(ctx)
-            val slotIcoIds = btnIcoIds(ctx)
+            val slotViewIds = btnBgIds(is8)
+            val slotIcoIds = btnIcoIds(is8)
             // ★ 3.21.45 防误触的「再点一次」小字（布局里 visibility=gone，只在待确认时露出）
-            val slotAskIds = btnAskIds(ctx)
+            val slotAskIds = btnAskIds(is8)
             /* ★★★ 3.23.72：按钮文字（V8.10 的「图标 + 文字」结构）。
                常态青绿 #5FE8D2（与他定稿同色），**待二次确认时变纯白** ——
                以前靠"再点一次"那行小字提示，现在文字本身变色，更醒目。 */
-            val slotLabIds = btnLabIds(ctx)
+            val slotLabIds = btnLabIds(is8)
             val slotIdsNow = try { WidgetCfg.slotIds(ctx) } catch (_: Throwable) { emptyList() }
+            val neonSkin = try { WidgetCfg.isNeon(ctx) } catch (_: Throwable) { true }
             for (i in 0 until s.ico.size) {
                 if (i >= slotViewIds.size || i >= slotIcoIds.size) break
                 val ask = s.ask.getOrElse(i) { false }
                 if (i < slotLabIds.size) {
                     try {
+                        /* ★ 3.24.02：临时下车这一格的文字随窗口翻转 —— 窗口内写「关闭」
+                           （用户 2026-11-16：「如果已经是手动开启或此磁力开启状态，显示关闭按钮」）。
+                           ★ 3.24.13：其余格改成按**实际要发的动作**取名（[actLabelOf]）——
+                             图标按车况翻了两态，文字却一直用固定功能名，就是「图标翻了字没翻」。
+                           ★ 3.24.22（用户「智能按钮的文字 我让你改了好多次」）：
+                             文字改成**在 snap() 里算好的 [Snap.lab]**，与图标同一份状态源 ——
+                             TOGGLE 类（采集 / 走近解锁 / 磁力…）现在能跟着开关状态翻成
+                             「开始采集 ⇄ 暂停采集」，不再永远是功能名。下面这段只作兜底。 */
+                        val sid = slotIdsNow.getOrElse(i) { "" }
+                        val act = s.cmd.getOrElse(i) { "" }
+                        val fallback = when {
+                            sid == "temp_park" && com.qinl.car.pub.InCarProbe.tempAwayActive() -> "关闭"
+                            act.isEmpty() -> WidgetCfg.labelOf(sid)
+                            else -> WidgetCfg.actLabelOf(act)
+                        }
                         v.setTextViewText(
                             slotLabIds[i],
-                            WidgetCfg.labelOf(slotIdsNow.getOrElse(i) { "" }),
+                            s.lab.getOrNull(i)?.takeIf { it.isNotEmpty() } ?: fallback,
                         )
                         v.setTextColor(
                             slotLabIds[i],
-                            if (ask) 0xFFFFFFFF.toInt() else 0xFF5FE8D2.toInt(),
+                            /* ★ 3.24.17：经典版底色是深灰玻璃，青绿字糊在里面看不清；
+                               霓虹版沿用定稿青绿 #5FE8D2。待二次确认时两套都变纯白更醒目。
+                               ★ 3.24.22：**有自定义背景图时也一律纯白** —— 青绿压在照片上
+                               （尤其浅色处）基本看不见，而图片底已经压过 8% 深玻璃，白字最稳。 */
+                            if (ask) 0xFFFFFFFF.toInt()
+                            else if (neonSkin && s.bgBmp == null) 0xFF5FE8D2.toInt()
+                            else 0xFFFFFFFF.toInt(),
                         )
                     } catch (_: Throwable) {}
                 }
@@ -1257,9 +1854,12 @@ class CarWidgetProvider : AppWidgetProvider() {
                 //   见 snap() ④ 段。这里不再叠透明度，免得把灰斜杠图压糊。
                 try {
                     // 正在执行那颗不上小字：命令都发出去了还催「再点一次」只会让人以为要点第三下
+                    /* ★ 3.24.17：经典版按钮是 36dp 竖排（20dp 图标 + 一行文字），
+                       再塞一行「再点一次」会把图标裁掉一截 ⇒ 只保留文字变白作提示。 */
                     v.setViewVisibility(
                         slotAskIds[i],
-                        if (ask && !s.busy[i]) android.view.View.VISIBLE else android.view.View.GONE,
+                        if (ask && !s.busy[i] && neonSkin) android.view.View.VISIBLE
+                        else android.view.View.GONE,
                     )
                 } catch (_: Throwable) {}
                 // reqCode = 100+i（槽 101..104，固定不随配置变 —— 同槽换功能靠 FLAG_UPDATE_CURRENT
@@ -1293,6 +1893,51 @@ class CarWidgetProvider : AppWidgetProvider() {
                 v.setOnClickPendingIntent(R.id.w_root, openAppPi(ctx))
             }
 
+            /* ══════════════════ ★★★ 3.24.71：1×1 入口 ══════════════════
+
+               用户：「桌面卡片再加个 1×1 的。用户添加一个就默认第一个按钮，
+               添加两个就第一个按钮和第二个按钮。以此类推。」
+
+               上面那一大段是按「槽位 i → view i」渲染的；1×1 布局里只有第 1 套 id
+               （w_btn_1 / _ico / _lab / _ask），所以这里把**第 idx 槽的数据覆盖到第 1 套 id 上**。
+               RemoteViews 是"后写覆盖先写"，不需要为此再写一份渲染代码。
+
+               idx 由 [slotIndexFor1x1] 算：本机 1×1 实例按 widgetId 升序 → 自己的位置 → 对槽位数取模。
+               PendingIntent 的 reqCode 仍用 `100 + idx`（与槽位一一对应），
+               这样点第 2 张卡发的就是第 2 颗按钮的动作，extra 里的 slot 也用于防误触判"同一颗"。 */
+            if (kind == KIND_11) {
+                val idx = slotIndexFor1x1(
+                    ctx, AppWidgetManager.getInstance(ctx), wid, s.ico.size,
+                )
+                val ask1 = s.ask.getOrElse(idx) { false }
+                val ico1 = s.ico.getOrElse(idx) { 0 }
+                val cmd1 = s.cmd.getOrElse(idx) { "" }
+                val busy1 = s.busy.getOrElse(idx) { false }
+                if (ico1 != 0) {
+                    renderBtnIco(ctx, v, R.id.w_btn_1, R.id.w_btn_1_ico, ico1, busy1, ask1)
+                }
+                try {
+                    v.setTextViewText(
+                        R.id.w_btn_1_lab,
+                        s.lab.getOrNull(idx)?.takeIf { it.isNotEmpty() }
+                            ?: WidgetCfg.actLabelOf(cmd1),
+                    )
+                    v.setTextColor(
+                        R.id.w_btn_1_lab,
+                        if (ask1) 0xFFFFFFFF.toInt()
+                        else if (neonSkin && s.bgBmp == null) 0xFF5FE8D2.toInt()
+                        else 0xFFFFFFFF.toInt(),
+                    )
+                    v.setViewVisibility(
+                        R.id.w_btn_1_ask,
+                        if (ask1 && !busy1) android.view.View.VISIBLE else android.view.View.GONE,
+                    )
+                } catch (_: Throwable) {}
+                if (!preview) {
+                    v.setOnClickPendingIntent(R.id.w_btn_1, cmdPi(ctx, cmd1, 100 + idx, idx))
+                }
+            }
+
             return v
         }
 
@@ -1320,6 +1965,18 @@ class CarWidgetProvider : AppWidgetProvider() {
 
         // ★★★ 2026-10-17（用户：「取消小图片显示，设置里面也移除」）：车模小图的位图缓存 /
         //   invalidateCarCache / carModelBitmap 整块删除（连带 ThemeManager 依赖也不再需要）。
+
+        /**
+         * 系统给小部件 HostView 用的圆角半径（dp）。0 = 读不到（Android 12 以下 / ROM 未导出）。
+         * ★ 3.24.27：见 [bgBitmap] —— 这是"愣边"的第二个弧，必须让着自己。
+         */
+        private fun systemWidgetCornerDp(ctx: Context): Float = try {
+            val id = ctx.resources.getIdentifier(
+                "system_app_widget_background_radius", "dimen", "android")
+            if (id == 0) 0f else ctx.resources.getDimension(id) / ctx.resources.displayMetrics.density
+        } catch (_: Throwable) {
+            0f
+        }
 
         /** 自定义背景位图缓存：key = (图时间戳, 显示宽 dip, 显示高 dip) —— 尺寸变了要重裁角 */
         @Volatile private var bgBmp: Bitmap? = null
@@ -1374,7 +2031,18 @@ class CarWidgetProvider : AppWidgetProvider() {
                    这张图盖在底色 shape 之上，圆角必须与 drawable 完全一致，
                    否则自定义背景图模式下四个角会露出直角。
                    ⚠ 常量本身已和各 drawable 目录下 widget_bg 系列的 26dp 对齐，此处不再单独写数字。 */
-                val radiusPx = com.qinl.car.pub.widget.WidgetCfg.BG_CORNER_DP * den * tw.toFloat() / dispWpx
+                /* ★★★ 3.24.27（用户 2026-11-18「圆角没有切好，它有愣边」1794964265472.jpeg）：
+                   launcher 会给小组件的 HostView 再裁一次圆角，半径是系统的
+                   `system_app_widget_background_radius`（本机比 26dp 小）。
+                   我们按 26dp 裁图 ⇒ 系统那道更"方"的弧硬切在图片上，两条弧对不齐，
+                   中间就夹出一条透出壁纸的浅色带 —— 用户看到的就是这个"愣边"。
+                   现在取两者较小值：系统裁剪永远落在已经透明的那圈上，第二道边消失。
+                   读不到系统值（Android < 12 / 部分 ROM 不导出该 dimen）时原样用 26dp。 */
+                val sysCornerDp = systemWidgetCornerDp(ctx)
+                val cornerDp = if (sysCornerDp > 0f)
+                    minOf(com.qinl.car.pub.widget.WidgetCfg.BG_CORNER_DP, sysCornerDp) - 0.5f
+                else com.qinl.car.pub.widget.WidgetCfg.BG_CORNER_DP
+                val radiusPx = cornerDp * den * tw.toFloat() / dispWpx
                 val out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
                 val c = android.graphics.Canvas(out)
                 val pt = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or
@@ -1492,15 +2160,16 @@ class CarWidgetProvider : AppWidgetProvider() {
                     while (spinning.get() && refreshing.get()) {
                         val frame = spinFrame(ctx, i % SPIN_FRAMES)
                         val mgr = AppWidgetManager.getInstance(ctx)
-                        val ids = mgr?.getAppWidgetIds(
-                            ComponentName(ctx, CarWidgetProvider::class.java)
-                        )
+                        val ids = mgr?.let { allIds(ctx, it) }
                         if (frame != null && ids != null) {
                             for (id in ids) {
                                 try {
-                                    // ★ 3.21.08：局部刷新也要用**当前版式**的 layoutId ——
-                                    //   否则简约版卡片上转圈动画会被 launcher 当成另一套视图丢弃。
-                                    val pv = RemoteViews(ctx.packageName, layoutOf(ctx))
+                                    // 4×1 / 1×1 卡片没有刷新钮，别给它们的 layout 打转圈帧
+                                    val k = kindOf(ctx, mgr, id)
+                                    if (k == KIND_1X || k == KIND_11) continue
+                                    // ★ 3.21.08：局部刷新也要用**这张卡自己的** layoutId ——
+                                    //   否则简约版 / 4×1 卡片上转圈动画会被 launcher 当成另一套视图丢弃。
+                                    val pv = RemoteViews(ctx.packageName, layoutOf(ctx, k))
                                     pv.setImageViewBitmap(R.id.w_refresh, frame)
                                     mgr.partiallyUpdateAppWidget(id, pv)
                                 } catch (_: Throwable) {}
@@ -1726,6 +2395,22 @@ class CarWidgetProvider : AppWidgetProvider() {
         private fun doCommand(ctx: Context, action: String) {
             // ★ 3.20.31：本机开关（走近解锁 / 临时下车）—— 不是控车命令，单独一条路
             if (action in TOGGLE_ROUTE) { doToggle(ctx, action); return }
+            // ★★★ 3.24.35：一键备车 —— CarPrep.sendNowManual 自己有完整链路
+            // （车已上电→跳过、CloudCmdQueue、AcSuppressWindow、通知/台账），不在白名单流程里走。
+            if (action == "prep_now") {
+                busyCmd = action
+                busyCmdAt = System.currentTimeMillis()
+                updateAll(ctx.applicationContext)
+                com.qinl.car.pub.CarPrep.sendNowManual(ctx)
+                scope.launch {
+                    try { delay(CLOUD_SETTLE_MS + 2_000L) } catch (_: Throwable) {}
+                    if (busyCmd == action) busyCmd = null
+                    updateAll(ctx.applicationContext)
+                    try { delay(REFRESH_AFTER_CMD_MS) } catch (_: Throwable) {}
+                    refreshBriefAwait(ctx.applicationContext)
+                }
+                return
+            }
             if (action !in CMD_WHITELIST) return
             val app = ctx.applicationContext
             busyCmd = action
@@ -1762,7 +2447,9 @@ class CarWidgetProvider : AppWidgetProvider() {
                             }
                             else -> {}
                         }
-                        CloudCmdQueue.submit(action, emptyMap(), object : CloudCmdQueue.Callback {
+                        // ★ 3.24.36：ac_on 按首页空调预设组参数（AirPreset）—— 卡片智能空调
+                        //   不再发空参数回落云端默认 22℃；没同步过时仍是空参数（行为不变）。
+                        CloudCmdQueue.submit(action, com.qinl.car.pub.AirPreset.args(action, app), object : CloudCmdQueue.Callback {
                             override fun onQueued(id: Int, ahead: Int) {}
                             override fun onRunning(id: Int) {}
                             override fun onDone(
@@ -1859,7 +2546,7 @@ class CarWidgetProvider : AppWidgetProvider() {
                     true
                 }
                 ACT_SUP_U -> {
-                    // 抑制「解锁」没有独立 setter（WebBridge 里也是直接写 prefs），照抄那两行
+                    // 抑制「解锁」没有独立 setter（WebBridge 里也是直接写 prefs），参照那两行
                     val on = !com.qinl.car.pub.MediaBtProbe.suppressUnlock()
                     com.qinl.car.pub.CredentialManager.putInt(
                         com.qinl.car.pub.CredentialManager.CAR_BT_SUPPRESS, if (on) 1 else 0,
@@ -1881,6 +2568,42 @@ class CarWidgetProvider : AppWidgetProvider() {
                 ACT_SUPMAG_L -> {
                     val on = !com.qinl.car.pub.MediaBtProbe.magSuppressLock()
                     com.qinl.car.pub.MediaBtProbe.setMagSuppressLock(on)
+                    true
+                }
+
+                /* ★★★ 3.24.02（用户 2026-11-16）：**临时下车 → 卡片开关**。
+                 *
+                 *   「点击开启就保持 10 分钟，取消原则和磁力触碰一样；
+                 *     如果已经是手动开启或此磁力开启状态，显示关闭按钮，点击后关闭」
+                 *
+                 * 语义完全复用 App 里那一套（[InCarProbe.setTempAway] / [InCarProbe.cancelTempAway]）：
+                 *   · 开 = 进入 10 分钟窗口，期间只拦**自动锁车**（云端/靠近都拦）；
+                 *   · 取消 = 与磁力触发同一批出口：自动解锁真的执行 / 车速 ≥ 5km/h；
+                 *   · 手动关 = 立刻取消，不用等窗口走完。
+                 *
+                 * ⚠ **不是**「临时停采」那种 30 分钟媒体窗口（tempParkMediaActive），
+                 *   两者判据不同、出口也不同，别串。
+                 * ⚠ 窗口只存在内存里：进程被杀就归零 —— 那时自动锁车本来就恢复了，
+                 *   卡片显示「临时下车」是如实反映。 */
+                ACT_TEMP_AWAY -> {
+                    val on = !com.qinl.car.pub.InCarProbe.tempAwayActive()
+                    val detail: String
+                    if (on) {
+                        /* ★ 3.24.30（用户 2026-11-18，抖音群友 ccccttg 反馈）：卡片窗口时长
+                           原来硬编码 10 分钟，用户在「临时下车」设置卡里把时长改成 60 分后，
+                           卡片点开的通知仍报 10 分钟 —— 两个入口不是一个值，用户以为是 bug。
+                           现在改读设置卡里的那个时长（[InCarProbe.tempMinutes]，磁力触发
+                           用的同一个值）⇒ 两处一个来源；没改过的用户默认也是 10，行为不变。 */
+                        val mins = try { com.qinl.car.pub.InCarProbe.tempMinutes } catch (_: Throwable) { 10 }
+                        com.qinl.car.pub.InCarProbe.setTempAway(mins, "manual")
+                        detail = "已开启（$mins 分钟内不自动锁车；上车 / 开走 / 再点一下即取消）"
+                        AppLog.add("临时下车（卡片）→ 开（$mins 分钟，取自设置页时长）")
+                    } else {
+                        com.qinl.car.pub.InCarProbe.cancelTempAway("手动关闭（桌面卡片）")
+                        detail = "已关闭（恢复正常自动锁车）"
+                        AppLog.add("临时下车（卡片）→ 关")
+                    }
+                    com.qinl.car.pub.ActionFeedback.report(ctx, ACT_TEMP_AWAY, true, "开关", detail)
                     true
                 }
                 else -> false
@@ -1920,6 +2643,7 @@ class CarWidgetProvider : AppWidgetProvider() {
     // ── AppWidgetProvider 生命周期 ───────────────────────────────────────
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        try { ensureScreenReceiver(context) } catch (_: Throwable) {}
         for (id in appWidgetIds) {
             try { render(context, appWidgetManager, id) } catch (_: Throwable) {}
         }
@@ -1946,6 +2670,8 @@ class CarWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         try {
+            // ★ 3.24.41：任何一次卡片广播都顺手补挂屏幕接收器（进程重建后的自愈入口）
+            try { ensureScreenReceiver(context) } catch (_: Throwable) {}
             when (intent.action) {
                 ACTION_REFRESH -> refreshBrief(context)
                 ACTION_TOGGLE_TITLE -> {
@@ -1957,7 +2683,44 @@ class CarWidgetProvider : AppWidgetProvider() {
                 ACTION_CMD -> intent.getStringExtra(EXTRA_CMD)?.let {
                     handleCmdClick(context, it, intent.getIntExtra(EXTRA_SLOT, -1))
                 }
+                /* ★★★ 3.24.35（用户「桌面卡片手机亮屏 5 秒一次刷新」）：系统亮/灭屏广播
+                   （受保护广播，只有系统能发；exported=false 不受影响）。
+                   亮屏 → 缓存 ApplicationContext + 立即渲染一帧 + 启动 5 秒节拍；
+                   灭屏 → 停（息屏期间一条渲染都不跑，电量预算由此兜住）。 */
+                Intent.ACTION_SCREEN_ON -> screenOn(context.applicationContext)
+                Intent.ACTION_SCREEN_OFF -> screenOff()
             }
         } catch (_: Throwable) {}
     }
 }
+
+/**
+ * ★★★ 2026-11-20：4×3 入口（8 键版）。
+ *
+ * 独立 <receiver> + 独立 info xml（targetCellHeight=3），添加时就占 3 行，
+ * 不用再像 3.23.64 那样为了 8 键版把**所有卡片**的默认高度抬到 4×3。
+ * 版式恒为 8 键，不读设置页「版式」（那项只影响 4×2 入口）。
+ */
+class CarWidgetProvider4x3 : CarWidgetProvider()
+
+/**
+ * ★★★ 2026-11-20：4×1 入口（只有一排按钮）。
+ *
+ * 整张卡 4 颗控车键，没有标题 / 时间 / 车况 / 刷新钮（布局 car_widget_1row[_cls].xml）。
+ * 按钮功能取设置页「车控功能 1-4」，与 4×2 卡片共用同一份绑定。
+ */
+class CarWidgetProvider4x1 : CarWidgetProvider()
+
+/**
+ * ★★★ 3.24.71（用户 2026-11-21）：1×1 入口（一颗按钮）。
+ *
+ * 「用户添加一个就默认第一个按钮，添加两个就第一个按钮和第二个按钮。以此类推。」
+ *
+ * 一张卡只有一颗控车键，内容是设置页「车控功能」里的**第 N 颗** —— N 由这张卡在本机
+ * 1×1 实例中的序号决定（`slotIndexFor1x1`，按 widgetId 升序 ≈ 添加顺序）。
+ * 布局 car_widget_1x1[_cls].xml，渲染在 [CarWidgetProvider.buildViews] 末尾的 1×1 分支。
+ *
+ * ⚠ 删掉中间某个实例，后面的会前移（第 3 个变第 2 个）；超过槽位数按取模循环。
+ *    这是"按当前顺序分配"的必然结果 —— 不是记错绑定。
+ */
+class CarWidgetProvider1x1 : CarWidgetProvider()

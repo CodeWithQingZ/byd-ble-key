@@ -111,6 +111,9 @@ class WidgetSettingsActivity : AppCompatActivity() {
         // ① —— ⓹ 按钮防误触（★ 3.21.45：桌面卡片专属，与首页那个不通用）
         setupConfirmSection()
 
+        // ① —— ⓺ 亮屏自动刷新（★ 3.24.47：可选项，默认关闭）
+        setupScreenSection()
+
         // ② 车控功能 1..4
         buildSlotRows()
 
@@ -282,6 +285,59 @@ class WidgetSettingsActivity : AppCompatActivity() {
                     refreshPreview()
                     CarWidgetProvider.updateAll(this)
                     toast(if (on) "已开启：卡片按钮要点两下" else "已关闭：卡片按钮点一下直接执行")
+                }
+            } catch (_: Throwable) {}
+        }
+        sync()
+    }
+
+    /**
+     * ★★★ 3.24.47（用户 2026-11-19：「桌面卡片亮屏定时刷新。这个做成一个可选项，
+     *   默认关闭。这个按钮做在桌面卡片的设置里面」）。
+     *
+     * 只管一个布尔 `screen_refresh`，**默认 false**：
+     *   开 = 亮屏时卡片每 5 秒对一次数据（时间走字、有变化就重画），缓存超 1 分钟自己联网；
+     *   关 = 亮屏不动卡片，只在车况真推过来 / 手动点刷新时更新。
+     *
+     * 落盘后立刻调 [CarWidgetProvider.applyScreenRefresh]：
+     *   · 关 ⇒ 把已经排上的那一跳**当场撤掉**（不然最多还会再跳一次）；
+     *   · 开 ⇒ 若此刻正亮屏，马上补一帧，不用等下次亮屏。
+     */
+    private fun setupScreenSection() {
+        val defs = listOf(
+            R.id.wsScreenOff to false,
+            R.id.wsScreenOn to true,
+        )
+        fun sync() {
+            val cur = try { WidgetCfg.screenRefresh(this) } catch (_: Throwable) { false }
+            defs.forEach { (id, on) ->
+                try {
+                    findViewById<com.google.android.material.button.MaterialButton>(id).apply {
+                        val sel = cur == on
+                        // 与「卡片版式」「按钮防误触」同一套填充块观感
+                        cornerRadius = dp(18)
+                        strokeWidth = 0
+                        backgroundTintList = android.content.res.ColorStateList.valueOf(
+                            try { colorAttr(if (sel) R.attr.q_accent else R.attr.q_surface) }
+                            catch (_: Throwable) { android.graphics.Color.TRANSPARENT }
+                        )
+                        setTextColor(
+                            if (sel) android.graphics.Color.WHITE
+                            else try { colorAttr(R.attr.q_text_sub) }
+                            catch (_: Throwable) { android.graphics.Color.GRAY }
+                        )
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+        defs.forEach { (id, on) ->
+            try {
+                findViewById<com.google.android.material.button.MaterialButton>(id).setOnClickListener {
+                    WidgetCfg.setScreenRefresh(this, on)
+                    sync()
+                    try { CarWidgetProvider.applyScreenRefresh(this) } catch (_: Throwable) {}
+                    CarWidgetProvider.updateAll(this)
+                    toast(if (on) "已开启：亮屏时卡片会自动刷新" else "已关闭：亮屏不再自动刷新")
                 }
             } catch (_: Throwable) {}
         }
@@ -709,14 +765,35 @@ class WidgetSettingsActivity : AppCompatActivity() {
         view.findViewById<TextView>(R.id.pickTitle).text = "车控功能${index + 1}"
 
         // 条目列表（WidgetCfg.CATALOG 全量；当前选中项右侧显示勾）
+        /* ★★★ 3.24.22（用户 2026-11-17）：「把智能按钮排到上面，然后把智能按钮的功能分开，
+           排列到下面就是单个功能 —— 因为云端返回车况慢的时候，智能按钮的刷新太慢了，
+           会导致用户无法执行反向的功能」。
+           ⇒ 弹窗分两节：智能键（按车况自动翻方向）在上，固定方向键在下。
+             不重排 [WidgetCfg.CATALOG] 本身 —— SLOTS_DEF / byId 都依赖它的顺序，
+             在视图层排序最安全。 */
+        val ordered = WidgetCfg.CATALOG.filter { WidgetCfg.isSmart(it.id) } +
+            WidgetCfg.CATALOG.filterNot { WidgetCfg.isSmart(it.id) }
         val listBox = view.findViewById<LinearLayout>(R.id.pickList)
         val checks = mutableListOf<ImageView>()
         val syncChecks: () -> Unit = {
-            WidgetCfg.CATALOG.forEachIndexed { k, d ->
+            ordered.forEachIndexed { k, d ->
                 checks[k].visibility = if (d.id == sel) View.VISIBLE else View.INVISIBLE
             }
         }
-        WidgetCfg.CATALOG.forEachIndexed { idx, def ->
+        val addSection = { txt: String, first: Boolean ->
+            listBox.addView(TextView(this).apply {
+                text = txt
+                textSize = 12f
+                setTextColor(colorAttr(R.attr.q_text_sub))
+                setPadding(0, dp(if (first) 4 else 16), 0, dp(4))
+            })
+        }
+        ordered.forEachIndexed { idx, item ->
+            // 分节标题：智能键在前、固定方向键在后（见上面 3.24.22 的说明）
+            if (idx == 0) addSection("智能按钮 · 按车况自动翻方向", true)
+            if (idx > 0 && !WidgetCfg.isSmart(item.id) && WidgetCfg.isSmart(ordered[idx - 1].id)) {
+                addSection("单项功能 · 固定方向，不读车况", false)
+            }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -724,12 +801,60 @@ class WidgetSettingsActivity : AppCompatActivity() {
                 isFocusable = true
                 setPadding(0, dp(15), 0, dp(15))
             }
-            row.addView(TextView(this).apply {
-                text = def.label
-                setTextColor(colorAttr(R.attr.q_text))
-                textSize = 16f
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            /* ★★★ 3.24.01：条目里补「图标 + 智能角标」。
+               以前只有一行纯文字，用户看不出这个功能长什么样，也看不出它是不是
+               会自己按车况翻面的智能键 —— 现场反馈"分不清哪个是智能的"。 */
+            row.addView(ImageView(this).apply {
+                setImageResource(item.icon)
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(12) }
             })
+            /* ★★★ 3.24.17（用户 2026-11-17）：智能项补一行**两态说明**。
+               卡片上按钮写的是「点下去会做什么」（关车窗 / 车窗透气），
+               但用户在这个列表里选功能时只看得到「智能车窗」四个字，
+               根本不知道它点下去是关还是开 —— 只能靠图标猜。 */
+            val smartHint: String? = when {
+                item.id == "smart_lock" -> "已上锁 → 解锁　·　未上锁 → 上锁"
+                item.id == "smart_trunk" -> "后备箱开着 → 关　·　关着 → 开"
+                item.id == "smart_ac" -> "空调开着 → 关　·　关着 → 开"
+                item.id == "smart_start" -> "已上电 → 熄火　·　已熄火 → 启动"
+                item.id == "smart_window" -> "有窗开着 → 关窗　·　全关 → 透气"
+                // ★ 3.24.22：固定档标注「永远这个方向」，与智能键的区别写在条目里
+                item.id.startsWith("f_") -> "固定方向：每次点都是这个动作（不依赖车况刷新）"
+                else -> null
+            }
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(this@WidgetSettingsActivity).apply {
+                    text = item.label
+                    setTextColor(colorAttr(R.attr.q_text))
+                    textSize = 16f
+                })
+                if (smartHint != null) {
+                    addView(TextView(this@WidgetSettingsActivity).apply {
+                        text = smartHint
+                        textSize = 10.5f
+                        setTextColor(colorAttr(R.attr.q_text_sub))
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                }
+            })
+            if (WidgetCfg.isSmart(item.id)) {
+                row.addView(TextView(this).apply {
+                    text = "智能"
+                    textSize = 10f
+                    gravity = Gravity.CENTER
+                    setTextColor(colorAttr(R.attr.q_accent_on))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(8f)
+                        setColor(colorAttr(R.attr.q_accent))
+                    }
+                    setPadding(dp(7), dp(2), dp(7), dp(2))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { rightMargin = dp(10) }
+                })
+            }
             checks += ImageView(this).apply {
                 setImageResource(R.drawable.ic_w_check)
                 setColorFilter(colorAttr(R.attr.q_accent))
@@ -737,9 +862,9 @@ class WidgetSettingsActivity : AppCompatActivity() {
                 visibility = View.INVISIBLE
             }
             row.addView(checks.last())
-            row.setOnClickListener { sel = def.id; syncChecks() }
+            row.setOnClickListener { sel = item.id; syncChecks() }
             listBox.addView(row)
-            if (idx < WidgetCfg.CATALOG.size - 1) listBox.addView(divider())
+            if (idx < ordered.size - 1) listBox.addView(divider())
         }
         syncChecks()
 

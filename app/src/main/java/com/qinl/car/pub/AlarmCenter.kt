@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
  * ★★★ 客户需求（2026-10-29）：「报警要通知栏 + 首页警示」。
  *
  * 这是**报警**，不是「动作结果」——两者必须分开，混在一起就会毁掉任意一边：
- *   · [ActionFeedback]（渠道 `qinl_actions_v2`，IMPORTANCE_DEFAULT + `setSilent(true)` + 固定 id 3101）
+ *   · [ActionFeedback]（渠道 `qinl_actions_v3`，IMPORTANCE_DEFAULT + `setOnlyAlertOnce(true)` + 固定 id 3101）
  *     是"你刚点的那个按钮成没成"，一条盖一条、不响不震、3 秒后没人在意；
  *   · 报警是"出事了，你得看一眼"，需要响、需要留在通知栏、需要点得进去（这里用独立渠道 + 独立 id
  *     + contentIntent 跳首页）。
@@ -41,8 +41,15 @@ object AlarmCenter {
 
     /** 独立渠道：HIGH + 默认铃声提示音 + 长震动。**不要**跟动作反馈渠道混用。
      *  ★ 3.20.83：报警通知声音改走「铃声」通道（RingtoneManager.TYPE_RINGTONE / USAGE_NOTIFICATION_RINGTONE）。
-     *    渠道声音创建时定死、不可改，故升版渠道 ID（v1→v2）强制重建；旧 v1 在 ensureChannel 里顺手删掉。 */
-    const val CHANNEL_ID = "qinl_alarm_v2"
+     *    渠道声音创建时定死、不可改，故升版渠道 ID 强制重建；旧渠道在 ensureChannel 里顺手删掉。
+     *  ★★★ 3.24.76：v2 → v3。原因同 ActionFeedback —— 渠道 immutable，且 MIUI 把
+     *    「删了立刻重建同名渠道」当更新处理，lockscreenVisibility 一直没写进去。
+     *    另外把「是否振动」**编进渠道 id**（v3 / v3_nv）：原来靠 shouldVibrate() 不等就删建
+     *    同名渠道，每切一次振动就把锁屏可见性又弄丢一次。 */
+    const val CHANNEL_ID = "qinl_alarm_v3"
+
+    /** 同上，但**无振动**（用户把「锁车警告震动」关了就走这个渠道）。 */
+    const val CHANNEL_ID_NOVIB = "qinl_alarm_v3_nv"
 
     /**
      * ★ 3.20.51（用户：「报警提示跟全局静音走」）：静音渠道。
@@ -50,7 +57,10 @@ object AlarmCenter {
      * 所以"跟着全局静音开关走"只能双渠道切换：
      * 音效总开关开 → 原渠道（响）；关 → 这个静音渠道（同样 HIGH 弹横幅+振动，只是不响）。
      */
-    const val CHANNEL_MUTE_ID = "qinl_alarm_mute1"
+    const val CHANNEL_MUTE_ID = "qinl_alarm_mute2"
+
+    /** 旧报警渠道（v1/v2 + 旧静音 mute1）—— 建新渠道时一并清掉。 */
+    private val CHANNEL_ID_OLD = arrayOf("qinl_alarm_v1", "qinl_alarm_v2", "qinl_alarm_mute1")
 
     /** 固定 id：报警永远只有一条通知（新的覆盖旧的），不在通知栏堆一串历史。 */
     private const val NOTIFY_ID = 3201
@@ -103,6 +113,16 @@ object AlarmCenter {
     private fun isLockAlarm(key: String): Boolean =
         key == alarmKeyLockFailed || key == alarmKeyLockBlocked
 
+    /* ★★★ 3.24.41（用户「所有的自定义音效，能不能加入我们内置音效」）：
+       锁车报警这一路原来只认 filesDir 里的用户文件，内置音效库选了也用不上。
+       现在 `qinl_btnsnd/id.lock_alarm` 为 `builtin:<res>` 时同样生效。 */
+    private fun lockAlarmBuiltinRes(ctx: Context): String = try {
+        val id = ctx.getSharedPreferences("qinl_btnsnd", Context.MODE_PRIVATE)
+            .getString("id.$LOCK_ALARM_SND_ACT", "") ?: ""
+        if (id.startsWith(com.qinl.car.pub.ActionFeedback.BUILTIN_PREFIX))
+            id.substring(com.qinl.car.pub.ActionFeedback.BUILTIN_PREFIX.length) else ""
+    } catch (_: Throwable) { "" }
+
     /** 锁车报警自定义铃声开关（AdvancedConfig.notify.lockAlarmSoundEnable）。 */
     private fun lockAlarmSoundEnabled(ctx: Context): Boolean =
         try { com.qinl.car.pub.AdvancedConfig.bool("notify.lockAlarmSoundEnable") } catch (_: Throwable) { false }
@@ -115,9 +135,10 @@ object AlarmCenter {
     private fun globalSoundOn(ctx: Context): Boolean =
         try { com.qinl.car.pub.ActionFeedback.soundEnabled(ctx) } catch (_: Throwable) { true }
 
-    /** 这一声自定义铃声到底该不该响：开关开 + 文件存在 + 没被全局静音顶掉。 */
+    /** 这一声自定义铃声到底该不该响：开关开 + （文件存在 或 选了内置音效）+ 没被全局静音顶掉。 */
     private fun lockAlarmSoundOn(ctx: Context): Boolean =
-        globalSoundOn(ctx) && lockAlarmSoundEnabled(ctx) && lockAlarmSoundFile(ctx).isFile
+        globalSoundOn(ctx) && lockAlarmSoundEnabled(ctx) &&
+            (lockAlarmSoundFile(ctx).isFile || lockAlarmBuiltinRes(ctx).isNotEmpty())
 
     /** 正在播的锁车报警自定义音（再响一次前先掐掉上一次，免得两段叠在一起）。 */
     @Volatile private var lockAlarmMp: android.media.MediaPlayer? = null
@@ -137,8 +158,9 @@ object AlarmCenter {
      *   同步 prepare 会在主线程做 I/O + 解码器握手，选到大文件时直接卡 UI。
      */
     private fun playLockAlarmSound(ctx: Context) {
+        val builtin = lockAlarmBuiltinRes(ctx)
         val f = lockAlarmSoundFile(ctx)
-        if (!f.isFile || f.length() <= 0L) return
+        if (builtin.isEmpty() && (!f.isFile || f.length() <= 0L)) return
         cancelLockAlarmStop()
         try { lockAlarmMp?.let { runCatching { it.stop() }; runCatching { it.release() } } } catch (_: Throwable) {}
         lockAlarmMp = null
@@ -181,7 +203,15 @@ object AlarmCenter {
                 if (lockAlarmMp === p) lockAlarmMp = null
                 true
             }
-            mp.setDataSource(f.absolutePath)
+            if (builtin.isNotEmpty()) {
+                val rid = com.qinl.car.pub.ActionFeedback.builtinResId(ctx, builtin)
+                if (rid == 0) throw IllegalStateException("内置音效不存在：$builtin")
+                ctx.resources.openRawResourceFd(rid)?.use { afd ->
+                    mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                } ?: throw IllegalStateException("openRawResourceFd 为 null：$builtin")
+            } else {
+                mp.setDataSource(f.absolutePath)
+            }
             mp.prepareAsync()
         } catch (_: Throwable) {
             cancelLockAlarmStop()
@@ -256,10 +286,16 @@ object AlarmCenter {
             // ★ 2026-11-02：锁车报警自定义铃声开启且已选音效时，本通知走静音渠道（不响系统提示音），
             //   由 playLockAlarmSound 单独播自定义音，避免双响；通知照常弹 + 振动。
             val customLock = isLockAlarm(a.key) && lockAlarmSoundOn(ctx)
+            // ★ 3.24.76：振动选择编进渠道 id（见 CHANNEL_ID_NOVIB 注释）——
+            //   不再为了改振动去删建同名渠道，否则每切一次振动就把锁屏可见性弄丢一次。
+            val wantVib = try {
+                com.qinl.car.pub.AdvancedConfig.bool("notify.lockAlarmVibrate")
+            } catch (_: Throwable) { true }
             val chId = when {
                 customLock -> CHANNEL_MUTE_ID
                 muted -> CHANNEL_MUTE_ID
-                else -> CHANNEL_ID
+                wantVib -> CHANNEL_ID
+                else -> CHANNEL_ID_NOVIB
             }
             ensureChannel(ctx, nm, chId)
 
@@ -285,7 +321,10 @@ object AlarmCenter {
                 .setWhen(a.at)
                 .setAutoCancel(true)
                 .setContentIntent(openAppIntent(ctx))
-            if (silent) b.setSilent(true)   // 60 秒内同类重复：内容更新但不响铃
+            /* ★ 3.24.76：setOnlyAlertOnce 的语义就是「同一条 id 只提醒一次，后续只更新内容」，
+               正好等于原来 setSilent 想要的"60 秒内同类重复不响铃"，但不会被打成静默通知
+               （MIUI/HyperOS 会把静默通知在锁屏折叠）。 */
+            if (silent) b.setOnlyAlertOnce(true)
             // ★ 2026-11-02：minSdk=25，Android 7.1 没有通知渠道 —— ensureChannel() 直接 return，
             //   CHANNEL_MUTE_ID 那层"静音"根本不存在，通知会自己响一遍系统默认提示音，
             //   再叠上 playLockAlarmSound 的自定义音 = 双响。这里对 7.x 显式掐掉通知自带声音。
@@ -297,24 +336,28 @@ object AlarmCenter {
 
     private fun ensureChannel(ctx: Context, nm: NotificationManager, chId: String = CHANNEL_ID) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        // ★ 3.20.83：升版渠道后清掉旧版「车辆报警」渠道，避免系统设置里出现两条同名渠道。
-        if (chId == CHANNEL_ID) {
-            try { nm.deleteNotificationChannel("qinl_alarm_v1") } catch (_: Throwable) {}
+        // ★ 3.24.76：旧渠道（v1 / v2 / mute1）一次清干净，系统设置里不留同名脏项。
+        try { CHANNEL_ID_OLD.forEach { nm.deleteNotificationChannel(it) } } catch (_: Throwable) {}
+        /* ★ 3.24.76：**渠道已存在就不动**。
+           原来这里会因为 `shouldVibrate() != wantVib` 而删掉同名渠道重建 —— 那样每次切
+           「锁车警告震动」，都会让已固化的 lockscreenVisibility 再丢一次（MIUI 把"删了立刻
+           重建同名"当更新处理，immutable 属性不生效）。现在振动已经编进渠道 id（v3 / v3_nv），
+           两个渠道各自属性固定，谁都不用再删。 */
+        if (try { nm.getNotificationChannel(chId) } catch (_: Throwable) { null } != null) return
+        // 静音渠道仍然振动（它的语义只是"不响"）；无振动渠道 = 用户关掉了震动。
+        val vib = chId != CHANNEL_ID_NOVIB
+        val chName = when (chId) {
+            CHANNEL_ID -> "车辆报警"
+            CHANNEL_ID_NOVIB -> "车辆报警（无振动）"
+            else -> "车辆报警（静音）"
         }
-        // ★ 3.20.86（用户「锁车警告加入震动选择按钮」）：震动由 notify.lockAlarmVibrate 控制。
-        //   渠道 enableVibration 一旦创建不可改 —— 现状与开关不符就删了重建
-        //   （同一帧内 ensureChannel → delete/create → notify，用户无感）。
-        val wantVib = try { com.qinl.car.pub.AdvancedConfig.bool("notify.lockAlarmVibrate") } catch (_: Throwable) { true }
-        val existing = try { nm.getNotificationChannel(chId) } catch (_: Throwable) { null }
-        if (existing != null) {
-            if (existing.shouldVibrate() == wantVib) return
-            try { nm.deleteNotificationChannel(chId) } catch (_: Throwable) {}
-        }
-        val ch = NotificationChannel(chId, if (chId == CHANNEL_ID) "车辆报警" else "车辆报警（静音）", NotificationManager.IMPORTANCE_HIGH).apply {
+        val ch = NotificationChannel(chId, chName, NotificationManager.IMPORTANCE_HIGH).apply {
             description = "车没锁上、车门/后备箱没关好这类需要你看一眼的情况"
+            // ★ 3.24.80 注：系统保留字段，App 写不进（AOSP：Only modifiable by the system
+            //   and notification ranker），读回恒 -1000；锁屏可见看通知本体 + 系统开关。
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            enableVibration(wantVib)
-            if (wantVib) vibrationPattern = longArrayOf(0, 300, 160, 300)
+            enableVibration(vib)
+            if (vib) vibrationPattern = longArrayOf(0, 300, 160, 300)
             enableLights(true)
             setShowBadge(true)
             // ★ 3.20.83：报警通知声音走「铃声」通道（TYPE_RINGTONE + USAGE_NOTIFICATION_RINGTONE），

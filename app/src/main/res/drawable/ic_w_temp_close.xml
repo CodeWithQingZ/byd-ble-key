@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 临时下车「已开启」态图标：**车门 + ×** = 点它会关掉临停窗口。
+     ★ 3.24.02（用户 2026-11-16）：「如果已经是手动开启或此磁力开启状态，
+       显示关闭按钮，点击后关闭」。
+
+     ⚠ 为什么不用别的开关那套「透明圆环」（ic_w_*_off）：
+       经典风格的按钮是**大图标、没有文字**（布局里没有 w_btn_N_lab，见 btnLabIds），
+       圆环只能表达"现在开着"，表达不了"点它会关"。临时下车要的是后者 ——
+       和智能锁车同一个逻辑：画什么 = 点下去会变成什么。
+       所以这里直接画一个"关"（×），图标本身就把动作说清了。
+       霓虹风格下文字还会同时变成「关闭」，两种风格一致。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp" android:height="20dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- 车门 -->
+    <path
+        android:pathData="M5.2,4 L9.4,4 A1.4,1.4 0 0 1 10.8,5.4 L10.8,18.6 A1.4,1.4 0 0 1 9.4,20 L5.2,20 A1.4,1.4 0 0 1 3.8,18.6 L3.8,5.4 A1.4,1.4 0 0 1 5.2,4 Z"
+        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.6"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+    <!-- ×：点了就取消 -->
+    <path
+        android:pathData="M14.4,9.2 L19.8,14.6"
+        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.8"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path
+        android:pathData="M19.8,9.2 L14.4,14.6"
+        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.8"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+</vector>

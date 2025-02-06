@@ -658,6 +658,18 @@
                     android:src="@drawable/ic_w_unlock" />
 
                 <TextView
+                    android:id="@+id/w_btn_1_lab"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:textColor="@color/w_val"
+                    android:textSize="8sp"
+                    android:textStyle="bold" />
+
+                <TextView
                     android:id="@+id/w_btn_1_ask"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -684,6 +696,18 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_w_trunk" />
+
+                <TextView
+                    android:id="@+id/w_btn_2_lab"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:textColor="@color/w_val"
+                    android:textSize="8sp"
+                    android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/w_btn_2_ask"
@@ -714,6 +738,18 @@
                     android:src="@drawable/ic_w_ac" />
 
                 <TextView
+                    android:id="@+id/w_btn_3_lab"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:textColor="@color/w_val"
+                    android:textSize="8sp"
+                    android:textStyle="bold" />
+
+                <TextView
                     android:id="@+id/w_btn_3_ask"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -740,6 +776,18 @@
                     android:layout_height="20dp"
                     android:importantForAccessibility="no"
                     android:src="@drawable/ic_w_off" />
+
+                <TextView
+                    android:id="@+id/w_btn_4_lab"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:ellipsize="end"
+                    android:includeFontPadding="false"
+                    android:maxLines="1"
+                    android:textColor="@color/w_val"
+                    android:textSize="8sp"
+                    android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/w_btn_4_ask"

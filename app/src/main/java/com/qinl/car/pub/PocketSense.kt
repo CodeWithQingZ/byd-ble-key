@@ -1,10 +1,14 @@
 package com.qinl.car.pub
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -99,6 +103,9 @@ object PocketSense {
     private var proxSensor: Sensor? = null
     private var lightSensor: Sensor? = null
 
+    /** ★ 3.24.16：屏幕亮/灭广播。见 [registerScreenReceiver]。 */
+    private var screenRc: BroadcastReceiver? = null
+
     /** 只在 apply() 里存 applicationContext（不持有 Activity，不会泄漏）。 */
     @Volatile private var appCtx: Context? = null
 
@@ -152,6 +159,7 @@ object PocketSense {
         if (!started) return
         started = false
         try { sm?.unregisterListener(listener) } catch (_: Throwable) {}
+        unregisterScreenReceiver()
         h.removeCallbacks(commitTask)
         pendingWant = null
         proxAvailable = false
@@ -216,6 +224,18 @@ object PocketSense {
     fun offsetDb(): Int {
         if (!isAvailable()) return 0
         if (!inPocket) return 0
+        return configuredOffsetDb()
+    }
+
+    /**
+     * ★ 3.24.16：**"如果现在遮挡，会补多少"** —— 不看当前遮挡态。
+     *
+     * 为什么要单独一个：启动日志原来写 `"遮挡时阈值下移 " + offsetDb()`，而那一刻手机
+     * 还没进兜 ⇒ `offsetDb()` 恒 0 ⇒ 日志永远打印「遮挡时阈值下移 0dB」。
+     * 用户看到就是「口袋补偿根本没生效」，实际上遮挡后会补 8dB。日志说假话比不打还糟。
+     */
+    fun configuredOffsetDb(): Int {
+        if (!isAvailable()) return 0
         if (!AdvancedConfig.bool("pocket.enable")) return 0
         val fixed = AdvancedConfig.int("pocket.offsetDb")
         if (fixed > 0) return fixed.coerceIn(0, maxOffsetDb())
@@ -326,10 +346,59 @@ object PocketSense {
         }
         AppLog.add(
             "[口袋遮挡] ▶ 就绪｜源=" + (if (proxAvailable) "距离传感器" else "光感+息屏") +
-                "｜遮挡时阈值下移 " + offsetDb() + "dB（学习值=" + learnDb() +
-                "dB，0=未学习用默认 " + DEFAULT_OFFSET_DB + "dB）"
+                "｜遮挡时阈值下移 " + configuredOffsetDb() + "dB（学习值=" + learnDb() +
+                "dB，0=未学习用默认 " + DEFAULT_OFFSET_DB + "dB，上限 " + maxOffsetDb() + "dB）"
         )
+        registerScreenReceiver(ctx)
         schedule()
+    }
+
+    /**
+     * ★★★ 3.24.16（用户 2026-11-17）：「**口袋模式识别有问题**」的根因。
+     *
+     * 原来 [want] 里有一条硬条件「必须屏幕熄灭」，但**屏幕亮/灭这件事根本不会叫醒
+     * [schedule]** —— 只有距离/光感传感器的回调会。而距离传感器是 on-change 型：
+     * 一旦处于「被遮挡」状态就**不再产生新事件**。
+     *
+     * 于是真实路径变成：
+     *   手机亮屏拿在手里 → 塞进裤兜（传感器遮挡，回调一次，但此刻屏还亮 ⇒ want()=false）
+     *   → 屏幕自动熄灭（**没有任何回调**）⇒ schedule 永远不会被调用
+     *   ⇒ 补偿永远是 0dB，人揣着兜走到车边照样罚站。
+     * 反向同理：从兜里掏出来、屏幕亮起，也不会立刻解除补偿，要等下一次传感器事件。
+     *
+     * 修法：把屏幕状态变化接进 [schedule] —— 亮/灭各触发一次重新评估。
+     * 传感器本身仍然是主判据，这里只是补上"缺的那次叫醒"。
+     */
+    private fun registerScreenReceiver(ctx: Context) {
+        if (screenRc != null) return
+        try {
+            val rc = object : BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) {
+                    schedule()
+                }
+            }
+            val f = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(rc, f, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                ctx.registerReceiver(rc, f)
+            }
+            screenRc = rc
+        } catch (t: Throwable) {
+            AppLog.add("[口袋遮挡] 屏幕状态监听注册失败（口袋识别会滞后）：" +
+                (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun unregisterScreenReceiver() {
+        val rc = screenRc ?: return
+        screenRc = null
+        try { appCtx?.unregisterReceiver(rc) } catch (_: Throwable) {}
     }
 
     /** 当前是否"应该"处于遮挡态（还没过稳定期）。 */

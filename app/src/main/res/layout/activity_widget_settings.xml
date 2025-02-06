@@ -329,7 +329,11 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="简约版：去掉左边 5 个状态和右边胎压，中间四个车况放大横排。\n详情版：左边状态 + 中间四格 + 右边胎压（原来的样子）。\n8 键版：4×3 卡片，顶部横排状态胶囊 + 中间数据/车模/胎压 + 两排共 8 颗控车键。\n上面配好的数据格、车控按钮、背景、风格各版通用，切换不会丢。"
+                    android:text="这三项只影响 4×2 卡片；桌面上的 4×3（8 键）、4×1（只有按钮）是独立入口，各按自身的版式渲染。
+简约版：去掉左边 5 个状态和右边胎压，中间四个车况放大横排。
+详情版：左边状态 + 中间四格 + 右边胎压（原来的样子）。
+8 键版：两排共 8 颗控车键（4×2 卡片上会挤，建议直接用 4×3 入口）。
+上面配好的数据格、车控按钮、背景、风格各版通用，切换不会丢。"
                     android:textColor="?attr/q_text_muted"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -383,6 +387,62 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="开启后：点卡片上的按钮，第一下只是让它变亮并冒出「再点一次」，3 秒内再点同一颗才真的执行；超过 3 秒或去点了别的按钮，这一下就作废，什么都不会发。\n卡片上的控车键全部生效（4 键版 4 颗、8 键版 8 颗；走近解锁、临时下车这些本机开关也算）。\n和 App 首页那个「执行前确认」是两套，开这边不影响那边。"
+                    android:textColor="?attr/q_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- ②f 亮屏自动刷新（★★★ 3.24.47 用户 2026-11-19：「桌面卡片亮屏定时刷新。
+             这个做成一个可选项，默认关闭。这个按钮做在桌面卡片的设置里面」）
+             默认关：亮屏不挂 5 秒节拍、不联网。开启后才有 3.24.35 / 3.24.41 那套行为。 -->
+        <TextView style="@style/SectionHeader"
+            android:text="亮屏刷新" />
+
+        <com.google.android.material.card.MaterialCardView style="@style/QinLCardSection">
+
+            <LinearLayout
+                style="@style/QinLCardBody"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="亮屏自动刷新"
+                    android:textColor="?attr/q_text"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsScreenOff"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="关闭"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/wsScreenOn"
+                        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="开启"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="默认关闭。\n开启后：点亮屏幕时卡片会自己动 —— 每 5 秒对一次数据，时间走字、车况有变化就重画；缓存超过 1 分钟会自己联网拉一次车况。\n关闭后：亮屏不动卡片，只有车况真的推过来、或你手动点刷新才更新（更省电）。\n不管开还是关，控车之后的返回结果都会照常刷到卡片上。"
                     android:textColor="?attr/q_text_muted"
                     android:textSize="12sp" />
             </LinearLayout>

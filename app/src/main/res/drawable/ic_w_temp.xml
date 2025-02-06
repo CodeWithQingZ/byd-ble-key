@@ -1,20 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 临时下车图标（线条风格）：圆 + 暂停符号（= 暂停走近解锁/离开锁车），颜色见 w_ico_temp。
-     ★ 3.20.31 新增（用户：把临时下车加入桌面卡片自定义功能选项）。 -->
+<!-- 临时下车图标（线条风）：**车门 + 向外的箭头** = 人下车走开。
+     ★ 3.20.31 新增（用户：把临时下车加入桌面卡片自定义功能选项）。
+     ★ 3.24.02 重画：原来是「圆 + 暂停符号」，和开态的透明圆环撞形（环套环，
+       20dp 下就是两个圈），语义也不对（暂停 ≠ 下车）。现在换成门 + 箭头，
+       与「走近解锁」（人 + 信号弧）在形状层面完全不同。
+
+     配色见 @color/w_ico_temp（暖赭红）。开态版本 ic_w_temp_off 由
+     _gen_sw_ring.py 自动生成（外环 + 本体缩 76%），改形状只改这个文件。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="20dp" android:height="20dp"
     android:viewportWidth="24" android:viewportHeight="24">
+    <!-- 车门：竖长圆角矩形 -->
     <path
-        android:pathData="M3.8,12 a8.2,8.2 0 1 0 16.4,0 a8.2,8.2 0 1 0 -16.4,0"
+        android:pathData="M5.2,4 L9.4,4 A1.4,1.4 0 0 1 10.8,5.4 L10.8,18.6 A1.4,1.4 0 0 1 9.4,20 L5.2,20 A1.4,1.4 0 0 1 3.8,18.6 L3.8,5.4 A1.4,1.4 0 0 1 5.2,4 Z"
         android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.6"
         android:strokeLineCap="round" android:strokeLineJoin="round"
         android:fillColor="#00000000" />
+    <!-- 门把手 -->
     <path
-        android:pathData="M9.8,8.6 L9.8,15.4"
-        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.8"
+        android:pathData="M8.6,10.8 L8.6,13.2"
+        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.6"
+        android:strokeLineCap="round" android:fillColor="#00000000" />
+    <!-- 下车箭头：往右 -->
+    <path
+        android:pathData="M13.6,12 L20.2,12"
+        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.6"
         android:strokeLineCap="round" android:fillColor="#00000000" />
     <path
-        android:pathData="M14.2,8.6 L14.2,15.4"
-        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.8"
-        android:strokeLineCap="round" android:fillColor="#00000000" />
+        android:pathData="M17.6,9.2 L20.4,12 L17.6,14.8"
+        android:strokeColor="@color/w_ico_temp" android:strokeWidth="1.6"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
 </vector>

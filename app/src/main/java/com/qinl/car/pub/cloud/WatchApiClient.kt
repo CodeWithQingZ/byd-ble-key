@@ -59,6 +59,30 @@ class WatchApiClient(
         const val P_CONTROL = "watch/control/rc/remoteControl"
         const val P_CONTROL_RESULT = "watch/control/rc/remoteControlResult"
 
+        /* ★★★ 3.24.37：预约充电端点（用户「预约充电。账户登录的能用，扫码的肯定也能用。」）。
+           依据：BYD 海外 App（dilinkappoversea-eu）DEX 静态字符串实证 —— smartCharge 端点族
+           （saveOrUpdate / homePage / changeResult / changeChargeStatue）路径与国内账户域
+           **完全一致**（BYD-re 仓库 URLs.md）。watch 域其它 control 类端点也全走
+           watch/control/... 前缀 ⇒ 按同族规律补 watch/ 前缀直发。
+           watch 域是否真收这些请求未经实机验证 —— 云端不认时 business() 抛 WatchApiError，
+           上层如实报错当探测（与 CMD_TYPE 候选指令同一口径）。 */
+        const val P_SMART_SAVE = "watch/control/smartCharge/saveOrUpdate"
+        const val P_SMART_RESULT = "watch/control/smartCharge/changeResult"
+        const val P_SMART_HOME = "watch/control/smartCharge/homePage"
+
+        /* ★★★ 3.24.53（用户「我是扫码版本，要用扫码打通预约充电」）：
+           **上面三个 P_SMART_* 很可能云端根本没有。** 铁证 = 本机手表 app
+           `com.byd.revolution.watchkitapp 2.6.0 (470)`（正好就是本客户端模拟的版本，
+           WATCH_APP_VERSION=470）的 classes.dex 全量扫描：
+             · watch 域端点**只有 4 个**：getStatusNow / remoteAwakeRequest /
+               remoteControl / remoteControlResult（就是上面 P_STATUS_NOW 那一组）；
+             · `smartCharge` 0 次、`saveOrUpdate` 0 次、`homePage` 0 次；
+             · 中文串「预约」0 次、「预约充电」0 次（「充电」7 次、「空调」19 次）。
+           ⇒ 手表端**没有预约功能**，3.24.37 按"加个 watch/ 前缀"补的三个端点是推测，不是实证。
+           所以再补一个**只读**探针：rc 族已实证存在，按同族规律试列表接口。
+           它成不成都只影响日志，不影响页面主流程。 */
+        const val P_BOOKING_LIST = "watch/control/rc/getBookingList"
+
         const val WATCH_APP_VERSION = "470"
         const val WATCH_OS = "ANDROID"
 
@@ -210,8 +234,19 @@ class WatchApiClient(
         val res = unwrap(raw)
         val code = res.opt("code")
         if (code != null && code.toString().isNotEmpty() && code.toString() != "0") {
+            /* ★ 3.24.16：9002/9003 = 扫码线登录失效。光写日志不够 —— 用户看不到，
+               会以为云端还能用，而实际上锁车复核、自动解锁兜底全靠它。
+               这里登记给界面，由 WatchCloud.loginLostJson() 交给前端显示红条。 */
+            val cs = code.toString()
+            if (cs == "9002" || cs == "9003") {
+                try {
+                    com.qinl.car.pub.cloud.WatchCloud.markLoginLost(cs, res.optString("message"))
+                } catch (_: Throwable) {}
+            }
             throw WatchApiError("code=${code} message=${res.optString("message")}")
         }
+        /* ★ 3.24.16：任何一次成功响应都说明会话是好的 ⇒ 撤销登录失效提示（内部只在有过提示时动）。 */
+        try { com.qinl.car.pub.cloud.WatchCloud.clearLoginLost() } catch (_: Throwable) {}
         val rd = firstStr(res, listOf("respondData"))
         if (rd.isNullOrEmpty()) {
             // ★★★ 3.20.10：**无 respondData 时把原始响应记下来** —— 否则上层只拿到一个 `{}`，
@@ -440,6 +475,40 @@ class WatchApiClient(
         return business(post(P_AWAKE, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
     }
 
+    /* ★★★ 3.24.37：预约充电三端点（watch 域直发，字段与账户域 BydCar.saveChargingSchedule
+       同源：startChargeTime / endChargeTime / chargeWay / status / timeZone）。
+       响应形态未实机验证 —— saveOrUpdate 受理后若回了 requestSerial/uuid，上层拿它去
+       轮询 [smartChargeResult]（res=2 成功，同账户域判定）；没回串号则按受理上报。 */
+    fun smartChargeSave(vin: String, fields: Map<String, String>): JSONObject {
+        requireToken()
+        val inner = LinkedHashMap<String, String>()
+        inner["vin"] = vin
+        inner.putAll(fields)
+        return business(post(P_SMART_SAVE, loginBody(inner)), encryToken!!)
+    }
+
+    /** changeResult 轮询一条（requestSerial = saveOrUpdate 响应里的串号）。 */
+    fun smartChargeResult(vin: String, requestSerial: String): JSONObject {
+        requireToken()
+        return business(post(P_SMART_RESULT,
+            loginBody(linkedMapOf("vin" to vin, "requestSerial" to requestSerial))), encryToken!!)
+    }
+
+    /** 读预约充电计划 + 实时充电状态（homePage，smartChargeDto / smartJourneyDto）。 */
+    fun smartChargeHome(vin: String): JSONObject {
+        requireToken()
+        return business(post(P_SMART_HOME, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
+    }
+
+    /**
+     * ★ 3.24.53：**只读探针** —— watch 域有没有预约列表端点。
+     * 失败会把云端的 code/message 原样抛成 WatchApiError，上层记日志当探测结果。
+     */
+    fun bookingList(vin: String): JSONObject {
+        requireToken()
+        return business(post(P_BOOKING_LIST, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
+    }
+
     /**
      * ④ 下发云控。
      * @param commandType OPENDOOR(解锁) / LOCKDOOR(锁门) / CLOSEAIR(熄火)
@@ -491,8 +560,16 @@ class WatchApiClient(
         val res = unwrap(post(P_CONTROL_RESULT, loginBody(inner)))
         val code = res.opt("code")
         if (code != null && code.toString().isNotEmpty() && code.toString() != "0") {
+            // ★ 3.24.16：同一套登录失效登记（见 business()）
+            val cs = code.toString()
+            if (cs == "9002" || cs == "9003") {
+                try {
+                    com.qinl.car.pub.cloud.WatchCloud.markLoginLost(cs, res.optString("message"))
+                } catch (_: Throwable) {}
+            }
             throw WatchApiError("code=$code message=${res.optString("message")}")
         }
+        try { com.qinl.car.pub.cloud.WatchCloud.clearLoginLost() } catch (_: Throwable) {}
         val rd = firstStr(res, listOf("respondData")) ?: return ""
         return WatchCipher.aes256CbcDecryptBase64Key(rd, encryToken!!)
     }

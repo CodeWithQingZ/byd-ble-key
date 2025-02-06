@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 2026-11-20：4×1 入口（只有一排按钮）
+
+     用户：「4×1 的话就只显示按钮。」
+
+     ⇒ 高 1 格：整张卡只有 4 颗控车键，没有标题 / 时间 / 车况 / 刷新钮。
+       按钮功能取设置页「车控功能 1-4」，与 4×2 卡片共用同一份绑定。
+       布局 car_widget_1row.xml（霓虹）/ car_widget_1row_cls.xml（经典）。
+
+     高度按 1 格算：内容 = padding 10×2 + 按钮行 42 ≈ 62dp；HyperOS 4×1 实际约 74dp，
+     多出来的高度被按钮行（match_parent）吃掉，按钮更高更好点。 -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="250dp"
+    android:minHeight="62dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="1"
+    android:minResizeWidth="140dp"
+    android:minResizeHeight="56dp"
+    android:updatePeriodMillis="1800000"
+    android:initialLayout="@layout/car_widget_1row"
+    android:previewLayout="@layout/car_widget_1row"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    android:description="@string/widget_desc" />

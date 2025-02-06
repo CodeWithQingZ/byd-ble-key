@@ -8,16 +8,16 @@ import java.util.UUID
 /**
  * 比亚迪云 **业务层**：控车 + 车况 + 空调状态。
  *
- * 照抄服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
+ * 参照服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
  * 不是 2026-09-13 的旧稿 —— 两者在 `off` / 唤醒 / timeSpan 默认值上**不一致**，
  * 差异与取舍记录在 `byd_kotlin/移植蓝图.md` §4.2.1。
  *
  * ★ 本文件只做「拼报文 + 编排时序」，加密与传输全在 [BydCloud]。
- * ★ 每个 inner 的字段顺序都是**逐字照抄**的：字节序一变签名就错。
+ * ★ 每个 inner 的字段顺序都是**逐条参照**的：字节序一变签名就错。
  */
 internal object BydCar {
 
-    // ── 动作表（`byd_service.py:94`，逐字照抄）─────────────────────────
+    // ── 动作表（`byd_service.py:94`，逐条参照）─────────────────────────
     private val CMDS: Map<String, Pair<String, String?>> = mapOf(
         "lock" to ("LOCKDOOR" to "1005"),
         "unlock" to ("OPENDOOR" to "1006"),
@@ -28,7 +28,7 @@ internal object BydCar {
         "find" to ("FINDCAR" to "1007"),
         "windows" to ("CLOSEWINDOW" to "1026"),
         // ★★★ 3.16.30 修复：车窗透气（DOWNWINDOW）。
-        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud 实现），
+        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt:61），
         //   账户直连的 BydCar.CMDS 一直漏收 ⇒ 账号模式点「车窗透气」必抛
         //   `unknown_cmd 未知指令：air_vent`（3.16.29 全量日志里 100% 复现，非偶发）。
         //   动作名与 watch 域一致，云端不带 functionNo。
@@ -51,6 +51,10 @@ internal object BydCar {
         //   枚举值来自官方 App dex 的 RemoteCommand（pyBYD 同名），参数见 [seatParams]。
         "seat_climate" to ("VENTILATIONHEATING" to null),
     )
+
+    /** 只有这些码才算「这版接口/参数不被接受」→ 值得换下一套接口再试（预约充电 v3 → v1）。
+     *  其余（如 3=PIN 错、780=没填 PIN、283=要熄火）换接口也没用，直接抛。 */
+    private val RETRYABLE_CODES = setOf("", "2", "226", "230", "240", "242")
 
     /**
      */
@@ -99,7 +103,7 @@ internal object BydCar {
     // ★★★ 3.14.182（用户 2026-10-08 授权改法「A」）：PIN **10 分钟免密缓存**
     // ══════════════════════════════════════════════════════════════════════
     //
-    // ── 直接照抄官方（`BydControl / :301 / :945-950`，autokey 新版无壳）──
+    // ── 直接参照官方（`BydControl / :301 / :945-950`，autokey 新版无壳）──
     //     private static final long PIN_TTL_MS = 600000;
     //     private final boolean pinVerifiedRecently(String vin, String pin) {
     //         Long last = PIN_OK_CACHE.get(vin + "|" + md5Hex(pin));
@@ -165,7 +169,7 @@ internal object BydCar {
      *     已在 [com.qinl.car.pub.CloudLockChain.run] 里加**撞 283 自动退避重试**兜住。
      *
      *   （官方 `poll_attempts=10` 是"云端会给终态"前提下的值；我们这里**实测拿不到**，
-     *    照抄 8/10 只会让每一步都白等满 —— 这才是"慢"的根因。）
+     *    参照 8/10 只会让每一步都白等满 —— 这才是"慢"的根因。）
      */
     private val CONTROL_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.pollTimes")
     /** 轮询间隔：对齐官方 `poll_interval=1.5` 秒。 */
@@ -219,7 +223,7 @@ internal object BydCar {
         if (raw.isEmpty()) return null
         // ★★★ 3.14.184：**全角 → 半角归一化**。
         //   2026-10-08 查证：有用户「官方 App 同一 PIN 能过、我们回 code=16 操作密码错误」。
-        //   协议层已逐字对拍官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
+        //   协议层已逐条比对官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
         //   / trim 口径），没有任何差异 ⇒ 差异只可能在**用户实际输入的字符**上。
         //   最典型的一类：中文输入法在密码框里把数字打成**全角**（１２３４５６，U+FF11…）——
         //   肉眼看上去一模一样，但 md5 完全不同 ⇒ 云端永远判"密码错误"，
@@ -291,7 +295,7 @@ internal object BydCar {
      * 空调参数集（`controlParamsMap`）。
      *
      * ★★★ 3.21.93（用户 2026-11-10 实车：设 24℃、车上只到 22℃ + 日志报失败）：
-     *   **回到官方参考实现的 5 键集**。证据（`linshu分析-云端远控链路.md:192`，
+     *   **回到官方参考实现的 5 键集**。证据（`linshu分析-云端远控链路.md`，
      *   对应官方 APK `de`）：
      *
      *     `{"mainSettingTemp":t-16, "copilotSettingTemp":t-16, "cycleMode":2,
@@ -308,10 +312,40 @@ internal object BydCar {
      *        （`ac_final.py`）补了这三个，实证不但没解决循环，还让整包更容易被拒。
      *     ③ **温度 scale = ℃ - 16**（这个原本就对）。合法区间 **17–33℃** ——
      *        3.21.93 曾按 `de.java` 注释改成 16–30，与官方常量
-     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud）冲突，
+     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt:80）冲突，
      *        且用户 3.21.87 明确要求过 17–33。3.21.96 统一回 17–33，
      *        三个地方（前端滑条 / Params.from / 这里）不再各说各话。
      */
+    /**
+     * 车窗透气参数集（`controlParamsMap`）。
+     *
+     * ★★★ 3.24.68（2026-11-20 实测定案：云端受理但车不动）：
+     *   五个诊断片段（21:42:40 / 21:43:43 / 21:45:37 / 21:47:15 / 21:49:03）全都是
+     *   `云控 air_vent → 云端已受理（该通道不回执）：{}` + `车况未见变化（窗已关）`。
+     *   ⇒ 云端 code=0 只代表「收下了」，**不带参数就照样不执行**。
+     *
+     *   官方 APK `C1/b`（RemoteControlParams 组装）：
+     *   ```
+     *   if ("DOWNWINDOW".equals(str)) {
+     *       putIfAbsent("downWindowsYh", "5");   // 右后
+     *       putIfAbsent("downWindowsZh", "5");   // 左后
+     *       putIfAbsent("downWindowsZq", "5");   // 左前
+     *       putIfAbsent("downWindowsYq", "5");   // 右前
+     *   }
+     *   ```
+     *   四个窗各降「5」（官方口径就写死 "5"，是透气档，不是全降）。
+     *
+     *   ⚠ 官方请求体里**没有 functionNo**（`C1/b` 只有 commandPwd /
+     *   commandType / vin / controlParamsMap / source）—— 3.24.67 猜的 `1027` 已被这份
+     *   参考实现证伪，那条重试已删。
+     */
+    fun downWindowParams(): LinkedHashMap<String, Any?> = linkedMapOf(
+        "downWindowsZq" to "5",
+        "downWindowsYq" to "5",
+        "downWindowsZh" to "5",
+        "downWindowsYh" to "5",
+    )
+
     fun acParams(
         tempC: Double? = null,
         minutes: Int? = null,
@@ -371,7 +405,9 @@ internal object BydCar {
         val p = BydJson.obj(
             "mainHeat" to (o.mainHeat ?: 3).coerceIn(0, 3),
             "mainVentilation" to (o.mainVent ?: 0).coerceIn(0, 3),
-            "copilotHeat" to (o.copilotHeat ?: 3).coerceIn(0, 3),
+            /* ★ 3.24.54：副驾默认 3 = **关**，
+               每动一次主驾就把副驾关一次。改 0（不参与）。 */
+            "copilotHeat" to (o.copilotHeat ?: 0).coerceIn(0, 3),
             "copilotVentilation" to (o.copilotVent ?: 0).coerceIn(0, 3),
             "lrSeatHeatState" to (o.lrHeat ?: 0).coerceIn(0, 3),
             "lrSeatVentilationState" to (o.lrVent ?: 0).coerceIn(0, 3),
@@ -397,7 +433,7 @@ internal object BydCar {
         }
     }
 
-    // ── inner 构造（各端点逐字照抄，见蓝图 §4.9）───────────────────────
+    // ── inner 构造（各端点逐条参照，见蓝图 §4.9）───────────────────────
 
     /** 校验控车 PIN：`base(vin)` + `commandPwd` + `functionType`。 */
     fun buildVerifyPinInner(
@@ -438,7 +474,7 @@ internal object BydCar {
         //     · `BydControl`（buildControlEnvelope）：
         //         `linkedHashMap.put("commandPwd", str4)` —— **无条件 put**（字段必在）。
         //   ⇒ 官方口径 = 「PIN 空 → `commandPwd: ""`」，**不是**"省略这个字段"。
-        //   （改法 B 的原设想是"不放字段"；对拍官方后改成空串，语义等价但一字不差照抄官方。）
+        //   （改法 B 的原设想是"不放字段"；对拍官方后改成空串，语义等价但一字不差参照官方。）
         inner["commandPwd"] = pwd ?: ""
         inner["commandType"] = commandType
         if (!functionNo.isNullOrEmpty()) inner["functionNo"] = functionNo
@@ -580,6 +616,136 @@ internal object BydCar {
         //   现在受理照常返回，由 [pollControlResult] 轮询 `remoteControlResult` 拿终态：
         //   终态失败会抛、拿不到终态会如实标 "unconfirmed"，**不再凭空报成功**。
         return linkedMapOf("sent" to true, "serial" to serial, "resp" to r)
+    }
+
+    // ════════════════ ★★★ 3.24.36：智能充电 / 预约充电（账户域）══════════════════
+    //   pyBYD（github.com/jkaberg/pyBYD，海外域实车验证）同源协议，逐字段照搬：
+    //     · saveOrUpdate：startChargeTime / endChargeTime（"HH:MM" 或哨兵 "full"=充到满）
+    //       + chargeWay（"s" 单次 / "e" 每天 / "0,1,2,…" 周索引 0=周一）+ status（"1" 启用）
+    //       + timeZone（空串，官方抓包原样）；
+    //     · 受理 → changeResult 轮询（res: 1=进行中 2=成功终态 其它=失败终态）；
+    //     · homePage：读当前预约（smartChargeDto）。
+    //   ⚠ 与 remoteControl 不同：smartCharge 不带 commandPwd / commandType / functionNo
+    //    （pyBYD 抓包原样 —— 它不走控制链，无需 PIN）。
+    //   ⚠ 仅账户域可用（需账号密码）；扫码会话域无此端点 —— 前端须如实提示。
+
+    /** 预约充电的三代接口，按顺序试：v3（用户模拟器实测的现行写接口）→ v1（3.24.36 起一直能用的）。 */
+    private val CHARGE_API_FAMILIES = listOf(
+        Triple("v3", BydCloud.EP_SMART_CHARGE_SAVE3, BydCloud.EP_SMART_CHARGE_RESULT3),
+        Triple("v1", BydCloud.EP_SMART_CHARGE_SAVE, BydCloud.EP_SMART_CHARGE_RESULT),
+    )
+
+    /**
+     * 保存预约充电计划。res=2 终态成功；被拒（res≠1/2）抛错；轮询耗尽标 unconfirmed。
+     *
+     * ★★★ 3.24.52（用户「这个充电改了吗？」）：上一版把写接口从 v1 直接切到 v3，**没有回退** ——
+     *   万一这版云端不认 v3，原来能用的预约就废了。现在改成「v3 优先、协议类错误整套退回 v1」：
+     *   保存端点和轮询端点必须同族一起换（v3 的 serial 拿去 v1 查是查不到的）。
+     *   ⚠ 车端明确拒绝（`charge_rejected`）**不换族重发** —— 那是车真的不接受这个计划，
+     *     换接口重发只会把同一份错误计划发两遍。
+     */
+    suspend fun saveChargingSchedule(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        startHm: String, endHm: String, chargeWay: String, enabled: Boolean,
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        var first: BydException? = null
+        for ((tag, saveEp, resEp) in CHARGE_API_FAMILIES) {
+            try {
+                return saveChargingScheduleOn(http, config, session, vin, startHm, endHm, chargeWay,
+                    enabled, saveEp, resEp, tag, nowMs, randomHex)
+            } catch (e: BydException) {
+                if (first == null) first = e
+                if (e.code !in RETRYABLE_CODES) throw e
+                com.qinl.car.pub.AppLog.add("[预约充电] $tag 被拒（code=${e.code}）→ 换下一套接口重试")
+            }
+        }
+        throw first ?: BydException("charge_schedule", "", "预约充电保存失败")
+    }
+
+    private suspend fun saveChargingScheduleOn(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        startHm: String, endHm: String, chargeWay: String, enabled: Boolean,
+        saveEp: String, resEp: String, tag: String,
+        nowMs: Long, randomHex: String,
+    ): Map<String, Any?> {
+        val serial = newSerial()
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
+        inner["startChargeTime"] = startHm
+        inner["endChargeTime"] = endHm
+        inner["chargeWay"] = chargeWay
+        inner["status"] = if (enabled) "1" else "0"
+        inner["timeZone"] = ""
+        val r = BydCloud.postTokenJson(http, config, session, saveEp, inner, nowMs, nowMs)
+        /* 受理后轮询同族 changeResult（最多 6 轮 × 2s）。
+           ★ 3.24.51：res 为 null 不再当"被拒" —— 受理响应未必带 res，
+             拿 null 抛"被拒"会把「已下发、只是结果还没回」误报成失败。 */
+        var lastRes: Any? = null
+        for (i in 0 until 6) {
+            delay(2000L)
+            lastRes = chargeChangeResult(http, config, session, vin, serial, nowMs + (i + 1) * 2000L, resEp)
+            when (val code = (lastRes as? Number)?.toInt()) {
+                2 -> return linkedMapOf("sent" to true, "ok" to true, "serial" to serial,
+                    "resp" to r, "api" to tag)
+                1, null -> continue
+                else -> throw BydException(
+                    "charge_schedule", "charge_rejected",
+                    "预约充电下发被拒（res=$code）—— 车端/云端未接受该计划")
+            }
+        }
+        return linkedMapOf("sent" to true, "ok" to false, "unconfirmed" to true,
+            "serial" to serial, "lastRes" to lastRes, "resp" to r, "api" to tag)
+    }
+
+    /** changeResult 轮询一条（返回 res 值；云端没回 res 返回 null）。`resEp` 必须与保存端点同族。 */
+    private suspend fun chargeChangeResult(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        serial: String, nowMs: Long, resEp: String, randomHex: String = BydCloud.randomHex(),
+    ): Any? {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
+        val r = BydCloud.postTokenJson(http, config, session, resEp, inner, nowMs, nowMs)
+        return (r as? Map<*, *>)?.get("res")
+    }
+
+    /** 读预约充电计划 + 实时充电状态（homePage，smartChargeDto / smartJourneyDto 原样回传）。 */
+    suspend fun chargingHome(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = newSerial(), randomHex = randomHex)
+        val r = BydCloud.postTokenJson(http, config, session, BydCloud.EP_SMART_CHARGE_HOME, inner, nowMs, nowMs)
+        val m = r as? Map<*, *> ?: return linkedMapOf("raw" to (r?.toString() ?: ""))
+        @Suppress("UNCHECKED_CAST")
+        return m as Map<String, Any?>
+    }
+
+    /**
+     * ★★★ 3.24.51（用户 2026-11-19 模拟器实测）：**预约列表** —— `/control/rc/getBookingList`。
+     *
+     * 实测响应：`{"allowSetting":1,"configData":0,"listInfo":[]}`
+     *   · allowSetting=1 → 这辆车支持预约设置；
+     *   · listInfo 为空  → 当前没有预约记录。
+     * 与 [chargingHome]（homePage → smartChargeDto）不是同一个东西：
+     *   homePage 是「当前那一条计划」的快照，本接口是「列表 + 是否允许设置」。
+     * 账户域专用（rc 域与 getStatusNow 同族），扫码域没有。
+     */
+    suspend fun bookingList(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = newSerial(), randomHex = randomHex)
+        val r = BydCloud.postTokenJson(http, config, session, BydCloud.EP_BOOKING_LIST, inner, nowMs, nowMs)
+        @Suppress("UNCHECKED_CAST")
+        return (r as? Map<String, Any?>) ?: linkedMapOf("raw" to (r?.toString() ?: ""))
+    }
+
+    /** ★★★ 3.24.51：预约**受理结果列表** —— `/control/rc/getBookingResultList`（实测返回 `[]`）。 */
+    suspend fun bookingResultList(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
+    ): Any? {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = newSerial(), randomHex = randomHex)
+        return BydCloud.postTokenJson(http, config, session, BydCloud.EP_BOOKING_RESULT_LIST, inner, nowMs, nowMs)
     }
 
     /**
@@ -777,6 +943,8 @@ internal object BydCar {
                 options.windLevel, options.bookingId
             )
             "VENTILATIONHEATING" -> seatParams(options.seat)
+            // ★ 3.24.68：官方 DOWNWINDOW 必须带四个车窗字段，见 [downWindowParams]
+            "DOWNWINDOW" -> downWindowParams()
             else -> null
         }
 
@@ -889,7 +1057,7 @@ internal object BydCar {
         //       → 【直接】→ remoteControl 也回 240（`/control/rc/remoteControl`）
         //   而全库 `remoteAwakeRequest` 请求计数 = **0** —— 闪灯 `flash` 不在旧白名单里，
         //   我们**从来没发过唤醒**就直奔 remoteControl。这是目前查出的**唯一**一处
-        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐字对拍一致）。
+        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐条比对一致）。
         //
         //   ⚠ 唤醒失败**不阻塞**后续指令（[awake] 内部 try/catch 吞掉，照官方 `onAwakeError` 语义）。
         out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)
@@ -910,8 +1078,28 @@ internal object BydCar {
         out["result"] = if (name == "off") {
             powerOff(http, config, session, vin, pwd, serialSent, nowMs, randomHex)
         } else {
-            send(http, config, session, vin, pwd, commandType, functionNo, params,
-                serialSent, nowMs, randomHex)
+            try {
+                send(http, config, session, vin, pwd, commandType, functionNo, params,
+                    serialSent, nowMs, randomHex)
+            } catch (e: BydException) {
+                /* ★★★ 3.24.67 在这里试过「换 functionNo=1027 重发」，3.24.68 删除。
+                   参考实现 `C1/b` 证明官方云端控车请求体只有
+                   commandPwd / commandType / vin / controlParamsMap / source(+设备字段)，
+                   **没有 functionNo 这个概念**；`A1/b` 的 commandType 枚举里
+                   DOWNWINDOW 就是第 7 项，纯靠字符串区分。
+                   真正的病因是 controlParamsMap 少了四个 downWindows* 字段 —— 已在
+                   [downWindowParams] 补齐（3.24.68）。这里只剩「283 = 要熄火」的翻译。 */
+                if (name == "air_vent" && e.code == "283") {
+                    /* 云端明确要求「先熄火」。原文案是云端返回的 283 提示，用户看不出该怎么办，
+                       这里翻成可执行的一句 —— 不是"车不支持"，是这个动作的硬前置条件。 */
+                    throw BydException(
+                        e.code, e.endpoint,
+                        "车窗透气要求车辆处于「已熄火」状态（云端 code=283）—— 请先熄火，再点透气",
+                        e
+                    )
+                }
+                throw e
+            }
         }
 
         // 5) ★★★ 2026-10-02：受理之后**必须**轮询执行确认 —— 这就是「修好云端反馈」的核心一步。
@@ -1146,7 +1334,7 @@ internal object BydCar {
             }
             return null
         }
-        // ★ 两处都照抄 Python 的**原样语义**，包括它的"怪癖"：
+        // ★ 两处都参照 Python 的**原样语义**，包括它的"怪癖"：
         //   · locked：all(空) == true ⇒ 没有 doors 数据时结果是 **true**（原版如此，别"修"）
         //   · 字段筛选用的是 `"door" in k`（**区分大小写**），不是 lower() 后匹配
         val doors = (d["doors"] as? Map<*, *>)?.entries

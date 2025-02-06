@@ -10,6 +10,7 @@ import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
 import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp
 import com.byd.ble.channel.CarConditionStatus
 import com.qinl.car.pub.CredentialManager
+import com.qinl.car.pub.SimHooks
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -42,6 +43,14 @@ class BydBleSignClient private constructor(private val context: Context) {
          *   超时就如实报"未发送"，由调用方转云端，而不是另开第二条连接把车机踢死。
          */
         private const val DIRECT_READY_WAIT_MS = 6_000L
+
+        /* ★★★ 3.24.42（用户 2026-11-19「认证成没成功，我们自己不知道吗？等认证成功之后再发」）：
+           手动指令不再用"6 秒 / 阶梯秒数"这种拍脑袋的窗口 —— 认证成功与否链路自己会说：
+             · `Phase.LIVE` = 认证通过；
+             · `authFailStreak` = 连续失败；
+             · 静默保持 6 轮耗尽 = 链路判废。
+           判定全部收在 [BleDirectSession.awaitLiveForSend] —— 状态在那边才是真的。
+           ⚠ 自动解锁 / 联动链 / 门把手**不许**走这条等待：它们等不到就该立刻转云端。 */
 
         /**
          * ★★★ 3.20.42：写帧失败（链路刚断）后，等长连接**自己重连**的窗口。
@@ -105,7 +114,7 @@ class BydBleSignClient private constructor(private val context: Context) {
             nativeCodesCache?.let { return it }
             val a = try {
                 BydNativeBtBridge.getCommandCodes()
-                    .values.filter { it in 1..0xFF }.toSet().toIntArray()
+                    .values.filter { it in 1..0xFE }.toSet().toIntArray()
             } catch (_: Throwable) {
                 IntArray(0)
             }
@@ -656,8 +665,29 @@ class BydBleSignClient private constructor(private val context: Context) {
      *   判据仍然是「帧有没有交给蓝牙栈」（[BleDirectSession.sendCommandNoWait] 的返回值）。
      */
     @SuppressLint("MissingPermission")
-    suspend fun executeSignedCommand(targetMac: String, cmdCode: Int): Result<String> {
+    suspend fun executeSignedCommand(
+        targetMac: String,
+        cmdCode: Int,
+        /**
+         * ★ 3.24.42：**等认证成功再发**（默认 false = 老行为：固定 6 秒窗口）。
+         *   桌面小组件 / 锁屏卡 / 主界面手动点按 传 true；
+         *   自动解锁、联动链、门把手不传 —— 它们等不到就该立刻转云端。
+         */
+        awaitAuth: Boolean = false,
+    ): Result<String> {
         val tag = "[签名] cmd=0x%02x".format(cmdCode and 0xFF)
+        /* ★★★ sim 虚拟写帧（模拟器巡检专用，见 [SimHooks]）：自动解锁主链非 LIVE 时
+           走的就是本方法，模拟器上长连接起不来 ⇒ 必须在 ensureStarted 之前拦截伪造。 */
+        run {
+            val fo = SimHooks.frameOk()
+            if (fo != 0) {
+                val d = SimHooks.frameDelayMs()
+                if (d > 0) kotlinx.coroutines.delay(d)
+                com.qinl.car.pub.AppLog.add("$tag (sim) 模拟签名指令 → " + if (fo == 1) "成功" else "失败")
+                return if (fo == 1) Result.success("已发出（sim·不等回执）")
+                else Result.failure(Exception("(sim) 模拟写帧失败"))
+            }
+        }
         // ① 主长连接是唯一通道：没在跑就起起来（MAC 未绑定时它自己起不来，下面会如实失败）。
         try {
             BleDirectSession.ensureStarted(context)
@@ -679,7 +709,17 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   慢就慢在等这一步 —— 但到底是等了 200ms 还是等满 6000ms 才失败，日志里看不出来。
         //   现在等超过 500ms 就单独记一行，直接用来看「判定到发帧」的真实延迟分布。
         val waitT0 = System.currentTimeMillis()
-        val liveOk = awaitDirectLive(tag, DIRECT_READY_WAIT_MS)
+        val liveOk = if (awaitAuth) {
+            /* ★ 3.24.42：**等认证成功再发** —— 判据是链路状态，不是秒表。 */
+            if (!BleDirectSession.isLive()) {
+                com.qinl.car.pub.AppLog.add(
+                    "$tag 手动指令：等认证完成再写帧（当前 ${BleDirectSession.statusText()}）"
+                )
+            }
+            BleDirectSession.awaitLiveForSend()
+        } else {
+            awaitDirectLive(tag, DIRECT_READY_WAIT_MS)
+        }
         val waitedMs = System.currentTimeMillis() - waitT0
         if (waitedMs >= 500L) {
             com.qinl.car.pub.AppLog.add(
@@ -702,6 +742,16 @@ class BydBleSignClient private constructor(private val context: Context) {
         // 正确处理是**等它自己重连**再补发一次 —— 不是旁边再开一条连接。
         val err1 = first.exceptionOrNull()?.message ?: "未知"
         com.qinl.car.pub.AppLog.add("$tag 写帧失败（$err1）→ 等长连接重连后补发一次（仍为同一条连接）")
+        if (awaitAuth) {
+            // 手动链路：重连补发同样按状态等（不是拍 4 秒），认证判死才放弃
+            if (BleDirectSession.awaitLiveForSend(15_000L)) {
+                val second = BleDirectSession.sendCommandNoWait(cmdCode)
+                if (second.isSuccess) return Result.success("已发出（不等回执·重连后补发）")
+                val err2 = second.exceptionOrNull()?.message ?: "未知"
+                com.qinl.car.pub.AppLog.add("$tag 重连后补发仍失败（$err2）")
+            }
+            return Result.failure(Exception("蓝牙写帧失败（$err1），重连补发未成功"))
+        }
         if (awaitDirectLive("$tag 重连补发", RETRY_AFTER_DROP_WAIT_MS)) {
             val second = BleDirectSession.sendCommandNoWait(cmdCode)
             if (second.isSuccess) return Result.success("已发出（不等回执·重连后补发）")
@@ -737,6 +787,9 @@ class BydBleSignClient private constructor(private val context: Context) {
         }
         return BleDirectSession.isLive()
     }
+
+    // ★ 3.24.42：原「阶梯等待 4/6/8 秒」已删除 —— 按秒数猜认证要多久是错的方向。
+    //   现在靠链路自己的状态退出（见 BleDirectSession.awaitLiveForSend）。
 
     // ══════════════════════════════════════════════════════════════════════════
     // 老钥匙（legacy）**认车握手** —— 只做一件事：密码学证明「本机凭据能握上这台车机」。

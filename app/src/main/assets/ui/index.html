@@ -115,6 +115,20 @@
     <button class="ab-ack" id="abAck" type="button">知道了</button>
   </div>
 
+  <!-- ★★★ 3.24.16（用户 2026-11-17）：**扫码线登录失效常驻提示**。
+       为什么必须露在界面上：老钥匙车 hasDk=false、没有 0x3D 回执 ⇒
+         · 「锁没锁上」只能靠云端复核；
+         · 自动解锁蓝牙失败的兜底也走云端。
+       云端登录一失效，这两条同时变哑，而界面上原本完全看不出来 ——
+       用户只会觉得"蓝牙不好使、老罚站"，永远想不到是云端掉线。
+       数据源 = 原生 WatchCloud.loginLostJson()（code=9002/9003 时登记）。
+       底部悬浮，不占布局、不遮挡报警条；用户点 × 可关（本次会话内不再弹）。 -->
+  <div class="cloud-lost-bar" id="cloudLostBar" hidden>
+    <div class="clb-ico">☁</div>
+    <div class="clb-txt" id="cloudLostTxt"></div>
+    <button class="clb-x" id="cloudLostX" type="button" title="本次不再提示">×</button>
+  </div>
+
 
 
   <main class="content" id="content">
@@ -467,7 +481,9 @@
 
                  class="range" aria-label="空调温度">
 
-          <div class="ac-temp-min"><span>16℃</span><span>30℃</span></div>
+          <!-- ★ 3.24.22：刻度必须跟滑条的 min/max 一致（滑条是 17~33）。
+               原来写 16℃ / 30℃，用户一眼就看出「滑到头是 33，下面却标 30」。 -->
+          <div class="ac-temp-min"><span>17℃</span><span>33℃</span></div>
 
         </div>
 
@@ -664,11 +680,9 @@
 
         <div class="kv" id="kvTrunk"><span class="kv-k">后备箱</span><span class="kv-v">--</span></div>
 
-        <!-- ★ 3.15.30：天窗 / 前备箱 —— 实测字段都在，以前没解析。有值才显示，没有整行隐藏。 -->
+        <!-- ★ 3.15.30：天窗 —— 实测字段都在，以前没解析。有值才显示，没有整行隐藏。 -->
 
         <div class="kv" id="kvSkylight" style="display:none"><span class="kv-k">天窗</span><span class="kv-v">--</span></div>
-
-        <div class="kv" id="kvForehold" style="display:none"><span class="kv-k">前备箱</span><span class="kv-v">--</span></div>
 
         <!-- ★★★ 3.14.37：新增「启动状态」—— 服务端 brief.engine_on 一直都有，
 
@@ -762,9 +776,8 @@
 
             <span class="lg lg-sig"><i></i>判定曲线</span>
 
-            <!-- ★★★ 3.16.22（用户）：开启「趋势解锁」后，解锁不再看这条进入阈值线 ⇒ 图例整条隐藏
-
-                 （由 app.js 回显时控制 display）。id 供 JS 定位。 -->
+            <!-- ★★★ 3.24.05：进入阈值线**恒画**（趋势解锁已整体删除，图例不再有隐藏逻辑）。
+                 id 保留供 app.js 显式置显示。 -->
 
             <span class="lg lg-enter" id="lgEnter"><i></i>进入阈值</span>
 
@@ -978,6 +991,17 @@
 
             <span class="switch" id="swNear"><i></i></span></div>
 
+          <!-- ★★★ 3.24.36（用户）：走近解锁单独纯云端 —— 只管自动解锁这一件事，不影响手动控车。
+               与扫码授权页的「纯云端指令」总开关是叠加关系：任一开启，自动解锁就不碰蓝牙。 -->
+          <div class="kv switch-row"><span class="kv-k">解锁走云端</span>
+
+            <span class="switch" id="swNearCloud"><i></i></span></div>
+
+          <div class="hint" id="nearCloudHint">
+            <b>开</b> = 走近解锁只走云端下发，不碰蓝牙。默认关。
+
+          </div>
+
           <!-- ★★★ 3.20.95（用户 2026-11-04）：「这三个只应该放出来一个 就是云端解锁兜底
                做成开关的形式 应该放到自动靠近解锁下面」。
                ble.unlockCloudFallback = 自动解锁时蓝牙帧确定没发出去（车没收到）→ 云端补发一次。
@@ -1068,6 +1092,16 @@
                  · 开空调 = 0x03（蓝牙失败可回落云端）。
                  ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
                    所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
+          <!-- ★★★ 3.24.13（用户 2026-11-17）：「在拉门上电这个标签上方加一个解锁上电，
+               和拉门上电**只能二选一**；上电方式**复用拉门上电里面的配置**。」
+
+               ⇒ 这一行只是把触发点从「拉门」换成「解锁」：
+                 · 开一个，原生自动关掉另一个（BleRuntime.setUnlockStart / setDoorStart）；
+                 · 发什么（上电 0x02 / 开空调 0x03）和走哪条（蓝牙车况 / 云端车况）
+                   完全用下面那两行，不另立一套配置。 -->
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">解锁自动上电</span>
+            <span class="switch" id="swUnlockStart"><i></i></span></div>
+
           <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
 
             <span class="switch" id="swDoorStart"><i></i></span></div>
@@ -1130,6 +1164,34 @@
 <div class="kv switch-row"><span class="kv-k">离开自动锁车</span>
 
             <span class="switch" id="swFar"><i></i></span></div>
+
+          <!-- ★★★ 3.24.36（用户）：离开锁车单独纯云端 —— 只管自动锁车这一件事，不影响手动控车。
+               与扫码授权页的「纯云端指令」总开关是叠加关系：任一开启，自动锁车就不碰蓝牙。 -->
+          <div class="kv switch-row"><span class="kv-k">锁车走云端</span>
+
+            <span class="switch" id="swFarCloud"><i></i></span></div>
+
+          <div class="hint" id="farCloudHint">
+            <b>开</b> = 离开自动锁车只走云端下发（含锁车联动），不碰蓝牙。默认关。
+
+          </div>
+
+          <!-- ★★★ 3.24.82（用户 2026-11-21）：WiFi 补锁。
+               需求来自抖音评论：「连上 wifi 之后，如果还没锁车且已熄火就补锁车，
+               这样可以在锁车失败回家或者到公司之后马上补上锁车」。
+               ⚠ 匹配口径**不另做一套**：用户在「WiFi 停扫」里配的是什么，这里就用什么
+                 （任意 WiFi / 那几个特定 SSID）。所以文案必须把这句话说出来，
+                 否则用户会以为这里还要再选一次 WiFi。 -->
+          <div class="kv switch-row"><span class="kv-k">WiFi 补锁</span>
+
+            <span class="switch" id="swWifiRelock"><i></i></span></div>
+
+          <div class="hint" id="wifiRelockHint">
+            <b>开</b> = 连上「WiFi 停扫」里配的那个 WiFi（配的是任意 WiFi 就按任意 WiFi）后查一次车况：
+            车<b>没锁</b>且<b>已熄火</b> → 自动补发一次锁车。车门/后备箱没关好时只提醒、不硬锁。
+            WiFi 掉线重连不会重复补（10 分钟内一次）。<b>「离开自动锁车」关着时不补</b>（补锁只是它的补丁）。默认关。
+
+          </div>
 
            <div id="farSub">
 
@@ -1374,17 +1436,33 @@
 
         <div class="card">
           <div class="sec-inline">WiFi 停采<span class="chan-tag ghost" id="tagWifiCnt">1</span></div>
-          <!-- ★★★ 3.23.97（用户 2026-11-16）：「能不能做一个开关，打开就是不限制 WiFi 名，
-               只检测是不是连接了 WiFi，这样就不用获取定位权限了；关闭就是现在的模式，默认关闭。」
-               ⇒ 打开后走 NetworkCapabilities 单一判据，完全不碰 SSID，也就不碰位置敏感字段。 -->
+          <!-- ★★★ 3.23.97（用户）→ 3.24.32 修订：任意模式从「只看连接」升级为
+               「连接 + 信号门槛」：只读信号值、不读名字（信号值不是位置敏感字段，
+               免定位权限）；门槛与名单模式共用「WiFi 停扫信号门槛」。
+               名单模式要读名字，才需要定位权限。 -->
           <div class="kv switch-row"><span class="kv-k">不限 WiFi 名（只看是否连着 WiFi）</span>
             <span class="switch" id="swBgWifiAny"><i></i></span>
             <span class="qmark" id="qBgWifiAny">?</span></div>
-          <div class="hint" id="wifiAnyHint" style="display:none;margin:2px 0 8px">
-            只判断「有没有连着 WiFi」，不读名字、不比对场景 —— 安卓 12 及以上就不再需要定位权限。
-            代价：连公司 WiFi、连热点、连别人家 WiFi 都会被当成「到家」，一样停扫。
+          <!-- ★★★ 3.24.65（用户 2026-11-20）：「如果能（设信号值），打开这个按钮的时候让用户输入。」
+               不限名字模式判的就是下面这个门槛（真值 = AdvancedConfig `bgstop.wifiRssi`），
+               与场景卡里「每条场景自己的门槛」是两套，互不覆盖。
+               旧版把唯一的输入框放在场景卡里，开关一开就被 paintWifiAny 一起藏掉 ⇒
+               耗电分析写着「门槛 -80 / 退出 -85」，界面上却找不到能改的地方。 -->
+          <div class="scene-m" id="wifiAnyThrRow" style="display:none;margin:2px 0 0">
+            <span class="scene-k">信号门槛</span>
+            <input class="scene-thr" id="bgWifiRssiIn" type="text" inputmode="numeric"
+                   autocomplete="off" maxlength="4" value="-70">
+            <span class="scene-u">dBm</span>
+            <span class="scene-cur" id="wifiAnyExitVal" style="color:var(--muted)">退出 -75</span>
           </div>
-          <div class="hint" id="wifiSceneHint">连上所选 WiFi 且信号达到该场景门槛就停扫。家里 / 公司各设各的门槛，互不干扰。</div>
+          <div class="hint" id="wifiAnyHint" style="display:none;margin:2px 0 8px">
+            不读 WiFi 名字、不比对场景，全程不需要定位权限。连着任意 WiFi 且信号不弱于
+            <b>上面这个门槛</b>就停扫；已经在停扫时要掉到「门槛 −5dB」以下才恢复（防门口反复启停）。
+            信号读不到就照常扫描，自己手机开热点不会被误判成连了 WiFi。
+            注意：家里 WiFi 信号能覆盖到门口的话，这个模式在门口也会停扫 —— 若车就停门口，
+            把门槛调到 -80 或更低，或改用名单模式只认家里的 WiFi。
+          </div>
+          <div class="hint" id="wifiSceneHint">连上所选 WiFi 且信号达到该场景门槛就停扫。家里 / 公司各设各的门槛，互不干扰；没选 WiFi 的那条不参与判定，也不会显示门槛。</div>
           <div id="wifiSceneList" class="scenelist"></div>
           <div class="ble-actions" id="wifiSceneActions" style="margin-top:10px">
             <button class="btn btn-ghost" id="btnAddWifi">＋ 添加 WiFi 场景</button>
@@ -1464,6 +1542,19 @@
           <!-- 3.23.66：磁力触发的诊断行 —— 把原生读到的四个开关值直接摆出来，点完开关一眼能看出是原生没写进去还是界面没刷新。 -->
           <div class="hint" id="magDiag" style="margin-top:8px;font-size:11px;opacity:.75">原生读取：--</div>
           </div>
+
+          <!-- ★★★ 3.24.72（用户 2026-11-21「磁力解锁上锁这个标签中加一个蓝牙信号值」）：
+               上面那个数管「磁铁动得多厉害」，这一行管「离车够不够近」——
+               两个都过，手势才真的执行。
+               起因：群友小白车外较远（-91 / -95 dBm），裤兜挂扣上的磁铁扫过手机就误解锁；
+               车机 BLE 在几十米外照样连着，只靠「蓝牙连着」挡不住。
+               默认 -75 dBm：正常贴车门 -50~-65，不误伤；弱于它判「人不在车边」→ 不动作。
+               ⚠ 磁力读数无样本时放行（没数据不否决用户的手势）。 -->
+          <div class="kv kv-th" id="magTrigRssiRow" style="display:none">
+            <span class="kv-k">信号门槛</span>
+            <input class="tune-input" id="inMagTrigRssi" type="number" inputmode="numeric" min="-100" max="-40" step="1" value="-75">
+            <span class="unit">dBm</span>
+          </div>
           <!-- ★ 3.23.92：实时跳变量。填的是一个看不见的量，必须让用户能当场对照 ——
                磕一下看它冲到多少，就知道门槛该填多少（参考：磕碰 800~2000，转手机 <100）。 -->
           <div class="hint" id="magJumpNow" style="margin-top:6px;font-size:11px;opacity:.8">当前 200ms 跳变：-- μT</div>
@@ -1499,6 +1590,18 @@
             <span class="unit">分</span>
           </div>
 
+          <!-- ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
+               通知与音效互相独立：通知管"看得见"，音效管"听得见"，各有一个开关/入口。 -->
+          <div class="kv switch-row"><span class="kv-k">通知栏提醒</span>
+            <span class="switch on" id="swTempNotify"><i></i></span></div>
+
+          <div class="bgstop-v" id="tempAwaySndHint">进 / 出提示音：未选择（不响）</div>
+
+          <div class="kv"><span class="kv-k">选择提示音</span>
+            <button class="btn-mini" id="btnTempAwaySndPick">选择音效</button></div>
+
+          <div class="tune-tip">进入、退出「临时下车」时各播一次这段音；不选就一声不响（不会用控车成功音顶替）。通知栏那条常驻提示由上面的开关单独控制。</div>
+
           <div class="ble-actions" style="margin-top:8px">
             <button class="btn btn-primary" id="btnIpTempOn">立即进入</button>
             <button class="btn btn-ghost" id="btnIpTempOff">结束</button>
@@ -1517,8 +1620,9 @@
           <div class="hint"><b>可加多个信标</b>，每个单独设：<br>
             · <b>装在哪</b> —— 车内 / 车外；<br>
             · <b>信号门槛</b> —— RSSI 达到多少算"贴着它"；<br>
-            · <b>命中后</b> —— 抑制（判在车内 ⇒ 不自动解锁/锁车）或 增强（判在车外 ⇒ 强制放行）。<br>
-            增强优先于抑制；车外信标优先于车内信标。</div>
+            · <b>命中后</b> —— 抑制（判在车内 ⇒ 不自动解锁/锁车）或 增强（独立的解锁腿：≥ 门槛就解锁）。<br>
+            <b>增强</b>是"多一条腿"：原车发射器在车上一处，车身会挡住它 —— 补一台放车尾/盲区，
+            从那个方向走来也能解；绕车一圈时两条腿互相兜底，不会误锁。</div>
           <div id="bcnList" class="scenelist" style="margin-top:10px"></div>
           <!-- ★ 3.23.28：判据扫描是**常驻**的（配了信标就一直扫），跟下面这颗「开始扫描」
                只是"找设备用"的临时扫描不是一回事。这里如实显示，省得再猜"到底在不在跑"。 -->
@@ -1526,6 +1630,15 @@
           <div class="ble-actions" style="margin-top:10px">
             <button class="btn btn-primary" id="btnIpScan">开始扫描</button>
             <button class="btn btn-ghost" id="btnIpClear">清空全部信标</button>
+          </div>
+          <!-- ★★★ 3.24.62：扫描统计与错误显示位。
+               旧版这里什么都没有，扫不到时用户和我们只能猜 —— 分不清
+               「扫描没跑起来」还是「跑起来了但设备没在发」。 -->
+          <div class="hint" id="ipScanHint" style="margin-top:6px"></div>
+          <div class="hint" id="ipScanTip">
+            <b>扫不到？</b>① 确认信标已插电（USB 供电，拔掉就停）；<br>
+            ② 广播间隔设 <b>02~0A</b>（100~500ms）—— 设成 <b>C8</b>（10 秒）时，扫 10 秒才收到 1 帧；<br>
+            ③ 发射功率至少 <b>3</b>（0dBm）—— <b>1</b> 是 -23dBm，隔着车门基本收不到。
           </div>
           <div id="ipList" class="scenelist" style="margin-top:10px"><div class="empty">未开始扫描</div></div>
         </div>
@@ -1571,7 +1684,11 @@
 
         <div class="card stat">
 
-          <div class="stat-v" id="stConsume">--</div>
+          <!-- ★★★ 3.24.18（用户 2026-11-17：「这个显示有问题 和其他卡片不一样」）：
+               原来把云端原样串（「19.8度/百公里」）整坨塞进 .stat-v，26px 放不下 ⇒
+               降字号 + 省略号 ⇒ 屏幕上只剩「19.8度/百…」，和旁边「9876 km」完全两个样子。
+               现在与另三卡同构：<span>纯数字</span><em>单位</em>。 -->
+          <div class="stat-v"><span id="stConsume">--</span><em id="stConsumeU"></em></div>
 
           <div class="stat-k">平均能耗</div>
 
@@ -1730,6 +1847,18 @@
           <button class="btn btn-primary" id="btnKeySync" style="flex:2;min-width:0">🔑 扫码授权钥匙</button>
 
           <button class="btn btn-danger" id="btnWqRemove" style="flex:1;min-width:0;padding-left:4px;padding-right:4px">移除授权</button>
+
+        </div>
+
+        <!-- ★★★ 3.24.36（用户）：纯云端指令总开关 —— 默认关。开启后所有控车指令（含自动功能）
+             全部走云端下发，一个蓝牙帧都不发。单独的自动解锁/锁车纯云端开关在
+             「蓝牙 → 走近解锁 / 离开锁车」页里。 -->
+        <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">纯云端指令</span>
+
+            <span class="switch" id="swPureCloud"><i></i></span></div>
+
+        <div class="hint" id="pureCloudHint">
+          <b>开</b> = 所有控车指令全部走云端（含走近解锁、离开锁车、拉门上电等自动功能），不再尝试蓝牙直连。默认关。
 
         </div>
 
@@ -2008,11 +2137,12 @@
         <div class="hint">最近 200 条控车记录（含蓝牙 / 云端、成功失败、耗时）。</div>
 
         <!-- ★ 3.16.90（用户）：蓝牙控制与云端兜底的日志分开看 —— 顶部筛选 -->
+        <!-- ★ 3.24.70（用户 2026-11-21）：「未执行的不再显示到示波器和控制日志中，
+             只保留在诊断日志中」⇒ 「未执行」筛选已删除（数据侧也不再落台账） -->
         <div class="seg-row" id="cmdLogFilterRow" style="margin:6px 0 8px">
           <button class="seg-btn on" data-clf="all">全部</button>
           <button class="seg-btn" data-clf="ble">蓝牙</button>
           <button class="seg-btn" data-clf="cloud">云端</button>
-          <button class="seg-btn" data-clf="skip">未执行</button>
         </div>
         <div class="cmdlog" id="cmdLogList"></div>
 
@@ -2176,6 +2306,22 @@
 
         <div class="kv" id="keepNotif"><span class="kv-k">通知权限（息屏）</span><span class="kv-v">--</span></div>
 
+        <!-- ★★★ 3.24.76（用户 2026-11-21：「所有通知…为什么还是锁屏界面显示不了？」）：
+
+             「通知权限」只是第一层。锁屏上要真看得见，还要：
+
+               ① 该通知所属**渠道**的 lockscreenVisibility 是 PUBLIC（渠道属性创建后不可改，
+
+                  被系统/用户改坏就只能换渠道 id —— 本版四个渠道全部升了版）；
+
+               ② 系统「锁屏通知」总开关允许显示（Settings.Secure.lock_screen_show_notifications）。
+
+             这一行就是把 ①② 的真实读数摊出来；旁边那颗按钮直达**渠道详情页** ——
+
+             小米/红米上「锁屏通知」开关就在那一页里，应用通知页是找不到的。 -->
+
+        <div class="kv" id="keepLock"><span class="kv-k">锁屏通知</span><span class="kv-v">--</span></div>
+
         <!-- ★★★ 3.14.174（用户：「部分用户反馈后台保活不住，华为用户居多」）：**开机自启**这一项。
 
              华为 / 荣耀「应用启动管理」的三个开关（允许自启动 / 关联启动 / 后台活动）
@@ -2206,9 +2352,12 @@
 
           <button class="btn btn-ghost" id="btnNotifPerm">通知权限</button>
 
+          <!-- ★ 3.24.76：直达渠道详情页（小米的「锁屏通知」开关在这一页） -->
+          <button class="btn btn-ghost" id="btnLockNotif">锁屏通知设置</button>
+
           <button class="btn btn-ghost" id="btnOpenAutoStart">打开启动管理</button>
 
-          <!-- ★★★ 3.16.62：**无障碍保活**（照抄 DriveLinkPro v1.4.1 的核心手段）。
+          <!-- ★★★ 3.16.62：**无障碍保活**（参照 DriveLinkPro v1.4.1 的核心手段）。
 
                这是目前唯一一条「进程被杀后由**系统主动重启**」的通道 ——
 
@@ -2247,31 +2396,33 @@
              作者拿到日志也能一眼判断保活链有没有在工作。 -->
 
         <!-- ★★★ 3.16.86（用户 2026-10-22）：「低频扫描 做成保活设置里可选项」。
-             纯直连后（3.16.70 起）已绑定车机时广播扫描整条停掉 —— 省电，但进程在息屏期
-             没有任何硬件事件喂它，容易被系统判定为空闲并冻结（靠近解锁第一帧变慢）。
-             打开本项 = 保留一路低频扫描当「喂活源」，**不改判定源**。默认关。
 
-             ★★★ 3.23.99（用户 2026-11-16「A 然后 把ble5强制开」）：
-             · 档位从 BALANCED 换成 LOW_POWER（芯片可 offload，息屏下真的能投递）；
-             · **不开也会扫**：直连没连上、且 15 秒没收到本车广播时，自动起一路；
-               一连上就停。所以这一项现在只是「让它在息屏时一直挂着」的加强档，
-               不是开关「能不能扫」。
-             · BLE5 车机由代码强制开启，开关置灰。 -->
+             ★★★ 3.24.21（用户 2026-11-17）：「能不能把这个选项改成 3.15 版本的扫描版本 /
+             用户开启了就让他用 3.15 的扫描逻辑，扫描到之后就用现在版本的直连模式」。
 
-        <div class="kv switch-row"><span class="kv-k">息屏常驻扫描<br>
+             语义已整体换掉 —— 原来它是「LOW_POWER 稀疏采样的加强档」（≈4.5 秒才一帧），
+             现在它是 **3.15 那套扫描**：进程内 LOW_LATENCY 广播扫描一直挂着不 stop，
+             车机广播一到就拿 RSSI，扫到即 `onCarDiscovered()` 催建 GATT，
+             建上之后控车 / 车况仍走现在的直连（原样不动）。
+             · 正常用户**不需要开**（按需稀疏采样已经兜住了直连挂掉的情况）；
+             · 只给「走到车边零采样、亮屏才有」的机型试 —— 代价是满速扫描常驻，耗电明显；
+             · BLE5 车机的自动稀疏采样是另一套（代码强制，不进这个开关），所以开关照常可点。 -->
 
-          <span style="font-size:12px;color:var(--muted)" id="lowScanNote">解锁慢再开：息屏时一直挂着一路蓝牙扫描，靠近时更快拿到信号。略耗电，平时不用开。</span></span>
-
+        <!-- ★★★ 3.24.22（用户 2026-11-17）：「这两个按钮后面的文字说明能不能用问号角标啊？
+             显示不全呀」。
+             ⇒ 说明从行内挪进 `?` 角标：原来那行是 nowrap + ellipsis，真机字体一放大
+               （小米 24129PN74C / Android 16）就被截成「…扫到车立刻建连，…」，
+               写了等于没写。角标点击弹浮层，全文可见，行内只剩标题 + 开关。 -->
+        <div class="kv switch-row qrow"><span class="kv-k">常驻扫描（3.15 方式）</span>
+          <span class="qmark" id="qLowScan">?</span>
           <span class="switch" id="swLowScan"><i></i></span></div>
 
         <!-- ★★★ 3.20.80（用户）：「保活设置里加个按钮，隐藏最近任务卡片」。
              开启 = 桌面入口改用 excludeFromRecents=true 的隐藏 alias，App 不进多任务列表，
              用户无法从最近任务划掉它（正好堵住「划掉卡片后保活拉不起来」）。
              代价：只能从桌面图标进入，不能从最近任务划回 —— 这里写清楚。 -->
-        <div class="kv switch-row"><span class="kv-k">隐藏最近任务卡片<br>
-
-          <span style="font-size:12px;color:var(--muted)">开启后 App 不出现在多任务列表，无法误划杀（只能从桌面图标进入）</span></span>
-
+        <div class="kv switch-row qrow"><span class="kv-k">隐藏最近任务卡片</span>
+          <span class="qmark" id="qHideRecents">?</span>
           <span class="switch" id="swHideRecents"><i></i></span></div>
 
         <div class="hint" id="keepReport" data-keep="1"></div>
@@ -2344,10 +2495,18 @@
           一键打包<b>运行日志 + 示波器当前画面 + 全部设置</b>，发给 AI 排查问题。
           先把示波器调到出问题的时间点再导出，导出的就是你看到的这一屏。
         </div>
-        <div class="ble-actions" style="margin-top:10px">
-          <button class="btn btn-primary" id="btnExportDiag">📤 导出诊断包</button>
+        <!-- ★ 3.24.15：导出前必须填「问题标题 + 问题内容」，不填不给导。
+             理由：光有日志没有现象描述，AI 只能盲猜；填了标题就能一眼定位是哪条链路出的问题。 -->
+        <div class="diag-issue">
+          <input class="diag-inp" id="diagIssueTitle" type="text" autocomplete="off" maxlength="60"
+                 placeholder="问题标题（必填）例：靠近第一时间没有信号">
+          <textarea class="diag-inp diag-area" id="diagIssueDesc" rows="4" maxlength="800"
+                    placeholder="问题内容（必填）：什么时候发生的、你看到什么现象、期望是什么。&#10;例：晚上下班走到车边 5 米，手机没反应，要等 10 秒左右才解锁。"></textarea>
         </div>
-        <div class="hint" id="diagExportHint" data-keep="1">还没导出过。文件存在「下载」文件夹（/sdcard/Download/）。</div>
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-primary" id="btnExportDiag" disabled>📤 导出诊断包</button>
+        </div>
+        <div class="hint" id="diagExportHint" data-keep="1">标题和内容都填了才能导出。文件存在「下载」文件夹（/sdcard/Download/）。</div>
         </div>
       </div>
 
@@ -2443,9 +2602,17 @@
         <div class="fold-body">
         <div class="kv"><span class="kv-k">当前版本</span><span class="kv-v" id="chgVer">--</span></div>
 
+        <!-- ★★★ 3.24.12：服务器早已禁止 APK 直链（只做更新日志 + 公告），安装包统一走网盘。
+             夸克 / 迅雷双渠道并列，两个网盘内容相同。 -->
+        <div class="chg-dlrow">
+          <span class="chg-dlt">安装包</span>
+          <button class="btn btn-ghost chg-net" data-net="qk">夸克网盘</button>
+          <button class="btn btn-ghost chg-net" data-net="xl">迅雷网盘</button>
+        </div>
+
         <div class="log chg" id="chgBody">--</div>
 
-        <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。<b>这份日志来自服务器，打开 App 时自动取最新的</b> —— 作者补改文案不用发新版本。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。<b>想装回老版本，点日志条下面的「⬇ 下载」</b>（安卓需先在系统里卸载本 App 再装）。</div>
+        <div class="hint">按版本从新到旧累计记录（<b>最上面是最新版</b>）。<b>这份日志来自服务器，打开 App 时自动取最新的</b> —— 作者补改文案不用发新版本。有新版本时 App 只提醒一次，装好之后就不再打扰，想回顾来这张卡看。<b>安装包在「夸克网盘 / 迅雷网盘」里</b>，历史版本也在，装回老版本前请先在系统里卸载本 App。</div>
 
         </div>
       </div>
@@ -2556,7 +2723,6 @@
     <div class="sheet-sub" id="wqSub">正在准备…</div>
 
 
-
     <div class="wq-qrbox" id="wqQrBox" hidden>
 
       <img id="wqQrImg" alt="扫码授权二维码">
@@ -2613,6 +2779,26 @@
   </div>
 </div>
 
+<!-- ★★★ 3.24.22（用户 2026-11-17）：「老钥匙 授权账户没有蓝牙权限的…如果获取不到，
+     扫码后弹出窗口，让用户主动填写车主账户、手机号码」。
+     只在「授权成功 + 车是老钥匙 + 云端没给到车主手机号」时弹出；填完立刻重连握手。
+     为什么必须手填：老钥匙车机认的 uid11 是**车级车主号**，授权账户自己的手机号 ≠ 车主号
+     ⇒ 认证必回 code=40（表现就是「蓝牙没权限」）。 -->
+<div class="sheet" id="sheetLegacyPhone" hidden>
+  <div class="sheet-card">
+    <div class="sheet-title">📱 补填车主手机号</div>
+    <div class="sheet-sub" id="lpSub">这台车是老钥匙：车机只认「车主本人」的手机号，扫码时没取到，需要你手工填一次。</div>
+    <label class="fld"><span>车主手机号（11 位）</span>
+      <input id="cfLegacyPhone" maxlength="11" inputmode="numeric" placeholder="例如：13800138000" autocomplete="off">
+    </label>
+    <div class="hint" data-keep="1">填的是<b>车主</b>（车辆所有人）在比亚迪 App 里绑定的手机号，不是你登录用的授权账号。填错会认证失败（code=40）。</div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnLpCancel">以后再说</button>
+      <button class="btn btn-primary" id="btnLpSave">保存并重连</button>
+    </div>
+  </div>
+</div>
+
 
 
 <!-- ★★★ 3.14.180（用户 2026-10-08：「车型 长按3秒后就能自定义」）：
@@ -2625,9 +2811,9 @@
 
   <div class="sheet-card">
 
-    <div class="sheet-title">🔊 控制按钮音效</div>
+    <div class="sheet-title" id="sndSheetTitle">🔊 控制按钮音效</div>
 
-    <div class="sheet-sub">长按主页任意控制按钮弹出此面板；只有「默认」和「自定义」两种。</div>
+    <div class="sheet-sub" id="sndSheetSub">长按主页任意控制按钮弹出此面板；默认 / 自定义 / 内置音效三选一。</div>
 
     <!-- ★ 3.20.1：每个按钮的音效独立保存，这里明确显示正在配哪个按钮 -->
     <div class="hint" id="sndTarget" style="margin:10px 0 8px;font-weight:600" data-keep="1"></div>
@@ -2635,6 +2821,20 @@
     <div class="snd-grid" id="sndGrid">
       <button class="snd-item" data-snd="default">🔔 默认音效</button>
       <button class="snd-item" data-snd="custom">🎵 自定义音效</button>
+      <!-- ★★★ 3.24.41（用户「所有的自定义音效，能不能加入我们内置音效，音效分为搞怪等标签，
+           每个标签内置 20 个音效」）：第三入口 = 内置音效库（4 个标签 × 20 个，免挑文件） -->
+      <button class="snd-item" data-snd="builtin">🎛 内置音效</button>
+    </div>
+
+    <!-- 内置音效库（点「🎛 内置音效」展开；再点一次「‹ 返回」收回） -->
+    <div class="snd-lib" id="sndLib" hidden>
+      <div class="snd-lib-hd">
+        <button class="snd-lib-back" id="btnSndLibBack">‹ 返回</button>
+        <span class="snd-lib-ttl" id="sndLibTitle">内置音效</span>
+        <span class="snd-lib-hint" id="sndLibCnt"></span>
+      </div>
+      <div class="snd-lib-tags" id="sndLibTags"></div>
+      <div class="snd-lib-list" id="sndLibList"></div>
     </div>
 
     <div class="hint" id="sndCustomName" style="display:none" data-keep="1"></div>
@@ -2643,7 +2843,7 @@
       <input type="range" id="sndVol" min="0" max="100" value="70">
     </label>
 
-    <div class="hint">点「自定义音效」从手机里挑一段音频；松手滑条试听当前音效。设置只存本机。</div>
+    <div class="hint" id="sndSheetTip">「🎛 内置音效」里有经典 / 搞怪 / 科技 / 自然四类共 80 个；松手滑条试听当前音效。设置只存本机。</div>
 
     <div class="sheet-actions">
       <button class="btn btn-primary" id="btnSndClose">完成</button>
@@ -2700,6 +2900,21 @@
     <label class="fld"><span>卡片名称</span><input id="cfCustomName" maxlength="12" placeholder="例如：回家模式 / 提前开空调" autocomplete="off"></label>
 
     <label class="fld"><span>执行命令</span><select id="cfCustomCmd"></select></label>
+
+    <!-- ★★★ 3.24.22（用户 2026-11-17）：「小爱卡片里面的空调，用户新建卡片的时候，
+         让空调温度可以自定义 + 内循环」。
+         只在命令选到「开空调（自定义）」时出现；循环 1=内循环 / 2=外循环（云端 cycleMode 口径）。 -->
+    <div id="cfAcExtra" style="display:none">
+      <div class="fld"><span>空调温度 <b id="cfAcTempVal">24℃</b></span>
+        <input type="range" id="cfAcTemp" class="range" min="17" max="33" step="1" value="24">
+      </div>
+      <div class="fld"><span>循环</span>
+        <div class="chips seg2" id="cfAcCycle">
+          <button type="button" class="chip active" data-v="2">外循环</button>
+          <button type="button" class="chip" data-v="1">内循环</button>
+        </div>
+      </div>
+    </div>
 
     <div class="hint" id="customHint" data-keep="1">最多 10 张自定义卡片；名称最多 12 个字。</div>
 
@@ -2777,7 +2992,7 @@
 
 <!-- ★★★ 3.20.68（用户 2026-10-30）：「把这张图片美化一下。点击作者的抖音ID之后，复制的同时弹出这个图片」
      ── 抖音名片弹层 ──
-     图是 assets/ui/douyin-card.webp（1125×1680，90KB）。
+     图是 assets/ui 下的名片图（分享版已移除，避免带上作者二维码）。
      为什么是图片不是 HTML 画的：
        中间那圈抖音码是**原图裁下来的位图**，重画会扫不出来；而外围背景/文字/图标重画一遍
        比原图清晰得多（原图文字是糊的）。⇒ 「二维码保留 + 其余重排」最后导出成一张位图最稳。
@@ -2826,11 +3041,13 @@
 
     <div class="hint" id="updHint" data-keep="1">更新完全自愿：不更新也能照常用，功能不会因为版本旧被停用。</div>
 
-    <div class="sheet-actions">
+    <div class="sheet-actions" id="updActions">
 
       <button class="btn btn-ghost" id="btnUpdLater">稍后再说</button>
 
-      <button class="btn btn-primary" id="btnUpdGo">立即更新</button>
+      <button class="btn btn-primary" id="btnUpdGo">夸克网盘</button>
+
+      <button class="btn btn-primary" id="btnUpdGoXl">迅雷网盘</button>
 
     </div>
 
@@ -2896,6 +3113,29 @@
       <button class="tseg-b on" id="tsegStart" type="button">23:00</button>
       <span class="tseg-ar">→</span>
       <button class="tseg-b" id="tsegEnd" type="button">06:30</button>
+    </div>
+
+    <!-- ★★★ 3.24.41（用户 2026-11-19「**定时停采能不能设置工作日**」）：
+         原来只有起止时刻 = 每天生效，「只在上班时间停扫、周末照常扫描」根本配不出来。
+         现在每个时段带自己的星期；跨夜按「起点那天」算（周二 23:00→06:30 = 周二晚到周三早）。 -->
+    <div class="tday">
+      <div class="tday-hd">
+        <span class="tday-k">重复</span>
+        <span class="tday-q">
+          <button type="button" data-q="all">每天</button>
+          <button type="button" data-q="work">工作日</button>
+          <button type="button" data-q="weekend">周末</button>
+        </span>
+      </div>
+      <div class="tday-row" id="tpDays">
+        <button type="button" class="td on" data-d="1">一</button>
+        <button type="button" class="td on" data-d="2">二</button>
+        <button type="button" class="td on" data-d="3">三</button>
+        <button type="button" class="td on" data-d="4">四</button>
+        <button type="button" class="td on" data-d="5">五</button>
+        <button type="button" class="td on" data-d="6">六</button>
+        <button type="button" class="td on" data-d="7">日</button>
+      </div>
     </div>
 
     <div class="tpick">
@@ -3146,23 +3386,39 @@
          见上面 .ac-head 里）；面板仍是 fixed 悬浮层，位置改到右下角。 -->
 <div id="prepPanel" hidden>
     <div class="prep-hd">
-      <span class="prep-title">一键备车</span>
+      <span class="prep-title" id="prepTitle">立即备车</span>
       <button type="button" class="prep-season" id="prepSeason" title="点一下切换冬/夏参数">夏</button>
       <button class="prep-x" id="prepClose" type="button" aria-label="关闭">×</button>
+    </div>
+
+    <!-- ══════════ ★★★ 3.24.41（用户 2026-11-19）══════════
+         「桌面卡片的备车 在 APP 的备车页面单独开一个界面。让设定这个值吧。
+          **和定时备车区分开**，不然这两个功能有点混淆视听了。」
+         「**桌面卡片备车不需要定时**。」
+
+         ⇒ 面板分两个页签，各自**完全独立的一份参数**（原生 CarPrep.manualCfg / plans）：
+           · 立即备车 = 桌面卡片 + 首页一键备车用的那套：只有温度/循环/时长/座椅/方向盘，
+             **没有**星期、没有时刻、没有启用开关 —— 它本来就不是定时任务；
+           · 定时备车 = 原来的计划链（星期 + 时刻 + 夏/冬两套），一个字没动。
+         原来两块共用同一份数据，给卡片调 26℃ 会把早上 7:30 那条计划也改掉。 -->
+    <div class="prep-tabs" id="prepTabs">
+      <button type="button" class="pt on" data-tab="manual">立即备车<span class="pt-s">桌面卡片 / 首页</span></button>
+      <button type="button" class="pt" data-tab="plan">定时备车<span class="pt-s">按星期 + 时刻</span></button>
     </div>
 
     <div class="prep-body">
       <!-- ★★★ 3.21.89（用户「预约记录为什么只能预约一条」）：
            列表**提到最上面**。原来放在面板最底部（座椅参数之后），要往下滚才看得见 ——
            用户只会看到一个"当前这条"，自然以为只能存一条。
-           现在一打开面板就是「已保存的预约（N 条）」，有几条一眼可见，每行右侧都有 ✕。 -->
-      <div class="prep-list" id="prepList"></div>
+           现在一打开面板就是「已保存的预约（N 条）」，有几条一眼可见，每行右侧都有 ✕。
+           ★ 3.24.41：整块只在「定时备车」页签出现（data-plan-only）。 -->
+      <div class="prep-list" id="prepList" data-plan-only="1"></div>
 
       <!-- ★ 3.21.93（用户「**预约界面尽量简洁 浪费了太多的地方**」）：
            冬 / 夏两个大按钮整行删掉 —— 标题右侧那个「冬/夏」徽标直接点就能切换。
            省下一整行，而且当前在哪一季本来就写在徽标上。 -->
       <!-- 星期 -->
-      <div class="prep-row">
+      <div class="prep-row" data-plan-only="1">
         <div class="prep-k">重复</div>
         <div class="prep-days" id="prepDays">
           <button type="button" class="pd" data-d="1">一</button>
@@ -3174,7 +3430,7 @@
           <button type="button" class="pd" data-d="7">日</button>
         </div>
       </div>
-      <div class="prep-quick">
+      <div class="prep-quick" data-plan-only="1">
         <button type="button" data-q="all">全周</button>
         <button type="button" data-q="work">工作日</button>
         <button type="button" data-q="weekend">周末</button>
@@ -3187,7 +3443,7 @@
            ⇒ 换成自绘滚轮（小时 / 分钟两列 scroll-snap），和 App 其它地方的手感一致。
            ★★★ 3.21.89（用户「**时间为什么只能按 5 分钟选？**」）：分钟列由 5 分一档放开到
            **1 分钟一档**（0~59 全量）。 -->
-      <div class="prep-row prep-row-col">
+      <div class="prep-row prep-row-col" data-plan-only="1">
         <div class="prep-k">每天 <span class="prep-sub">到点由本机直接发；晚 5 分钟内自动补发</span></div>
         <div class="prep-wheel" id="prepWheel">
           <div class="pw-col" id="pwHour"></div>

@@ -245,6 +245,15 @@ class QinlApp : Application() {
                             // ★ 3.21.61：网络真的变了 ⇒ 作废 WiFi 读取缓存（否则要等 10 秒 TTL）
                             try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
                             try { AutoPause.sync(applicationContext, "WiFi 连上") } catch (_: Throwable) {}
+                            /* ★★★ 3.24.82（用户 2026-11-21）：「WiFi 补锁」。
+                               连上「WiFi 停扫」里配的那个 WiFi 后，查一次云端车况：
+                               没锁 + 已熄火 ⇒ 补发一次锁车（人已经到家/到公司，蓝牙早断了）。
+                               放在停扫校准**之后**：先让链路状态落定，再动车。
+                               ⚠ 开关关着时 onWifiAvailable 第一行就返回，零成本。 */
+                            try {
+                                WifiRelock.onWifiAvailable(applicationContext)
+                            } catch (_: Throwable) {
+                            }
                         }, 3000L)
                     }
 

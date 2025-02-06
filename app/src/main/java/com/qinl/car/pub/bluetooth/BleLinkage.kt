@@ -130,13 +130,17 @@ object BleLinkage {
         val total: Int,
         val detail: String,
         /** 关键步（lock）是否成功 —— 上层据此决定要不要回落云端。 */
-        val keyOk: Boolean
+        val keyOk: Boolean,
+        /** ★★★ 3.24.34：链期间车机有没有回过**任何一条控车回执（0x24）**。
+         *  false = 整链 0 回执 = 链路半死（连接挂着但空口送不出包），上层复核改走
+         *  快速通道（3s 首采未确认立即云端补发，不等 21s 全程退避）。 */
+        val anyAck: Boolean
     )
 
     /** 官方 so 是车控码唯一真值来源；取不到返回 null。 */
     private fun codeOf(nativeName: String): Int? =
         try {
-            BydNativeBtBridge.getCommandCodes()[nativeName]?.takeIf { it in 1..0xFF }
+            BydNativeBtBridge.getCommandCodes()[nativeName]?.takeIf { it in 1..0xFE }
         } catch (_: Throwable) {
             null
         }
@@ -224,18 +228,35 @@ object BleLinkage {
         //   · "lock"（默认）：锁车 → 熄火 → 关车窗（= 3.16.87 起的老行为）
         //   · "off"         ：熄火 → 锁车 → 关车窗
         val order = CredentialManager.lockChainOrder()
+        // ★ 3.24.34：老钥匙下「熄火」步改发关空调 ⇒ 再勾「熄火候选」就是连发两条 0x08，去掉。
+        val legacyKey = try {
+            com.qinl.car.pub.CredentialManager.keyFamily() == "legacy"
+        } catch (_: Throwable) { false }
         return buildList {
             for (id in order) {
                 when (id) {
                     // ★ 必选：永远在（位置由 lockChainOrder 决定）
                     "lock" -> add(Step("lock", "锁车", codeOf("LOCK") ?: 0x07))
-                    // ★ 3.16.37（用户）：不再用宽容去掩盖 —— 没回执就记失败；
-                    //   不连坐后续靠 isLinkLevelFail。
-                    "off" -> codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
+                    // ★★★ 3.24.34（用户 2026-11-18「老钥匙 蓝牙熄火 默认全发关空调」）：
+                    //   老钥匙（keyFamily=legacy）车机不认 0x09 —— 写出去必然无回执（自学习
+                    //   「不支持蓝牙熄火=1」实锤），白白占一次写通道 + 把观察窗顶掉。
+                    //   ⇒ 老钥匙的「熄火」步**蓝牙侧改发关空调 0x08**（车机认、有回执，
+                    //     且先关空调对云端熄火也顺）；真正的熄火由云端兜底/云端链负责。
+                    //   ⚠ 只认 CredentialManager.keyFamily()=="legacy"（3.23.10 口径，勿用 isOldKeyCar）。
+                    "off" -> {
+                        if (legacyKey) {
+                            codeOf("TURN_OFF_AC")?.let { add(Step("off", "熄火(蓝牙发关空调)", it)) }
+                        } else {
+                            codeOf("STALL_VEHICLE")?.let { add(Step("off", "熄火", it)) }
+                        }
+                    }
                     // ★ 3.15.62（用户 2026-10-11「部分车型熄火命令执行不了，只有关空调命令才能熄火」）：
                     //   界面显示名「熄火候选」—— 发的仍是**关空调**蓝牙码（TURN_OFF_AC）。
                     //   ★ 3.16.36：不加宽容 —— 车已熄火时有的车回 65(0x41) 车端操作失败，如实报。
-                    "ac_off" -> codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "熄火候选", it)) }
+                    //   ★ 3.24.34：老钥匙下 off 已改发 0x08，ac_off 与它重复 → 跳过（避免连发两条）。
+                    "ac_off" -> if (!legacyKey || !order.contains("off")) {
+                        codeOf("TURN_OFF_AC")?.let { add(Step("ac_off", "熄火候选", it)) }
+                    }
                     "windows" -> codeOf("RISE_AUTO_WINDOW")?.let { add(Step("windows", "关车窗", it)) }
                 }
             }
@@ -469,6 +490,15 @@ object BleLinkage {
         val costMs = System.currentTimeMillis() - chainStart
         Log.i(TAG, "锁车联动结束：$detail 耗时 ${costMs}ms（预算 ${CHAIN_BUDGET_MS}ms）")
         onStep?.invoke("联动结束：耗时 ${costMs}ms（预算 ${CHAIN_BUDGET_MS}ms）")
-        return Outcome(okCount, chain.size, detail, lockOk)
+        /* ★★★ 3.24.34（用户 2026-11-18 diag-20261118-212109）：**整链回执收集**。
+           链开始前记 [BleDirectSession.lastCtrlAckAt]，链尾再问一次「有没有新的回执」。
+           0 回执 = 车机一个字节都没吭 —— 21:18:50 现场：三帧写出全无回执，
+           2 秒后 status=8 断开（链路半死），云端复核却等满 21s 才补发。
+           ⇒ anyAck=false 时上层复核走快速通道（3s 首采未确认 → 立即云端补发）。 */
+        val anyAck = try { BleDirectSession.ctrlAckSince(chainStart) } catch (_: Throwable) { true }
+        if (!anyAck) {
+            onStep?.invoke("⚠ 整链 ${chain.size} 步车机 0 回执 → 判链路半死，复核改快速通道")
+        }
+        return Outcome(okCount, chain.size, detail, lockOk, anyAck)
     }
 }

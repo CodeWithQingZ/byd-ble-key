@@ -3,7 +3,7 @@ package com.qinl.car.pub.byd
 import com.qinl.car.pub.AppLog
 
 /**
- * 比亚迪云 **传输层 + 登录** —— 照抄 `_transport.py` / `_api/login_cn.py` /
+ * 比亚迪云 **传输层 + 登录** —— 参照 `_transport.py` / `_api/login_cn.py` /
  * `_api/cn_envelope.py` / `_api/_common.py`。
  *
  * ## 与 Python 版的对应关系
@@ -107,6 +107,32 @@ internal object BydCloud {
     const val EP_STATUS_NOW = "/control/rc/getStatusNow"
     /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
     const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"
+
+    // ★★★ 3.24.36：智能充电 / 预约充电（账户域）。端点与参数结构照 pyBYD（海外域实车验证，
+    //   国内官方 App 同有「预约充电」设置、车况 bookingChargeState 字段可证）—— 国内路径按同族
+    //   端点命名直发，云端不认会回明确错误码 = 探测反馈，失败如实报。
+    //   注意：pyBYD 原文端点拼写就是 changeChargeStatue（Statue 非 Status，BYD 官方笔误，勿"修正"）。
+    const val EP_SMART_CHARGE_SAVE = "/control/smartCharge/saveOrUpdate"
+    const val EP_SMART_CHARGE_RESULT = "/control/smartCharge/changeResult"
+    const val EP_SMART_CHARGE_HOME = "/control/smartCharge/homePage"
+    const val EP_SMART_CHARGE_TOGGLE = "/control/smartCharge/changeChargeStatue"
+
+    // ★★★ 3.24.51（用户 2026-11-19 实测 + 官方 dex 对表）：预约充电**现行**接口。
+    //   本机官方 `_byd.apk` 全量端点扫描证明官方同时保留 v1/v2/v3 三代：
+    //     /control/smartCharge/saveOrUpdate        （v1，我们原来在用的）
+    //     /control/smartCharge/saveOrUpdate2       （v2）
+    //     /control/smartCharge/saveOrUpdate3       （v3 ← 用户实测的写接口）
+    //     /control/smartCharge/changeResult / 2 / 3
+    //     /control/smartCharge/homePage / homePage2 / EVHomePage / EVHomePage3ByVin
+    //     /control/smartChargeVer3/getSmartChargePlanListByVin 等 10 个 Ver3 端点
+    //     /control/rc/getBookingList / getBookingResultList / getTaskCharge / addTaskCharge
+    //   用户在模拟器实测：rc/getBookingList 返回 {"allowSetting":1,"configData":0,"listInfo":[]}，
+    //   rc/getBookingResultList 返回 []，rc/getTaskCharge 回 230（参数不对）。
+    //   ⇒ 写走 v3、读优先走 rc/getBookingList；v1 保留作回退（官方仍在用，不是死端点）。
+    const val EP_SMART_CHARGE_SAVE3 = "/control/smartCharge/saveOrUpdate3"
+    const val EP_SMART_CHARGE_RESULT3 = "/control/smartCharge/changeResult3"
+    const val EP_BOOKING_LIST = "/control/rc/getBookingList"
+    const val EP_BOOKING_RESULT_LIST = "/control/rc/getBookingResultList"
 
     // ★ 2026-09-30：国内车辆列表（含 empower* 权限字段）。用来核对「填的 VIN 到底在不在
     //   这个账号名下」—— VIN 填错时云端既不报错也不给数，只回一份全 0 空壳，最难排查。

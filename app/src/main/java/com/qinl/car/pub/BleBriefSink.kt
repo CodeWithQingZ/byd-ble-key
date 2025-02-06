@@ -3,6 +3,7 @@ package com.qinl.car.pub
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -103,7 +104,11 @@ object BleBriefSink {
      */
     val BLE_ACTION_KEYS = arrayOf(
         "locked", "engine_on", "power_gear", "air_con_on", "trunk_open",
-        "windows", "windows_open_n", "windows_known"
+        "windows", "windows_open_n", "windows_known",
+        // ★★★ 3.24.24：0x3D 里补出来的 6 个字段（见 BleDirectSession.buildBrief）。
+        //   它们**只有蓝牙能给**（云端 brief 没有这些键），进白名单不会盖掉任何云端真值。
+        "sunroof_pct", "sunroof_open", "sunroof_loc",
+        "hood_open", "trunk_locked", "ready"
     )
 
     /**
@@ -131,6 +136,127 @@ object BleBriefSink {
         }
     }
 
+    /* ═══════════════════════════════════════════════════════════════════════════
+       ★★★ 3.24.64（用户 2026-11-20「桌面卡片：为什么老能获取到一部分，另一部分
+       获取不到，是我们解析失败了，还是解析成功误少填了一部分？」）
+
+       ## 现象
+         卡片「胎压 --」，而电量/续航/里程全正常；App 首页门窗那几行也时不时缺。
+
+       ## 根因（**解析完全成功，是落盘那一步把数组压成了字符串**）
+         `BydLocal.toAppBrief` 里这几个字段是 Kotlin `List`：
+             tires / tire_temp / doors / windows        （doors_open 是显式 JSONArray，没事）
+         Android 的 `org.json.JSONObject.put(String, Object)` **不做类型转换**，直接塞进
+         `nameValuePairs`；`toString()` 时 `JSONStringer.value(Object)` 只认 JSONArray /
+         JSONObject / Number / Boolean / String，`List` 落到最后的 `string(v.toString())`
+         ⇒ 输出成 **字符串** `"tires":"[240, 237, 242, 242]"`，不是数组。
+
+         卡片 `CarWidgetProvider.tireStatus()` 用 `optJSONArray("tires")` 读 ⇒ 类型不符
+         返回 null ⇒ 直接 `return "胎压 --"`。前端 `app.js` 的 `b.tires[i]` 拿到的是 `"["`,
+         `Number("[")` = NaN ⇒ 四格全 "--"。
+
+       ## 为什么是"有时好、有时坏"
+         落盘有两条口径：
+           · `WebBridge.doStatus` 走 `putAny()`（`Iterable` → `JSONArray`）⇒ **正确**；
+           · 其余 6 处直接 `JSONObject().put(k, v)` ⇒ **压成字符串**：
+               BleScanService.rememberTempParkBrief / CarActionRunner ×2 /
+               CloudAckConfirm ×2 / WebBridge.applyBriefFromConfirm。
+         前台刷新一次就修好，后台扫码线/动作复核一落盘又坏 —— 用户看到的就是"时有时无"。
+         更糟的是 `mergeAndPersist` 以磁盘为底、只覆盖蓝牙真读到的键，`tires` 不在
+         蓝牙白名单里 ⇒ **字符串版会一直躺在盘上**，直到下一次前台刷新。
+
+       ## 修法（两道）
+         ① 所有入口统一走 [mapToJson]（递归 wrap，`Iterable`/数组 → JSONArray），不再裸 put；
+         ② [publishCloud] / [mergeAndPersist] 落盘前跑 [heal] —— 把盘上存量那种
+            `"tires":"[240, 237, …]"` 就地还原成真数组，用户不用等下一次前台刷新。
+       ═══════════════════════════════════════════════════════════════════════════ */
+
+    /** 数组型字段：被裸 put 压成字符串后需要还原的键（与 `BydLocal.toAppBrief` 对齐）。 */
+    private val ARRAY_KEYS = arrayOf("tires", "tire_temp", "doors", "windows")
+
+    /**
+     * `Map` → `JSONObject`，**递归**把 `Iterable` / 数组转成 `JSONArray`。
+     *
+     * 存在的唯一理由：`org.json.JSONObject.put(String, Object)` 不会 wrap 集合类型，
+     * `List` 会被 `toString()` 变成 `"[a, b]"` 这样一个字符串。凡是「云端 Map → 落盘」的
+     * 路径都必须走这里，不许再手写 `for ((k, v) in m) o.put(k, v)`。
+     */
+    fun mapToJson(m: Map<String, Any?>): JSONObject {
+        val o = JSONObject()
+        for ((k, v) in m) {
+            try { o.put(k, wrapAny(v)) } catch (_: Throwable) {}
+        }
+        return o
+    }
+
+    private fun wrapAny(v: Any?): Any = when (v) {
+        null -> JSONObject.NULL
+        is JSONObject, is JSONArray, is String, is Boolean -> v
+        is Number -> if (v is Double && !v.isFinite()) JSONObject.NULL else v
+        is Map<*, *> -> {
+            val o = JSONObject()
+            for ((kk, vv) in v) if (kk is String) o.put(kk, wrapAny(vv))
+            o
+        }
+        is Iterable<*> -> {
+            val a = JSONArray()
+            for (x in v) a.put(wrapAny(x))
+            a
+        }
+        is Array<*> -> {
+            val a = JSONArray()
+            for (x in v) a.put(wrapAny(x))
+            a
+        }
+        is IntArray -> JSONArray().also { a -> for (x in v) a.put(x) }
+        is LongArray -> JSONArray().also { a -> for (x in v) a.put(x) }
+        is DoubleArray -> JSONArray().also { a -> for (x in v) if (x.isFinite()) a.put(x) else a.put(JSONObject.NULL) }
+        is BooleanArray -> JSONArray().also { a -> for (x in v) a.put(x) }
+        else -> v.toString()
+    }
+
+    /**
+     * 存量自愈：把已被压成字符串的数组字段就地还原成 `JSONArray`。
+     *
+     * 只认 [ARRAY_KEYS]，且只在「当前类型是 String 且形如 `[...]`」时动手 ——
+     * 真数组原样放过，其它字符串（比如以后某字段真就是字符串）不碰。
+     *
+     * @return 实际还原了几个键（>0 时调用方可以打一条日志，方便诊断包对账）
+     */
+    fun heal(o: JSONObject): Int {
+        var n = 0
+        for (k in ARRAY_KEYS) {
+            val raw = o.opt(k) ?: continue
+            if (raw is JSONArray) continue
+            if (raw !is String) continue
+            val arr = parseLooseArray(raw) ?: continue
+            try { o.put(k, arr); n++ } catch (_: Throwable) {}
+        }
+        return n
+    }
+
+    /** `"[240, null, 242, 242]"` / `"[true, false]"` → JSONArray；不像数组就返回 null。 */
+    private fun parseLooseArray(s: String): JSONArray? {
+        val t = s.trim()
+        if (t.length < 2 || !t.startsWith("[") || !t.endsWith("]")) return null
+        val body = t.substring(1, t.length - 1).trim()
+        val a = JSONArray()
+        if (body.isEmpty()) return a
+        for (part in body.split(",")) {
+            val p = part.trim()
+            when {
+                p.isEmpty() || p == "null" -> a.put(JSONObject.NULL)
+                p == "true" -> a.put(true)
+                p == "false" -> a.put(false)
+                else -> {
+                    val d = p.toDoubleOrNull()
+                    if (d != null && d.isFinite()) a.put(d) else a.put(p)
+                }
+            }
+        }
+        return a
+    }
+
     /**
      * **云端有效车况**的统一出口：落盘 → 桌面卡片 → 通知。
      *
@@ -143,6 +269,13 @@ object BleBriefSink {
         return try {
             if (brief.optBoolean("empty", false) || brief.optBoolean("stale", false)) return false
             val c = ctx.applicationContext ?: ctx
+            val healed = heal(brief)
+            if (healed > 0) {
+                // 只在真的修了东西时记一条 —— 修好之后就不会再出现，不刷屏。
+                try { AppLog.add("车况落盘自愈：$healed 个数组字段由字符串还原为数组（${
+                    ARRAY_KEYS.filter { brief.opt(it) is JSONArray }.joinToString("/")
+                }）") } catch (_: Throwable) {}
+            }
             overlayFreshBle(brief)
             if (brief.optLong("cloud_at", 0L) <= 0L) brief.put("cloud_at", at)
             val prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -179,6 +312,9 @@ object BleBriefSink {
             val at = prefs.getLong("last_brief_at", 0L)
             if (at > 0L) base.put("cloud_at", at)
         }
+        // ★ 3.24.64：盘上存量若是被裸 put 压成字符串的数组（tires / doors / windows …），
+        //   这里就地还原。否则它以「底」的身份一直留着，蓝牙再怎么合并也修不好。
+        heal(base)
         val ble = JSONObject(bleJson)
         val keys = ble.keys()
         var n = 0

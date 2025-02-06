@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  ★★★ 3.16.62：无障碍保活配置（照抄 DriveLinkPro v1.4.1 的形态）
+  ★★★ 3.16.62：无障碍保活配置（参照 DriveLinkPro v1.4.1 的形态）
 
   isAccessibilityTool="true" 是**关键**：
     Android 12(31) 起，无障碍服务分「工具类」和「普通类」两档。

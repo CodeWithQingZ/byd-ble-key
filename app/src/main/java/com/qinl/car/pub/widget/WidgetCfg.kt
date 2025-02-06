@@ -87,13 +87,14 @@ object WidgetCfg {
      */
     const val SLOT_N8 = 8
 
-    /** 默认四键 = 智能车门锁 / 开后备箱 / 智能空调 / 一键熄火 */
-    val SLOTS_DEF = listOf("smart_lock", "trunk", "smart_ac", "off")
+    /** 默认四键 = 智能车门锁 / 开后备箱 / 智能空调 / 智能启动
+     *  ★ 3.24.01：第 4 颗由固定「一键熄火」改成智能启动（熄火态点它=启动、已上电点它=熄火） */
+    val SLOTS_DEF = listOf("smart_lock", "smart_trunk", "smart_ac", "smart_start")
 
-    /** 8 键版默认八键：锁 / 解 / 车锁智能 / 后备箱 / 空调 / 关窗 / 闪灯鸣笛 / 熄火 */
+    /** 8 键版默认八键（★ 3.24.01：去掉与原 smart_lock 重复的 unlock / lock，补上智能启动与本机开关） */
     val SLOTS_DEF8 = listOf(
-        "smart_lock", "unlock", "lock", "trunk",
-        "smart_ac", "windows", "find", "off")
+        "smart_lock", "smart_trunk", "smart_ac", "smart_window",
+        "find", "smart_start", "bg_toggle", "near_unlock_toggle")
 
     // ── 功能目录 ─────────────────────────────────────────────────────────
 
@@ -105,7 +106,36 @@ object WidgetCfg {
      * （走近解锁 / 临时下车）。`cmd` 存的是 [com.qinl.car.pub.CarActionRunner] 的动作名，
      * 点击走 `CarActionRunner.run`（它内部对这几个动作是同步翻状态 + 记台账 + 弹反馈，不进云队列）。
      */
-    enum class Kind { FIXED, SMART_LOCK, SMART_AC, TOGGLE }
+    enum class Kind { FIXED, SMART_LOCK, SMART_AC, SMART_START, SMART_TRUNK, SMART_WINDOW, TOGGLE }
+
+    /**
+     * ★★★ 3.24.01：**已被合并掉的旧功能 id → 现在的智能项**。
+     *
+     * 为什么必须留这张表：卡片槽位是**持久化在 prefs 里的**，用户升级前配的是 `unlock`，
+     * 升上来之后 [byId] 直接找不到 ⇒ `def == null` ⇒ `ico[i]` 保持 0 ⇒
+     * 渲染时 `if (s.ico[i] == 0) continue` 跳过 ⇒ 那颗键**保留布局里写死的默认图标**、
+     * 点下去 `cmd[i]` 也是空串 ⇒ 界面上看着有按钮，实际点了没反应。
+     * 这是"升级后卡片变哑"的典型形态，所以映射表不是可选项。
+     *
+     * 注意列表里**不再出现**这些 id（[CATALOG] 是可选清单的唯一数据源），
+     * 只在这里做读时兼容；用户下次进设置页随便改一格，写回去的就是新 id，自然收敛。
+     */
+    val LEGACY_ALIAS: Map<String, String> = mapOf(
+        "unlock" to "smart_lock",
+        "lock" to "smart_lock",
+        "ac_on" to "smart_ac",
+        "ac_off" to "smart_ac",
+        "flash" to "find",
+        "start" to "smart_start",
+        "off" to "smart_start",
+        /* ★★★ 3.24.13：后备箱开/关两颗并成智能后备箱（车况 trunk_open 决定点下去是开还是关）。 */
+        "trunk" to "smart_trunk",
+        "trunk_close" to "smart_trunk",
+        /* ★★★ 3.24.13：车窗关闭 / 车窗透气 两颗并成智能车窗
+           （车况 windows_known + windows_open_n 决定点下去是关窗还是透气）。 */
+        "windows" to "smart_window",
+        "air_vent" to "smart_window",
+    )
 
     /**
      * [icon] 为渲染默认图标：FIXED 直接用它；SMART_LOCK / SMART_AC 渲染时按车况切换
@@ -134,28 +164,57 @@ object WidgetCfg {
         //   同一个图标在"选功能"列表里出现两次，用户分不清哪个是哪个（卡片上更分不清）。
         //   规则：**语义不同的功能，形状必须不同**；仅"同一个动作的开/关"才允许共用形状 + 换色/加斜杠。
         BtnDef("smart_lock", "智能锁车", R.drawable.ic_w_smart_lock, Kind.SMART_LOCK),
-        BtnDef("unlock", "车门解锁", R.drawable.ic_w_unlock, Kind.FIXED, "unlock"),
-        BtnDef("lock", "车门锁车", R.drawable.ic_w_lock, Kind.FIXED, "lock"),
+        /* ★★★ 3.24.01（用户 2026-11-16）：「桌面卡片设置里面的好多按钮是重复的，
+           检查一下，能做成智能开关的全部做成智能开关，并标注智能」
+
+           ⇒ **固定档 unlock / lock 从可选列表移除**，只在 [LEGACY_ALIAS] 里留一条映射。
+             理由：这三项同时出现在选择列表里时，"车门解锁"和"智能锁车（当前车未锁⇒画开锁）"
+             在卡片上画的是**同一张 ic_w_unlock**，用户根本分不出点哪个会真的解锁、
+             哪个会按车况反向 —— 现场截图 4 颗键里有 2 颗长得一模一样。
+             智能锁车已经覆盖「解锁 / 锁车」两个方向，没必要再留固定档。 */
         BtnDef("smart_ac", "智能空调", R.drawable.ic_w_ac, Kind.SMART_AC),
-        BtnDef("ac_on", "开启空调", R.drawable.ic_w_ac, Kind.FIXED, "ac_on"),
-        BtnDef("ac_off", "关闭空调", R.drawable.ic_w_ac_off, Kind.FIXED, "ac_off"),
+        /* ★ 同上：ac_on / ac_off 并入 smart_ac（车况 air_on 决定点下去是开还是关）。 */
+        /* ★★★ 3.24.13（用户 2026-11-17「做了智能按钮，就把单个按钮删除，别留着」）：
+           开后备箱 / 关后备箱两颗并成**智能后备箱** —— 车况 `trunk_open` 决定点下去是开还是关。
+           原来的 `trunk` / `trunk_close` 从可选列表删除，老配置走 [LEGACY_ALIAS] 自动升级。 */
+        BtnDef("smart_trunk", "智能后备箱", R.drawable.ic_w_trunk, Kind.SMART_TRUNK),
         BtnDef("find", "闪灯鸣笛", R.drawable.ic_w_find, Kind.FIXED, "find"),
-        BtnDef("flash", "闪灯", R.drawable.ic_w_flash, Kind.FIXED, "flash"),
-        BtnDef("windows", "关闭车窗", R.drawable.ic_w_windows, Kind.FIXED, "windows"),
-        BtnDef("trunk", "开后备箱", R.drawable.ic_w_trunk, Kind.FIXED, "trunk_open"),
-        // ★ 3.20.99（用户 2026-11-04「关后备箱也加入到桌面卡片自定义控制项里面」）：
-        //   执行器早就支持 trunk_close（0x18 真机标定），只是目录里一直没这一项。
-        BtnDef("trunk_close", "关后备箱", R.drawable.ic_w_trunk_close, Kind.FIXED, "trunk_close"),
-        BtnDef("start", "远程启动", R.drawable.ic_w_start, Kind.FIXED, "start"),
-        BtnDef("off", "一键熄火", R.drawable.ic_w_off, Kind.FIXED, "off"),
+        /* ★ 同上：只闪灯不鸣笛的 `flash` 并入 find —— 两个都在列表里时，
+           ic_w_flash（0≡ 形状）和 ic_w_find（喇叭+波）在 13dp 下分不清。 */
+        /* ★★★ 3.24.13（用户 2026-11-17「做了智能按钮，就把单个按钮删除，别留着」）：
+           「关闭车窗」和「车窗透气」并成**智能车窗** —— 车况 `windows_open_n` 决定方向：
+             有窗开着（known>0 且 open>0）→ 点它关窗；
+             全关 / 车机没上报 → 点它透气（降缝）。
+           原来的 `windows` / `air_vent` 从可选列表删除，老配置走 [LEGACY_ALIAS] 自动升级。
+           ⚠ 未知时选「透气」而不是「关窗」：用户按这颗键 99% 是为了通风，
+             真想关窗时车一定会上报开着几扇（winKnown>0），方向自然翻过来。 */
+        BtnDef("smart_window", "智能车窗", R.drawable.ic_w_windows, Kind.SMART_WINDOW),
+        /* ★ 3.20.99 的「开后备箱 / 关后备箱」两颗已在 3.24.13 并进上面那颗 smart_trunk，
+           不再单独出现在可选列表里 —— 单个按钮留着只会和智能项在卡片上撞脸。 */
+        /* ★★★ 3.24.01：`start` / `off` 两颗固定档合并成 [Kind.SMART_START]
+           （车熄火⇒点它启动、车已上电⇒点它熄火）。车况里有 engine_on，
+           这是和「锁 / 空调」一样天然可智能的一对，没有理由非让用户在设置里挑两个。
+           老配置里的 start / off 走 [LEGACY_ALIAS] 映射过来。 */
+        BtnDef("smart_start", "智能启动", R.drawable.ic_w_start, Kind.SMART_START),
         // ★ 3.20.31：两项**本机开关**（不是控车命令）—— 与车辆页「走近解锁」「临时下车」两个开关同源
         //   （同一份 BleRuntime prefs），在卡片上也能直接翻，不用进 App。
         BtnDef("near_unlock_toggle", "走近解锁", R.drawable.ic_w_near, Kind.TOGGLE, "near_unlock_toggle",
             R.drawable.ic_w_near_off),
         // ★★★ 3.23.10（用户 2026-11-13）：「磁力上锁这个标签删除 代码也删除」
-        //   ⇒ 桌面卡片这一格整条移除（开关本身在 App 「抑制」页里）。
-        //   动作 id "temp_park_toggle" 保留在 CarActionRunner 里做兼容提示，
-        //   老卡片配置点下去不会崩，只回一句「已移除」。
+        //   ⇒ 当时桌面卡片这一格整条移除（开关本身在 App 「抑制」页里），
+        //   动作 id "temp_park_toggle" 保留在 CarActionRunner 里做兼容提示。
+        //
+        // ★★★ 3.24.02（用户 2026-11-16）：「磁力临时下车的开关做到桌面卡片，点击开启就保持 10 分钟，
+        //   取消原则和磁力触碰一样；如果已经是手动开启或此磁力开启状态，显示关闭按钮，点击后关闭」。
+        //
+        //   ⇒ 这一格**重新回到卡片**，但换了动作名（`temp_away_toggle`），
+        //     与老的空壳 `temp_park_toggle` 彻底分开：老配置点下去仍是「已移除」提示，
+        //     新配置点下去是真正的临停开关，不会互相干扰。
+        //   ⇒ 文案/图标随状态翻转：窗口内 → 「关闭」+ 带圈图标（点了就取消）。
+        //     判断依据是 [com.qinl.car.pub.InCarProbe.tempAwayActive]，
+        //     磁力触发与手动开启**共用同一个窗口**，所以磁力碰出来的也显示「关闭」。
+        BtnDef("temp_park", "临时下车", R.drawable.ic_w_temp, Kind.TOGGLE, "temp_away_toggle",
+            R.drawable.ic_w_temp_close),
         // ★ 客户需求（2026-10-29）：「智能上电加卡片里」—— 翻「拉门自动上电」开关（不是发 0x02）。
         //   与设置页同一份 prefs（BleRuntime.DOOR_START），卡片上直接开关，不用进 App。
         // ★ 3.20.56：图标由 ic_w_start → ic_w_door_start（门+闪电），不再和「远程启动」撞脸。
@@ -187,24 +246,78 @@ object WidgetCfg {
 
            ⚠ 这 8 项里只有 `air_vent` 会真的动车（走云端队列 + 车况门控），
              其余 7 项都是**本机开关**，点一下只翻 prefs，不发任何控车指令。 */
-        BtnDef("air_vent", "车窗透气", R.drawable.ic_w_air_vent, Kind.FIXED, "air_vent"),
+        /* ★ 3.24.13：`air_vent` 已并进上面的 smart_window（车窗关着 / 未上报时点它就是透气），
+           不再单独出现在可选列表里 —— 两颗同时留着，卡片上又是一对撞脸键。 */
         BtnDef("mag_u", "磁力解锁", R.drawable.ic_w_mag_u, Kind.TOGGLE, "mag_unlock_toggle",
             R.drawable.ic_w_mag_u_off),
         BtnDef("mag_l", "磁力上锁", R.drawable.ic_w_mag_l, Kind.TOGGLE, "mag_lock_toggle",
             R.drawable.ic_w_mag_l_off),
-        BtnDef("charge_pause", "充电暂停", R.drawable.ic_w_charge_pause, Kind.TOGGLE, "charge_pause_toggle",
+        BtnDef("charge_pause", "充电停采", R.drawable.ic_w_charge_pause, Kind.TOGGLE, "charge_pause_toggle",
             R.drawable.ic_w_charge_pause_off),
         BtnDef("sup_unlock", "不自动解锁", R.drawable.ic_w_bt_sup_u, Kind.TOGGLE, "sup_unlock_toggle",
             R.drawable.ic_w_bt_sup_u_off),
-        BtnDef("sup_lock", "不自动锁车", R.drawable.ic_w_bt_sup_l, Kind.TOGGLE, "sup_lock_toggle",
+        /* ★★★ 3.24.80（用户 2026-11-21「不自动锁车你链接错了，应该说的是离开自动锁车这个按钮」）：
+           这颗原来绑 `sup_lock_toggle`（= 「连着车机音频时不自动锁车」，App「抑制」页那颗）。
+           用户点它以为"车不会自动锁了"，实际人走远、蓝牙一断照样锁 —— 现场（PLATE_0031，
+           20:21）就是这么锁上的，他还以为是这颗按钮没生效。
+           ⇒ 改绑 `far_lock_toggle`：直接开关「离开自动锁车」总闸（BleRuntime.autoFar）。
+           原「蓝牙连着不锁车」仍在 App「抑制」页有入口（媒体抑制·上锁），功能没丢。 */
+        BtnDef("sup_lock", "离开自动锁车", R.drawable.ic_w_bt_sup_l, Kind.TOGGLE, "far_lock_toggle",
             R.drawable.ic_w_bt_sup_l_off),
         BtnDef("supmag_u", "磁力不解锁", R.drawable.ic_w_mag_sup_u, Kind.TOGGLE, "supmag_unlock_toggle",
             R.drawable.ic_w_mag_sup_u_off),
         BtnDef("supmag_l", "磁力不上锁", R.drawable.ic_w_mag_sup_l, Kind.TOGGLE, "supmag_lock_toggle",
             R.drawable.ic_w_mag_sup_l_off),
+
+        /* ══════════════════ ★★★ 3.24.22：固定方向档（单项功能）══════════════════
+
+           用户 2026-11-17：「把智能按钮的功能分开 排列到下面 就是单个功能，
+           因为云端返回车况慢的时候，智能按钮的刷新太慢了，会导致用户无法执行反向的功能」。
+
+           3.24.01 / 3.24.13 为了「别撞脸」把固定档整批删除，只留智能键 —— 但那批按键的方向
+           依赖**车况**：车况没刷新到（云端慢 / 刚开机 / 息屏），`locked == null` 时智能键只会画
+           「解锁」方向，用户这时想锁车就点不出来。固定档不读车况，点下去永远是同一个动作，
+           正好补这个洞。
+
+           ⇒ 固定档用**新 id**（`f_` 前缀）重新加回列表，绝不复用老 id：
+             老 id（unlock/lock/ac_on…）已经被 [LEGACY_ALIAS] 映射到智能键，复用会让存量
+             卡片配置在升级后被"降级"成固定方向，那是静默改用户配置。
+           ⇒ 设置弹窗里按「智能按钮 / 单项功能」分两节，智能的在上面 —— 见 WidgetSettingsActivity。 */
+        BtnDef("f_unlock", "车辆解锁", R.drawable.ic_w_unlock, Kind.FIXED, "unlock"),
+        BtnDef("f_lock", "车辆上锁", R.drawable.ic_w_lock, Kind.FIXED, "lock"),
+        BtnDef("f_ac_on", "开空调", R.drawable.ic_w_ac, Kind.FIXED, "ac_on"),
+        BtnDef("f_ac_off", "关空调", R.drawable.ic_w_ac_off, Kind.FIXED, "ac_off"),
+        BtnDef("f_trunk_open", "开后备箱", R.drawable.ic_w_trunk, Kind.FIXED, "trunk_open"),
+        BtnDef("f_trunk_close", "关后备箱", R.drawable.ic_w_trunk_close, Kind.FIXED, "trunk_close"),
+        BtnDef("f_win_close", "关车窗", R.drawable.ic_w_windows, Kind.FIXED, "windows"),
+        BtnDef("f_win_vent", "车窗透气", R.drawable.ic_w_air_vent, Kind.FIXED, "air_vent"),
+        BtnDef("f_start", "启动车辆", R.drawable.ic_w_start, Kind.FIXED, "start"),
+        BtnDef("f_off", "熄火", R.drawable.ic_w_off, Kind.FIXED, "off"),
+
+        /* ══════════════════ ★★★ 3.24.35：一键备车（固定档）══════════════════
+
+           用户 2026-11-18：「有些用户他不想用定时。桌面卡片里面增加一个一键备车按钮，
+           用来手动开启备车功能 —— 当场发送备车指令」。
+
+           · 走 [com.qinl.car.pub.CarPrep.sendNowManual]：参数取**卡片 / 一键备车自己那份**
+             （`CarPrep.manualCfg`，在 App「备车 → 立即备车」页签里设定，3.24.41 起与定时计划
+             彻底分开）；车已上电自动跳过；
+             CloudCmdQueue / 豁免窗口 / 通知台账与到点备车**同一条链**。
+           · 图标复用 ic_w_ac（备车本质是「按季节开空调+座椅」），与「开空调」
+             固定档同形状 —— 名字与文字标签（actLabelOf→「一键备车」）已能区分。 */
+        BtnDef("prep_now", "一键备车", R.drawable.ic_w_ac, Kind.FIXED, "prep_now"),
     )
 
-    fun byId(id: String): BtnDef? = CATALOG.firstOrNull { it.id == id }
+    fun byId(id: String): BtnDef? =
+        CATALOG.firstOrNull { it.id == id }
+            ?: LEGACY_ALIAS[id]?.let { n -> CATALOG.firstOrNull { it.id == n } }
+
+    /** 这一项是不是「智能」项（按车况自动选方向）—— 设置页据此打「智能」角标 */
+    fun isSmart(id: String): Boolean {
+        val k = (byId(id) ?: return false).kind
+        return k == Kind.SMART_LOCK || k == Kind.SMART_AC || k == Kind.SMART_START ||
+            k == Kind.SMART_TRUNK || k == Kind.SMART_WINDOW
+    }
 
     /**
      * ★ 3.20.1（用户：「媒体卡片的开后备箱是英文，把它修改一下」）：
@@ -216,6 +329,89 @@ object WidgetCfg {
 
     /** 功能的显示名（设置页行右侧 / 弹窗条目）；未知 id → 原样回显，绝不冒出别的按钮的名字 */
     fun labelOf(id: String): String = (byId(id) ?: byCmd(id))?.label ?: id
+
+    /**
+     * ★★★ 3.24.13（用户 2026-11-17「智能按钮图标确实是翻转了，但是文字信息没有翻转」）：
+     * **动作名** —— 让按钮文字跟着图标一起翻。
+     *
+     * 卡片铁律是「按钮画的是点下去会变成什么」（3.23.74），图标按车况翻了两态，
+     * 但文字一直用 [labelOf] 的**固定功能名**（智能锁车 / 智能空调 / 智能启动），
+     * 于是出现「图标翻了、字没翻」。这里给 SMART 三类的 6 个动作给出具体名字：
+     *   锁着 → 「解锁」；开着 → 「锁车」
+     *   空调关 → 「开空调」；吹着 → 「关空调」
+     *   熄火 → 「启动」；上电 → 「熄火」
+     *
+     * 其余动作（FIXED / TOGGLE 的本机开关）回落到 [labelOf] —— 它们的名字就是功能名，
+     * 不随状态变（「走近解锁」开着也还叫「走近解锁」）。
+     *
+     * ★★★ 3.24.22（用户 2026-11-17）：「**解锁和上锁 弄成车辆解锁和车辆上锁**」
+     *   +「所有的智能按钮的文字…比如说这个采集 暂停采集 开始采集 这种文字相反方向 和图标对应」
+     *
+     *   两件事：
+     *     ① 锁这两个动作名改成「车辆解锁 / 车辆上锁」—— 卡片上光写「解锁」时，
+     *        用户分不清是"解锁手机"还是"解锁车"；
+     *     ② [swOn] = 这个开关**当前是否开着**。TOGGLE 类原来文字恒等于功能名
+     *        （「后台采集」开或关都写「后台采集」），图标已经按"点了会变什么"翻了，
+     *        文字却没翻 —— 现在按 [swOn] 给出点下去的动作名（见 [toggleActLabelOf]）。
+     */
+    fun actLabelOf(cmd: String, swOn: Boolean = false): String = when (cmd) {
+        "lock" -> "车辆上锁"
+        "unlock" -> "车辆解锁"
+        "ac_on" -> "开空调"
+        "ac_off" -> "关空调"
+        "start" -> "启动"
+        "off" -> "熄火"
+        /* ★ 3.24.13：后备箱两颗已并进智能项，CATALOG 里没有 FIXED 的 trunk_* 了，
+           `byCmd` 反查不到 ⇒ 必须在这里显式给名字，否则卡片上会直接打出英文命令。 */
+        "trunk_open" -> "开后备箱"
+        "trunk_close" -> "关后备箱"
+        /* ★ 3.24.13：车窗两颗已并进智能项，同样必须显式给名字，否则卡片上打出英文命令。 */
+        "windows" -> "关车窗"
+        "air_vent" -> "车窗透气"
+        /* ★ 3.24.35：一键备车（当场按当前季节参数直发，CarPrep.sendNowManual）。 */
+        "prep_now" -> "一键备车"
+        /* ★ 3.24.22：本机开关（TOGGLE）—— 文字随开关状态翻，与图标同向。 */
+        else -> toggleActLabelOf(cmd, swOn)
+    }
+
+    /**
+     * ★★★ 3.24.22：本机开关的「动作名」—— **点下去会做什么**，不是"现在是什么"。
+     *
+     * 卡片铁律（3.23.74）：图标画目标状态、文字写目标动作，两者必须同向。
+     * 开关开着 ⇒ 点它就是关 ⇒ 文字用「关… / 暂停… / 结束…」；
+     * 开关关着 ⇒ 点它就是开 ⇒ 文字用「开… / 开始… / 继续…」。
+     *
+     * 长度约束：卡片 4 列等分（≈74dp），8.5sp 下只放得下 5~6 个汉字，超了被 ellipsize。
+     *
+     * ⚠ 抑制类（sup_* / supmag_*）故意维持功能名：它们的语义是「永久关闭某条自动化」，
+     *   写成「开不解锁 / 关不解锁」双重否定，用户更晕；图标翻面已经足够表达状态。
+     */
+    fun toggleActLabelOf(cmd: String, swOn: Boolean): String = when (cmd) {
+        "bg_toggle" -> if (swOn) "暂停采集" else "开始采集"
+        "near_unlock_toggle" -> if (swOn) "关走近解锁" else "开走近解锁"
+        "door_start_toggle" -> if (swOn) "关拉门上电" else "开拉门上电"
+        "mag_unlock_toggle" -> if (swOn) "关磁力解锁" else "开磁力解锁"
+        "mag_lock_toggle" -> if (swOn) "关磁力上锁" else "开磁力上锁"
+        // 这一项的开关名是「充电停采」：开 = 手机充电时停掉整条采集栈，点它 = 恢复采集。
+        // ★ 3.24.77：原文案「暂停充电 / 继续充电」被用户读成「给车充电暂停」，改成采集口径。
+        "charge_pause_toggle" -> if (swOn) "恢复采集" else "充电停采"
+        /* ★★★ 3.24.77（用户 2026-11-21「离开不锁车的这个按钮点了也没用，文字也不翻转」）：
+           蓝牙抑制两颗原来落在 `else -> labelOf(cmd)`，文字永远是静态标签，点了不变。
+           按 3.23.74 铁律 —— 按钮画的是「点下去会变成什么」：
+             · 抑制关着（正常自动）→ 画「不自动锁车」，点了就抑制；
+             · 抑制开着（不会再自动锁）→ 画「恢复锁车」，点了就恢复。 */
+        "sup_unlock_toggle" -> if (swOn) "恢复解锁" else "不自动解锁"
+        "sup_lock_toggle" -> if (swOn) "恢复锁车" else "不自动锁车"
+        /* ★ 3.24.80：「离开自动锁车」总闸（卡片 sup_lock 改绑这一条）。
+           swOn = autoFar 开着（会自动锁）→ 点下去是关掉它，画「不自动锁车」；
+           关着（不会自动锁）→ 点下去恢复，画「恢复锁车」。 */
+        "far_lock_toggle" -> if (swOn) "不自动锁车" else "恢复锁车"
+        // 临时下车：窗口内点它就是结束该窗口。
+        // ★ 3.24.02 定稿文案是「关闭」（用户：「显示关闭按钮」），不改成「结束临停」——
+        //   卡片那一格只有 74dp，三个字比四个字稳，且这套文案已经出现在用户截图里。
+        "temp_away_toggle" -> if (swOn) "关闭" else "临时下车"
+        else -> labelOf(cmd)
+    }
 
     /** 图标（未知 → null，由调用方兜底） */
     fun iconFor(id: String): Int? = (byId(id) ?: byCmd(id))?.icon
@@ -266,23 +462,63 @@ object WidgetCfg {
      * ★ 3.23.64：长度跟版式走（4 键两套 = 4，8 键版 = 8）；同一份 CSV，
      *   切版式只影响"读几个"，已配好的前 4 项不会丢。
      */
-    fun slotIds(ctx: Context): List<String> {
-        val n = slotCount(ctx)
-        val def = if (n == SLOT_N8) SLOTS_DEF8 else SLOTS_DEF
-        val raw = try { prefs(ctx).getString(KEY_SLOTS, null) } catch (_: Throwable) { null }
-            ?: return def
-        val parts = raw.split(",").map { it.trim() }
-        return (0 until n).map { i ->
-            parts.getOrNull(i)?.takeIf { byId(it) != null } ?: def[i]
-        }
+    /** 原始 slots CSV（**不归一、不截断**）—— 临时改动后要"原样还原"的地方用这个 */
+    fun rawSlots(ctx: Context): String =
+        try { prefs(ctx).getString(KEY_SLOTS, "") ?: "" } catch (_: Throwable) { "" }
+
+    /** 原样写回整串（预览页还原专用；不做任何归一化，避免把用户配置改形） */
+    fun setSlotsRaw(ctx: Context, csv: String) {
+        try { prefs(ctx).edit().putString(KEY_SLOTS, csv).apply() } catch (_: Throwable) {}
     }
 
-    /** 改单个键位（越界 / 非法 id 忽略；其余键位保持） */
+    fun slotIds(ctx: Context, n: Int = slotCount(ctx)): List<String> {
+        val def = if (n == SLOT_N8) SLOTS_DEF8 else SLOTS_DEF
+        val parts = rawSlots(ctx).split(",").map { it.trim() }
+        /* ★★★ 3.24.01（用户 2026-11-16：「好多按钮是重复的」）：
+           ① 归一：老配置里的 unlock / lock / ac_on / ac_off / flash / start / off 走
+              [LEGACY_ALIAS] 折到新的智能档，否则升级后这些槽位被当成非法项直接回填默认，
+              用户白配一场。
+           ② 去重：现场那台机器实测是
+                smart_lock,unlock,lock,trunk,smart_ac,windows,find,off
+              ①之后前三个槽全变成 smart_lock —— 卡片上会并排出现三颗一模一样的锁，
+              比升级前更糟。所以同一功能只保留**第一次出现那个槽位**（位置不动，用户
+              看着还是自己摆的顺序），重复 / 空位从默认表里补一个还没被占用的。 */
+        val canon = (0 until n).map { byId(parts.getOrNull(it).orEmpty())?.id }
+        val used = HashSet<String>()
+        val stick = BooleanArray(n)
+        for (i in 0 until n) {
+            val c = canon[i] ?: continue
+            if (used.add(c)) stick[i] = true
+        }
+        val out = ArrayList<String>(n)
+        for (i in 0 until n) {
+            val c = canon[i]
+            if (c != null && stick[i]) {
+                out.add(c)
+            } else {
+                val fill = def.firstOrNull { !used.contains(it) }
+                if (fill != null) { used.add(fill); out.add(fill) } else out.add(def[i])
+            }
+        }
+        return out
+    }
+
+    /** 改单个键位（越界 / 非法 id 忽略；其余键位保持）。落盘一律存**规范 id**，不再存老 id */
     fun setSlot(ctx: Context, index: Int, id: String) {
-        if (index !in 0 until slotCount(ctx) || byId(id) == null) return
+        if (index !in 0 until slotCount(ctx)) return
+        val canon = byId(id)?.id ?: return
         val cur = slotIds(ctx).toMutableList()
-        cur[index] = id
-        try { prefs(ctx).edit().putString(KEY_SLOTS, cur.joinToString(",")).apply() } catch (_: Throwable) {}
+        cur[index] = canon
+        /* ★ 3.24.01：CSV 里超出当前版式的尾巴要原样接回去。
+           旧写法 `putString(cur.joinToString(","))` 只写回 slotCount 项 ——
+           在 4 键版下改一颗按钮，8 键版配好的第 5~8 项会被整段抹掉。 */
+        val raw = rawSlots(ctx).split(",").map { it.trim() }
+        val tail = if (raw.size > cur.size) raw.drop(cur.size) else emptyList()
+        try {
+            prefs(ctx).edit()
+                .putString(KEY_SLOTS, (cur + tail).joinToString(","))
+                .apply()
+        } catch (_: Throwable) {}
     }
 
     // ── ★ 3.16.90（用户）：车况数据 1..4 自定义（设置入口 = 卡片自己的设置页）──
@@ -307,6 +543,12 @@ object WidgetCfg {
         DataDef("mileage", "总里程"),
         DataDef("consumption", "能耗"),
         DataDef("in_car_temp", "车内温度"),
+        /* ★★★ 3.24.76（用户 2026-11-21）：「桌面卡片自定义显示中加入冷却液显示」
+           · 字段 = `last_brief.coolant_temp`（℃），来源是云端车况的 `ectValue`
+             （见 BydLocal 组包：saneTemp 已把 -100~200 之外的脏值剔成 null）；
+           · 纯电车没有发动机冷却液 —— 与车辆页 `#kvCoolant` 同口径，无值显示 `--`，不编数；
+           · 这一项只是**数据格**（4 格里挑一格），不占胎压那块固定区域。 */
+        DataDef("coolant", "冷却液"),
         DataDef("energy_smart", "能耗（智能·充电态切换）"),
     )
 
@@ -444,6 +686,25 @@ object WidgetCfg {
      * 改时长只改这里，别让「设置页写 3 秒、实际 5 秒」这种漂移发生。
      */
     const val CONFIRM_WINDOW_MS = 3_000L
+
+    // ── 亮屏自动刷新（★★★ 3.24.47 用户 2026-11-19）──────────────────────
+    //
+    // 语义：**亮屏的时候卡片要不要自己动**。
+    //   开 = 亮屏走 5 秒节拍（钟走字、车况有变化就重渲染）+ 缓存超过 60 秒就联网拉一次；
+    //   关 = 亮屏什么也不做，卡片只在「车况真的推到卡片上」时更新（saveBrief / 手动点刷新）。
+    //
+    // 默认 **关**：用户本条需求就是「做成一个可选项，默认关闭」。
+    // ⚠ 关掉不等于卡片不刷新 —— 车况有推送照样更新，只是不再按 5 秒节拍重渲染、不再自己联网。
+    private const val KEY_SCREEN_REFRESH = "screen_refresh"
+
+    /** 亮屏是否自动刷新卡片（默认关） */
+    fun screenRefresh(ctx: Context): Boolean = try {
+        prefs(ctx).getBoolean(KEY_SCREEN_REFRESH, false)
+    } catch (_: Throwable) { false }
+
+    fun setScreenRefresh(ctx: Context, on: Boolean) {
+        try { prefs(ctx).edit().putBoolean(KEY_SCREEN_REFRESH, on).apply() } catch (_: Throwable) {}
+    }
 
     // ── 自定义背景图 ─────────────────────────────────────────────────────
 

@@ -72,7 +72,7 @@ class BgRecheckReceiver : BroadcastReceiver() {
             // ★★★ 3.21.32：**当场算出"到底是哪一条在让它停"，日志与恢复原因共用这一个字符串。**
             //
             //   以前这条日志写的是 `BleRuntime.wifiVerdict` —— 那是 WiFi 的判定文案，
-            //   充电场景也照抄。于是充电停采在日志里长得和 WiFi 停扫一模一样，
+            //   充电场景也参照。于是充电停采在日志里长得和 WiFi 停扫一模一样，
             //   排查时会以为「是 WiFi 复查把它拉起来的」，其实是充电那条。这一句就是那个坑。
             val reason = when {
                 userOff -> "后台采集总开关关"

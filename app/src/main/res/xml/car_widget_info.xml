@@ -2,7 +2,7 @@
 <!-- ★★★ 2026-10-15：桌面小组件元数据（**4×2**，小米 HyperOS 可直接添加）。
      ★★★ 3.23.64（用户 2026-11-15「把桌面卡片布局这个融入进去」）：
        加了第三套版式「8 键版」（两排 × 4 颗控车键，car_widget_8key.xml），
-       它需要 4×3 才装得下 ⇒ 元数据统一抬到 **4×3**：
+       它需要 4×3 才装得下 ⇒ 当时把元数据统一抬到 4×3（**2026-11-20 已改回 4×2**，见文末）：
          minHeight 148 → 196dp（内容 22+3+中间区+25+2+25 ≈ 184，留 12dp 余量）
          targetCellHeight 2 → 3、minResizeHeight 120 → 160。
        ⚠ 这只影响"最小高度/默认占位"：选详情版或简约版的老用户，卡片会从 2 行变成 3 行，
@@ -28,13 +28,18 @@
          · minResize 放到 140×110 —— 这是"用户能拖到多小"，4×2（约 146dp）乃至更矮都允许。
        ⚠ 8 键版缩到 2 行会挤（它按 4×3 排的 8 颗键），这是用户的主动选择，设置页「8 键版 4×3」
          那行已写明；选简约版/详情版缩到 4×2 完全正常。
+     ★★★ 2026-11-20（用户「桌面卡片选单排的，应该是 4×2。为什么现在全部默认 4×3？」）：
+       3.23.64 为了 8 键版把**所有版式的默认高度**一起抬到 4×3 —— 选简约版 / 详情版时也顶 3 行，
+       底下白空一截。现在改回 **默认 4×2**：minHeight 148dp、targetCellHeight 2。
+       8 键版要 3 行：添加后把卡片下边缘往下拖一格（minResize 110dp 足够小，一定拖得动），
+       设置页版式说明里也已写明「8 键版建议 4×3」。
      updatePeriodMillis=30 分钟（系统下限）仅做**兜底重渲染**（只读 App 缓存，不联网）——
      数据策略：只有点刷新钮 / 点控车钮才从云端拉取（见 CarWidgetProvider 头注释）。 -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:minWidth="250dp"
-    android:minHeight="208dp"
+    android:minHeight="148dp"
     android:targetCellWidth="4"
-    android:targetCellHeight="3"
+    android:targetCellHeight="2"
     android:minResizeWidth="140dp"
     android:minResizeHeight="110dp"
     android:updatePeriodMillis="1800000"

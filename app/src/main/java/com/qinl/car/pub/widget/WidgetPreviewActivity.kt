@@ -50,8 +50,10 @@ class WidgetPreviewActivity : Activity() {
         val wDip = intent.getIntExtra("w", 320)
         val oldMode = try { WidgetCfg.mode(this) } catch (_: Throwable) { WidgetCfg.MODE_DETAIL }
         val oldStyle = try { WidgetCfg.style(this) } catch (_: Throwable) { WidgetCfg.STYLE_NEON }
-        // ★ 3.23.74：临时换键位（渲染完整段还原，绝不留在设置里）
-        val oldSlots = try { WidgetCfg.slotIds(this) } catch (_: Throwable) { emptyList() }
+        // ★ 3.24.01：存**原始 CSV**，退出时原样写回。
+        //   旧写法存的是 slotIds(this)（只有"当前版式"那么多项），退出时再逐项 setSlot
+        //   写回 —— 在 4 键版下预览一次，8 键版配好的第 5~8 项就没了。
+        val oldSlotsRaw = try { WidgetCfg.rawSlots(this) } catch (_: Throwable) { "" }
         if (!slotsArg.isNullOrEmpty()) {
             slotsArg.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                 .forEachIndexed { i, id -> try { WidgetCfg.setSlot(this, i, id) } catch (_: Throwable) {} }
@@ -99,8 +101,8 @@ class WidgetPreviewActivity : Activity() {
                     WidgetCfg.MODE_8KEY -> "8 键版 4×3"
                     else -> "详情版 4×2"
                 }
-                // ★ 3.23.72：三套都用 208dp —— car_widget_info 已是 4×3，桌面实际就给这么高，
-                //   预览再按 148 画会显得"设置里扁、桌面不扁"。
+                // ★ 2026-11-20：默认卡片改回 4×2（car_widget_info 148dp，桌面约 145~160），
+                //   简约/详情版预览按 168 画；8 键版要 4×3 才装得下，仍按 208 画。
                 val hDip = if (m == WidgetCfg.MODE_8KEY) 208 else 168
 
                 /* ★ 3.23.74：两态对照 —— 同一份 layout 连画两遍，
@@ -146,7 +148,7 @@ class WidgetPreviewActivity : Activity() {
 
         try { WidgetCfg.setMode(this, oldMode) } catch (_: Throwable) {}
         try { WidgetCfg.setStyle(this, oldStyle) } catch (_: Throwable) {}
-        oldSlots.forEachIndexed { i, id -> try { WidgetCfg.setSlot(this, i, id) } catch (_: Throwable) {} }
+        try { WidgetCfg.setSlotsRaw(this, oldSlotsRaw) } catch (_: Throwable) {}
         setContentView(ScrollView(this).apply { addView(root) })
     }
 

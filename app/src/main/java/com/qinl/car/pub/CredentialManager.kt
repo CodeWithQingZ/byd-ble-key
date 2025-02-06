@@ -128,8 +128,14 @@ object CredentialManager {
     const val BLE_WATCH_PWD = "ble_watch_pwd"           // 云端 blueToothPassword（控制帧 kaKey，14 字节 hex）
     const val BLE_WATCH_PHONE = "ble_watch_phone"       // 云端 shared_bt_phone（老钥匙 uid11 首选；官方 pickUid11 的 phone 分支）
     const val BLE_WATCH_PHONE_CANDS = "ble_watch_phone_cands" // ★ 3.14.162：云端响应里正则抓到的全部 11 位号码（逗号分隔），uid11 兜底来源
+    /* ★★★ 3.24.75（用户 2026-11-21 追问「授权账户没有拉到主账户的手机号码…为什么没做」）：
+       `"1"` = **车机已经明确拒绝过当前手机号**（isUserInfoAuthPass=40），需要用户手填车主号。
+       只靠「扫码 ok 且 phone 为空」那一条永远弹不出来 —— 授权账户扫码拿到的是它自己的号，
+       11 位、看着合法、车机就是不认。所以真正的触发点是**车机拒号**，不是"没号"。
+       置位：BleDirectSession code=40 且候选只剩一个；清除：手填保存成功 / 认证通过。 */
+    const val BLE_OWNER_PHONE_NEED = "ble_owner_phone_need"
     // ★★★ 3.14.0：扫码授权后用**真实 dk** 组装的 spVehiclieBtDKs
-    //   = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":...})  ← 对照 ka
+    //   = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":...})  ← 对照分析自 ka
     //   它是 createAuthenticationFrame 的**唯一有效入参**；以前写死内置那份是过期的（第 300 字符起 127 字符不同）。
     const val BLE_SP_VEHICLE_BT_DKS = "ble_sp_vehicle_bt_dks"
     // ★★★ 3.14.2：dk 的**来源标记** —— 根治"假钥匙循环污染"的关键。
@@ -211,6 +217,24 @@ object CredentialManager {
      *   默认 200 的推导见 `InCarProbe.JP_WIN_MS` 那段注释。
      */
     const val CAR_BT_MAG_TRIG_UT_DELTA = "car_bt_mag_trig_ut_delta"
+    /**
+     * ★★★ 3.24.72（用户 2026-11-21，群友「小白」现场）：
+     *   **磁力手势的蓝牙信号门槛**（dBm）。默认 -75，范围 -100 ~ -40。
+     *
+     * ## 现场
+     *   车外较远距离（操作日志 RSSI -91 / -95），手机裤兜/挂扣上带磁铁，
+     *   走路时磁铁靠近手机 ⇒ 磁力跳变 ⇒ 磁力手势成立 ⇒ **误解锁**。
+     *   链路在几十米外仍 LIVE（车机发射功率够），所以「蓝牙连着」完全不能
+     *   证明人贴着车。
+     *
+     * ## 语义
+     *   磁力跳变成立之后，**再看一眼当前 RSSI**：
+     *     · RSSI 有效且 **弱于**本门槛 ⇒ 判「人不在车边」→ 不做手势动作，打日志；
+     *     · RSSI 有效且强于门槛 ⇒ 照旧执行；
+     *     · RSSI **无读数**（刚连上 / 融合窗空）⇒ **放行**（没数据时不能凭空否决用户动作）。
+     *   只作用于磁力手势，不影响走近判定 / 自动锁车 / 云端下发。
+     */
+    const val CAR_BT_MAG_TRIG_RSSI = "car_bt_mag_trig_rssi"
     /**
      * ★★★ 3.21.75（用户 2026-11-09）：「通话音频（HFP）也算连着」，**默认 0 = 不算**。
      *

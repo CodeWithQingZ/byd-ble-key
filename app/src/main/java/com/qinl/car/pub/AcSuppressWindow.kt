@@ -46,7 +46,14 @@ object AcSuppressWindow {
         try { CredentialManager.get(KEY_UNTIL, "").trim().toLongOrNull() ?: 0L } catch (_: Throwable) { 0L }
 
     /** 当前是否在豁免窗口内。 */
-    fun active(): Boolean = remainMs() > 0L
+    fun active(): Boolean {
+        /* ★ sim 虚拟信号（模拟器巡检专用，默认 -1 不干预，见 [SimHooks]）。 */
+        when (SimHooks.acWindow()) {
+            1 -> return true
+            0 -> return false
+        }
+        return remainMs() > 0L
+    }
 
     /** 剩余毫秒（<=0 表示没有窗口）。 */
     fun remainMs(): Long {

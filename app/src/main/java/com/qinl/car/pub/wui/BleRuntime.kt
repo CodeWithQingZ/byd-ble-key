@@ -17,23 +17,93 @@ object BleRuntime {
     /** 离开是否自动锁车 */
     const val AUTO_FAR = "ble_auto_far"
 
+    // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.24.36（用户 2026-11-19）：**纯云端指令** 三开关（全部默认关）
+    //
+    //   用户原话：「在扫码授权界面 做一个纯云端指令 默认关闭 用户自己开启后
+    //             所有指令全部走云端 包括自动功能」「自动解锁或者上锁功能里面
+    //             也要可以单独选择纯云端功能」
+    //
+    //   · [PURE_CLOUD_ALL] 总开关（扫码授权页）：开 ⇒ **所有**控车指令不再碰蓝牙，
+    //     手动（首页/卡片/锁屏）、自动（走近/离开/微动/磁力）、拉门/解锁上电，全部直接云端。
+    //   · [PURE_CLOUD_NEAR] 只管「走近自动解锁」；[PURE_CLOUD_FAR] 只管「离开自动锁车」。
+    //     单独开关**不影响手动控车** —— 手动只认总开关。
+    //   · 纯云端语义是**严格执行**：云端不可用就如实失败（队列门控会回调失败），
+    //     绝不偷偷回落蓝牙 —— 用户开这个开关就是要"一个蓝牙帧都不发"。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 纯云端指令总开关（扫码授权页，默认关）。 */
+    const val PURE_CLOUD_ALL = "pure_cloud_all"
+
+    /** 走近自动解锁单独纯云端（默认关）。 */
+    const val PURE_CLOUD_NEAR = "pure_cloud_near"
+
+    /** 离开自动锁车单独纯云端（默认关）。 */
+    const val PURE_CLOUD_FAR = "pure_cloud_far"
+
+    fun pureCloudAll(ctx: Context): Boolean = prefs(ctx).getBoolean(PURE_CLOUD_ALL, false)
+    fun setPureCloudAll(ctx: Context, on: Boolean) { prefs(ctx).edit().putBoolean(PURE_CLOUD_ALL, on).apply() }
+
+    fun pureCloudNear(ctx: Context): Boolean = prefs(ctx).getBoolean(PURE_CLOUD_NEAR, false)
+    fun setPureCloudNear(ctx: Context, on: Boolean) { prefs(ctx).edit().putBoolean(PURE_CLOUD_NEAR, on).apply() }
+
+    fun pureCloudFar(ctx: Context): Boolean = prefs(ctx).getBoolean(PURE_CLOUD_FAR, false)
+    fun setPureCloudFar(ctx: Context, on: Boolean) { prefs(ctx).edit().putBoolean(PURE_CLOUD_FAR, on).apply() }
+
+    /** 自动解锁本轮是否纯云端 = 总开关 || 单独解锁开关。 */
+    fun autoUnlockCloudOnly(ctx: Context): Boolean = pureCloudAll(ctx) || pureCloudNear(ctx)
+
+    /** 自动锁车本轮是否纯云端 = 总开关 || 单独锁车开关。 */
+    fun autoLockCloudOnly(ctx: Context): Boolean = pureCloudAll(ctx) || pureCloudFar(ctx)
+
+    /* ══════════════════════════════════════════════════════════════════
+     * ★★★ 3.24.82（用户 2026-11-21）：「WiFi 补锁」开关。
+     *
+     *   需求原话（抖音评论）：「连上 wifi 之后，如果还没锁车且已熄火就补锁车，
+     *   这样可以在锁车失败回家或者到公司之后马上补上锁车」。
+     *
+     *   触发点只有 QinlApp 的 WiFi `onAvailable`，判定逻辑在 [com.qinl.car.pub.WifiRelock]。
+     *   **匹配口径不另起一套**：用户在「WiFi 停扫」页配的是任意 WiFi 就按任意 WiFi，
+     *   配的是特定场景就按那些场景的 SSID（复用 [BleRuntime.wifiSceneMatch]）。
+     *   默认关 —— 这是兜底动作，不能让没开过的用户莫名其妙收到一条"已补锁"。
+     * ══════════════════════════════════════════════════════════════════ */
+    const val WIFI_RELOCK_ON = "wifi_relock_on"
+
+    fun wifiRelockOn(ctx: Context): Boolean = try {
+        prefs(ctx).getBoolean(WIFI_RELOCK_ON, false)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun setWifiRelockOn(ctx: Context, on: Boolean) {
+        try {
+            prefs(ctx).edit().putBoolean(WIFI_RELOCK_ON, on).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * ★ 3.24.82：这个 SSID 是否命中「WiFi 停扫」里配的场景（**只比名字，不比信号**）。
+     *
+     * 为什么把 [ssidMatch] 包一层而不是放开成 public：
+     *   匹配规则是 3.21.80 定死的（精确 + 频段后缀变体），以后要再收紧时
+     *   只改一处就能同时覆盖「停扫」和「补锁」，不会出现两边口径打架。
+     */
+    fun wifiSceneMatch(ctx: Context, ssid: String): Boolean = try {
+        if (ssid.isBlank()) false
+        else com.qinl.car.pub.BgScene.wifi(ctx).any { it.usable && ssidMatch(ssid, it.ssid) }
+    } catch (_: Throwable) {
+        false
+    }
+
     /** ★ 3.15.114「临时下车」：勾选时**暂停**走近自动解锁 / 离开自动锁车
      *  （不熄火、不动用户的 autoNear/autoFar 原设置；取消勾选即恢复原行为）。 */
     const val TEMP_PARK = "ble_temp_park"
 
-    /**
-     * ★★★ 3.16.22（用户 2026-10-16）：「**趋势解锁**」开关 —— 解锁方向改用
-     * **趋势 + 曲率**判定（不看绝对信号强度），并隐藏示波器上的解锁阈值线。
-     *
-     *  用户原话：「加个按钮。如果用户选了趋势解锁，就隐藏解锁阈值的设置线，然后用趋势加曲率来判定。
-     *            他选了之后就给他放出一个可以自定义趋势跨度的输入框。」
-     *  以及：「好多人是可以用的呀，只是有部分人出现了这个问题，**你不能一刀直接切**。」
-     *  ⇒ **默认关**。只有「手机揣兜 / 被遮挡 → 贴到车边也不解锁（罚站）」的用户自己开。
-     */
-    const val NEAR_TREND = "ble_near_trend"
-
-    /** ★ 3.16.22：趋势跨度（回看多久算「提升量」）的自定义值，毫秒。 */
-    const val NEAR_TREND_WIN = "ble_near_trend_win"
+    // ★★★ 3.24.05：NEAR_TREND / NEAR_TREND_WIN 两个 prefs 键删除 ——
+    //   趋势解锁自 3.22.22 起判定侧恒关（BleScanService: trendOn = false），
+    //   老手机 prefs 里残留的 ble_near_trend / ble_near_trend_win 不再被任何代码读取。
+    //   ⚠ 存量值不清（无害），只是不再有读写入口。
 
     // ══════════════════════════════════════════════════════════════════
     // ★★★ 3.20.22（用户 2026-10-25 定案）：**拉车门自动上电**
@@ -54,6 +124,28 @@ object BleRuntime {
 
     /** 拉门自动上电总开关（默认关）。 */
     const val DOOR_START = "ble_door_start"
+
+    /**
+     * ★★★ 3.24.13（用户 2026-11-17）：「在拉门上电这个标签上方加一个解锁上电，
+     *   **和拉门上电只能二选一**；上电方式**复用拉门上电里面的配置**。」
+     *
+     * ⇒ 解锁（自动 / 手动）那一刻直接发一次，不再等「左前门 关→开」。
+     *   · 与 [DOOR_START] **互斥**：开这个自动关那个 —— 两个都开，一次上车会发两遍；
+     *   · 发什么（[DOOR_START_CMD]：上电 0x02 / 开空调 0x03）与走哪条
+     *     （[DOOR_START_SOURCE]：蓝牙 / 云端）**完全复用**拉门那两项配置，不另立一套；
+     *   · 换句话说：这个开关只把「触发点」从「拉门」换成「解锁」，其余一律同源。
+     */
+    const val UNLOCK_START = "ble_unlock_start"
+
+    /** 解锁即上电是否开启（**默认关**）。 */
+    fun unlockStart(ctx: Context): Boolean = prefs(ctx).getBoolean(UNLOCK_START, false)
+
+    /** 开/关「解锁即上电」—— 打开时**强制关掉**「拉门自动上电」（二选一）。 */
+    fun setUnlockStart(ctx: Context, on: Boolean) {
+        val e = prefs(ctx).edit().putBoolean(UNLOCK_START, on)
+        if (on) e.putBoolean(DOOR_START, false)
+        e.apply()
+    }
 
     /** 拉门后发哪条指令：`power` 上电 / `ac_on` 开空调（3.20.29 起二选一，`start` 已取消）。 */
     const val DOOR_START_CMD = "ble_door_start_cmd"
@@ -88,14 +180,14 @@ object BleRuntime {
     const val DOOR_START_CMD_AC = "ac_on"
 
     /**
-     * 布防窗时长（毫秒）—— 解锁后多久之内拉门还算「这次上车的动作」。
+     * 布防窗时长（毫秒）—— **解锁指令发出后多久之内拉门还算「这次上车的动作」**。
      *
      * ★ 用户 2026-10-26 定案：「蓝牙默认 60 秒就够了」⇒ **180s → 60s**。
-     *   实测正常上车从解锁到拉门都在十几秒内；1 分钟的窗足够，再长只是在拉长
-     *   「误判成这次上车」的时间面。**只作用于蓝牙判据**（云端判据有自己的常量
-     *   [DOOR_START_CLOUD_WINDOW_MS]，3.20.31 起两边都是 60 秒，语义统一）。
+     * ★★★ 3.24.14（用户 2026-11-17）：「**拉门上电 解锁指令发出 30 秒内有效**」
+     *   ⇒ **60s → 30s**，云端判据同步。理由：窗越长，「车主自己下车开门」落进窗内的
+     *   概率越高；30 秒够正常人从车位走到车门（实测十几秒）。
      */
-    const val DOOR_START_WINDOW_MS = 60_000L
+    const val DOOR_START_WINDOW_MS = 30_000L
 
     // ══════════════════════════════════════════════════════════════════
     // ★★★ 3.20.26（用户 2026-10-26）：「**云端 / 蓝牙 二选一**」
@@ -147,13 +239,14 @@ object BleRuntime {
 
     /**
      * ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电**窗口期 60 秒**」
-     *   ⇒ 与蓝牙判据同一个 60 秒窗（[DOOR_START_WINDOW_MS]），语义统一：
-     *   「解锁后 60 秒内拉门算这次上车的动作」。
+     *   ⇒ 与蓝牙判据同一个窗（[DOOR_START_WINDOW_MS]），语义统一。
+     * ★★★ 3.24.14（用户 2026-11-17）：「拉门上电 解锁指令发出 30 秒内有效」
+     *   ⇒ 两边同步 **60s → 30s**。
      *
      *   旧版这里是「延迟 3s + 5 次×1s + 2s 余量 = 9s」——不是窗口，是**读完 5 次就收摊**，
      *   9 秒后 `armedAt=0` 彻底放弃、同一轮不再布防。两起现场都死在这个 9 秒上。
      */
-    const val DOOR_START_CLOUD_WINDOW_MS = 60_000L
+    const val DOOR_START_CLOUD_WINDOW_MS = 30_000L
 
     /**
      * 云端轮询节奏：间隔一秒一次（用户 2026-10-26 定），次数由窗口算出来，不给用户改。
@@ -174,16 +267,6 @@ object BleRuntime {
     //   「纯直连」，3.16.72 起连调用点都清了（BleScanService 改成按"有没有绑定车机"判断），
     //   再留一个恒 true 的函数只会让人误以为还有第二条路。
     //   ⚠ 老用户 prefs 里残留的 `ble_conn_mode` 键不再被任何人读取（无害，也不清）。
-
-    /** ★ 3.16.22：趋势跨度默认值（毫秒）。见 [nearTrendWinMs]。
-     *  ⚠ 2026-10-16 用户定：**默认 10 秒**（3.16.22 初版曾为 40 秒）。
-     *     窗越短 ⇒ 基准越接近当前值 ⇒ 提升量越难达标 ⇒ 判据更**严**、更不容易误解锁；
-     *     窗越长 ⇒ 基准更容易取到远处低值 ⇒ 更容易触发。默认取 10s = 偏保守。 */
-    const val NEAR_TREND_WIN_DEF_MS = 10000L
-
-    /** ★ 3.16.22：趋势跨度的合法区间（毫秒）—— 5 秒 ~ 5 分钟。 */
-    const val NEAR_TREND_WIN_MIN_MS = 5000L
-    const val NEAR_TREND_WIN_MAX_MS = 300000L
 
     /** 当前钥匙来源（「内置」/「服务器」），仅用于界面显示 —— 不存密钥本身 */
     const val KEY_SRC = "ble_key_src"
@@ -225,24 +308,6 @@ object BleRuntime {
             com.qinl.car.pub.AutoPause.sync(ctx, "临时下车开关" + (if (on) "开" else "关"))
         } catch (_: Throwable) {
         }
-    }
-
-    /** ★ 3.16.22「趋势解锁」是否开启（**默认关** —— 不动存量用户的既有行为）。 */
-    fun nearTrend(ctx: Context): Boolean = prefs(ctx).getBoolean(NEAR_TREND, false)
-
-    fun setNearTrend(ctx: Context, on: Boolean) {
-        prefs(ctx).edit().putBoolean(NEAR_TREND, on).apply()
-    }
-
-    /** ★ 3.16.22：趋势跨度（毫秒），默认 [NEAR_TREND_WIN_DEF_MS]，读写都夹在合法区间内。 */
-    fun nearTrendWinMs(ctx: Context): Long =
-        prefs(ctx).getLong(NEAR_TREND_WIN, NEAR_TREND_WIN_DEF_MS)
-            .coerceIn(NEAR_TREND_WIN_MIN_MS, NEAR_TREND_WIN_MAX_MS)
-
-    fun setNearTrendWinMs(ctx: Context, ms: Long) {
-        prefs(ctx).edit()
-            .putLong(NEAR_TREND_WIN, ms.coerceIn(NEAR_TREND_WIN_MIN_MS, NEAR_TREND_WIN_MAX_MS))
-            .apply()
     }
 
     /**
@@ -431,6 +496,46 @@ object BleRuntime {
         return bandSuffix(a) == bandSuffix(b)
     }
 
+    /**
+     * ★★★ 3.24.02（用户 2026-11-16「手机开启热点也会被识别成连接 WiFi」）：
+     *   这个网络是不是**本机自己开的热点**（AP 接口）。
+     *
+     * 判据只看接口名，**不读任何位置敏感字段、不用反射、不要权限**：
+     *   `ap0` / `ap1` / `softap0` / `swlan0`（三星）/ `wlan-ap0` / `p2p0`（直连）。
+     *   这些名字是各家驱动约定俗成的，STA 接口叫 `wlan0`（少数 `wlan1`），不会撞。
+     *
+     * ⚠ 覆盖不到的机型：STA=`wlan0` + AP=`wlan1` 的高通方案 —— 名字上没有可区分的特征。
+     *   那种机型靠 [wifiLink] 里的另一条判据兜底（STA 明确未连 ⇒ 所有 WiFi 网络都是热点），
+     *   前提是用户给了定位权限（没给权限时 networkId 被脱敏，不敢下结论）。
+     */
+    private fun isSelfHotspotIface(
+        cm: android.net.ConnectivityManager,
+        n: android.net.Network,
+    ): Boolean = try {
+        val ifName = (cm.getLinkProperties(n)?.interfaceName ?: "").lowercase()
+        ifName.startsWith("ap") || ifName.startsWith("softap") ||
+            ifName.startsWith("swlan") || ifName.startsWith("p2p") ||
+            ifName.contains("-ap")
+    } catch (_: Throwable) { false }
+
+    /**
+     * ★★★ 3.24.41：**零权限**判「这条 WIFI 网络是真 STA 连接，不是本机热点」。
+     *
+     * 背景：没有定位权限时，部分 ROM（OnePlus/OPPO，API 37）`transportInfo` 直接给 null，
+     * `rssi` 也拿不到 —— 3.24.33 把「无 rssi」等同于热点，真 STA 就被一起枪毙了。
+     *
+     * 热点 AP 接口是**网关本身**：它的 LinkProperties 里没有 DNS 服务器、也没有默认路由
+     * （DNS / 默认路由都属于上游那一份）。真 STA 无论有没有外网，DHCP 都会给 DNS 和默认路由。
+     * 两者都不占 ⇒ 不敢下结论，仍按热点跳过（宁可不停，也不误停）。
+     */
+    private fun looksLikeRealSta(
+        cm: android.net.ConnectivityManager,
+        n: android.net.Network,
+    ): Boolean = try {
+        val lp = cm.getLinkProperties(n)
+        lp != null && (lp.dnsServers.isNotEmpty() || lp.routes.any { it.isDefaultRoute })
+    } catch (_: Throwable) { false }
+
     fun wifiLink(ctx: Context): WifiLink? {
         /* ★★★ 3.21.61（用户「我就获取一个 WiFi 信号值，你一直在后台给我拉定位权限」）：
            两道闸，专治「系统权限管理里位置一直被访问」：
@@ -445,10 +550,47 @@ object BleRuntime {
         val nowMs = System.currentTimeMillis()
         if (wifiCacheValid && nowMs - wifiCacheAt in 0..WIFI_CACHE_MS) return wifiCache
 
-        /* ★★★ 3.23.97：「不限 WiFi 名」模式 —— 只要 `hasTransport(WIFI)` 就够，
-           一律不去碰 `transportInfo` / `connectionInfo`（那两个才是位置敏感字段，
-           每读一次系统就记一次位置访问）。 */
+        /* ★★★ 3.23.97 → 3.24.32（用户）修订：「不限 WiFi 名」模式从「完全不碰 transportInfo」
+           改成「只读 `WifiInfo.rssi`、不读 `ssid`」。
+           · 位置敏感的是 SSID/BSSID（脱敏、审计都在这上面）—— `getRssi()` 不是位置敏感字段，
+             Android 9+ 无定位权限也能读，不触发位置访问记录；
+           · 3.23.97 的旧口径让该模式下 rssi 恒 -127，用户设的 `bgstop.wifiRssi` 门槛形同虚设
+             （诊断包 WIFI断扫失效-20261118 实锤：门槛 -80 设了等于没设）；
+           · 3.24.02 的「本机热点不算连 WiFi」判定不受影响：接口名判据零成本且与 anyOnly 无关。 */
         val anyOnly = bgWifiAny(ctx)
+
+        /* ★ 3.24.02：定位权限提前算 —— 决定 `connectionInfo` 这次能不能信（见 [staDisconnected]）。 */
+        val hasFine = try {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx, android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+
+        /* ★★★ 3.24.02（用户 2026-11-16）：
+              「选 WiFi 抑制开启，不选 WiFi 名这个按钮后，手机开启热点也会被识别成连接 WiFi」
+
+            → 根因：手机自己开热点（AP 模式）时，系统也会给 AP 注册一个 `TRANSPORT_WIFI` 网络
+              （接口 `ap0` / `swlan0` / `wlan1`…），遍历 `allNetworks` 就把它当成"连着 WiFi"。
+
+            这里先问一句「STA 是不是明确没连」：AP 模式下 `WifiManager.connectionInfo.networkId == -1`。
+              ⚠ **只在有定位权限时才敢读、才敢下结论** —— Android 12+ 没有定位权限时
+                `networkId` 会被系统脱敏成 -1，照着判会把「真连着 WiFi」也当成没连，
+                WiFi 停扫直接全废（这正是 3.21.61 当初绕开 connectionInfo 的原因）。
+              没有权限 ⇒ 不读、不下结论（false），退回接口名判据。
+
+            ★ **懒计算**：只有真遇到 WIFI 网络、且接口名不像 AP 时才读一次。
+              没有连 WiFi 也没有热点的常态下，`connectionInfo` 一次都不会被调用 ——
+              不能因为修这个 bug 又把 3.21.61 那个「后台一直拉定位」的投诉带回来。 */
+        val staDisconnected: Boolean by lazy {
+            if (!hasFine) false else try {
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+                @Suppress("DEPRECATION")
+                val id = wm?.connectionInfo?.networkId ?: -1
+                id == -1
+            } catch (_: Throwable) { false }
+        }
 
         var ssid = ""
         var rssi = -127
@@ -458,6 +600,10 @@ object BleRuntime {
            只在「判定因为读不到名字而失败」时限频打进日志，平时不写，不刷屏。 */
         var tiRaw = "(未调用)"
         var ciRaw = "(未调用)"
+        /* ★ 3.24.02：被识别成「本机热点」而跳过的 WiFi 网络数（诊断用）。 */
+        var apSkips = 0
+        /* ★ 3.24.33：anyOnly 下被跳过的「无有效信号」WIFI 网络数（诊断用，热点第二道判据）。 */
+        var noSigSkips = 0
 
         // ── ① 现代路径：遍历**所有**网络找 WIFI transport。
         // ★★★ 3.20.72 修：这里原来只查 `cm.activeNetwork`，正是「连着 WiFi 却显示未连接」的本体。
@@ -475,19 +621,63 @@ object BleRuntime {
                     for (n in nets) {
                         val cap = cm.getNetworkCapabilities(n) ?: continue
                         if (!cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) continue
-                        linkUp = true
-                        if (!anyOnly && android.os.Build.VERSION.SDK_INT >= 29) {
+                        /* ★ 3.24.02：本机热点不算「连着 WiFi」。两条判据任一条成立就跳过：
+                             ① 接口名命中 AP 前缀（ap0 / softap0 / swlan0 / p2p0 / wlan-ap…）；
+                             ② STA 明确未连（有定位权限时才可用，见上面 staDisconnected）。
+                            用 continue 而不是 break —— 跳过 AP 之后可能还有真的 STA 网络。
+                            ⚠ 顺序：先算接口名（零成本），**接口名命中就不去读 connectionInfo**
+                              —— 少一次位置敏感字段访问。 */
+                        val apIface = isSelfHotspotIface(cm, n)
+                        if (apIface || staDisconnected) { apSkips++; continue }
+                        if (android.os.Build.VERSION.SDK_INT >= 29) {
                             val ti = try { cap.transportInfo as? android.net.wifi.WifiInfo } catch (_: Throwable) { null }
-                            tiRaw = if (ti == null) "(null)" else try { ti.ssid ?: "(null)" } catch (_: Throwable) { "(异常)" }
+                            val tiRssi = if (ti == null) -127 else try { ti.rssi } catch (_: Throwable) { -127 }
+                            /* ★★★ 3.24.33（诊断包「开了不限WiFi名后，启动手机热点，也会停止扫描
+                               -20261118-195523」实锤，小米 24117RK2CC / API 37）：
+                               anyOnly 下 transportInfo 拿不到 WifiInfo、或 rssi 无效（-127/0）的
+                               WIFI 网络**不是真 STA 连接** —— 是本机热点 AP 网络。
+                               · 3.24.02 的接口名判据覆盖不到热点叫 `wlan1` 的机型（小米高通方案
+                                 STA=wlan0 / AP=wlan1，名字上没有 AP 特征）；
+                               · STA 判据（connectionInfo.networkId==-1）需要定位权限，
+                                 关权限用户用不了（脱敏 networkId 恒 -1，不敢下结论）；
+                               · 该 AP 网络落到 anyOnly 降级「仅按连接停扫」→ 误停。
+                               真凭据：rssi 是非位置敏感字段（3.24.32 已定案，Android 9+ 免权限），
+                               真 STA 连接的 transportInfo 恒有 WifiInfo 且 rssi 有效；
+                               热点 AP 网络两者都拿不到（诊断包实锤 transportInfo=(null) rssi=-127）。
+                               → 跳过该网络继续找（continue 不 break —— 跳过 AP 后可能还有真 STA）。
+                               ⚠ 只限 anyOnly：名单模式靠 SSID 匹配，rssi 无效时仍有「仅按 SSID 判定」
+                                 兜底，行为不变。 */
+                            if (anyOnly && (ti == null || tiRssi == -127 || tiRssi == 0)) {
+                                /* ★★★ 3.24.41（用户 2026-11-19「3.24.12 不用开定位也能抑制，
+                                   现在关定位后任意 WiFi 模式不停止了」）：
+                                   3.24.33 这条「无 rssi ⇒ 一定是热点」太绝对。**没有定位权限时**
+                                   有些 ROM（OnePlus/OPPO，API 37）的 transportInfo 直接给 null，
+                                   真 STA 连接也会落进这里 ⇒ 被判成"未连 WiFi" ⇒ 任意模式永不生效。
+                                   补一条**零权限**的真 STA 判据：接口名不像 AP，且这条链路
+                                   有 DNS 或有默认路由（热点 AP 接口是网关本身，两样都没有）。
+                                   命中 ⇒ 确认是真 STA，只是读不到 rssi（见 wifiPauseActive 的降级）。 */
+                                if (looksLikeRealSta(cm, n)) {
+                                    linkUp = true
+                                    tiRaw = "(rssi不可读·按STA确认)"
+                                    break
+                                }
+                                noSigSkips++
+                                continue
+                            }
+                            linkUp = true
+                            /* ★ 3.24.32：anyOnly 只取 rssi、不碰 ssid —— 名字才是位置敏感字段。
+                               诊断串也不记原文，写「(不读名字)」占位。 */
+                            tiRaw = if (anyOnly) "(不读名字)" else if (ti == null) "(null)" else try { ti.ssid ?: "(null)" } catch (_: Throwable) { "(异常)" }
                             if (ti != null) {
-                                try {
+                                if (!anyOnly) try {
                                     val s = (ti.ssid ?: "").removeSurrounding("\"")
                                     if (s.isNotEmpty() && s != "<unknown ssid>") ssid = s
                                 } catch (_: Throwable) {
                                 }
-                                try { rssi = ti.rssi } catch (_: Throwable) {
-                                }
+                                rssi = tiRssi
                             }
+                        } else {
+                            linkUp = true
                         }
                         break
                     }
@@ -506,13 +696,7 @@ object BleRuntime {
         //   它可以作为 `transportInfo` 的对照（有些 ROM 的 TransportInfo 会被提前脱敏）。
         //   没有定位权限时仍然不调它 —— 那是纯粹的位置审计噪音，读到的也只会是
         //   `<unknown ssid>`，官方文档已明确。
-        val hasFine = try {
-            androidx.core.content.ContextCompat.checkSelfPermission(
-                ctx, android.Manifest.permission.ACCESS_FINE_LOCATION
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
-        }
+        //   ★ 3.24.02：`hasFine` 已提到函数开头（判本机热点要用），这里不再重复定义。
         val skipLegacy = android.os.Build.VERSION.SDK_INT >= 33 && !hasFine
         if (!anyOnly && !skipLegacy) try {
             val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
@@ -548,7 +732,10 @@ object BleRuntime {
             WifiLink(if (nameKnown) ssid else "", rssi, rssi != -127 && rssi != 0)
         }
         // ★ 3.21.61：连同 null 一起缓存 —— 「没连 WiFi」也是稳定结论，同样不必 15 秒重读一次。
-        wifiDiag = "linkUp=$linkUp｜transportInfo=$tiRaw｜connectionInfo=$ciRaw｜rssi=$rssi｜FINE=$hasFine"
+        wifiDiag = "linkUp=$linkUp｜transportInfo=$tiRaw｜connectionInfo=$ciRaw｜rssi=$rssi｜FINE=$hasFine" +
+            "｜热点跳过=$apSkips｜无信号跳过=$noSigSkips" +
+            // 只有真碰到热点相关判定时才回读 STA 状态（否则会白读一次 connectionInfo）
+            (if (apSkips > 0) "｜STA未连=$staDisconnected" else "")
         wifiCache = result
         wifiCacheAt = System.currentTimeMillis()
         wifiCacheValid = true
@@ -653,10 +840,22 @@ object BleRuntime {
     fun wifiPauseActive(ctx: Context): Boolean {
         wifiNearEdge = false
 
-        /* ★★★ 3.23.97：「不限 WiFi 名」模式 —— 只看有没有连着 WiFi。
-           这条分支必须在读取场景**之前**，因为开了它就不需要场景（用户可能一个都没配）。
-           `wifiLink` 在该模式下会跳过一切读 SSID 的调用（见那里的分支），
-           所以整条判定不碰位置敏感字段 ⇒ 不需要 ACCESS_FINE_LOCATION。 */
+        /* ★ 3.24.32 定案修订（用户「只要用户用 WiFi 抑制，就不要占用蓝牙了」）：
+           曾在此加过「直连 LIVE → 不停扫」豁免，**撤**。WiFi 抑制生效就是生效，
+           直连该停就停（enterIdleMode 会一并停掉），锁车/解锁由云端兜底，不占蓝牙。
+           门口抖动的正解是下面任意模式的信号门槛 + 5dB 迟滞（-90 < -80 本来就不停），
+           不需要「直连豁免」来救。 */
+
+        /* ★★★ 3.23.97 → 3.24.32（用户四条定案）：「不限 WiFi 名」模式也判信号值。
+           旧口径只看「连着就停」，用户设的 `bgstop.wifiRssi` 门槛形同虚设
+           （诊断包实锤：门槛 -80、门口 WiFi 实测 -90，照样停扫把 NEAR 掐死）。
+           新口径：
+           · 有信号值（API 29+，wifiLink 只读 rssi 不读名字，免定位权限）→
+             用全局门槛 `bgstop.wifiRssi` + 进入/退出迟滞 + 贴边判定，
+             与场景模式同一套逻辑（ BG_WIFI_RSSI_HYST / wifiNearEdge）；
+           · 读不到信号值 → **不停**（★3.24.33：旧降级「仅按连接停扫」被小米热点实锤
+             误停打穿 —— AP 网络读不到 rssi 却被当成连接。任意模式只认信号门槛，
+             读不到就不停；wifiLink 已把无效网络跳过，这里是双保险）。 */
         if (bgWifiAny(ctx)) {
             val link = wifiLink(ctx)
             if (link == null) {
@@ -665,10 +864,36 @@ object BleRuntime {
                 wifiHoldSsid = ""
                 return false
             }
-            wifiVerdict = "已连 WiFi（不限名字模式）→ 停扫"
-            wifiRssiAbove = false
+            if (!link.rssiKnown) {
+                /* ★★★ 3.24.41（用户 2026-11-19）：恢复 3.24.12 的兜底。
+                   3.24.33 为了修「开热点被当成连 WiFi」，把「读不到 rssi」一律判成热点 ⇒
+                   **关定位权限的真 STA 用户整条任意模式全废**（3.24.12 时只要连着就停）。
+                   现在 wifiLink 已经用零权限判据（DNS / 默认路由）把真 STA 认出来了，
+                   走到这里 = 确认连着真 WiFi、只是这条 ROM 不给 rssi ⇒ 按「已连 WiFi」停扫。
+                   门槛无法校验（没有读数），诊断里如实写明，不假装判过。 */
+                wifiVerdict = "已连 WiFi（信号值不可读，已确认是真 STA）→ 停扫（门槛无法校验）"
+                wifiRssiAbove = false
+                wifiHoldSsid = ""
+                return true
+            }
+            val enter = bgWifiRssi(ctx)
+            val exit = enter - BG_WIFI_RSSI_HYST
+            val hold = if (wifiRssiAbove) exit else enter
+            val ok = link.rssi >= hold
+            wifiNearEdge = kotlin.math.abs(link.rssi - hold) < 8
+            /* ★★★ 3.24.65（用户 2026-11-20）：「描述里一直显示 80 和 85，两个数打架。」
+               旧文案只写「门槛 $enter」，可实际比的是 $hold —— 已经在停采时 hold = enter−5
+               ⇒ 界面上出现「-54dBm ≥ -85（门槛 -80）」，用户以为门槛被谁改了。
+               现在把两个数各自说清：门槛 = 进入值，退出值 = 门槛 −5dB。 */
+            wifiVerdict = if (ok) {
+                "已连 WiFi ${link.rssi}dBm ≥ $hold → 停扫（门槛 $enter，退出值 $exit；" +
+                    "已在停采时掉到 $exit 以下才恢复）"
+            } else {
+                "已连 WiFi ${link.rssi}dBm < $hold → 信号弱，照常扫描（门槛 $enter，退出值 $exit）"
+            }
+            wifiRssiAbove = ok
             wifiHoldSsid = ""
-            return true
+            return ok
         }
 
         val scenes = com.qinl.car.pub.BgScene.wifi(ctx).filter { it.usable }
@@ -756,11 +981,16 @@ object BleRuntime {
         }
     }
 
-    /** 现在在不在**任一可用定时场景**里（支持跨午夜；格式坏 ⇒ 该条不参与）。 */
+    /** 现在在不在**任一可用定时场景**里（支持跨午夜 + 星期；格式坏 ⇒ 该条不参与）。 */
     fun schedPauseActive(ctx: Context): Boolean {
         val now = com.qinl.car.pub.BgScene.nowMin()
+        /* ★ 3.24.41：判定改用带星期的 timeHit(scene, …) ——
+           「只在工作日停扫」现在真的只在周一到周五生效（周末照常扫描）。 */
+        val dow = com.qinl.car.pub.BgScene.nowDow()
         return try {
-            com.qinl.car.pub.BgScene.times(ctx).any { it.usable && com.qinl.car.pub.BgScene.timeHit(it.start, it.end, now) }
+            com.qinl.car.pub.BgScene.times(ctx).any {
+                it.usable && com.qinl.car.pub.BgScene.timeHit(it, now, dow)
+            }
         } catch (_: Throwable) {
             false
         }
@@ -899,7 +1129,10 @@ object BleRuntime {
     fun doorStart(ctx: Context): Boolean = prefs(ctx).getBoolean(DOOR_START, false)
 
     fun setDoorStart(ctx: Context, on: Boolean) {
-        prefs(ctx).edit().putBoolean(DOOR_START, on).apply()
+        val e = prefs(ctx).edit().putBoolean(DOOR_START, on)
+        /* ★ 3.24.13：二选一 —— 打开拉门上电就关掉解锁上电，反之亦然（见 [setUnlockStart]）。 */
+        if (on) e.putBoolean(UNLOCK_START, false)
+        e.apply()
     }
 
     /**
@@ -925,16 +1158,48 @@ object BleRuntime {
 
     // ── ★★★ 3.20.26：判据来源（云端 / 蓝牙 二选一）+ 云端起始延迟 ──────────
 
-    /** 拉门判据来源。只认 [DOOR_START_SOURCE_CLOUD] / [DOOR_START_SOURCE_BLE]，其它一律按 `ble`。 */
-    fun doorStartSource(ctx: Context): String =
+    /**
+     * 拉门判据来源。只认 [DOOR_START_SOURCE_CLOUD] / [DOOR_START_SOURCE_BLE]，其它一律按 `ble`。
+     *
+     * ★★★ 3.24.80（用户 2026-11-21：「老要是判定只能走云端，车况这个建议我接受」）：
+     *   **老钥匙 → 一律云端，无视存值。**
+     *   不是偏好问题，是能力问题：老钥匙（`keyFamily=="legacy"`）的车机不认 0x02 上电帧
+     *   （`CarActionRunner` 里 `legacyPwr` 直接跳过这一步），蓝牙判据哪怕读到
+     *   「左前门 关→开」也上不了电 —— 用户选了「蓝牙车况」只会得到"拉门没反应"，
+     *   而且这条路还白占着蓝牙写通道。
+     *   ⚠ 只有 `legacy` 被强制：
+     *     · `dk`      —— 一个字节都不动；
+     *     · `unknown` —— 没授权过，判不出是不是老钥匙，不替用户决定。
+     *   存值原样保留（[doorStartSourceStored]），换车/换钥匙类型后能自动恢复。
+     */
+    fun doorStartSource(ctx: Context): String {
+        if (forceCloudForLegacy(ctx)) return DOOR_START_SOURCE_CLOUD
+        return if (prefs(ctx).getString(DOOR_START_SOURCE, DOOR_START_SOURCE_BLE) == DOOR_START_SOURCE_CLOUD)
+            DOOR_START_SOURCE_CLOUD else DOOR_START_SOURCE_BLE
+    }
+
+    /** ★ 3.24.80：原始存值（不套「老钥匙强制云端」）—— 只给日志 / 诊断说明用。 */
+    fun doorStartSourceStored(ctx: Context): String =
         if (prefs(ctx).getString(DOOR_START_SOURCE, DOOR_START_SOURCE_BLE) == DOOR_START_SOURCE_CLOUD)
             DOOR_START_SOURCE_CLOUD else DOOR_START_SOURCE_BLE
 
+    /** ★ 3.24.80：本车是否「老钥匙 ⇒ 上电只能云端」（见 [doorStartSource]）。 */
+    fun forceCloudForLegacy(ctx: Context): Boolean =
+        try { com.qinl.car.pub.CredentialManager.keyFamily() == "legacy" } catch (_: Throwable) { false }
+
     fun setDoorStartSource(ctx: Context, v: String) {
-        prefs(ctx).edit()
-            .putString(DOOR_START_SOURCE,
-                if (v == DOOR_START_SOURCE_CLOUD) DOOR_START_SOURCE_CLOUD else DOOR_START_SOURCE_BLE)
-            .apply()
+        val want = if (v == DOOR_START_SOURCE_CLOUD) DOOR_START_SOURCE_CLOUD else DOOR_START_SOURCE_BLE
+        prefs(ctx).edit().putString(DOOR_START_SOURCE, want).apply()
+        /* ★ 3.24.80：用户点「蓝牙车况」但本车是老钥匙 ⇒ 存下来（换车还能用），
+           但当场告诉他这一版不会生效 —— 否则界面回跳会被当成"点了没反应"的 bug。 */
+        if (want == DOOR_START_SOURCE_BLE && forceCloudForLegacy(ctx)) {
+            try {
+                com.qinl.car.pub.AppLog.add(
+                    "拉门上电：已存「蓝牙车况」，但本车是老钥匙（车机不认上电帧）" +
+                        "→ 运行期强制按云端执行（3.24.80）"
+                )
+            } catch (_: Throwable) {}
+        }
     }
 
     fun doorStartSourceCn(ctx: Context): String =

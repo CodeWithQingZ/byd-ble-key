@@ -122,7 +122,7 @@ class BydBleKeyManager private constructor(private val context: Context) {
 
         // ★★★ 3.14.0：用**真实 dk** 组装 spVehiclieBtDKs ★★★
         //
-        //  对照 ka.p0(userId, vin, dk, keyNumber)（ka 实现）：
+        //  对照分析自 ka.p0(userId, vin, dk, keyNumber)（ka 实现）：
         //     ① 读现有 spVehiclieBtDKs → ct.c() 解密 → 取 btDKeyInfoList（解不出就给空数组）
         //     ② 遍历：vin 相同的条目就地更新 dk / keyNumber
         //     ③ 没有该 vin 就追加 {"dk","keyNumber","vin"}

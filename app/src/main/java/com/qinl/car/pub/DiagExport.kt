@@ -74,10 +74,32 @@ object DiagExport {
      * @param metaJson   示波器视窗元数据（前端组装：跨度 / 起止时间 / 纵轴 / 阈值 / 点数 / 断档数）
      * @return JSON：`{"ok":1,"dir":..,"txt":..,"png":..,"zip":..,"kb":..}` 或 `{"ok":0,"err":..}`
      */
-    fun export(ctx: Activity, pngDataUrl: String?, metaJson: String?): String {
+    fun export(
+        ctx: Activity,
+        pngDataUrl: String?,
+        metaJson: String?,
+        issueTitle: String = "",
+        issueDesc: String = "",
+    ): String {
         return try {
             val now = Date()
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(now)
+            /* ★★★ 3.24.26（用户 2026-11-18：「我让你把日志的名字换成标题
+               你为什么导出的还是以前的那种数字英文格式？」）：
+               3.24.15 只把标题写进了**正文**，文件名仍是 `diag-<时间>` —— 在文件管理器 /
+               微信里看到的还是 `diag-20261118-082817.txt`，标题等于没起作用。
+               ⇒ 现在文件名 = `<标题>-<时间戳>`。
+               · 保留时间戳是**必须**的：同名导出会把上一份直接覆盖，而同一问题往往要导好几份；
+               · 清洗掉 「\ / : * ? " < > |」 与控制符（Windows 拷回电脑解压会失败），
+                 连续空白压成一个空格，截到 40 字（ColorOS 文件管理器显示不完）；
+               · 标题为空时退回旧格式 `diag-<时间>`（比如老版本前端没传标题）。 */
+            val titleTag = issueTitle.trim()
+                .replace(Regex("[\\/:*?\"<>|\r\n\t]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .let { if (it.length > 40) it.substring(0, 40) else it }
+                .trim()
+            val nameBase = if (titleTag.isEmpty()) "diag-$stamp" else "$titleTag-$stamp"
             // ★ 外部存储不可用（车机偶尔会这样）时退回内部目录 —— 分享照常，只是路径变了
             val base = ctx.getExternalFilesDir(null) ?: ctx.filesDir
             val dir = File(base, DIR).apply { if (!exists()) mkdirs() }
@@ -87,15 +109,15 @@ object DiagExport {
 
             // ① 示波器画面（先落盘，正文里要写它的文件名）
             val pngFile = writeScopeImage(dir, stamp, pngDataUrl)
-            val txtFile = File(dir, "diag-$stamp.txt")
+            val txtFile = File(dir, "$nameBase.txt")
 
             // ② 正文
-            val body = buildText(ctx, now, stamp, pngFile?.name ?: "", metaJson)
+            val body = buildText(ctx, now, nameBase, pngFile?.name ?: "", metaJson, issueTitle, issueDesc)
             txtFile.writeText(body, Charsets.UTF_8)
 
             // ③ zip（一次发全；README 说明这堆文件怎么用）
-            val zipFile = File(dir, "diag-$stamp.zip")
-            runCatching { buildZip(zipFile, txtFile, pngFile, stamp) }
+            val zipFile = File(dir, "$nameBase.zip")
+            runCatching { buildZip(zipFile, txtFile, pngFile, nameBase) }
 
             // ④ 复制到公共下载目录 —— 3.16.65：用户要能在文件管理器里直接看到
             val order = ArrayList<File>()
@@ -110,7 +132,7 @@ object DiagExport {
             pngFile?.let {
                 if (it.exists()) shareable.add(ShareItem("发送图片（示波器画面）", it, pubUris[it.name]))
             }
-            shareable.add(ShareItem("发送日志文本（diag.txt）", txtFile, pubUris[txtFile.name]))
+            shareable.add(ShareItem("发送日志文本（${txtFile.name}）", txtFile, pubUris[txtFile.name]))
             if (zipFile.exists()) shareable.add(ShareItem("发送打包（zip，含图+日志）", zipFile, pubUris[zipFile.name]))
             askShare(ctx, shareable, if (publicOk) PUBLIC_DIR_TXT else dir.absolutePath)
 
@@ -165,7 +187,10 @@ object DiagExport {
 
     // ═══════════════════ ② 正文 ═══════════════════
 
-    private fun buildText(ctx: Activity, now: Date, stamp: String, pngName: String, metaJson: String?): String {
+    private fun buildText(
+        ctx: Activity, now: Date, stamp: String, pngName: String, metaJson: String?,
+        issueTitle: String = "", issueDesc: String = "",
+    ): String {
         val sb = StringBuilder()
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(now)
 
@@ -173,6 +198,14 @@ object DiagExport {
         sb.appendLine(" 秦L 车机助手 · 诊断包")
         sb.appendLine("════════════════════════════════════════════════════════════")
         sb.appendLine()
+        /* ★★★ 3.24.15（用户 2026-11-17）：「导出日志加一个 问题描述」，导出前必填。
+           为什么放最上面：AI 先看到的就是这两行，不用再从几千行日志里猜现象。 */
+        if (issueTitle.isNotBlank() || issueDesc.isNotBlank()) {
+            sb.appendLine("── 问题描述 ───────────────────────────────────────────────")
+            sb.appendLine("标题 ：${issueTitle.trim()}")
+            sb.appendLine("内容 ：${issueDesc.trim()}")
+            sb.appendLine()
+        }
         sb.appendLine("导出时间 ：$ts")
         sb.appendLine("App 版本 ：${AppLog.appVersion}")
         sb.appendLine("Android  ：${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）")
@@ -280,7 +313,7 @@ object DiagExport {
         } else {
             val body = m.entries.chunked(3).joinToString("\n") { row ->
                 " " + row.joinToString("   ") { (k, v) ->
-                    if (v in 1..0xFF) "%s=0x%02x".format(k, v) else "%s=--".format(k)
+                    if (v in 1..0xFE) "%s=0x%02x".format(k, v) else "%s=--".format(k)
                 }
             }
             body + "\n ★ 取不到（--）或不在本表里的动作，才会用硬编码兜底；" +
@@ -307,7 +340,6 @@ object DiagExport {
         sb.appendLine("  视窗终点 ：${sec("t1")}")
         sb.appendLine("  纵轴范围 ：${s("top")} dBm（上） ~ ${s("bot")} dBm（下）")
         sb.appendLine("  靠近阈值线：${s("enter")} dBm       离开阈值线：${s("exit")} dBm")
-        sb.appendLine("  趋势解锁 ：${s("trendTxt")}")
         sb.appendLine("  缓冲点数 ：${s("points")} 点    视窗内可见：${s("visible")} 点    视窗内断档标记：${s("gaps")} 处")
         sb.appendLine("  画布像素 ：${s("cw")} × ${s("ch")}（dpr ${s("dpr")}）")
         sb.appendLine("  当前信号 ：${s("liveRssi")}    判定态：${s("state")}")
@@ -335,8 +367,6 @@ object DiagExport {
         // ★ 3.23.9：这颗已并入「媒体抑制·上锁」，诊断包必须读同一份真值，
         //   否则包里写「临时下车=关」而实际拦着锁，排查时必然被误导。
         val tempPark = runCatching { com.qinl.car.pub.MediaBtProbe.suppressLock() }.getOrDefault(false)
-        val trend = runCatching { com.qinl.car.pub.wui.BleRuntime.nearTrend(ctx) }.getOrDefault(false)
-        val trendWin = runCatching { com.qinl.car.pub.wui.BleRuntime.nearTrendWinMs(ctx) / 1000L }.getOrDefault(0L)
 
         row("靠近自动解锁", onOff(autoNear),
             "开 = 判定“人走近了”就自动发解锁。关掉后波形照画、只显示不控车（排查时建议关掉，避免它真的动车）。")
@@ -344,10 +374,6 @@ object DiagExport {
             "开 = 判定“人走远了”就自动熄火/关窗/锁车（按下面的联动步骤）。关掉后不会自动锁。")
         row("媒体抑制·上锁", onOff(tempPark),
             "选中 = 连着车机音频时**不自动锁车**（原「临时下车」并入此键，3.23.9 起卡片那颗按钮也切这里）。★ 只拦锁车方向，走近照样解锁。")
-        row("趋势解锁", onOff(trend),
-            "开 = 解锁改用“形状判定”（看信号是不是一路走近的坡，绕路比 R ≤ 上限），不要求涨够多少 dB，速度无关。关 = 回到固定阈值判定（曲线穿过靠近阈值线即解锁）。")
-        row("趋势跨度", "$trendWin 秒",
-            "趋势判定看多长的窗口。调长 = 更稳但更慢；调短 = 更快但更容易被抖动骗。")
         // ★★★ 3.16.70：不再有「常连模式」开关（已固定纯直连），导出里如实写连接方式，
         //   免得排查时看到"常连=开/关"还以为能切。
         row("连接方式", "纯直连（固定）",
@@ -420,11 +446,28 @@ object DiagExport {
                 !link.rssiKnown -> "信号值不可读"
                 else -> "${link.rssi} dBm"
             }
+            /* ★ 3.24.32：任意 WiFi 名模式也是一条完整路径（有门槛、有判定），
+               不能因为名单空就写「未设置」。 */
+            val anyOn = st.bgWifiAny(ctx)
+            /* ★ 3.24.65：名单模式的门槛是**当前命中那条场景**的，不是全局值。
+               原来这里两种模式都打全局，才出现「诊断写 -80、实际按 -70 判」的复盘困惑。 */
+            val hitThr = if (anyOn) null else try {
+                val ss = link?.ssid ?: ""
+                if (ss.isEmpty()) null else com.qinl.car.pub.BgScene.wifi(ctx)
+                    .firstOrNull {
+                        it.usable && (ss == it.ssid || ss.endsWith(it.ssid) || it.ssid.endsWith(ss))
+                    }?.rssi
+            } catch (_: Throwable) {
+                null
+            }
+            val listThr = hitThr ?: thr
             row("后台停扫（WiFi）",
-                if (cfg.isEmpty()) "未设置"
-                else "名单=$cfg ｜ 当前=${link?.ssid ?: "-"}（$sig）｜ 门槛 $thr（退出 ${thr - com.qinl.car.pub.wui.BleRuntime.BG_WIFI_RSSI_HYST}）｜ " +
+                if (anyOn) "任意 WiFi ｜ 当前=${link?.ssid ?: "-"}（$sig）｜ 门槛 $thr（退出 ${thr - com.qinl.car.pub.wui.BleRuntime.BG_WIFI_RSSI_HYST}）｜ " +
+                    (if (on) "正在停扫" else "照常扫描")
+                else if (cfg.isEmpty()) "未设置"
+                else "名单=$cfg ｜ 当前=${link?.ssid ?: "-"}（$sig）｜ 门槛 $listThr（退出 ${listThr - com.qinl.car.pub.wui.BleRuntime.BG_WIFI_RSSI_HYST}）｜ " +
                     (if (on) "正在停扫" else "照常扫描"),
-                "连上名单里的 WiFi 且信号不弱于门槛才停后台扫描（省电）。WiFi 边缘（还连着但信号已弱）不停 —— 那通常是人正往车那边走，停了会让自动解锁整段失效。")
+                "连上 WiFi 且信号不弱于门槛才停后台扫描（省电）——两套门槛各管各的：「任意名字」用全局门槛（蓝牙页开关下面那个输入框），「名单」用每条场景自己的门槛；迟滞都是 5dB。名单模式需定位权限，任意模式不需要。WiFi 边缘（还连着但信号已弱）不停 —— 那通常是人正往车那边走，停了会让自动解锁整段失效。")
             if (st.wifiVerdict.isNotEmpty()) sb.appendLine("  · 判定 = ${st.wifiVerdict}")
         }
         sb.appendLine()
@@ -455,27 +498,29 @@ object DiagExport {
 
     // ═══════════════════ ③ zip ═══════════════════
 
-    private fun buildZip(zipFile: File, txt: File, png: File?, stamp: String) {
+    private fun buildZip(zipFile: File, txt: File, png: File?, nameBase: String) {
         ZipOutputStream(zipFile.outputStream().buffered()).use { zos ->
             fun put(name: String, bytes: ByteArray) {
                 zos.putNextEntry(ZipEntry(name)); zos.write(bytes); zos.closeEntry()
             }
             put(txt.name, txt.readBytes())
             png?.let { if (it.exists()) put(it.name, it.readBytes()) }
-            put("README.txt", readme(stamp).toByteArray(Charsets.UTF_8))
+            put("README.txt", readme(nameBase, txt.name, png?.name ?: "").toByteArray(Charsets.UTF_8))
         }
     }
 
-    private fun readme(stamp: String): String = """
-        秦L 车机助手 · 诊断包（$stamp）
-        ─────────────────────────────────────
-        diag-$stamp.txt     诊断正文：环境 / 你的设置（含每项说明）/ 运行日志
-        scope-$stamp.png    导出那一刻示波器的真实画面
-                            （蓝线=过滤后的判定值，点是采样，横虚线=阈值，竖虚线=自动动作）
-
-        怎么用：把这两个文件（或整个 zip）发给 AI，说清现象即可。
-        例：『14:02 那段 1 分钟的下坡，人一直在车上，为什么锁了车？』
-    """.trimIndent()
+    private fun readme(nameBase: String, txtName: String, pngName: String): String = buildString {
+        appendLine("秦L 车机助手 · 诊断包（$nameBase）")
+        appendLine("─────────────────────────────────────")
+        appendLine("$txtName     诊断正文：环境 / 你的设置（含每项说明）/ 运行日志")
+        if (pngName.isNotEmpty()) {
+            appendLine("$pngName    导出那一刻示波器的真实画面")
+            appendLine("                        （蓝线=过滤后的判定值，点是采样，横虚线=阈值，竖虚线=自动动作）")
+        }
+        appendLine()
+        appendLine("怎么用：把这两个文件（或整个 zip）发给 AI，说清现象即可。")
+        appendLine("例：『14:02 那段 1 分钟的下坡，人一直在车上，为什么锁了车？』")
+    }
 
     // ═══════════════════ ④ 复制到公共下载目录 ═══════════════════
 

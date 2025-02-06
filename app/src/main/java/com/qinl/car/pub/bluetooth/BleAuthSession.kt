@@ -429,10 +429,18 @@ class BleAuthSession(
         if (wake == null || wake.isEmpty()) { fail("createWakeUpFrame null"); return }
         log("唤醒① len=${wake.size} hex=${hex(wake)}")
         io.write(wake)
+        /* ★★★ 3.24.15（用户 2026-11-17「看一下老钥匙认证思路 我感觉我们的有问题」）：
+           **唤醒①→② 原来只等 50ms，太快了。**
+           DK 新钥匙这条路走的是 [WAKE_TO_APPRND_MS]=200ms（下方 sendFirstWakeNewKey 用的就是它），
+           只有老钥匙这里写死 50ms。车机刚被第一条唤醒帧叫醒，ATT 层还在恢复，
+           第二条 50ms 就到 —— 很可能被当成重复帧丢掉。
+           而版本帧紧跟在第二条后面 400ms 发出，车机状态机没进到「等版本帧」那一格，
+           于是版本帧发出去、一个字节都不回（现场 90 次开始 / 304 次版本帧超时就是这么来的）。
+           ⇒ 与 DK 路径、官方参考节奏统一成 200ms。 */
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
             sendSecondWakeOldKey(sid, phone, pwd)
-        }, 50L)
+        }, WAKE_TO_APPRND_MS)
     }
 
     private fun sendSecondWakeOldKey(sid: Int, phone: String?, pwd: String?) {

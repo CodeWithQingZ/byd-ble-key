@@ -67,9 +67,12 @@ object AutoPause {
     fun active(ctx: Context): Boolean =
         com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) ||
             com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) ||
-            com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) ||
-            tempParkMediaActive(ctx) ||
-            mediaSupAllActive(ctx)
+            com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx)
+    /* ★★★ 3.24.72（用户「媒体抑制 不抑制采样 只拦截指令」）：`tempParkMediaActive` /
+       `mediaSupAllActive` 两条已从这里**移除**。
+       媒体抑制（解锁 / 上锁 / 全选）现在只在动作层拦指令，采集永远不停 ——
+       车机 BLE 在几十米外仍连着，停采等于把「人真的走远」唯一的证据源掐掉。
+       两个函数保留但恒 false（BleRuntime / WebBridge / BgRecheckReceiver 还在查询）。 */
 
     /**
      * ★★★ 3.21.83（用户 2026-11-09）：「示波器 重新连接这个按钮，在停止采集的时候
@@ -112,11 +115,10 @@ object AutoPause {
      *  与 [tempParkMediaActive] 同源三条：勾了 + 没到期 + 媒体/通话蓝牙连着。
      */
     private fun tempParkReadOnly(ctx: Context): Boolean = try {
-        // ★★★ 3.22.07：与 [tempParkMediaActive] 对齐 —— 判据是「媒体抑制·上锁」，
-        //   不再读已下线的 `tempPark` 配置（那个键没有 UI 入口，残留值会让诊断一直报「停采」）。
-        !AcSuppressWindow.active() &&
-            MediaBtProbe.suppressLock() &&
-            MediaBtProbe.tempParkLinked()
+        /* ★ 3.24.72：媒体抑制不再停采 ⇒ 这里恒 false。
+           保留函数是为了 [stopReasonCode] / [mediaPauseCond] 的调用点不动 ——
+           它们问「是不是媒体停采」，现在的正确答案永远是「不是」。 */
+        false
     } catch (_: Throwable) { false }
 
     /**
@@ -124,8 +126,8 @@ object AutoPause {
      *  与 [mediaSupAllActive] 同源：未被空调豁免 + 全选且车机蓝牙连着 + 没到 30 分钟上限。
      */
     private fun supAllReadOnly(ctx: Context): Boolean = try {
-        !AcSuppressWindow.active() &&
-            MediaBtProbe.supAllLinked()
+        /* ★ 3.24.72：全选也不再停采（与 [mediaSupAllActive] 同一条定案）⇒ 恒 false。 */
+        false
     } catch (_: Throwable) { false }
 
     /**
@@ -141,23 +143,12 @@ object AutoPause {
      *     连续停满 30 分钟强制恢复；断开重连会重新计时（与临时下车同款但独立计时）。
      */
     fun mediaSupAllActive(ctx: Context): Boolean = try {
-        // ★★★ 3.21.83：空调开启后 30 分钟「媒体抑制豁免窗口」内**不停采** ——
-        //   停了判定链，靠近解锁根本不会发生，「不做媒体抑制」就成了一句空话。
-        if (AcSuppressWindow.active()) false
-        else if (!MediaBtProbe.supAllLinked()) {
-            resetSupAllHold(ctx)
-            false
-        } else {
-            /* ★ 3.23.40（用户 2026-11-13「取消30分钟限定时间」）：**不再设停采上限**。
-               恢复只靠一条路：链路断开广播 → onLinkLost → sync 重算 ⇒ 立刻恢复采集。
-               原来那个 30 分钟是防「广播被 ROM 吞掉」的保险丝，
-               代价是超时后默默失效、要重新勾选才生效——用户要求取消。 */
-            if (supAllHoldSince(ctx) <= 0L) {
-                setSupAllHoldSince(ctx, System.currentTimeMillis())
-                tempParkLog("媒体抑制全选：车机音频连着 → 暂停采集（断开即恢复，不设时长上限）")
-            }
-            true
-        }
+        /* ★★★ 3.24.72（用户 2026-11-21）：「媒体抑制 不抑制采样 只拦截指令」。
+           与 [tempParkMediaActive] 同一条定案 —— 全选（解锁+上锁）**也不停采**。
+           原来停采的理由是「判定链没有决定要做」，但实测车机蓝牙在几十米外仍连着，
+           停采等于把「人真的走远」这条唯一的证据源掐掉。现在采集恒跑，
+           抑制只在动作层（`BleScanService.autoActionInner`）拦指令。 */
+        false
     } catch (_: Throwable) {
         false
     }
@@ -206,38 +197,39 @@ object AutoPause {
      *   一切照旧。这也是为什么它只能建立在「熄火即断」这个实测前提上。
      */
     fun tempParkMediaActive(ctx: Context): Boolean = try {
-        // ★ 3.21.87：判据 = 媒体抑制「上锁」选中（= 临时下车），不再是独立的开关。
-        // ★ 3.21.87：空调开启后 30 分钟豁免窗口内一律不停采 —— 原来只有 mediaSupAllActive
-        //   认这个窗口，现在上锁也会停采，不豁免的话「开空调后照常解锁」就失效了。
-        if (AcSuppressWindow.active()) {
-            false
-        } else if (!MediaBtProbe.suppressLock()) {
-            resetTempParkHold(ctx)
-            false
-        } else if (!MediaBtProbe.tempParkLinked()) {
-            resetTempParkHold(ctx)
-            false
-        } else {
-            /* ★★★ 3.21.58（用户 2026-11-07「我为什么要触发重判呀？这就是个选项…」+ 第三份诊断）：
-               诊断铁证（小米 24129PN74C · diag-20261107-194733）：
-                 `当前 A2DP 连接=[空]，绑定=80:**:**:**:**:A6` / `A2DP 代理已就绪 → 真值=false`
-               代理和权限都正常，是**系统里真的没有 A2DP** —— 车机只连了通话音频。
+        /* ★★★ 3.24.72（用户 2026-11-21，群「21宋plusdmi阵雨」现场）：
+           **媒体抑制只拦指令，不停采集。** 本函数恒 false，判据整体退役。
 
-               ⇒ 3.22.16 起判据统一为「车机蓝牙链路连没连」（[MediaBtProbe.tempParkLinked] →
-                 carBtLinked，A2DP/HFP 一视同仁，不再需要"放宽"）。
-                 但链路状态广播可能被 ROM 吞 / 车机熄火后链路迟迟不断，
-                 所以仍配一个**安全阀**：连续停采满 30 分钟就强制恢复采集，
-                 并把本轮判据作废（重新勾选才再次生效）——宁可多耗电，也不让判定链永久瘫痪。 */
-            /* ★ 3.23.40：取消 30 分钟上限。恢复只靠链路断开广播。 */
-            if (tpHoldSince(ctx) <= 0L) {
-                setTpHoldSince(ctx, System.currentTimeMillis())
-                tempParkLog("临时下车：车机蓝牙连着 → 暂停采集（断开即恢复，不设时长上限）")
-            }
-            true
-        }
+           ## 用户原话
+             「在媒体抑制不抑制采样 只拦截指令 这个和临时下车无关。」
+
+           ## 为什么原来要停
+             3.21.87 把「临时下车」合并进「媒体抑制·上锁」，前提是
+             「车机一熄火媒体蓝牙立马断、不熄火则一直连着」⇒ 连着就等于车还通着电、
+             人还在车边、判定链没有决定要做。
+
+           ## 为什么这个前提在实车上不成立
+             群友现场（2026-11-21）：启动车辆时车机蓝牙连上，之后**人离开车、车机蓝牙仍连着**
+             ⇒ 本判据一直为 true ⇒ 采集全程停着。于是：
+               · 走远判定根本跑不起来（没有采样输入）
+               · 就算跑了，动作也会被 `BleScanService` 的「临时下车」闸拦下
+             用户看到的就是「下车没锁车、日志里只有启动那一条拦截」。
+             车机 BLE 的有效距离是几十米，不能用「链路还在」推断「人还在车边」。
+
+           ## 现在的口径
+             · 采集**永远不停**（采样 / 判定链照跑，才能及时发现真的走远）
+             · 「媒体抑制·上锁」只在**动作层**拦截（`BleScanService.autoActionInner` 那道闸）
+             · 代价是多耗一点电 —— 这是用户明确选择的取舍，不许再加回来。
+           ⚠ 保留函数签名：BleRuntime / WebBridge / BgRecheckReceiver 还在问「是不是媒体停采」，
+             恒 false 就是正确答案（现在永远不会因媒体停采）。 */
+        false
     } catch (_: Throwable) {
         false
     }
+
+    /** ★ 3.24.72：已随 [tempParkMediaActive] 一并退役（媒体抑制不再停采）。
+     *   原「连着 ⇒ 停采」判据整段删除 —— 车机 BLE 在几十米外仍连着，
+     *   用链路存在推断「人在车边」是错的。仅保留 key 兼容与日志去重标记。 */
 
     /* ★ 3.23.40：TP_HOLD_MAX_MS（30 分钟安全阀）已删，用户要求「取消30分钟限定时间」。
        KEY_TP_SINCE 保留，只当「本次进入是否已记录」的标记（用来去重日志）。 */
@@ -313,6 +305,9 @@ object AutoPause {
              * ⇒ 判据取**配置意图**（had），只补一种情况：该休眠但服务没在休眠（被杀 / 刚被拉起）。
              */
             if (want == had) {
+                /* ★ 3.24.46：停采期间持续刷新「是不是媒体在压着」——
+                   停采条件是个 OR，另一条先立起来、媒体后来才接上时不会走下面的 want 分支。 */
+                if (want && !pausedByMedia) pausedByMedia = mediaPauseCond(app)
                 if (want && !userOff && !com.qinl.car.pub.BleScanService.isIdleNow()) {
                     val now = System.currentTimeMillis()
                     if (now - lastRepairAt >= REPAIR_GAP_MS) {
@@ -325,6 +320,8 @@ object AutoPause {
             }
             putActive(app, want)
             if (want) {
+                // ★ 3.24.46：记下本次停采的「性质」（见 [pausedByMedia]）。只读判据，无副作用。
+                pausedByMedia = mediaPauseCond(app)
                 // ── 进入自动停采 ──
                 if (userOff) {
                     // 用户总开关也关着 ⇒ 服务真的停掉（用户 2026-10-28 定案「关直接停后台所有动作」）
@@ -362,6 +359,13 @@ object AutoPause {
                 try { MotionWake.arm(app) } catch (_: Throwable) {}
             } else {
                 // ── 解除 ──
+                /* ★ 3.24.46：这一次解除如果是「媒体连着」判据松开的（= 熄火把蓝牙断掉），
+                   记下时刻 —— BleScanService 用它把「熄火拉起的采集恢复」从恢复直通里摘出去。
+                   总开关关着时不记：那种情况服务根本没起，没有"恢复"可言。 */
+                if (pausedByMedia) {
+                    pausedByMedia = false
+                    if (!userOff) lastMediaPauseReleaseAt = System.currentTimeMillis()
+                }
                 cancelWifiRecheck(app)
                 cancelChargeRecheck(app)
                 cancelTempParkRecheck(app)
@@ -394,6 +398,41 @@ object AutoPause {
     private var lastRepairAt: Long = 0L
 
     /**
+     * ★★★ 3.24.46：**本次停采是不是「媒体蓝牙连着」这条判据立起来的**（"temp" / "media"）。
+     *
+     * 为什么需要这个标记：BleScanService 要判断「这次采集恢复是不是熄火拉起的」，
+     * 好关掉恢复直通。只看「最近 60 秒内有没有断开记录」不够 —— 迟到的 ACL 广播
+     * （深睡时排队几十秒甚至几分钟才投递）会把一次**跟断开无关**的恢复（WiFi 停采恢复 /
+     * 系统冻结后唤醒）也扣上「媒体断开」的帽子，于是人到车边、信号在线上方却不解锁，
+     * 正好打死 3.21.54 / 3.24.06 修的那两个现场。
+     *
+     * 只有「媒体连着」这条判据立起来的停采，解除时**必然**是车机蓝牙断了（熄火）——
+     * 也只有这种恢复，才该关掉恢复直通。
+     */
+    @Volatile private var pausedByMedia = false
+
+    /** 最近一次「媒体停采」解除的时刻（0 = 本次进程内没发生过）。 */
+    @Volatile var lastMediaPauseReleaseAt: Long = 0L
+        private set
+
+    /** [ms] 毫秒内是否有一次「媒体停采」刚被解除（= 熄火把采集叫醒）。 */
+    fun mediaPauseReleasedWithin(ms: Long): Boolean {
+        if (ms <= 0L) return false
+        val t = lastMediaPauseReleaseAt
+        return t > 0L && System.currentTimeMillis() - t <= ms
+    }
+
+    /**
+     * ★ 3.24.46：本次停采期间，「媒体连着」这条判据是否压着（只读，无副作用）。
+     * ⚠ `want == had` 早退分支也要刷新 —— 否则「先 WiFi 停采、上车后蓝牙连上、
+     *   开走时 WiFi 掉出覆盖」这条链上，停采从头到尾没离开过，`pausedByMedia`
+     *   就永远停在停采开始时那个 false，熄火时白白漏掉这一刀。
+     */
+    private fun mediaPauseCond(ctx: Context): Boolean = try {
+        tempParkReadOnly(ctx) || supAllReadOnly(ctx)
+    } catch (_: Throwable) { false }
+
+    /**
      * 定时停扫 → 按「时段结束时刻」排恢复闹钟。
      * ⚠ 只对**定时**条件负责；WiFi 的恢复靠 NetworkCallback（没有"到点"可言）。
      * ⚠ 若服务此刻在跑（理论上不会——刚 stop 过），这颗闹钟多响一次无害：
@@ -408,8 +447,11 @@ object AutoPause {
             //   取最早是保守方向：多响一次无害（服务幂等，`bgPaused` 若仍为 true 会被
             //   onStartCommand 自己拒掉）；取最晚则会让人在中间那段结束时白停几分钟。
             val nowMin = com.qinl.car.pub.BgScene.nowMin()
+            /* ★ 3.24.41：过滤也要带星期 —— 否则「只在工作日停扫」的场景在周末照样被算成
+               "当前命中"，会白排一颗恢复闹钟（无害但会让日志/时序看着像在停）。 */
+            val dow = com.qinl.car.pub.BgScene.nowDow()
             val hitEnd = com.qinl.car.pub.BgScene.times(ctx)
-                .filter { it.usable && com.qinl.car.pub.BgScene.timeHit(it.start, it.end, nowMin) }
+                .filter { it.usable && com.qinl.car.pub.BgScene.timeHit(it, nowMin, dow) }
                 .map { com.qinl.car.pub.BgScene.endEpoch(it.start, it.end) }
                 .filter { it > 0L }
                 .minOrNull() ?: return

@@ -33,7 +33,7 @@ import com.qinl.car.pub.AppLog
  *
  * ═══ 来源 ═══
  * 移植自外部补丁《BYD_品牌通道自适应补丁》（2026-10-09 用户转来）。
- * 原版是**打 APK 的 实现代码 补丁**（改 `BydConfig` 的三个 getter），这里是**行为等价的 Kotlin 落地**：
+ * 原版是**打 APK 的 字节码 补丁**（改 `BydConfig` 的三个 getter），这里是**行为等价的 Kotlin 落地**：
  * 我们不改 data class 的 getter（Kotlin 的 `val` 生成字段直读、改不了），
  * 而是让 `BydCloud` 的引用点走本 object —— 语义相同（「有覆盖值就用覆盖值，否则回落原字段」）。
  *

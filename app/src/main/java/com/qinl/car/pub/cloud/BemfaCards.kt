@@ -145,6 +145,13 @@ object BemfaCards {
         CmdOption("ac18", "开空调 18℃", "ac_on", mapOf("temp" to "18", "min" to "10", "wind" to "3")),
         CmdOption("ac25", "开空调 25℃", "ac_on", mapOf("temp" to "25", "min" to "10", "wind" to "3")),
         CmdOption("ac30", "开空调 30℃", "ac_on", mapOf("temp" to "30", "min" to "10", "wind" to "3")),
+        /* ★★★ 3.24.22（用户 2026-11-17）：「小爱卡片里面的空调，用户新建卡片的时候，
+           让空调温度可以自定义 + 内循环」。
+           ⇒ 这一项的温度 / 循环由前端弹层里的滑条和「内/外循环」选择覆盖，
+             见 [addCustom] 的 extra 参数与 WebBridge.cardsCustomAddEx。
+           args 里仍给一套默认值，避免前端没传时发出裸 ac_on（车机会按 22℃ 默认开）。 */
+        CmdOption("ac_custom", "开空调（自定义）", "ac_on",
+            mapOf("temp" to "24", "min" to "10", "wind" to "3", "cycle" to "2")),
         CmdOption("ac_off", "关空调", "ac_off"),
         CmdOption("windows", "关车窗", "windows"),
         CmdOption("air_vent", "车窗透气", "air_vent"),
@@ -209,9 +216,15 @@ object BemfaCards {
 
     /**
      * 新增一张自定义卡（只写本机；云端建卡仍走 [enable]）。
+     *
+     * ★ 3.24.22：新增 [extra] —— 前端弹层里选的温度 / 循环等参数，**覆盖**命令自带的默认 args。
+     *   例：选「开空调（自定义）」+ 26℃ + 内循环 ⇒ extra = {temp:26, cycle:1}。
      * @return Pair(是否成功, 给用户看的话)
      */
-    fun addCustom(ctx: Context, name: String, optId: String): Pair<Boolean, String> {
+    fun addCustom(
+        ctx: Context, name: String, optId: String,
+        extra: Map<String, String> = emptyMap(),
+    ): Pair<Boolean, String> {
         val n = name.trim()
         if (n.isEmpty()) return false to "卡片名称不能为空"
         if (n.length > 12) return false to "名称最多 12 个字（巴法云设备名有长度限制）"
@@ -220,11 +233,14 @@ object BemfaCards {
         if (list.size >= MAX_CUSTOM) return false to "最多 $MAX_CUSTOM 张自定义卡片"
         if (list.any { it.name == n }) return false to "已经有同名卡片「$n」，小爱会绑错，换个名字"
         val topic = newTopic(ctx) ?: return false to "没有可用的主题编号了"
-        list.add(Custom(topic, n, opt.action, opt.args))
+        // ★ 3.24.22：extra 覆盖默认参数；只收非空值，避免把空串写进指令
+        val args = LinkedHashMap(opt.args)
+        for ((k, v) in extra) if (v.isNotBlank()) args[k] = v.trim()
+        list.add(Custom(topic, n, opt.action, args))
         setCustoms(ctx, list)
         // 新建的卡默认勾上 —— 用户既然建了，就是要用它。
         setSelected(ctx, selected(ctx) + topic)
-        AppLog.add("小爱卡片：新增自定义卡「$n」→ $topic（${opt.action} ${opt.args}）")
+        AppLog.add("小爱卡片：新增自定义卡「$n」→ $topic（${opt.action} $args）")
         return true to "已添加「$n」，点「开启所选」才会在巴法云建卡"
     }
 

@@ -1,7 +1,7 @@
 package com.qinl.car.pub.byd
 
 /**
- * 比亚迪云客户端配置 / 会话 —— 照抄 `pybyd_china/config.py` + `session.py`。
+ * 比亚迪云客户端配置 / 会话 —— 参照 `pybyd_china/config.py` + `session.py`。
  *
  * 只保留**国内区**真正用到的字段（海外区那条分支整条不搬）。
  * 字段默认值必须与 Python `BydConfig` / `DeviceProfile` 的默认值一字不差 ——
@@ -110,7 +110,7 @@ data class BydConfig(
 }
 
 /**
- * 登录后的会话状态 —— 照抄 `session.py`。
+ * 登录后的会话状态 —— 参照 `session.py`。
  *
  * ⚠ 两个派生键是**整套请求的地基**：
  *   contentKey = MD5(encryToken)  → inner 报文的 AES 加解密密钥

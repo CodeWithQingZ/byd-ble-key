@@ -14,7 +14,7 @@ import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.BleScanService
 
 /**
- * ★★★ 3.16.62：**无障碍保活**（照抄 DriveLinkPro v1.4.1 的核心手段）。
+ * ★★★ 3.16.62：**无障碍保活**（参照 DriveLinkPro v1.4.1 的核心手段）。
  *
  * ══════════════════════════════════════════════════════════════════════════
  * ── 为什么它能保活，而前台服务不行 ──
@@ -58,8 +58,9 @@ class KeepAliveA11yService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         connectedAt = System.currentTimeMillis()
-        AppLog.add("无障碍保活：服务已连接，开始挂 1×1 覆盖层")
-        attachOverlay()
+        inst = this
+        AppLog.add("无障碍保活：服务已连接")
+        applyOverlayPolicy()
         // 顺手把蓝牙守护服务叫起来（此时代码已在跑，属于"App 正在运行"的合法启动）
         // ★ 3.21.79：改走统一入口 BleScanService.start —— 它自带总开关闸
         //   （用户关了后台采集时不再白拉一次服务再被闸停掉），也保证
@@ -72,11 +73,33 @@ class KeepAliveA11yService : AccessibilityService() {
     }
 
     /**
+     * ★★★ 3.24.48（用户 2026-11-19：「只有 APP 在前台的时候才会出现这个问题」）：
+     *   **App 界面在前台时把 1×1 覆盖层摘掉。**
+     *
+     * 为什么可以摘：覆盖层的唯一作用是「抬高进程优先级」（见类注释 ③）。
+     * 界面在前台时，进程已经是前台优先级，覆盖层一点用都没有 —— 而它是我们唯一
+     * 往系统窗口层里塞的东西，也是唯一能在「界面在前台」这个特定状态下干扰
+     * 别的系统级 UI（小爱同学的唤醒/应答界面）的东西。
+     *
+     * 摘掉之后：界面在前台 ⇒ 只剩无障碍服务本身（系统重启通道照旧）；
+     * 界面一退到后台（onPause，含锁屏）⇒ 立刻挂回去，保活强度不降。
+     */
+    private fun applyOverlayPolicy() {
+        if (uiForeground) {
+            if (overlay != null) {
+                detachOverlay()
+                AppLog.add("无障碍保活：界面在前台 → 覆盖层已摘掉（前台已有优先级，不需要它）")
+            }
+        } else {
+            attachOverlay()
+        }
+    }
+
+    /**
      * 挂 1×1 覆盖层。**这是保活的本体，不是为了显示什么。**
      * 失败不抛（某些 ROM 会拦），失败了也一样有"系统重启"这条通道兜底。
      */
-    private fun attachOverlay() {
-        if (overlay != null) return
+    private fun attachOverlay() {        if (overlay != null) return
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
         val v = View(this)
         val lp = WindowManager.LayoutParams().apply {
@@ -120,12 +143,29 @@ class KeepAliveA11yService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         connectedAt = 0L
+        if (inst === this) inst = null
         AppLog.add("无障碍保活：服务已销毁（系统通常会马上重启它）")
         detachOverlay()
     }
 
     companion object {
         private const val TAG = "QinlA11y"
+
+        /** 存活的实例（空 = 服务没连上，此时改策略没有任何效果）。 */
+        @Volatile private var inst: KeepAliveA11yService? = null
+
+        /** App 界面是否在前台（见 [applyOverlayPolicy]）。 */
+        @Volatile private var uiForeground = false
+
+        /**
+         * ★ 3.24.48：由 MainActivity 的 onResume / onPause 调用。
+         * 界面在前台 ⇒ 摘覆盖层；界面退到后台（含锁屏）⇒ 挂回去。
+         */
+        fun setUiForeground(on: Boolean) {
+            if (uiForeground == on) return
+            uiForeground = on
+            try { inst?.applyOverlayPolicy() } catch (_: Throwable) {}
+        }
 
         /** 服务连接时刻（0 = 当前未连接）。设置页据此显示"已生效"而不是"已开启开关"。 */
         @Volatile

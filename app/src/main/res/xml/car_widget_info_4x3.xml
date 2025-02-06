@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 2026-11-20：4×3 入口（8 键版）
+
+     用户：「拆成 4×2、4×3 还有 4×1。」
+
+     ⇒ 桌面「添加小组件」里现在有三个独立入口：
+        · BYD 控车 4×2（car_widget_info.xml）—— 简约版 / 详情版
+        · BYD 控车 4×3（本文件）—— 固定 8 键版，不受设置页「版式」影响
+        · BYD 控车 4×1（car_widget_info_4x1.xml）—— 只有一排 4 颗按钮
+
+     尺寸 = 8 键版的实际需求：320×208dp（内容 22+3+中间区+25+2+25 ≈ 184，留 12dp 余量）。
+     minResize 与 minHeight 仍然分开：拖到 4×2 也允许（用户主动压扁，8 颗键会挤）。
+     版式判定不靠 prefs，而是按 provider 组件名区分 —— 详见 CarWidgetProvider.kindOf()。 -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="250dp"
+    android:minHeight="208dp"
+    android:targetCellWidth="4"
+    android:targetCellHeight="3"
+    android:minResizeWidth="140dp"
+    android:minResizeHeight="110dp"
+    android:updatePeriodMillis="1800000"
+    android:initialLayout="@layout/car_widget_8key"
+    android:previewLayout="@layout/car_widget_8key"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    android:description="@string/widget_desc" />

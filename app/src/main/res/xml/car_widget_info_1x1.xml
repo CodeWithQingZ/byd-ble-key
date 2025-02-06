@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 3.24.71：1×1 入口（一颗按钮）
+
+     用户 2026-11-21：『桌面卡片再加个 1×1 的。用户添加一个就默认第一个按钮，
+     添加两个就第一个按钮和第二个按钮。以此类推。』
+
+     ⇒ 桌面「添加小组件」里第四个独立入口：
+        · BYD 控车 4×2（car_widget_info.xml）—— 简约版 / 详情版
+        · BYD 控车 4×3（car_widget_info_4x3.xml）—— 固定 8 键
+        · BYD 控车 4×1（car_widget_info_4x1.xml）—— 一排 4 颗按钮
+        · BYD 控车 1×1（本文件）—— 一颗按钮，摆第 N 个就显示第 N 颗
+
+     尺寸：1 格。HyperOS 实际约 74×74dp；内容 = padding 4×2 + 按钮整块（22dp 图标 + 3dp + 一行 10sp 文字）。
+     minResize 给到 44dp，允许再压一点（图标会挤但不会裁）。
+     targetCell* 给 Android 12+（含 HyperOS）精确 1×1 摆放提示，旧系统自动忽略。 -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="44dp"
+    android:minHeight="44dp"
+    android:targetCellWidth="1"
+    android:targetCellHeight="1"
+    android:minResizeWidth="44dp"
+    android:minResizeHeight="44dp"
+    android:updatePeriodMillis="1800000"
+    android:initialLayout="@layout/car_widget_1x1"
+    android:previewLayout="@layout/car_widget_1x1"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    android:description="@string/widget_desc" />

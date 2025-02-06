@@ -282,8 +282,8 @@ object CloudAckConfirm {
         var published = false
         if (b["stale"] != true) {
             try {
-                val jo = org.json.JSONObject()
-                for ((k, v) in b) runCatching { jo.put(k, v) }
+                // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）
+                val jo = BleBriefSink.mapToJson(b)
                 published = com.qinl.car.pub.BleBriefSink.publishCloud(
                     com.qinl.car.pub.QinlApp.appContext, jo)
             } catch (_: Throwable) {}
@@ -298,8 +298,8 @@ object CloudAckConfirm {
         // ② 主界面不在 → 自己登记门控（否则下次控车前的门控拿的是旧状态）
         if (!uiOk && b["stale"] != true) {
             try {
-                val jo = org.json.JSONObject()
-                for ((k, v) in b) runCatching { jo.put(k, v) }
+                // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）
+                val jo = BleBriefSink.mapToJson(b)
                 CarStateGate.record(jo.toString(), System.currentTimeMillis())
             } catch (_: Throwable) {}
         }

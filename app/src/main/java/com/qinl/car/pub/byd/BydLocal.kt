@@ -1090,11 +1090,14 @@ object BydLocal {
         // 车门开合（新增）：界面「车门」那一行只认这两个数，不再借用 doors[]。
         out["door_open_n"] = openN            // 开着的门数 0~4
         out["door_open_known"] = openKnown    // 车机真的上报了几扇 0~4；=0 ⇒ 界面整行不显示
+        // ★★★ 3.24.35：**逐门开合**（卡片自绘车模四门描边用）。
+        //   顺序与 openKeys 一致 = 左前 / 右前 / 左后 / 右后；语义 0=关(false) / 1=开(true) /
+        //   -1 或缺失 = 未上报(null)。与 door_open_n 同一条数据源，绝不把"没上报"渲染成"关着"。
+        out["doors_open"] = org.json.JSONArray(
+            openKeys.map { rawInt(it)?.takeIf { v -> v == 0 || v == 1 }?.let { v -> v == 1 } }
+        )
         out["trunk_open"] = rawInt("trunkLid") == 1
         out["skylight"] = rawInt("skylight")?.takeIf { it == 1 || it == 2 }?.let { it == 1 }
-        // ★ 3.15.59：前备箱同样只认 0(关)/1(开)；未上报(-1/缺失) ⇒ null（界面整行隐藏），
-        //   别把"不知道"渲染成"已关闭"。
-        out["forehold"] = rawInt("forehold")?.takeIf { it == 0 || it == 1 }?.let { it == 1 }
         out["tires"] = listOf(
             rawInt("leftFrontTirepressure"), rawInt("rightFrontTirepressure"),
             rawInt("leftRearTirepressure"), rawInt("rightRearTirepressure")
@@ -1423,5 +1426,31 @@ object BydLocal {
                 ),
             )
         }
+
+    // ════════════════ ★★★ 3.24.36：智能充电 / 预约充电（账户域封装）══════════════════
+    //   端点 / 参数 / 轮询见 BydCar.saveChargingSchedule 注释（pyBYD 同源协议）。
+    //   ⚠ 仅账户域可用（需账号密码）；扫码会话域无此端点 —— 调用方如实报错即可。
+
+    /**
+     * 保存预约充电计划。
+     * @param startHm "HH:MM"
+     * @param endHm "HH:MM" 或 "full"（窗口内充到满）
+     * @param chargeWay "s" 单次 / "e" 每天 / "0,1,2,…" 周索引（0=周一）
+     */
+    suspend fun saveChargingSchedule(
+        startHm: String, endHm: String, chargeWay: String, enabled: Boolean,
+    ): Map<String, Any?> = withSession { cfg, s ->
+        BydCar.saveChargingSchedule(http, cfg, s, vin(), startHm, endHm, chargeWay, enabled)
+    }
+
+    /** 读预约充电计划 + 实时充电状态（homePage 原始响应）。 */
+    suspend fun chargingHome(): Map<String, Any?> = withSession { cfg, s ->
+        BydCar.chargingHome(http, cfg, s, vin())
+    }
+
+    /** ★ 3.24.51：预约列表 + 是否允许设置（rc/getBookingList，见 BydCar.bookingList）。 */
+    suspend fun bookingList(): Map<String, Any?> = withSession { cfg, s ->
+        BydCar.bookingList(http, cfg, s, vin())
+    }
 
 }

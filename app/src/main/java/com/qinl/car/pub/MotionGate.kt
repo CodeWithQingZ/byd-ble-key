@@ -125,6 +125,34 @@ object MotionGate {
         return if (t <= 0L) -1L else System.currentTimeMillis() - t
     }
 
+    /**
+     * ★★★ 3.24.39（用户 2026-11-19「**运动检测正常的手机改成：运动判定停止 1 分钟后，
+     *   不建立直连和扫描；没有运动判定的手机按正常来**」）：
+     * **已经静止了多久（毫秒）；-1 = 这个判断不敢用。**
+     *
+     * 返回 -1 的两种情形（都必须退回"正常行为"，绝不据此停任何东西）：
+     *   · 本机没有可用的运动传感器（[isAvailable] = false）；
+     *   · 本次进程**还没收到过任何一个运动事件** —— 传感器注册成功 ≠ 它真会来事件
+     *     （个别 ROM 注册成功但零投递）。没拿到过一手证据就敢停扫描/停建连，
+     *     万一传感器是哑的，人就永远连不上车了。
+     *
+     * 为什么用「最后运动时刻」而不是"连续 N 秒无事件"：
+     *   计步器只在**走一步**时来事件，坐着不动本来就没有事件 ——
+     *   "多久没动"是唯一有物理意义的量。
+     */
+    fun stillMs(): Long {
+        if (!isAvailable()) return -1L
+        val t = lastMotionAt
+        if (t <= 0L) return -1L
+        return System.currentTimeMillis() - t
+    }
+
+    /** ★ 3.24.39：静止是否已超过 [thresholdMs]（-1 = 判断不可用 ⇒ 恒 false）。 */
+    fun isStill(thresholdMs: Long): Boolean {
+        val s = stillMs()
+        return s >= 0L && s >= thresholdMs
+    }
+
     fun lastMotionReason(): String = lastReason
 
     // ──────────────────────────────────────────────────────────────

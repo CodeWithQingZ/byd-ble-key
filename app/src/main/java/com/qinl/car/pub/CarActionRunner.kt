@@ -105,7 +105,7 @@ object CarActionRunner {
      */
     private fun bleCodeOf(action: String): Int? = try {
         val m = BydNativeBtBridge.getCommandCodes()
-        fun so(k: String): Int? = m[k]?.takeIf { it in 1..0xFF }
+        fun so(k: String): Int? = m[k]?.takeIf { it in 1..0xFE }
         when (action) {
             ACTION_UNLOCK -> so("UNLOCK_FOUR_DOORS") ?: BLE_UNLOCK
             ACTION_LOCK -> so("LOCK") ?: BLE_LOCK
@@ -214,6 +214,17 @@ object CarActionRunner {
             return
         }
         if (action == ACTION_FAR) {
+            /* ★ 3.24.80（用户 2026-11-21）：卡片这颗按钮原来绑的是 `sup_lock_toggle`
+               （媒体抑制·上锁 = 连着车机音频时不自动锁车），用户以为"车不会自动锁了"，
+               实际人走远、蓝牙一断照样锁。现在改绑本动作（离开自动锁车主闸）。
+               老用户之前把旧抑制点开了的，顺手清掉 —— 否则他会遇到"点了不自动锁车、
+               却还是被锁"的第二重困惑。抑制页那颗照旧可单独开。 */
+            try {
+                if (com.qinl.car.pub.MediaBtProbe.suppressLock()) {
+                    com.qinl.car.pub.MediaBtProbe.setSuppressLock(false)
+                    AppLog.add("$trigger：顺带清除旧的「媒体抑制·上锁」（3.24.80 卡片按钮已改绑离开自动锁车）")
+                }
+            } catch (_: Throwable) {}
             val on = !BleRuntime.autoFar(app)
             BleRuntime.setAutoFar(app, on)
             AppLog.add("$trigger：离开锁车 → ${if (on) "开" else "关"}")
@@ -382,6 +393,11 @@ object CarActionRunner {
                         CarStateGate.awaitDoorsClosed(
                             stepMs = 2_000L,
                             maxMs = 30_000L,   // 手动场景有界面反馈，不必像自动锁车那样一直等
+                            /* ★ 3.24.75：手动路径是**人就站在车边点按钮**，不看信号、不等观察期 ——
+                               只要门/箱确认关好就放行（否则"信号没掉下去"会让手动锁车永远被拦）。 */
+                            useBle = false,              // 每轮现拉云端（与旧行为一致）
+                            afterClosedMs = 0L,
+                            requireBelowLockLine = false,
                             refresh = {
                                 try {
                                     withTimeoutOrNull(1_600L) {
@@ -392,8 +408,8 @@ object CarActionRunner {
                                     if (f.isNotEmpty() && f["stale"] != true) {
                                         val at = System.currentTimeMillis()
                                         try {
-                                            val jo = org.json.JSONObject()
-                                            for ((k, v) in f) runCatching { jo.put(k, v) }
+                                            // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）
+                                            val jo = com.qinl.car.pub.BleBriefSink.mapToJson(f)
                                             CarStateGate.record(jo.toString(), at)
                                             /* ★ 3.23.8：这条「等门关好」的验证窗每 2 秒拉一次真车况，
                                                最长 30 秒。原来只写门控缓存 —— 用户在门外等着开门/关门，
@@ -435,6 +451,11 @@ object CarActionRunner {
             }
             else -> {}
         }
+
+        // ★★★ 3.24.30：过完门控、确定要发了，才打 6 秒微动静默（noteSelfCommand 已从
+        //   自动动作链开头挪到各「真正发出」点 —— 被拦的轮次不再误吞真拉门）。
+        //   手动/卡片/锁屏/云端兜底都走本函数 ⇒ 一处覆盖。
+        try { com.qinl.car.pub.MicroSwitchGate.noteSelfCommand(action) } catch (_: Throwable) {}
 
         // ── 2) 蓝牙直控优先（带物理连接门控） ──
         val mac = try { CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim() }
@@ -491,17 +512,39 @@ object CarActionRunner {
         // ★★★ 3.20.35：`noCloudFallback`（拉门功能）下自学结论**不生效** ——
         //   用户选「蓝牙车况」就是只要蓝牙，本车不支持蓝牙启动也照发，失败了如实记账，
         //   不许借"本车不支持"偷偷换成云端（那就违背了"选蓝牙只能走蓝牙"）。
+        // ★★★ 3.24.18（用户 2026-11-17：「拿钥匙 star off 直接走云端」）：
+        //   老钥匙车（keyFamily = legacy）车机就不认 0x02/0x09（启动/熄火）。
+        //   3.20.32 的自学习要“连续 3 次发出去但无回执”才能学到，那三次代价很高
+        //   （每次都会触发长连接被车机回收 → 重连 → LIVE 链路被掐）。老钥匙是硬事实，
+        //   直接归入 pwrUnsup，一次蓝牙都不试。
+        //   ⚠ 只认 keyFamily == "legacy"，不用 CabinPresence.isOldKeyCar()：
+        //     后者在“三样全空”时会退化成 !hasTelemetry()，把刚装没连过的 DK 车
+        //     误判成老钥匙，而那些车的蓝牙启动本来是好的。
+        val legacyPwr = (action == "start" || action == "off") &&
+            (try { CredentialManager.keyFamily() } catch (_: Throwable) { "unknown" } == "legacy")
         val pwrUnsup = when {
             noCloudFallback -> false
-            action == "start" -> BleRuntime.bleStartUnsupported(app)
-            action == "off" -> BleRuntime.bleOffUnsupported(app)
+            action == "start" -> legacyPwr || BleRuntime.bleStartUnsupported(app)
+            action == "off" -> legacyPwr || BleRuntime.bleOffUnsupported(app)
             else -> false
         }
-        if (forceCloud) {
+        // ★★★ 3.24.36（用户）：纯云端指令总开关 —— 卡片/锁屏发出的指令也不碰蓝牙，直接云端。
+        val pureCloud = try { BleRuntime.pureCloudAll(app) } catch (_: Throwable) { false }
+        if (pureCloud) {
+            AppLog.add("$trigger$name → 纯云端指令已开启 → 跳过蓝牙，直接走云端")
+        } else if (forceCloud) {
             // 3.20.32：door-start 选了「云端」⇒ 取车况、发指令都走云端，一个蓝牙帧都不试。
-            AppLog.add("$trigger$name → 云端判据（拉门设置选「云端」）→ 取车况/发指令都走云端，跳过蓝牙")
+            // ★ 3.24.82：WiFi 补锁也走这条 —— 人已经到家/到公司，蓝牙必然不在范围，
+            //   让它先试 4 秒蓝牙只是白等（日志里要能一眼看出是谁要求的纯云端）。
+            val why = if (trigger == "WiFi补锁") "WiFi 补锁（人不在车边，不试蓝牙）"
+            else "拉门设置选「云端」"
+            AppLog.add("$trigger$name → 云端判据（$why）→ 取车况/发指令都走云端，跳过蓝牙")
         } else if (pwrUnsup) {
-            AppLog.add("$trigger$name → 本车已判定不支持蓝牙$name（连续 ${BleRuntime.BLE_POWER_FAIL_N} 次无应答）→ 强制走云端，不试蓝牙")
+            val _why = if (legacyPwr)
+                "老钥匙车（keyFamily=legacy）车机不认 0x02/0x09"
+            else
+                "本车已判定不支持蓝牙$name（连续 ${BleRuntime.BLE_POWER_FAIL_N} 次无应答）"
+            AppLog.add("$trigger$name → $_why → 强制走云端，不试蓝牙")
         } else if (bleCode == null) {
             AppLog.add("$trigger$name → 无蓝牙指令码（so 未就绪）→ " +
                 (if (noCloudFallback) "只走蓝牙模式下无法发送，如实记失败" else "直接走云端"))
@@ -512,6 +555,10 @@ object CarActionRunner {
             val beforeOff = try { CarStateGate.engineOffMemo() } catch (_: Throwable) { null }
             BydNativeBtBridge.dumpCodesOnce("卡片控车 action=$action")
             AppLog.add("$trigger$name → 蓝牙码 0x%02x".format(code))
+            /* ★ 3.24.42（用户 2026-11-19「认证成没成功，我们自己不知道吗？等认证成功之后再发」）：
+               **只有用户亲手点的那一下**才按认证状态等（LIVE=成功立刻发；认证判死才放弃）。
+               自动解锁 / 联动链 / 门把手仍用原来的 6 秒口径 —— 它们等不到就该立刻转云端。 */
+            val awaitAuth = trigger == "桌面小组件" || trigger == "锁屏卡" || trigger.startsWith("手动")
             val r = try {
                 // ★★★ 3.20.41（用户 2026-10-28「蓝牙不等回执 只发送」）：复用活连接时**只写帧**。
                 //   原来这 8 秒回执除了拖住 UI/`actionBusy`、把 `cmdBusy` 占满，
@@ -528,9 +575,9 @@ object CarActionRunner {
                         // ★★★ 3.20.42：不再"新建连接重发" —— 交给 executeSignedCommand 等同一条
                         //   长连接重连后补发。车机只允许一条 BLE 连接，另开一条只会互踢。
                         AppLog.add("$trigger$name → 写帧失败（${first.exceptionOrNull()?.message ?: "未知"}）→ 等长连接重连后补发（不新建连接）")
-                        BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
+                        BydBleSignClient.getInstance(app).executeSignedCommand(mac, code, awaitAuth = awaitAuth)
                     } else first.map { "已发出（不等回执）" }
-                } else BydBleSignClient.getInstance(app).executeSignedCommand(mac, code)
+                } else BydBleSignClient.getInstance(app).executeSignedCommand(mac, code, awaitAuth = awaitAuth)
             } catch (t: Throwable) {
                 Result.failure(t)
             }
@@ -623,7 +670,9 @@ object CarActionRunner {
         }
 
         // ── 3) 云端兜底（配了服务器 ⇒ 由服务器下发） ──
-        CloudCmdQueue.submit(action, emptyMap(), object : CloudCmdQueue.Callback {
+        // ★ 3.24.36：ac_on 按首页空调预设组参数（AirPreset）—— 卡片智能空调 /
+        //   拉门上电·解锁上电云端源开空调不再回落云端默认 22℃；没同步过时仍是空参数（行为不变）。
+        CloudCmdQueue.submit(action, com.qinl.car.pub.AirPreset.args(action, app), object : CloudCmdQueue.Callback {
             override fun onQueued(id: Int, ahead: Int) {
                 if (ahead > 0) AppLog.add("$trigger$name 已排队（前面还有 $ahead 条）")
             }
@@ -711,8 +760,8 @@ object CarActionRunner {
                     com.qinl.car.pub.cloud.WatchCloud.brief()
                 } ?: return@launch
                 if (fresh.isEmpty() || fresh["stale"] == true) return@launch
-                val jo = org.json.JSONObject()
-                for ((k, v) in fresh) runCatching { jo.put(k, v) }
+                // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）
+                val jo = com.qinl.car.pub.BleBriefSink.mapToJson(fresh)
                 CarStateGate.record(jo.toString(), System.currentTimeMillis())
                 /* ★★★ 3.22.13（用户「每次获取到车况 云端有效车况 蓝牙车况 都同步更新到桌面卡片」）：
                    这里拿到的是**云端有效车况**，以前只写 CarStateGate + 刷通知 ——

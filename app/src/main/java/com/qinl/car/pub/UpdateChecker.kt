@@ -216,6 +216,15 @@ object UpdateChecker {
                         val vn = obj.optString("versionName", "").ifBlank { "#$vc" }
                         if (vc <= curVc) {
                             out.put("has", false).put("cur", curVn)
+                            /* ★★★ 3.24.23（用户 2026-11-18 截图：更新日志卡片点「夸克网盘」弹
+                               「这个网盘还没给链接，换另一个试试」）：
+                               已是最新版本时也把两个网盘链接带出去 —— `has` 仍然是 false
+                               （不会弹更新框、不会发通知），只是让「更新日志 → 安装包」
+                               那两个按钮在"我已经是最新了、就想重下一份"时也能点开。
+                               以前这两个字段只在 has=true 的分支里塞，导致这个按钮
+                               在最新版本上必然点不动。 */
+                            out.put("apkUrl", obj.optString("apkUrl", ""))
+                                .put("apkUrlXl", obj.optString("apkUrlXl", ""))
                             if (manual) out.put("err", "已是最新版本（$curVn）")
                         } else if (!manual && vc == ignoredVc(app)) {
                             // 用户点过「稍后」—— 自动检查就闭嘴；手动检查照样能看到
@@ -230,6 +239,9 @@ object UpdateChecker {
                                 .put("versionName", vn)
                                 .put("changelog", obj.optString("changelog", ""))
                                 .put("apkUrl", obj.optString("apkUrl", ""))
+                                // ★ 3.24.12：迅雷网盘渠道（与夸克并列）。空串 = 该渠道未提供，
+                                //   前端据此隐藏按钮，不做任何兜底猜测。
+                                .put("apkUrlXl", obj.optString("apkUrlXl", ""))
                                 .put("cur", curVn)
                             maybeNotify(app, out)
                             // ★ 3.15.56：自动检查弹过一次就记下 —— 同版本之后不再自动弹，

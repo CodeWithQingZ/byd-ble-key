@@ -181,15 +181,25 @@ object CmdLogStore {
     }
 
     fun add(ctx: Context, item: Item) {
-        try {
-            val list = load(ctx).toMutableList()
-            list.add(0, item)                       // 新的在前
-            while (list.size > MAX) list.removeAt(list.size - 1)
-            val arr = JSONArray()
-            for (i in list) arr.put(i.toJson())
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY, arr.toString()).apply()
-        } catch (_: Throwable) {}
+        /* ★★★ 3.24.70（用户 2026-11-21）：「**未执行的不再显示到示波器和控制日志中，
+           只保留在诊断日志中**」。
+           `skipped=true` = 本该动作、但被门槛挡下（静默期 / 冷却 / 车况门控 / 媒体抑制 …），
+           既非成功也非失败。这类条目现在**不落台账**：
+             · 控制日志列表不再出现灰色「未执行」；
+             · 任何读台账的界面（含导出）都看不到它；
+             · 但下面那段 [控制] 诊断日志照旧写 —— 诊断包里仍能查到"那一下为什么没动"。
+           ⚠ 写入口拦 + [load] 过滤历史残留，双保险。 */
+        if (!item.skipped) {
+            try {
+                val list = load(ctx).toMutableList()
+                list.add(0, item)                       // 新的在前
+                while (list.size > MAX) list.removeAt(list.size - 1)
+                val arr = JSONArray()
+                for (i in list) arr.put(i.toJson())
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit().putString(KEY, arr.toString()).apply()
+            } catch (_: Throwable) {}
+        }
         // ★★★ 3.14.181（用户 2026-10-08 授权改法「C」）：**台账同时写一行运行日志**。
         //
         //   为什么：控制台账只存本机 SharedPreferences、**不上传**（见文件头注释），
@@ -220,7 +230,8 @@ object CmdLogStore {
                     "${item.detail.take(120)}｜${item.costMs}ms｜信号 ${rssiTxt}｜${item.trigger}｜${item.phone}"
             )
         } catch (_: Throwable) {}
-        fireChange()
+        // ★ 3.24.70：未执行不落台账 ⇒ 也没有"新增"要通知界面，别白刷一次列表。
+        if (!item.skipped) fireChange()
     }
 
     fun load(ctx: Context): List<Item> {
@@ -231,7 +242,14 @@ object CmdLogStore {
             val out = ArrayList<Item>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                out.add(Item.fromJson(o))
+                val it = Item.fromJson(o)
+                /* ★★★ 3.24.70：**历史里的「未执行」一并隐藏**（含旧版本已经写进去的）。
+                   用户口径是"不再显示"，那就不能只拦新写入 —— 老条目还躺在盘上，
+                   控制日志一翻还是能看到一串灰行。
+                   这里只过滤不删盘：下一次 [add] 落新记录时会把过滤后的列表整表写回，
+                   残留自然被清掉；不落新记录也不影响功能（只是多占几十字节）。 */
+                if (it.skipped) continue
+                out.add(it)
             }
             out
         } catch (_: Throwable) { emptyList() }

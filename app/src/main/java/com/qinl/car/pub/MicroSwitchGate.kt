@@ -511,6 +511,30 @@ object MicroSwitchGate {
         return "$a｜$b｜$c｜$d"
     }
 
+    /**
+     * ★★★ 3.24.46：**新鲜版** [lockedNow] —— 只认「[withinMs] 内还能证明当前锁位」的两路：
+     *   ① 0x3D 最新完整锁位（[latestLocked]）；
+     *   ② 云端车况（[CarStateGate.lockedFresh]）。
+     *
+     * 明确**不吃** [CarStateGate.lockedMemo] 与 [stableLocked]：那两个是「上一次知道的状态」，
+     * 可能停在「用钥匙锁车之前那次未锁」。拿它拦自动解锁，就会变成
+     * 「钥匙锁好车、走开、回来解不开」——用户最不能接受的那一类。
+     *
+     * 用途：BleScanService 的「车没锁就不做自动解锁」（车内熄火误解锁那道闸）。
+     * 车内熄火那一刻，0x3D / 云端都在几十秒内说过「未锁」，新鲜判据足够；
+     * 而钥匙锁车之后再回来，那些「未锁」早已过期 ⇒ 不拦。
+     *
+     * @return null = 没有足够新鲜的证据（调用方应放行）
+     */
+    fun lockedFreshNow(withinMs: Long): Boolean? {
+        val nowE = android.os.SystemClock.elapsedRealtime()
+        val at = latestLockedAt
+        if (latestLocked != null && at > 0L && nowE - at <= withinMs) return latestLocked
+        return try {
+            com.qinl.car.pub.CarStateGate.lockedFresh(withinMs)
+        } catch (_: Throwable) { null }
+    }
+
     /** 断链 / 服务重建时清掉上一条时间戳，避免跨会话把两条不相干的帧判成一对。 */
     fun reset() {
         lastNotifyAt = 0L

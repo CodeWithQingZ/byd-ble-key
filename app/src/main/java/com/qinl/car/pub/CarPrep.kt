@@ -4,11 +4,13 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import com.qinl.car.pub.byd.BydLocal
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,6 +53,8 @@ import org.json.JSONObject
 object CarPrep {
 
     private const val KEY_PLANS = "prep.plans"
+    /** ★ 3.24.41：卡片 / 一键备车自己的参数（season + 夏冬两套），与任何计划无关。 */
+    private const val KEY_MANUAL = "prep.manual"
     private const val KEY_LAST_ARM = "prep.lastArm"       // 已执行/已交给云端的记录：JSON 数组
     private const val KEY_LAST_RESULT = "prep.lastResult" // 最近一次执行结果（notification 用）
 
@@ -159,6 +163,65 @@ object CarPrep {
     }
 
     // ── 存取 ───────────────────────────────────────────────────────────
+
+    /**
+     * ★★★ 3.24.41（用户 2026-11-19「桌面卡片的备车 在 APP 的备车页面单独开一个界面。
+     *   让设定这个值吧。**和定时备车区分开**，不然这两个功能有点混淆视听了」
+     *   「**桌面卡片备车不需要定时**」）：
+     *
+     *   卡片 / 一键备车 = 「现在就用，就开」⇒ 它只要**一套参数**，压根没有星期 / 时刻 / 启用开关。
+     *   原来靠「借第一条计划」拿参数（3.24.39），本质还是绑在定时上：
+     *   用户想给卡片设 26℃、给早上 7:30 设 24℃，做不到 —— 两边抢同一份数据。
+     *
+     *   现在独立成这一份：season（存了就用，空 = 按月份）+ summer / winter 两套 [Params]。
+     *   定时计划那一套（[KEY_PLANS]）一个字不动。
+     */
+    data class ManualCfg(
+        val season: String = "",
+        val summer: Params = Params(24.0, 5, 2, 20, 0, 1, 0),
+        val winter: Params = Params(26.0, 3, 1, 20, 2, 0, 1),
+    ) {
+        fun isSummer(nowMs: Long): Boolean = when (season) {
+            "summer" -> true
+            "winter" -> false
+            else -> isSummerNow(nowMs)
+        }
+
+        fun params(nowMs: Long): Params = if (isSummer(nowMs)) summer else winter
+
+        fun toJson(): JSONObject = JSONObject().apply {
+            put("season", season)
+            put("summer", summer.toJson())
+            put("winter", winter.toJson())
+        }
+
+        companion object {
+            fun from(o: JSONObject?): ManualCfg {
+                val d = ManualCfg()
+                if (o == null) return d
+                return ManualCfg(
+                    season = o.optString("season", "").let {
+                        if (it == "summer" || it == "winter") it else ""
+                    },
+                    summer = Params.from(o.optJSONObject("summer")),
+                    winter = Params.from(o.optJSONObject("winter")),
+                )
+            }
+        }
+    }
+
+    fun manualCfg(): ManualCfg = try {
+        val raw = CredentialManager.get(KEY_MANUAL, "").trim()
+        if (raw.isEmpty()) ManualCfg() else ManualCfg.from(JSONObject(raw))
+    } catch (_: Throwable) { ManualCfg() }
+
+    fun saveManual(c: ManualCfg) {
+        try { CredentialManager.put(KEY_MANUAL, c.toJson().toString()) } catch (_: Throwable) {}
+        val sn = when (c.season) { "summer" -> "夏"; "winter" -> "冬"; else -> "按季节自动" }
+        AppLog.add("备车：已保存「卡片 / 一键备车」参数（$sn：" +
+            "夏 ${c.summer.temp.toInt()}℃ 通风${c.summer.seatVent} ｜ " +
+            "冬 ${c.winter.temp.toInt()}℃ 加热${c.winter.seatHeat} 方向盘${c.winter.swHeat}）")
+    }
 
     fun plans(): List<Plan> = try {
         val raw = CredentialManager.get(KEY_PLANS, "").trim()
@@ -270,20 +333,45 @@ object CarPrep {
             return
         }
         try {
-            // ★ 用户原话「要什么精确闹钟」⇒ 就用**非精确**的 setAndAllowWhileIdle。
-            //   它允许在 Doze 下唤醒，系统可能推迟几分钟 —— 由 FIRE_WINDOW_MS（5 分钟）兜住。
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            AppLog.add("备车：已排下一次（${fmtMs(at)} 本机到点直发）")
+            /* ★★★ 3.24.04（用户 2026-11-17，diag-20261117-083333）：
+             *   「我都车开到公司了，他才给我补发；第一次失败，然后补发这么长时间」。
+             *
+             * 现场铁证：08:30 的档，闹钟到 **08:33:07** 才投递（晚 186s），
+             * 而那三分钟里进程一直活着 —— 08:30:15 / 08:30:45 磁力采样、
+             * 08:30:47 / 08:31:47 RSSI 健康，日志一秒没断，也没有任何冷启动。
+             * ⇒ 不是进程被杀、不是没网，是 `setAndAllowWhileIdle` 这个**非精确**闹钟
+             *   被系统对齐到了 08:33:07（App Standby 分桶 / 维护窗口都会这样推迟）。
+             *
+             * 5 分钟的补发窗只能兜住「发得出去」，兜不住「发得及时」。
+             * ⇒ 有精确闹钟权限就走 `setExactAndAllowWhileIdle`（Doze 下也准点），
+             *   没有才退回非精确，并在日志里写明是哪一种，不再让人猜。
+             */
+            val exact = canExact(am)
+            if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            AppLog.add(
+                "备车：已排下一次（${fmtMs(at)} 本机到点直发｜" +
+                    (if (exact) "精确闹钟" else "非精确闹钟（无权限，系统可能晚几分钟）") + "）"
+            )
         } catch (t: Throwable) {
-            AppLog.add("备车：排闹钟失败（${t.javaClass.simpleName}）")
+            AppLog.add("备车：排闹钟失败（${t.javaClass.simpleName}：${t.message ?: ""}）")
         }
     }
 
-    /** ★ 3.21.91：排一次临时唤醒（系统提前叫醒、或补发重试用）。 */
+    /** ★ 3.24.04：能不能用精确闹钟（Android 12+ 要用户在系统里给「闹钟和提醒」权限）。 */
+    private fun canExact(am: AlarmManager): Boolean = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** ★ 3.21.91：排一次临时唤醒（系统提前叫醒、或补发重试用）。
+     *  ★ 3.24.04：同样优先精确 —— 补发重试本来就在窗口边缘，再被推迟几分钟就白重试了。 */
     private fun armAt(ctx: Context, atMs: Long) {
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         try {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, alarmIntent(ctx))
+            if (canExact(am)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, alarmIntent(ctx))
+            else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMs, alarmIntent(ctx))
         } catch (_: Throwable) {}
     }
 
@@ -306,6 +394,83 @@ object CarPrep {
      *   · 超过 T+5min 且这一档没登记 → 记「未执行」（只报一次，防刷屏）
      *   · 还没到 T-1min（系统提前叫醒）→ 交给 schedule() 重新排到 T
      */
+    /**
+     * ★★★ 3.24.35（用户 2026-11-18「有些用户他不想用定时。在桌面卡片里面增加一个一键备车按钮，
+     *   当场发送备车指令」）：**手动一键备车** —— 不看计划时刻，当场就发。
+     *
+     *   参数口径：
+     *     · 季节 = 第一条启用计划的 season（用户选的冬/夏优先）；没建计划或 season 空 ⇒ 按月份推断；
+     *     · 座舱参数 = 该计划对应季节那套（夏=通风那路 / 冬=加热那路）；
+     *       没建计划 ⇒ 出厂默认（夏 24℃ 内循环 20min 通风低档 / 冬 26℃ 外循环 20min
+     *       座椅加热低档 + 方向盘加热低档，与 [Plan] 的默认两套完全一致）。
+     *   执行链路与到点 [doFire] **同一条**：车已上电→跳过（不白开）、CloudCmdQueue
+     *   串行队列、30 秒超时、车况复核、AcSuppressWindow 豁免、通知栏结果 —— 只是
+     *   不做 markArmed（那是"到点档位"的补发去重台账，手动一键每次都该真发）。
+     */
+    fun sendNowManual(ctx: Context) {
+        val app = ctx.applicationContext
+        CoroutineScope(Dispatchers.IO).launch {
+            try { doManual(app) } catch (t: Throwable) {
+                AppLog.add("备车：一键备车异常（${t.javaClass.simpleName}：${t.message ?: ""}）")
+            }
+        }
+    }
+
+    private suspend fun doManual(ctx: Context) {
+        val now = System.currentTimeMillis()
+        /* ★★★ 3.24.41（用户 2026-11-19「**桌面卡片备车不需要定时**」「和定时备车区分开」）：
+           卡片 / 一键备车改用**自己那份参数**（[ManualCfg]），不再借任何计划的东西。
+
+           上一版（3.24.39）取 `plans().firstOrNull()` 当参数源 —— 虽然已经不按 on 过滤、
+           不看星期/时刻，但用户想在卡片上设 26℃、在早上 7:30 的计划里设 24℃，仍然做不到：
+           两边抢同一份数据，改一个另一个跟着变，这就是"混淆视听"的另一半。
+           现在两条线彻底分开：
+             · 定时备车 = [plans]（启用开关 + 星期 + 时刻 + 夏/冬两套），[doFire] 一个字不动；
+             · 卡片备车 = [manualCfg]（只有季节 + 夏/冬两套参数），**没有定时概念**。
+           ⚠ 老用户升级后 manual 是空的 ⇒ 用 [ManualCfg] 的出厂默认（与计划默认同值），
+             面板上可以直接改并保存，不需要先建计划。 */
+        val cfg = manualCfg()
+        val summer = cfg.isSummer(now)
+        val q = cfg.params(now)
+        val seasonCn = if (summer) "夏" else "冬"
+        AppLog.add("备车：一键备车（手动·卡片参数，${seasonCn}季 温度${q.temp.toInt()}℃）")
+
+        if (carAlreadyOn()) {
+            AppLog.add("备车：一键备车跳过 —— 车已上电（人在车上 / 已开走）")
+            notifyResult(ctx, "备车跳过", "车已经上电，不需要再开空调", ok = true)
+            return
+        }
+
+        val what = "温度 ${q.temp.toInt()}℃ · ${if (q.cycle == 2) "内循环" else "外循环"} · ${q.minutes} 分钟"
+        val r1 = viaQueue("ac_on", linkedMapOf(
+            "temp" to q.temp.toInt().toString(),
+            "min" to q.minutes.toString(),
+            "cycle" to q.cycle.toString(),
+        ))
+        val ok = r1.first
+        val why = r1.second
+        AppLog.add("备车：一键备车 ${seasonCn}季参数下发 → " +
+            if (ok) "成功（${why.ifBlank { "已下发" }}）" else "失败：${why.ifBlank { "未知" }}")
+        if (ok) {
+            try { AcSuppressWindow.arm("一键备车开空调") } catch (_: Throwable) {}
+        }
+        // 空调结果先落（即时反馈，不让座椅那两条的云端往返把通知拖到几十秒后）
+        notifyResult(ctx, if (ok) "备车已开启（手动·卡片）" else "备车下发失败（手动·卡片）",
+            what, ok = ok, why = why, trigger = "手动·卡片")
+
+        /* 座椅 / 方向盘：与到点执行同口径（0=这一路不参与，绝不发 3 把它关掉）。
+           ★ 3.24.41（核对）：原来这两条的结果**只写 AppLog**，通知/台账里一个字都没有 ——
+           用户点了卡片，空调开了、座椅没开，界面上完全看不出来。现在失败必补一条台账+通知
+           （同 id 覆盖上一条，不堆通知；失败音照 3.21.88 的口径该响就响）。 */
+        /* ★★★ 3.24.54：同 [sendSeatAndWheel] —— 两条命令带同一份目标态。 */
+        val seatFail = sendSeatAndWheel(q, "备车：一键备车")
+        if (seatFail.isNotEmpty()) {
+            notifyResult(ctx, "备车座椅未全部开启（手动·卡片）",
+                seatFail.joinToString(" · "), ok = false, trigger = "手动·卡片")
+        }
+        probeSeatAfter(q)
+    }
+
     fun fire(ctx: Context) {
         // ⚠ Receiver 的 onReceive 跑在主线程：网络请求会直接 ANR。
         //   整个处理丢到 IO 线程，onReceive 立刻返回（系统允许的广播超时只有 10 秒）。
@@ -402,6 +567,30 @@ object CarPrep {
      * @return true = 已发出并登记；false = 失败，调用方 1 分钟后补发
      */
     private suspend fun sendNow(ctx: Context, p: Plan, targetMs: Long): Boolean {
+        /* ★★★ 3.24.04（用户 2026-11-17，diag-20261117-083333）：
+         *   「我都车开到公司了，他才给我补发」。
+         *
+         * 现场：08:30 的档 08:33:07 才投递（闹钟被推迟 186s，见 schedule() 的注释）；
+         * 而 08:17:15 车就已经自动解锁、08:17:18 档位 1→3（上电），08:33 时人在路上。
+         * 也就是说**这一档根本不该再发** —— 人已经在车里吹着空调了，
+         * 再补一条 OPENAIR 只是把 30℃ / 20 分钟的设置硬塞给一辆正在开的车。
+         *
+         * 到点这一下，只认两条「已经不需要备车」的证据：
+         *   ① 本地蓝牙车况 2 分钟内有效且 powerGear==3（0x3D 帧，最实时）；
+         *   ② 蓝牙没帧就拉一次云端 brief（6 秒预算），engine_on / powerGear 任一为「已上电」。
+         * 判不出来（没帧、没网）⇒ 照发，不能因为查不到就把备车废掉。
+         */
+        if (carAlreadyOn()) {
+            markArmed(p.id, targetMs)
+            AppLog.add("备车：到点（${p.time}）但车已上电（人在车上 / 已开走）→ 本次跳过，不再开空调")
+            notifyResult(
+                ctx, "备车跳过（${p.time}）",
+                "车已经上电，不需要再开空调（闹钟可能晚到，人已在车里）",
+                ok = true
+            )
+            return true
+        }
+
         /* ★ 3.21.92：用**这条计划自己存的季节**，不再按执行时的日期推断 ——
            用户选了冬，七月份也照样发座椅加热。老计划（season 为空）才按日期兜底。 */
         val summer = p.isSummer(targetMs)
@@ -459,82 +648,171 @@ object CarPrep {
               原来把主驾座椅和方向盘塞在同一条里、chairType 固定 "1"，方向盘那部分等于白发。
               现在拆成两条，各带自己的 chairType；**第二条要把主驾的档位原样带上**，
               否则默认值 3（关）会把刚开的主驾加热/通风又关掉。 */
+        /* ★★★ 3.24.54：座椅 / 方向盘改成「同一份目标态、只换 chairType」，见 [sendSeatAndWheel]。 */
+        val seatFail = sendSeatAndWheel(q, "备车")
+        if (seatFail.isNotEmpty()) {
+            AppLog.add("备车：座椅/方向盘未全部下发 —— " + seatFail.joinToString(" · "))
+        }
+
+        /* ★★★ 3.22.04：座椅**落地回读**（见 [probeSeatAfter]）。
+           ★ 3.24.41：抽成公共函数 —— 卡片 / 一键备车原来没有这一步，
+           同一条下发命令在两条线上却只有一条留证据，核对档位时永远缺半边。 */
+        probeSeatAfter(q)
+        return ok
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.24.54（用户 diag-20261120-091214「备车不开启座椅加热和方向盘加热」）：
+
+       **两条命令带同一份目标态，只换 chairType。**
+
+       两个硬约束撞在一起，逼出这个写法：
+
+         ① `chairType` 一次只能指定一个座位（"1"主驾 / "2"副驾 / "5"方向盘），
+            主驾和方向盘必然是**两条命令、两次云端往返**，落地顺序不保证；
+         ② 云端要求**整包下发** —— pyBYD `SeatClimateParams` 原话：
+            "The BYD API requires *all* seat climate values to be sent with every
+            command."，所有座位字段一次带全，漏一个判非法。所以"不想动的那一路"
+            不能省略，只能填一个值：**0 = 这一路不参与，3 = 去把它关掉**。
+
+       原来的写法是两条各填各的：座椅那条把方向盘填 3（= 关），
+       方向盘那条把主驾填 0。两条相隔 0.3 秒落地，谁先到不保证 ——
+       等于每发一次都在改用户没要求的东西，"座椅和方向盘都没开"有一半这么来的。
+
+       现在先算出**唯一一份目标态** [base]，两条命令原样复用，只有 chairType 不同。
+       谁先落地、谁后落地、云控重试几次，结果都收敛到同一处。
+       ══════════════════════════════════════════════════════════════════════ */
+    private suspend fun sendSeatAndWheel(q: Params, tag: String): List<String> {
+        val fail = mutableListOf<String>()
         val seatVal = { v: Int -> if (v == 1) 1 else 2 }
-        /* ★★★ 3.22.04（用户 diag-20261110「座椅通风测试是加热」「加热档位不可靠」）：
-           ① **没选的那一路发 0，不发 3**。3 是"去关它"，0 是"别动它"（pyBYD / BydAutoLock
-              两个独立实现都这么分）。原来这里两边都填值，等于开通风的同时对加热喊一句"关"，
-              在 0/3 语义没实车核对的情况下，这就是"点通风、座椅加热"最像的来源。
-           ② **方向盘那条不再夹带主驾档位**：上一版怕默认值把主驾关掉，把 heat/vent 原样带上；
-              现在默认值本来就是"不参与"（0），夹带反而是多此一举 —— 而且夹带时若主驾是
-              "关"，就会在动方向盘的同时把主驾关了，同样是"不可靠"的来源。 */
+        val heat = if (q.seatHeat > 0) seatVal(q.seatHeat).toString() else "0"
+        val vent = if (q.seatVent > 0) seatVal(q.seatVent).toString() else "0"
+        val sw = if (q.swHeat > 0) "1" else "0"        // 方向盘只有 1=开 / 3=关 / 0=不参与
+        /* ★ 副驾不碰：`copilotHeat` 以前没显式传，落到 seatParams 的默认值 **3 = 关**，
+           等于每开一次主驾就把副驾关一次。这里显式给 0（不参与）。 */
+        val base = linkedMapOf(
+            "heat" to heat, "vent" to vent, "swHeat" to sw,
+            "copilotHeat" to "0", "copilotVent" to "0",
+        )
+
         if (q.seatHeat > 0 || q.seatVent > 0) {
-            val sa = linkedMapOf("chairType" to "1")
-            sa["heat"] = if (q.seatHeat > 0) seatVal(q.seatHeat).toString() else "0"
-            sa["vent"] = if (q.seatVent > 0) seatVal(q.seatVent).toString() else "0"
-            val r2 = viaQueue("seat_climate", sa)
-            AppLog.add(
-                "备车：座椅 下发（" + (if (q.seatHeat > 0) "加热" else "通风") +
-                    " " + (if ((if (q.seatHeat > 0) q.seatHeat else q.seatVent) == 1) "高" else "低") +
-                    "档 · heat=" + sa["heat"] + " vent=" + sa["vent"] + "）→ " +
-                    if (r2.first) "成功（" + r2.second.ifBlank { "已下发" } + "）"
-                    else "失败：" + r2.second.ifBlank { "未知" }
-            )
+            val lv = if ((if (q.seatHeat > 0) q.seatHeat else q.seatVent) == 1) "高" else "低"
+            val nm = if (q.seatHeat > 0) "座椅加热" else "座椅通风"
+            val a = LinkedHashMap(base); a["chairType"] = "1"
+            val r = viaQueue("seat_climate", a)
+            if (!r.first) fail.add("$nm 失败（${r.second.ifBlank { "未知" }}）")
+            AppLog.add("$tag：$nm$lv 下发（heat=$heat vent=$vent）→ " +
+                if (r.first) "成功（${r.second.ifBlank { "已下发" }}）"
+                else "失败：${r.second.ifBlank { "未知" }}")
         }
         if (q.swHeat > 0) {
-            val sw = linkedMapOf("chairType" to "5")
-            sw["swHeat"] = seatVal(q.swHeat).toString()
-            sw["heat"] = "0"          // 0 = 这一路不参与，别顺手关掉主驾座椅
-            sw["vent"] = "0"
-            val r3 = viaQueue("seat_climate", sw)
-            AppLog.add(
-                "备车：方向盘加热 下发（开 · chairType=5）→ " +
-                    if (r3.first) "成功（" + r3.second.ifBlank { "已下发" } + "）"
-                    else "失败：" + r3.second.ifBlank { "未知" }
-            )
+            val a = LinkedHashMap(base); a["chairType"] = "5"
+            val r = viaQueue("seat_climate", a)
+            if (!r.first) fail.add("方向盘加热 失败（${r.second.ifBlank { "未知" }}）")
+            AppLog.add("$tag：方向盘加热 下发（开 · chairType=5 · heat=$heat 原样带上，不按掉主驾）→ " +
+                if (r.first) "成功（${r.second.ifBlank { "已下发" }}）"
+                else "失败：${r.second.ifBlank { "未知" }}")
         }
+        return fail
+    }
 
-        /* ★★★ 3.22.04：座椅**落地回读**。
-           用户原话「加热档位不可靠 应该是代码问题」—— 但"代码问题"具体是哪一半，
-           靠体感永远定不下来：命令侧 1=高 2=低 3=关，状态侧 1=关 2=低 3=高，两条相反的尺子。
-           这里在下发 9 秒后把车机真实状态读回来记一条，两把尺子一对就清清楚楚：
-             · 请求"高"、回读 3 ⇒ 语义与我们理解一致；
-             · 请求"高"、回读 1 ⇒ 这台车的命令侧其实是**同向**（1=关），映射要整体翻转；
-             · 回读为空 ⇒ 该车不上报座椅状态，只能靠体感。
-
-           ★★★ 3.22.05（diag-20261110-172034 现场）：上一版**只调 `BydLocal.brief`**，
-           而这位用户是扫码授权、没有登录账户 ⇒ `BydLocal` 直接抛异常，被
-           `catch (_: Throwable) {}` 吞掉，日志里一个字都没有 —— 加了个自检等于没加。
-           现在与 [com.qinl.car.pub.CloudAckConfirm] 同一套取数口径：
-           有账户走 `BydLocal.brief`，否则走 `WatchCloud.brief`；**失败也留一行**，不再静默。 */
-        if (q.seatHeat > 0 || q.seatVent > 0 || q.swHeat > 0) {
-            val wantH = q.seatHeat; val wantV = q.seatVent; val wantS = q.swHeat
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    kotlinx.coroutines.delay(9_000L)
-                    // ★ 3.22.21：统一走 CloudRoute（原来写死"账号走 BydLocal 否则 WatchCloud"）
-                    val f = com.qinl.car.pub.cloud.CloudRoute.brief(force = true)
-                    val gh = (f["seat_heat"] as? Number)?.toInt()
-                    val gv = (f["seat_vent"] as? Number)?.toInt()
-                    val gs = (f["sw_heat"] as? Number)?.toInt()
-                    if (gh == null && gv == null && gs == null) {
-                        AppLog.add("备车座椅回读：该车未上报座椅状态（只能靠体感）")
-                    } else {
-                        fun cn(v: Int?): String = when (v) {
-                            1 -> "关"; 2 -> "低"; 3 -> "高"; 0 -> "无此功能"; null -> "未上报"; else -> v.toString()
-                        }
-                        AppLog.add(
-                            "备车座椅回读（状态尺 1关/2低/3高）：" +
-                                "加热 请求${cn(wantH)} → 车机${cn(gh)}｜" +
-                                "通风 请求${cn(wantV)} → 车机${cn(gv)}｜" +
-                                "方向盘 请求${if (wantS > 0) "开" else "关"} → 车机${cn(gs)}"
-                        )
+    /**
+     * 座椅 / 方向盘下发 **9 秒后**回读车机真实状态，记一行日志。
+     *
+     * 为什么非要有这一步：命令侧 1=高 / 2=低 / 3=关，状态侧 1=关 / 2=低 / 3=高 ——
+     * 两条**相反的尺子**，只靠体感永远定不下来"到底是我发错了还是车没执行"。
+     *   · 请求"高"、回读 3 ⇒ 语义一致；
+     *   · 请求"高"、回读 1 ⇒ 这台车命令侧其实同向（1=关），映射要整体翻转；
+     *   · 回读为空 ⇒ 该车不上报座椅状态，只能靠体感。
+     *
+     * ★ 3.22.05：不能只调 `BydLocal.brief`（扫码授权用户没有账户，会直接抛异常被吞）。
+     *   统一走 [com.qinl.car.pub.cloud.CloudRoute]，**失败也留一行**，不再静默。
+     */
+    private fun probeSeatAfter(q: Params) {
+        if (q.seatHeat <= 0 && q.seatVent <= 0 && q.swHeat <= 0) return
+        val wantH = q.seatHeat; val wantV = q.seatVent; val wantS = q.swHeat
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                kotlinx.coroutines.delay(9_000L)
+                // ★ 3.22.21：统一走 CloudRoute（原来写死"账号走 BydLocal 否则 WatchCloud"）
+                val f = com.qinl.car.pub.cloud.CloudRoute.brief(force = true)
+                val gh = (f["seat_heat"] as? Number)?.toInt()
+                val gv = (f["seat_vent"] as? Number)?.toInt()
+                val gs = (f["sw_heat"] as? Number)?.toInt()
+                if (gh == null && gv == null && gs == null) {
+                    AppLog.add("备车座椅回读：该车未上报座椅状态（只能靠体感）")
+                } else {
+                    /* ★★★ 3.24.54：**两把尺子不能混用**（上一份诊断就是被这行带偏的）。
+                       · 命令侧（我们发出去的）：1=高 2=低 3=关，**0=不参与**
+                       · 状态侧（车机回读的）  ：1=关 2=低 3=高，**0=这次没数据**
+                       原来把命令值也按状态尺印，于是"发了高档"被打成「请求关」。
+                       方向盘更特殊（pyBYD `StearingWheelHeat`）：
+                         状态 **-1/2 = 开，1 = 关，0/3 = 无数据** —— 不是座椅那套高低档。 */
+                    fun cmdSeat(v: Int): String = when (v) {
+                        1 -> "高(1)"; 2 -> "低(2)"; 0 -> "不参与(0)"; else -> v.toString()
                     }
-                } catch (t: Throwable) {
-                    AppLog.add("备车座椅回读：取车况失败（${t.javaClass.simpleName}：${t.message ?: ""}）")
+                    fun stSeat(v: Int?): String = when (v) {
+                        1 -> "关(1)"; 2 -> "低(2)"; 3 -> "高(3)"; 0 -> "无数据(0)"
+                        null -> "未上报"; else -> "未知($v)"
+                    }
+                    fun stSw(v: Int?): String = when (v) {
+                        -1, 2 -> "开($v)"; 1 -> "关(1)"; 0, 3 -> "无数据($v)"
+                        null -> "未上报"; else -> "未知($v)"
+                    }
+                    AppLog.add(
+                        "备车座椅回读（发=命令尺 1高2低3关 ｜ 回=状态尺 1关2低3高）：" +
+                            "加热 发${cmdSeat(wantH)} → 车机${stSeat(gh)}｜" +
+                            "通风 发${cmdSeat(wantV)} → 车机${stSeat(gv)}｜" +
+                            "方向盘 发${if (wantS > 0) "开(1)" else "不参与(0)"} → 车机${stSw(gs)}｜" +
+                            "通道=" + com.qinl.car.pub.cloud.CloudRoute.label()
+                    )
                 }
+            } catch (t: Throwable) {
+                AppLog.add("备车座椅回读：取车况失败（${t.javaClass.simpleName}：${t.message ?: ""}）")
             }
         }
-        return ok
+    }
+
+    /**
+     * ★ 3.24.04：到点这一刻「车已经上电了吗」。
+     *
+     * 只做一件事 —— 回答是/否，判不出来就回 false（照发）。
+     * 证据优先级：本地 0x3D 帧（2 分钟内） > 云端 brief（6 秒预算）。
+     *
+     * ⚠ 不要在这里改成「查不到就不发」。备车的价值恰恰是「人还没到、车先冷/热起来」，
+     *   蓝牙不在线、云端慢都是常态，把它们当成「车已上电」会把整档备车吞掉。
+     */
+    private suspend fun carAlreadyOn(): Boolean {
+        // ① 本地蓝牙车况：0x3D 帧里 powerGear 3 = ON
+        try {
+            val st = com.qinl.car.pub.bluetooth.BleDirectSession.lastCarCondition
+            val at = com.qinl.car.pub.bluetooth.BleDirectSession.lastCarConditionAt
+            if (st != null && at > 0L && System.currentTimeMillis() - at <= 120_000L) {
+                if ((st.powerGear.toInt() and 0xFF) == 3) {
+                    AppLog.add("备车：车况（蓝牙 0x3D，${(System.currentTimeMillis() - at) / 1000}s 前）powerGear=3 → 已上电")
+                    return true
+                }
+            }
+        } catch (_: Throwable) {}
+
+        // ② 云端 brief 兜底
+        return try {
+            val b = withTimeoutOrNull(6_000L) {
+                com.qinl.car.pub.cloud.CloudRoute.brief()
+            } ?: return false
+            val on = b["engine_on"] == true ||
+                (b["power_gear"] as? Number)?.toInt() == 3 ||
+                (b["powerGear"] as? Number)?.toInt() == 3
+            if (on) {
+                AppLog.add(
+                    "备车：车况（云端）powerGear=" + (b["power_gear"] ?: b["powerGear"]) +
+                        " engine_on=" + b["engine_on"] + " → 已上电"
+                )
+            }
+            on
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -742,6 +1020,9 @@ object CarPrep {
      */
     private fun notifyResult(
         ctx: Context, title: String, body: String, ok: Boolean = true, why: String = "",
+        /* ★ 3.24.41：原来这里写死 `trigger = "定时"` —— 卡片 / 手动一键备车在控制台账里
+           也标成「定时」，与真正的定时计划混在一起，看不出是哪条线发的。 */
+        trigger: String = "定时",
     ) {
         /* ★ 3.21.93：失败时把原因接在后面（云端 code 的中文翻译）。
            上一版这里只有 title+body，用户看到「备车下发失败 · 温度 24℃…」根本不知道为什么。 */
@@ -750,7 +1031,7 @@ object CarPrep {
             CmdLogStore.add(ctx, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = "car_prep",
                 cn = "备车", via = "云端", ok = ok, detail = detail,
-                costMs = 0, trigger = "定时", rssi = 0,
+                costMs = 0, trigger = trigger, rssi = 0,
                 phone = CmdLogStore.phoneState(ctx)))
         } catch (_: Throwable) {}
         try { ActionFeedback.report(ctx, "ac_on", ok, "备车", detail) } catch (_: Throwable) {}

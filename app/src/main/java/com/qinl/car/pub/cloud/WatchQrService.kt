@@ -48,7 +48,7 @@ object WatchQrService {
 
     private const val TAG = "WatchQrService"
 
-    /** 二维码内容前缀（对照 no，已实证）。 */
+    /** 二维码内容前缀（对照分析自 no，已实证）。 */
     const val QR_PREFIX = "watchQRCode://yangwang=SEC_PRE"
 
     /** 扫码会话落盘键（存 EncryptedSharedPreferences，加密）。 */
@@ -122,7 +122,9 @@ object WatchQrService {
 
     private fun emit(
         phase: String, qr: String? = null, msg: String? = null,
-        ver: Int = 0, dkFp: String? = null, family: String? = null
+        ver: Int = 0, dkFp: String? = null, family: String? = null,
+        /** ★ 3.24.22：老钥匙 uid11 用的车主手机号（空 = 没挖到，界面据此弹补填）。 */
+        phone: String? = null,
     ) {
         val o = JSONObject()
         try {
@@ -133,6 +135,8 @@ object WatchQrService {
             if (!dkFp.isNullOrEmpty()) o.put("dkFp", dkFp)
             // ★★★ 3.14.107：协议族（"dk" / "legacy"）——界面据此告诉用户走哪种方案
             if (!family.isNullOrEmpty()) o.put("family", family)
+            // ★ 3.24.22：只有"拿到了"才带字段；空串也照实带，前端才能区分"没这个字段"和"没挖到"
+            if (phone != null) o.put("phone", phone)
             onEvent?.invoke(o.toString())
         } catch (_: Throwable) {
         }
@@ -287,6 +291,11 @@ object WatchQrService {
             )
             emit(
                 "ok", dkFp = fpDk, family = fam,
+                // ★ 3.24.22：把最终可用的车主手机号一起给前端 —— 空了就在授权弹层里
+                //   让用户手填（老钥匙 uid11 只认手机号，superId 切片必 code=40）。
+                phone = runCatching {
+                    com.qinl.car.pub.bluetooth.LegacyBleFrames.watchPhone()
+                }.getOrDefault(""),
                 msg = "授权成功：你的车是「$famCn」，蓝牙解锁会走对应方案"
             )
             return

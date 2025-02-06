@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 3.24.71：1×1 卡片（一颗按钮）—— 经典版
+
+     与 car_widget_1x1.xml 结构完全一致，只换经典风的底色 / 按钮底。
+     见霓虹版文件头注释（槽位按实例序号取、1×1 不放设置齿轮）。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/w_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/w_bg_img"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/w_card"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/widget_cls_bg"
+        android:orientation="vertical"
+        android:padding="4dp">
+
+        <LinearLayout
+            android:id="@+id/w_btn_1"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/widget_cls_btn_bg"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/w_btn_1_ico"
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_w_unlock" />
+
+            <TextView
+                android:id="@+id/w_btn_1_lab"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="车门解锁"
+                android:textColor="@color/w_val"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/w_btn_1_ask"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="再点一次"
+                android:textColor="@color/w_btn_ask"
+                android:textSize="7.5sp"
+                android:visibility="gone" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 设置入口：1×1 太小，只能用 24dp 的感应区装一颗 10dp 半透明齿轮（padding 7dp）。 -->
+    <ImageView
+        android:id="@+id/w_settings"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:layout_gravity="top|end"
+        android:alpha="0.35"
+        android:contentDescription="小组件设置"
+        android:padding="7dp"
+        android:src="@drawable/ic_w_settings" />
+</FrameLayout>

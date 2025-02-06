@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 3.24.71：1×1 卡片（一颗按钮）—— 霓虹版
+
+     用户 2026-11-21：『桌面卡片再加个 1×1 的。用户添加一个就默认第一个按钮，
+     添加两个就第一个按钮和第二个按钮。以此类推。』
+
+     ⇒ 一张 1×1 卡 = 一颗控车键。摆第 N 个 1×1 实例就显示设置页「车控功能」的第 N 颗
+       （超出槽位数按取模循环，见 CarWidgetProvider.slotIndexFor1x1）。
+
+     ⚠ id 仍是 w_btn_1.._ico/_lab/_ask —— 与其它版式同名同义，渲染走同一条路径，
+       只是布局里只有第 1 套；第 2/3/4 槽的 set 调用会被 RemoteViews 静默跳过，
+       然后由 buildViews 末尾的 1×1 分支把「第 N 槽的数据」覆盖到这一套 id 上。
+
+     ⚠ 1×1 太矮，不放设置齿轮（放上去只剩 8dp，点不中）。改绑定去主 App 或 4×2 卡片的齿轮。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/w_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ImageView
+        android:id="@+id/w_bg_img"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/w_card"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/widget_bg"
+        android:orientation="vertical"
+        android:padding="4dp">
+
+        <LinearLayout
+            android:id="@+id/w_btn_1"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="@drawable/widget_btn_bg"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/w_btn_1_ico"
+                android:layout_width="22dp"
+                android:layout_height="22dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_w_unlock" />
+
+            <TextView
+                android:id="@+id/w_btn_1_lab"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="车门解锁"
+                android:textColor="@color/w_val"
+                android:textSize="10sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/w_btn_1_ask"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:text="再点一次"
+                android:textColor="@color/w_btn_ask"
+                android:textSize="7.5sp"
+                android:visibility="gone" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- 设置入口：1×1 太小，只能用 24dp 的感应区装一颗 10dp 半透明齿轮（padding 7dp）。
+         没有它，只摆 1×1 的用户就进不了设置页 —— 绑定是全局的，改一次四张卡都跟着变。 -->
+    <ImageView
+        android:id="@+id/w_settings"
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:layout_gravity="top|end"
+        android:alpha="0.35"
+        android:contentDescription="小组件设置"
+        android:padding="7dp"
+        android:src="@drawable/ic_w_settings" />
+</FrameLayout>

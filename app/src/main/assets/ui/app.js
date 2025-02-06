@@ -76,8 +76,8 @@
     var v = $('dySave');
     if (v) v.addEventListener('click', function () {
       try { haptic('light'); } catch (e) {}
-      // 分享版已移除作者名片图（原 assets/ui/douyin-card.webp），这里直接给提示。
-      toast('分享版不含名片图，请自行替换 assets/ui 下的图片', 'warn');
+      // 分享版已移除作者名片图，这里直接给提示。
+      toast('分享版不含名片图，可自行替换 assets/ui 下的图片', 'warn');
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initDyCard);
@@ -135,6 +135,40 @@
     if (!isFinite(n) || n < 0 || n > 999999) return '--';
     return fmtNum(n);
   }
+  /* ★★★ 3.24.18（用户 2026-11-17：「这个显示有问题 和其他卡片不一样 改一下啊」）：
+     行程页「平均能耗」原来直接把云端原样串塞进 .stat-v —— 实测 `19.8度/百公里`，
+     26px 塞不进半屏卡片，只好降字号 + 省略号，屏幕上剩「19.8度/百…」，跟旁边
+     「9876 km」两个视觉体系。现在与卡片（CarWidgetProvider.fmtConsumption）同口径：
+     先剥掉带数字的分母（/100km、100公里、百公里），再取前两个数，值与单位分离。
+       · 纯电  `19.8度/百公里`            ⇒ 值 19.8  单位 度/100km
+       · 纯油  `5.2L/100km`               ⇒ 值 5.2   单位 L/100km
+       · 混动  `(6.7度+2.6升)/百公里`      ⇒ 值 6.7/2.6 单位 度+升/100km
+       · 取不到数字 ⇒ `--` + 空单位，绝不编 0。 */
+  function fmtConsumeParts(raw) {
+    var t = String(raw == null ? '' : raw).trim();
+    if (!t) return { v: '--', u: '' };
+    /* 剥分母：凡是「数字+km/公里/千米」都当分母或参照里程扔掉 ——
+       除了 /100km，云端还常带「（近50km）」这类备注，不剥就会变成 19.8/50。 */
+    var body = t.replace(/\d+(?:\.\d+)?\s*(?:km|公里|千米)/ig, ' ')
+      .replace(/每?百公里/g, ' ')
+      .replace(/[（）()]/g, ' ');
+    var nums = body.match(/\d+(?:\.\d+)?/g);
+    if (!nums || !nums.length) return { v: '--', u: '' };
+    function norm(x) {
+      var d = Number(x);
+      if (!isFinite(d)) return x;
+      var r = Math.round(d * 10) / 10;
+      return (r === Math.floor(r)) ? String(Math.round(r)) : r.toFixed(1);
+    }
+    var hasEv = /度|kw[·.]?h|kwh/i.test(t);
+    var hasFu = /升|[Ll]\s*\/\s*100|\d\s*[Ll](?![a-z])/i.test(t);
+    var u = (hasEv && hasFu) ? '度+升/100km'
+      : hasEv ? '度/100km'
+      : hasFu ? 'L/100km'
+      : '/100km';
+    var v = (nums.length === 1) ? norm(nums[0]) : (norm(nums[0]) + '/' + norm(nums[1]));
+    return { v: v, u: u };
+  }
   /* ★ 3.15.54（用户 2026-10-11「改成 时 分，不然太长，第一个卡片会把空调状态折叠」）：
      首页那条充电时长用**短格式** —— <1 小时只给分钟；≥1 小时给「X 时 Y 分」；整点省略分。
      （原「X 小时 Y 分钟」太长，右侧不换行会把左边的空调数据挤到折行。） */
@@ -152,26 +186,14 @@
         例如发 3.15.62 时，在最前面插入 { v: '3.15.62', items: [ ... ] }。
      另外：更新公告只在**发现比本机新的版本**时提示一次，装好之后就不再弹
      （原生侧 UpdateChecker 记「本版已提示」），用户想回顾就来这张卡看。 */
-  /* ★★★ 3.15.90（用户 2026-10-13「取消历史版本下载卡片，改成每条更新日志下面附带下载，
-     让觉得老版本好用的用户能自由下载」）：
-     历史版本下载能力从独立卡片**并入更新日志列表** —— 每个「服务器上有安装包」的版本，
-     日志条下面自动露出「⬇ 下载」按钮（当前正在用的版本不显示，没包的版本也不显示）。
-     APK_VERS = 服务器 /home/ubuntu/qinl-relay/apk/ 下真实存在的 qinl-car 安装包版本。
-     新增历史安装包时：上传到服务器 + 在这里加一行即可，无需改渲染逻辑。 */
-  var APK_BASE = 'http://YOUR_SERVER_IP/YOUR_RELAY_TOKEN/apk/qinl-car-pub-VER-release.apk';
-  var APK_VERS = {
-    '3.14.184': 1,
-    '3.15.63': 1, '3.15.64': 1, '3.15.65': 1, '3.15.66': 1, '3.15.67': 1,
-    '3.15.68': 1, '3.15.69': 1, '3.15.71': 1, '3.15.72': 1, '3.15.73': 1,
-    '3.15.83': 1, '3.15.88': 1, '3.15.89': 1, '3.15.90': 1,
-    '3.16.14': 1, '3.16.15': 1,
-    '3.16.27': 1, '3.16.31': 1, '3.16.42': 1, '3.16.43': 1, '3.16.50': 1, '3.16.51': 1, '3.16.52': 1, '3.16.53': 1, '3.16.54': 1, '3.16.55': 1,
-    '3.16.88': 1, '3.16.89': 1, '3.16.90': 1, '3.16.91': 1, '3.16.92': 1,
-    '3.20.12': 1, '3.20.25': 1, '3.20.30': 1, '3.20.36': 1, '3.20.37': 1, '3.20.38': 1, '3.20.41': 1,
-    '3.20.43': 1, '3.20.44': 1, '3.20.68': 1, '3.20.71': 1, '3.20.72': 1,
-    '3.20.73': 1, '3.20.74': 1, '3.20.75': 1, '3.20.76': 1, '3.20.77': 1, '3.20.78': 1,
-    '3.21.29': 1, '3.21.30': 1, '3.21.31': 1, '3.21.32': 1, '3.21.33': 1, '3.21.34': 1, '3.21.35': 1,
-    '3.21.36': 1
+  /* ★★★ 3.24.12（用户 2026-11-17）：「以后用夸克和迅雷双更新」。
+     —— 服务器从 2026-11-15 起就禁了 APK 直链，只做更新日志 + 发布公告。
+     安装包统一放网盘，这里只留两个渠道地址（都是**文件夹**入口，历史版本也在里面，
+     不用按版本拼文件名）。
+     优先级：update.json 下发的 apkUrl / apkUrlXl > 这里的兜底常量。 */
+  var DL_NET = {
+    qk: '',   // 夸克网盘文件夹（发布时填）
+    xl: 'https://pan.xunlei.com/s/VP6awXhUmEhVuuIwhafPOTaTA1?pwd=pcq7'
   };
   /* ★★★ 3.21.37（用户 2026-11-06）：「更新日志不内置固定死，每次打开 APP 拉一下。
      如果服务器不可用，就显示『服务器故障，暂时不可用』」。
@@ -1005,16 +1027,11 @@
 
     setKV('kvTrunk', b.trunk_open === true ? '已打开' : '已关闭', b.trunk_open === true ? 'warn' : 'ok');
 
-    // ★ 3.15.30：天窗 / 前备箱 —— 有值才显示，没有整行隐藏。
+    // ★ 3.15.30：天窗 —— 有值才显示，没有整行隐藏。
     var rowSky = $('kvSkylight');
     if (rowSky) {
       if (b.skylight == null) { rowSky.style.display = 'none'; }
       else { rowSky.style.display = ''; setKV('kvSkylight', b.skylight === false ? '已开启' : '已关闭', b.skylight === false ? 'warn' : 'ok'); }
-    }
-    var rowFore = $('kvForehold');
-    if (rowFore) {
-      if (b.forehold == null) { rowFore.style.display = 'none'; }
-      else { rowFore.style.display = ''; setKV('kvForehold', b.forehold === true ? '已打开' : '已关闭', b.forehold === true ? 'warn' : 'ok'); }
     }
 
     // ★★★ 3.14.37：启动状态（问题1「缺少车辆启动状态」）。
@@ -1405,6 +1422,9 @@
        用 sndLongPress 标志，click 里见到即跳过并清标志。 */
   var SND_DEFAULT = [[1568, 0.02, 0.16, 'sine'], [2093, 0.05, 0.22, 'sine']];
   var sndCtx = null;
+  /* ★ 3.24.48：每一声的序号。播完只挂起「自己这一声」之后的上下文 ——
+     AudioContext 一直停在 running 会在整个页面存活期间占着一条音频输出流。 */
+  var sndSeq = 0;
   /* ★★★ 3.20.1（用户 2026-10-24：「自定义音效每个按钮用户自定义的时候是要区分开的。
      为什么你现在设置一个自定义，后面的都是一样的」）：**音效按按钮独立保存**。
      根因：原来 key 是全局的 qinl_btn_sound / _vol / _name，原生落盘文件名也是固定的
@@ -1450,17 +1470,150 @@
     try { return localStorage.getItem(MUTE_KEY) === '1'; } catch (e) { return false; }
   }
 
+  /* ═══ ★★★ 3.24.41（用户「所有的自定义音效，能不能加入我们内置音效，音效分为搞怪等标签，
+     每个标签内置 20 个音效」）═══════════════════════════════════════════════
+     80 个音效全部程序合成（脚本见 _tools/gen_builtin_sounds.py），无版权风险、
+     单个 20~70KB；选中后存 `builtin:<资源名>`，原生从 res/raw 走铃声流播放。
+
+     ⚠ 列表里的资源名必须与 res/raw 下的**文件名完全一致** —— 改名要重跑脚本，
+       否则原生 getIdentifier 返回 0 ⇒ 回落官方音（不崩，但用户会觉得"选了没生效"）。 */
+  var SND_LIB = [
+    { n: '经典', items: [
+      ['qinl_c01', '清脆叮'], ['qinl_c02', '低沉咚'], ['qinl_c03', '叮咚二连'], ['qinl_c04', '三连铃'],
+      ['qinl_c05', '风铃'], ['qinl_c06', 'C 大调和弦'], ['qinl_c07', 'F 大调和弦'], ['qinl_c08', 'G 大调和弦'],
+      ['qinl_c09', 'A 小调和弦'], ['qinl_c10', '完成礼赞'], ['qinl_c11', '金币'], ['qinl_c12', '星光'],
+      ['qinl_c13', '木鱼'], ['qinl_c14', '秒针滴'], ['qinl_c15', '座钟嗒'], ['qinl_c16', '轻点'],
+      ['qinl_c17', '马林巴'], ['qinl_c18', '钢片琴'], ['qinl_c19', '轻弹'], ['qinl_c20', '双声提示']
+    ] },
+    { n: '搞怪', items: [
+      ['qinl_f01', '弹簧啵嘤'], ['qinl_f02', '滑哨上行'], ['qinl_f03', '滑哨下行'], ['qinl_f04', '小鸭嘎'],
+      ['qinl_f05', '气泡爆'], ['qinl_f06', '摇晃'], ['qinl_f07', '打嗝'], ['qinl_f08', '弹簧门'],
+      ['qinl_f09', '吱吱'], ['qinl_f10', '小丑喇叭'], ['qinl_f11', '火箭失败'], ['qinl_f12', '卡通小跑'],
+      ['qinl_f13', '泡泡破'], ['qinl_f14', '鼻音笑'], ['qinl_f15', '卡通电击'], ['qinl_f16', '小鼓滚'],
+      ['qinl_f17', '气球漏气'], ['qinl_f18', '陀螺'], ['qinl_f19', '滑稽下坠'], ['qinl_f20', '蹦蹦跳']
+    ] },
+    { n: '科技', items: [
+      ['qinl_t01', '哔'], ['qinl_t02', '嘀'], ['qinl_t03', '嘭'], ['qinl_t04', '脉冲'],
+      ['qinl_t05', '声呐'], ['qinl_t06', '雷达'], ['qinl_t07', '数据流'], ['qinl_t08', '故障'],
+      ['qinl_t09', '激光'], ['qinl_t10', '上扬'], ['qinl_t11', '下扫'], ['qinl_t12', '确认'],
+      ['qinl_t13', '拒绝'], ['qinl_t14', '调制解调'], ['qinl_t15', '心跳'], ['qinl_t16', '超音'],
+      ['qinl_t17', '量子'], ['qinl_t18', '开机'], ['qinl_t19', '关机'], ['qinl_t20', '通知三音']
+    ] },
+    { n: '自然', items: [
+      ['qinl_n01', '水滴'], ['qinl_n02', '雨滴'], ['qinl_n03', '细雨'], ['qinl_n04', '风声'],
+      ['qinl_n05', '鸟鸣'], ['qinl_n06', '对鸟'], ['qinl_n07', '群鸟'], ['qinl_n08', '木鱼'],
+      ['qinl_n09', '竹节'], ['qinl_n10', '溪流'], ['qinl_n11', '蟋蟀'], ['qinl_n12', '猫头鹰'],
+      ['qinl_n13', '远雷'], ['qinl_n14', '落叶'], ['qinl_n15', '海浪'], ['qinl_n16', '青蛙'],
+      ['qinl_n17', '溅水'], ['qinl_n18', '篝火'], ['qinl_n19', '铃虫'], ['qinl_n20', '露珠']
+    ] }
+  ];
+  var sndLibTag = 0;
+  function sndIsBuiltin(id) { return !!id && id.indexOf('builtin:') === 0; }
+  function sndPaintGridState() {
+    var cur = sndGet(sndCurAct);
+    var key = sndIsBuiltin(cur.id) ? 'builtin' : (cur.id || 'default');
+    var grid = $('sndGrid');
+    if (grid) Array.prototype.forEach.call(grid.querySelectorAll('.snd-item'), function (x) {
+      x.classList.toggle('on', x.getAttribute('data-snd') === key);
+    });
+  }
+  function sndLibPaint() {
+    var tags = $('sndLibTags'), list = $('sndLibList'), cnt = $('sndLibCnt');
+    if (!tags || !list) return;
+    var cur = sndGet(sndCurAct);
+    tags.innerHTML = '';
+    SND_LIB.forEach(function (g, i) {
+      var b = document.createElement('button');
+      b.className = 'snd-tag' + (i === sndLibTag ? ' on' : '');
+      b.setAttribute('data-tag', String(i));
+      b.textContent = g.n;
+      tags.appendChild(b);
+    });
+    var g = SND_LIB[sndLibTag] || SND_LIB[0];
+    if (cnt) cnt.textContent = g.items.length + ' 个';
+    list.innerHTML = '';
+    g.items.forEach(function (it) {
+      var b = document.createElement('button');
+      b.className = 'snd-li' + (cur.id === ('builtin:' + it[0]) ? ' on' : '');
+      b.setAttribute('data-res', it[0]);
+      b.setAttribute('data-nm', it[1]);
+      b.innerHTML = '<span class="nm"></span><span class="pv">▶</span>';
+      b.querySelector('.nm').textContent = it[1];
+      list.appendChild(b);
+    });
+  }
+  function sndLibOpen() {
+    var g = $('sndGrid'), l = $('sndLib');
+    if (!l) return;
+    if (g) g.style.display = 'none';
+    l.hidden = false;
+    sndLibPaint();
+  }
+  function sndLibClose() {
+    var g = $('sndGrid'), l = $('sndLib');
+    if (l) l.hidden = true;
+    if (g) g.style.display = '';
+    sndPaintGridState();
+  }
+  /* ★★★ 3.24.64（用户「音效试听 部分页面 试听不了」）：**这个函数以前根本不存在。**
+     `sndLibSelect` 末尾有一行 `if (act === 'lock_alarm') sndSyncLockAlarm();`，
+     而全文件 grep 不到任何定义 ⇒ 在「锁车报警」面板里点任一内置音效时，
+     那一行抛 ReferenceError，把调用方紧接着的 `sndPlay(sndCurAct)` 一起打断
+     （libList 的 click 里是 `sndLibSelect(...); sndPlay(sndCurAct);` 两句）——
+     表现就是：**锁车报警页的内置音效选了没反应、当场一声都不响**。
+     落盘本身是成功的（sndStore 已写 id.lock_alarm），所以「以后真报警」会响，
+     只有试听这一下是哑的，特别容易被当成"这个页面的音效坏了"。
+
+     现在补上它该做的事：把名字同步给原生（设置页/通知回显读
+     `AdvancedConfig.notify.lockAlarmSoundName`），再重画一次提示文案。 */
+  function sndSyncLockAlarm() {
+    var cfg = sndGet('lock_alarm');
+    try { call('advSet', 'notify.lockAlarmSoundName', cfg.name || ''); } catch (e) {}
+    try { if (window.__lockAlarmPaint) window.__lockAlarmPaint(); } catch (e) {}
+  }
+
+  /* 选中一个内置音：先清自定义文件与旧 id，再把 `builtin:<res>` 写进原生与本地两份存储 */
+  function sndLibSelect(res, name) {
+    var act = sndCurAct || '';
+    var cur = sndGet(act);
+    try { call('delBtnSound', act); } catch (e) {}
+    try {
+      call('sndStore', act, JSON.stringify({ id: 'builtin:' + res, name: name, vol: cur.vol }));
+    } catch (e) {}
+    try { localStorage.setItem(sndKey('id', act), 'builtin:' + res); } catch (e) {}
+    try { localStorage.setItem(sndKey('name', act), name); } catch (e) {}
+    try { localStorage.setItem(sndKey('vol', act), String(cur.vol)); } catch (e) {}
+    sndPaintGridState();
+    sndLibPaint();
+    sndCustomHintRefresh();
+    if (act === 'lock_alarm') sndSyncLockAlarm();
+  }
+
   function sndPlay(act, id) {
     if (sndMuted()) return;                  // ★ 3.20.49：全局静音 ⇒ 试听/点击/自定义音 一律不响
     if (act === undefined) act = sndCurAct;
     var cfg = sndGet(act);
     if (id) cfg.id = id;                     // 传参 = 试听，不覆盖当前偏好
+    /* ★ 3.24.19：临时下车的「默认」= **不响**（不是播放内置叮）。
+       ★ 3.24.41：但「自定义音」和「内置音效」都要响 —— 只有 id=default 才算静音。 */
+    if (act === 'temp_away' && !(cfg.id === 'custom' || sndIsBuiltin(cfg.id))) return;
     if (cfg.vol <= 0) return;
     if (cfg.id === 'custom') {
       // 自定义：原生 MediaPlayer 播；没选过文件（miss）回落默认音
       var r = '';
       try { r = call('playBtnSound', act || '', String(cfg.vol)) || ''; } catch (e) {}
       if (r !== 'miss') return;
+    } else if (sndIsBuiltin(cfg.id)) {
+      /* ★ 3.24.41：内置音效 —— 先试 playBtnSound（已选中，原生按 id 走铃声流并打 BtnSoundMark），
+         miss 再用 playBuiltinSound 兜一次（面板里刚点、偏好还没写进去的瞬间）。 */
+      var rb = '';
+      try { rb = call('playBtnSound', act || '', String(cfg.vol)) || ''; } catch (e) {}
+      if (rb === 'muted') return;
+      if (rb !== 'miss') return;
+      var rb2 = '';
+      try { rb2 = call('playBuiltinSound', cfg.id.slice(8), String(cfg.vol)) || ''; } catch (e) {}
+      if (rb2 === 'muted') return;
+      if (rb2 === 'ok') return;
     } else {
       // ★ 3.20.83：默认音效走**原生铃声流**播官方默认音（与自定义音、自动控车统一走铃声），
       //   不再用 WebView WebAudio 媒体流。原生不可用（老版本/接口缺失）才回落下面的 WebAudio 兜底。
@@ -1477,6 +1630,7 @@
       var t0 = sndCtx.currentTime, g0 = sndCtx.createGain();
       g0.gain.value = Math.pow(cfg.vol / 100, 1.6) * 0.5;   // 感觉音量近似线性
       g0.connect(sndCtx.destination);
+      var sndEndAt = 0;
       notes.forEach(function (n) {
         var o = sndCtx.createOscillator(), g = sndCtx.createGain();
         o.type = n[3]; o.frequency.value = n[0];
@@ -1486,13 +1640,25 @@
         g.gain.exponentialRampToValueAtTime(0.0001, en);
         o.connect(g); g.connect(g0);
         o.start(st); o.stop(en + 0.02);
+        if (n[1] + n[2] > sndEndAt) sndEndAt = n[1] + n[2];
       });
+      /* ★★★ 3.24.48（用户 2026-11-19「只有 APP 在前台的时候小爱才唤不醒」）：
+         播完就把 AudioContext 挂起 —— 不用 close（下次还能 resume，省掉重建）。
+         页面在后台/界面在前台时都不再占着音频输出流；真响了会自己 resume。 */
+      var mySeq = ++sndSeq;
+      setTimeout(function () {
+        if (mySeq !== sndSeq) return;          // 期间又有新的一声，别把它掐了
+        try { if (sndCtx && sndCtx.state === 'running') sndCtx.suspend(); } catch (e) {}
+      }, sndEndAt * 1000 + 400);
     } catch (e) {}
   }
   var sndLongPress = false, sndLpTimer = null;
   /* 取某个 act 对应的中文按钮名（面板上告诉用户"现在改的是哪个按钮"） */
   function sndActLabel(act) {
     if (!act) return '';
+    /* ★ 3.24.19：临时下车不是按钮，没有 .ctl[data-act]，得单独给个中文名 */
+    if (act === 'temp_away') return '临时下车';
+    if (act === 'lock_alarm') return '锁车报警';
     var t = '';
     try {
       $$('.ctl[data-act]').forEach(function (x) {
@@ -1506,26 +1672,52 @@
   function sndSheetOpen(act) {
     var sh = $('sheetBtnSound'); if (!sh) return;
     sndCurAct = act || '';
+    /* ★ 3.24.19：临时下车借用同一块面板，但语义不同 ——
+       它不是「按钮音效」，「默认」在这里 = **不响**（不是播内置叮）。
+       文案当场换掉，否则用户看到"默认音效"会以为选它就会响。 */
+    var isTemp = (sndCurAct === 'temp_away');
+    var _t = $('sndSheetTitle'), _s = $('sndSheetSub'), _p = $('sndSheetTip');
+    if (_t) _t.textContent = isTemp ? '🔊 临时下车提示音' : '🔊 控制按钮音效';
+    if (_s) _s.textContent = isTemp
+      ? '进出「临时下车」各播一次；不选就一声不响。'
+      : '长按主页任意控制按钮弹出此面板；默认 / 自定义 / 内置音效三选一。';
+    if (_p) _p.textContent = isTemp
+      ? '点「自定义音效」从手机里挑一段音频，或用「🎛 内置音效」；音量滑条同样生效。设置只存本机。'
+      : '「🎛 内置音效」里有经典 / 搞怪 / 科技 / 自然四类共 80 个；松手滑条试听当前音效。设置只存本机。';
+    var _d = document.querySelector('#sndGrid .snd-item[data-snd="default"]');
+    if (_d) _d.textContent = isTemp ? '🔕 不响' : '🔔 默认音效';
     var cur = sndGet(sndCurAct);
+    /* ★ 3.24.64：音量 0 时 sndPlay 第一道闸就 return（`if (cfg.vol <= 0) return`）——
+       一个音都不会出。不写明的话，用户只会觉得"这个页面的试听坏了"。
+       （锁车报警 / 临时下车 / 普通按钮 三个入口共用这段，所以都在这里提示。） */
+    if (_p && Number(cur.vol) <= 0) {
+      _p.textContent = _p.textContent + ' ⚠ 当前音量是 0：试听不会出声，先把滑条拖高。';
+    }
     var tg = $('sndTarget');
     if (tg) {
       var nm = sndActLabel(sndCurAct);
       tg.style.display = nm ? '' : 'none';
       tg.textContent = nm ? ('正在设置：' + nm + ' 的音效（各按钮互不影响）') : '';
     }
-    var grid = $('sndGrid');
-    Array.prototype.forEach.call(grid.querySelectorAll('.snd-item'), function (x) {
-      x.classList.toggle('on', x.getAttribute('data-snd') === cur.id);
-    });
+    /* ★ 3.24.41：面板每次打开都从「默认/自定义/内置」三宫格起步（内置库收起） */
+    var _lib = $('sndLib'), _grid = $('sndGrid');
+    if (_lib) _lib.hidden = true;
+    if (_grid) _grid.style.display = '';
+    sndPaintGridState();
     var vol = $('sndVol'); if (vol) { vol.value = cur.vol; $('sndVolVal').textContent = cur.vol; }
     sndCustomHintRefresh();
     sh.hidden = false;
   }
   function sndCustomHintRefresh() {
     var el = $('sndCustomName'); if (!el) return;
+    var cur = sndGet(sndCurAct);
     var name = '';
     try { name = localStorage.getItem(sndKey('name', sndCurAct)) || ''; } catch (e) {}
-    if (name) {
+    if (sndIsBuiltin(cur.id)) {
+      el.style.display = '';
+      el.textContent = '当前内置音效：' + (cur.name || name || cur.id.slice(8)) +
+        '（再点「🎛 内置音效」可更换）';
+    } else if (name) {
       el.style.display = '';
       el.textContent = '当前自定义音效：' + name + '（再点一次「自定义音效」可更换）';
     } else {
@@ -1538,12 +1730,16 @@
       var b = ev.target.closest('.snd-item'); if (!b) return;
       var id = b.getAttribute('data-snd');
       var act = sndCurAct;                    // ★ 3.20.1：写入"当前按钮"那一份，别碰别的按钮
+      if (id === 'builtin') { sndLibOpen(); return; }   // ★ 3.24.41：展开内置音效库
       if (id === 'custom') {
         // 打开系统音频选择器；取消（空串）不动当前设置
         var name = '';
         try { name = call('pickSound', act || '') || ''; } catch (e) {}
         if (!name) return;
         try { localStorage.setItem(sndKey('name', act), name); } catch (e) {}
+        /* ★ 3.24.64：锁车报警的自定义音同样要把名字同步给原生 —— 设置页显示的
+           「当前铃声：xxx」读的是 notify.lockAlarmSoundName，不写就一直是旧名字。 */
+        if (act === 'lock_alarm') { try { call('advSet', 'notify.lockAlarmSoundName', name); } catch (e) {} }
       } else {
         /* ★ 修复「选回默认音效后，自动控车/锁屏卡/通知栏还播旧自定义音」：
            原生那几路播不播自定义音只看 filesDir/btn_custom_sound__<act> 在不在（前端不在场），
@@ -1556,12 +1752,26 @@
       }
       try { localStorage.setItem(sndKey('id', act), id); } catch (e) {}
       sndMirror(act);
-      Array.prototype.forEach.call(grid.querySelectorAll('.snd-item'), function (x) {
-        x.classList.toggle('on', x === b);
-      });
+      sndPaintGridState();
       sndCustomHintRefresh();
       sndPlay(act, id);                       // 试听
     });
+    /* ★ 3.24.41：内置音效库 —— 标签切换 / 点一下选中并试听 / ‹ 返回 */
+    var libTags = $('sndLibTags'), libList = $('sndLibList'), libBack = $('btnSndLibBack');
+    if (libTags) libTags.addEventListener('click', function (ev) {
+      var b = ev.target.closest('.snd-tag'); if (!b) return;
+      sndLibTag = Number(b.getAttribute('data-tag') || 0) || 0;
+      sndLibPaint();
+    });
+    if (libList) libList.addEventListener('click', function (ev) {
+      var b = ev.target.closest('.snd-li'); if (!b) return;
+      var res = b.getAttribute('data-res') || '';
+      var nm = b.getAttribute('data-nm') || '';
+      if (!res) return;
+      sndLibSelect(res, nm);        // 先落盘（原生 id = builtin:<res>）
+      sndPlay(sndCurAct);           // 再试听：走原生铃声流，与真实控车同一路
+    });
+    if (libBack) libBack.addEventListener('click', sndLibClose);
     var vol = $('sndVol');
     if (vol) vol.addEventListener('input', function () {
       $('sndVolVal').textContent = vol.value;
@@ -1574,7 +1784,10 @@
       sndPlay(sndCurAct);                     // 松手试听当前音效
     });
     var close = $('btnSndClose');
-    if (close) close.addEventListener('click', function () { $('sheetBtnSound').hidden = true; });
+    if (close) close.addEventListener('click', function () {
+      $('sheetBtnSound').hidden = true;
+      try { tempAwayPaint(); } catch (e) {}   // ★ 3.24.19：换完音/点回默认，卡片上那行名字要跟着变
+    });
   })();
 
   /* ── HMI 触觉反馈 ── */
@@ -1761,7 +1974,19 @@
   acTemp.addEventListener('input', function () {
     $('acTempVal').textContent = acTemp.value;
     try { localStorage.setItem('qinl_ac_temp', String(acTemp.value)); } catch (e) {}
+    syncAirPreset();
   });
+
+  /* ★★★ 3.24.36（用户「卡片的智能空调、开门上电、解锁上电开空调 温度和首页预设不一样」）：
+     首页空调预设**镜像给原生**（qinl_runtime/air_preset_*）—— 卡片智能空调、
+     拉门上电/解锁上电走云端开空调时按这份发，不再回落云端默认 22℃。
+     温度 / 循环 / 时长 任何一处变动都同步；没同步过时原生保持旧行为（云端默认）。 */
+  function syncAirPreset() {
+    try {
+      if (!window.AndroidBridge) return;
+      window.AndroidBridge.setAirPreset(String(acTemp.value), String(acCycleVal()), String(acDurVal()));
+    } catch (e) {}
+  }
 
   /* ★★★ 3.21.83（用户 2026-11-09）：「云端 app 是可以调节风量的，其他也都是可以的」
      —— 风量与内外循环重新接回**真协议参数**（`windLevel` / `cycleMode`）。
@@ -1811,7 +2036,7 @@
      风量整行已从界面删除 —— 比亚迪远程开空调协议里**没有风量字段**（详见 index.html 的注释）。
      这里保留 `acWindVal()` 只为不打断 sendCmd 的入参形状（固定返回 5，云端反正不认）。
      循环 `cycleMode` 是协议真字段（1 = 外 / 2 = 内），保留。 */
-  bindChips('#chipCycle', 'qinl_ac_cycle', function () { syncAcUI(); });
+  bindChips('#chipCycle', 'qinl_ac_cycle', function () { syncAcUI(); syncAirPreset(); });
 
   function acWindVal() { return 5; }
   function acCycleVal() { return chipVal('#chipCycle', 1); }
@@ -1825,13 +2050,30 @@
     var a = $$('#chipDur .chip.active')[0];
     return a ? Number(a.dataset.v) : AC_RUN_MIN;
   }
+  /* ★ 3.24.36：时长补本机记忆 —— 以前只有 class active，重进页面回退默认 20，
+     用户明明选了 30 分钟，卡片开空调却发 20。现在落 localStorage + 重进回显 + 同步镜像。 */
+  try {
+    var _md = parseInt(localStorage.getItem('qinl_ac_dur') || '', 10);
+    if (_md >= 1 && _md <= 60) {
+      $$('#chipDur .chip').forEach(function (n) {
+        if (Number(n.dataset.v) === _md) {
+          $$('#chipDur .chip').forEach(function (x) { x.classList.remove('active'); });
+          n.classList.add('active');
+        }
+      });
+    }
+  } catch (e) {}
   $$('#chipDur .chip').forEach(function (c) {
     c.addEventListener('click', function () {
       $$('#chipDur .chip').forEach(function (x) { x.classList.remove('active'); });
       c.classList.add('active');
+      try { localStorage.setItem('qinl_ac_dur', c.dataset.v); } catch (e) {}
+      syncAirPreset();
       syncAcUI();
     });
   });
+  /* ★ 3.24.36：进页面用回显出的记忆值主动镜像一次 —— 用户不动滑条也有预设可发。 */
+  syncAirPreset();
 
   /* ★★★ 3.21.83：风量的本机记忆与事件绑定已上移到 [bindChips] 统一处理。 */
 
@@ -1873,7 +2115,9 @@
     }
 
     var on = $('btnAcOn');
-    if (on) on.textContent = '立即开启 · ' + dur + ' 分钟';
+    // ★ 2026-11-20（用户「不要带显示时间了，时间上面本来就有，超出按钮范围了」）：
+    //   按钮只写动作，时长由上面的输入框 / 提示行负责，避免两字并排按钮被撑破。
+    if (on) on.textContent = '立即开启';
 
     // ★ 2026-09-26 新增：空调状态一览（开关 / 车内温度 / 车外温度）。
     //   · 车辆熄火时官方接口把 air_run_state / temp_in_car 一律返回 null
@@ -2124,8 +2368,7 @@
       bot: SCOPE_BOT,
       enter: (st.rssiEnter != null ? st.rssiEnter : -70),
       exit: (st.rssiExit != null ? st.rssiExit : -80),
-      /* ★★★ 3.22.22：趋势解锁已删，判据恒为绝对阈值。 */
-      trendTxt: '阈值判定（判定值上穿进入阈值线即解锁）',
+      /* ★★★ 3.24.05：trendTxt 字段删除（诊断包已不再读它）。 */
       points: scopeBuf.length,
       visible: vis,
       gaps: gaps,
@@ -2138,8 +2381,31 @@
     };
   }
 
+  /* ★ 3.24.15：问题标题 / 问题内容必填。
+     两个都非空才放开「导出诊断包」按钮；导出时再校验一次（防止 DOM 被脚本绕过）。 */
+  function diagIssueOk() {
+    var t = $('diagIssueTitle'), d = $('diagIssueDesc');
+    return !!(t && d && t.value.trim() && d.value.trim());
+  }
+  function diagSyncBtn() {
+    var btn = $('btnExportDiag');
+    if (!btn) return;
+    /* 导出中不抢按钮（btn.textContent 已被改成「导出中…」） */
+    if (btn.getAttribute('data-busy') === '1') return;
+    btn.disabled = !diagIssueOk();
+  }
+
   function exportDiag() {
     var btn = $('btnExportDiag'), hint = $('diagExportHint');
+    var ti = ($('diagIssueTitle') || {}).value || '';
+    var de = ($('diagIssueDesc') || {}).value || '';
+    ti = ti.trim(); de = de.trim();
+    if (!ti || !de) {
+      if (hint) hint.textContent = '先填「问题标题」和「问题内容」，再导出。';
+      toast('请先填写问题标题和问题内容');
+      diagSyncBtn();
+      return;
+    }
     var cv = $('scopeCanvas'), png = '';
     /* 只在「确实画过」的情况下带图：
        · canvas 默认尺寸是 300×150，没被 renderScope 撑开过就是一张空白小图，导出去反而误导；
@@ -2150,13 +2416,14 @@
         try { png = cv.toDataURL('image/jpeg', 0.92); } catch (e) {}
       }
     }
-    if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
+    if (btn) { btn.disabled = true; btn.setAttribute('data-busy', '1'); btn.textContent = '导出中…'; }
     if (hint) hint.textContent = '正在打包（日志可能上千行，稍等几秒）…';
     /* 让按钮文字先上屏，再做同步重活（读日志 + 拆图 + 打 zip 都在原生侧同步跑） */
     setTimeout(function () {
       var meta = JSON.stringify(diagScopeMeta());
-      var r = json(call('exportDiag', png, meta), null);
-      if (btn) { btn.disabled = false; btn.textContent = '📤 导出诊断包'; }
+      var r = json(call('exportDiag', png, meta, ti, de), null);
+      if (btn) { btn.removeAttribute('data-busy'); btn.textContent = '📤 导出诊断包'; }
+      diagSyncBtn();
       if (!r || Number(r.ok) !== 1) {
         var why = (r && r.err) ? r.err : '原生没返回结果（可能被系统拦了）';
         if (hint) hint.textContent = '导出失败：' + why;
@@ -2178,8 +2445,55 @@
   var _bED = $('btnExportDiag');
   if (_bED) _bED.addEventListener('click', exportDiag);
 
+  (function initDiagIssue() {
+    var t = $('diagIssueTitle'), d = $('diagIssueDesc');
+    var onIn = function () { diagSyncBtn(); };
+    if (t) t.addEventListener('input', onIn);
+    if (d) d.addEventListener('input', onIn);
+    diagSyncBtn();
+  })();
+
   /* ═══════════════════════════════════════════════════════════════════
-     ★★★ 3.16.62：无障碍保活（照抄 DriveLinkPro v1.4.1 的核心手段）
+     ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」
+     · 通知栏：开关存原生（InCarProbe / qinl_incar_probe.temp_notify），
+       这里只负责读一次状态 + 写回，不做 localStorage 镜像 ——
+       那个坑 3.20.82 已经吃过一次（WebView 被系统清就丢设置）。
+     · 音效：复用整套按钮音效体系（act = `temp_away`），文件落
+       filesDir/btn_custom_sound__temp_away，进出各播一次。
+     · 两者互不影响：关通知不影响声音，不选音也不影响通知。
+     ═══════════════════════════════════════════════════════════════════ */
+  function tempAwaySndLabel() {
+    var cfg = sndGet('temp_away');
+    if (sndIsBuiltin(cfg.id)) return cfg.name || '内置音效';
+    return (cfg.id === 'custom' && cfg.name) ? cfg.name : '未选择（不响）';
+  }
+  function tempAwayPaint() {
+    var hint = $('tempAwaySndHint');
+    if (hint) hint.textContent = '进 / 出提示音：' + tempAwaySndLabel();
+  }
+  (function initTempAwayExtras() {
+    var sw = $('swTempNotify');
+    if (sw) {
+      var on = true;
+      try { on = String(call('tempAwayNotifyState') || '1') !== '0'; } catch (e) {}
+      sw.classList.toggle('on', on);
+      sw.addEventListener('click', function () {
+        var to = !sw.classList.contains('on');
+        sw.classList.toggle('on', to);
+        try {
+          var r = call('setTempAwayNotify', to ? '1' : '0');
+          if (r === '0' || r === '1') sw.classList.toggle('on', r === '1');
+        } catch (e) {}
+        toast(to ? '临时下车时会挂一条通知栏提示' : '已关闭通知栏提示', 'ok');
+      });
+    }
+    var pick = $('btnTempAwaySndPick');
+    if (pick) pick.addEventListener('click', function () { sndSheetOpen('temp_away'); });
+    tempAwayPaint();
+  })();
+
+  /* ═══════════════════════════════════════════════════════════════════
+     ★★★ 3.16.62：无障碍保活（参照 DriveLinkPro v1.4.1 的核心手段）
      「开关打开了」≠「服务在跑」—— 两个状态分开显示，避免用户以为开了就生效。
      ═══════════════════════════════════════════════════════════════════ */
   (function initA11y() {
@@ -2275,10 +2589,25 @@
      `lastBleSt = st` 抛 ReferenceError。在 loadBle 前补回声明（同一 IIFE 顶层作用域）。 */
   var lastBleSt = null;
 
+  var _lpPendingChecked = false;
   function loadBle() {
     var st = json(call('bleState'), {}) || {};
     try { renderBle(st); } catch (e) { warn('loadBle', e); }
     try { renderSound(st); } catch (e2) {}
+    /* ★★★ 3.24.75（用户 2026-11-21 追问「为什么没弹输入框」）：
+       车机拒过号（code=40），而那一刻主界面不在（后台自动重连）——
+       弹层当时打不开，标记留在本机。进页面时补弹一次，保证用户一定能看到。
+       只查一次（每页面生命期），别每次 loadBle 都弹。 */
+    try {
+      if (!_lpPendingChecked) {
+        _lpPendingChecked = true;
+        if (String(call('ownerPhonePending') || '0') === '1' && !_lpShownFromNeed) {
+          _lpShownFromNeed = true;
+          openLegacyPhoneSheet('车机拒绝了当前手机号（code=40）—— 这个账号多半是授权账号，' +
+            '车机只认车主本人的手机号。请填一次车主（主账户）手机号。');
+        }
+      }
+    } catch (e3) {}
   }
 
   /* ═══════════════════════════════════════════════════════════════════════════
@@ -2533,7 +2862,10 @@
         if (!on) {
           _lockAlarmHint.textContent = '已关闭：锁车没锁好走系统默认报警提示音。';
         } else {
-          var nm = String(st.lockAlarmSoundName || '');
+          /* ★ 3.24.41：内置音效的名字只存在本地 prefs，AdvancedConfig 里可能还是旧的 ——
+             两处取到哪个用哪个，避免「明明选了却显示没选」。 */
+          var _lcfg = sndGet('lock_alarm');
+          var nm = String(st.lockAlarmSoundName || _lcfg.name || '');
           _lockAlarmHint.textContent = nm
             ? ('当前铃声：' + nm + '（再点「选择音效」可更换）')
             : '已开启，但还没选音效 —— 点「选择音效」挑一段音频。';
@@ -2565,14 +2897,9 @@
     }
     if (_lockAlarmPick) {
       _lockAlarmPick.addEventListener('click', function () {
-        var name = '';
-        try { name = call('pickSound', 'lock_alarm') || ''; } catch (e) {}
-        if (!name) { toast('未选择音效', 'ok'); return; }
-        try { call('advSet', 'notify.lockAlarmSoundName', name); } catch (e) {}
-        if (lastBleSt) lastBleSt.lockAlarmSoundName = name;
-        try { call('playBtnSound', 'lock_alarm', '80'); } catch (e) {}  // 试听
-        toast('锁车报警铃声已设为：' + name, 'ok');
-        paintLockAlarmSound();
+        /* ★ 3.24.41：不再只弹系统音频选择器 —— 打开统一音效面板，
+           默认 / 自定义 / 内置音效三选一（内置库对锁车报警同样生效）。 */
+        sndSheetOpen('lock_alarm');
       });
     }
     paintLockAlarmSound();
@@ -2887,6 +3214,12 @@
 
     $('swNear').classList.toggle('on', !!st.autoNear);
     $('swFar').classList.toggle('on', !!st.autoFar);
+    /* ★★★ 3.24.82：「WiFi 补锁」回显（字段 wifiRelock）。 */
+    var swWR = $('swWifiRelock'); if (swWR) swWR.classList.toggle('on', !!st.wifiRelock);
+    /* ★★★ 3.24.36：纯云端指令三开关回显（pureCloud = 总开关，pureCloudNear/Far = 自动解锁/锁车单独）。 */
+    var swPC = $('swPureCloud'); if (swPC) swPC.classList.toggle('on', !!st.pureCloud);
+    var swNC = $('swNearCloud'); if (swNC) swNC.classList.toggle('on', !!st.pureCloudNear);
+    var swFC = $('swFarCloud'); if (swFC) swFC.classList.toggle('on', !!st.pureCloudFar);
     /* ★★★ 3.22.22（用户「曲率判定 趋势解锁取消 代码删除」）：
        原 #swNearTrend / #nearTrendWinRow / #nearTrendWinHint / #inNearTrendWin 回显全部删除
        （HTML 与判定侧都已移除）。 */
@@ -2906,32 +3239,52 @@
        ★★★ 3.20.31（用户 2026-10-27）：「窗口期 60 秒、延迟 3 秒固定，不再显示延时自定义输入」
        ⇒ 云端延迟那一行（doorStartCloudRow / doorStartCloudSec）连同输入框一起删了。 */
     var swDS = $('swDoorStart');
+    var swUS = $('swUnlockStart');
+    /* ★★★ 3.24.13：解锁上电与拉门上电**二选一**（互斥由原生 setUnlockStart / setDoorStart 保证）。
+       「拉门后发送 / 判据来源」两行是两个功能共用的配置，所以**任一个开着**就显示。 */
+    var anyStart = !!st.doorStart || !!st.unlockStart;
     if (swDS) swDS.classList.toggle('on', !!st.doorStart);
+    if (swUS) swUS.classList.toggle('on', !!st.unlockStart);
     var dsRow = $('doorStartRow'), dsHint = $('doorStartHint');
-    if (dsRow) dsRow.style.display = st.doorStart ? '' : 'none';
-    if (dsHint) dsHint.style.display = st.doorStart ? '' : 'none';
+    if (dsRow) dsRow.style.display = anyStart ? '' : 'none';
+    if (dsHint) dsHint.style.display = anyStart ? '' : 'none';
     /* ★ 3.20.29：二选一（上电 / 开空调）—— radio 回显；存量 start 由 setDoorStartCmdUI 归一成上电。 */
     if (st.doorStartCmd) setDoorStartCmdUI(st.doorStartCmd);
     var dsSrcRow = $('doorStartSrcRow');
-    if (dsSrcRow) dsSrcRow.style.display = st.doorStart ? '' : 'none';
+    if (dsSrcRow) dsSrcRow.style.display = anyStart ? '' : 'none';
     if (st.doorStartSource) setDoorStartSrc(st.doorStartSource);
     $('swKeeper').classList.toggle('on', !!st.running);
     /* ★ 3.23.8：媒体形态开关已删，不再回显 media_style。 */
     /* ★★★ 3.16.86：保活卡「低频扫描保活」开关回显（字段 low_scan，'1'=开，默认关）。
-       ★★★ 3.21.83：BLE5 车机强制开 —— 字段 low_scan_forced='1' 时置为不可点，
-       并把下面的说明文案换成「本车 BLE5，已强制开启」。 */
+       ★★★ 3.24.21（用户 2026-11-17）：语义已换成「3.15 常驻扫描档」——
+       开 = 进程内 LOW_LATENCY 广播扫描一直挂着，扫到本车即建直连（之后走直连）。
+       ★ 3.24.21：**不再置灰**。BLE5 车机那套「息屏稀疏采样」是原生自己强制的
+       （BleScanService.keepAliveLowScan），跟这个开关是两回事；以前把开关冒充成"已开 + 置灰"，
+       现在语义变了会误导（让人以为 3.15 档已开）。BLE5 只在文案里说明一句。
+       ★★★ 3.24.22（用户「这两个按钮后面的文字说明能不能用问号角标啊？显示不全呀」）：
+       说明整体搬进 `?` 角标（#qLowScan），行内不再放灰字 —— 原来那行 nowrap 会截断。 */
     var swLS = $('swLowScan');
+    var qLS = $('qLowScan');
+    if (qLS) {
+      qLS._tip = (st.low_scan_forced === '1'
+        ? '本车为 BLE5 车机：息屏稀疏采样已由原生自动开启，与本开关无关。\n\n'
+        : '') +
+        '开启后按 3.15 的方式跑：进程内广播扫描一直挂着不停（快档），' +
+        '车机广播一到立刻拿到信号，扫到车即发起连接；连上之后控车/车况仍走现在的直连模式。\n\n' +
+        '普通用户不用开：关着也会在该扫的时候自动扫（直连没连上、或连着但 45 秒没有任何信号/回帧时，' +
+        '自动挂一路低功耗采样）。\n\n' +
+        '什么时候开：走到车边一直没反应、亮屏之后才恢复的机型。\n' +
+        '代价：多一路满速常驻扫描，耗电明显。';
+    }
     if (swLS) {
       swLS.classList.toggle('on', st.low_scan === '1');
-      var lsForced = st.low_scan_forced === '1';
-      swLS.classList.toggle('locked', lsForced);
-      swLS.setAttribute('aria-disabled', lsForced ? 'true' : 'false');
-      var lsNote = $('lowScanNote');
-      if (lsNote) {
-        lsNote.textContent = lsForced
-          ? '本车为 BLE5 车机：已自动常驻扫描（省不掉，开关在这里只作状态显示）'
-          : '解锁慢再开：息屏时一直挂着一路蓝牙扫描，靠近时更快拿到信号。略耗电，平时不用开。';
-      }
+      swLS.classList.remove('locked');
+      swLS.setAttribute('aria-disabled', 'false');
+    }
+    var qHR = $('qHideRecents');
+    if (qHR) {
+      qHR._tip = '开启后 App 不出现在多任务列表，无法被误划杀。\n\n' +
+        '代价：只能从桌面图标进入，不能从最近任务划回来。';
     }
     /* ★★★ 3.20.80（用户）：保活卡「隐藏最近任务卡片」开关回显（原生 hideRecents() 读当前状态）。 */
     var swHR = $('swHideRecents');
@@ -3379,7 +3732,22 @@
   /* ★★★ 3.21.87：`swTempPark` 已从「绑定列表」里移除（该开关连同 DOM 一起删了）。
      ⚠ 这里**必须**加 null 判断：旧写法直接 `$(id).addEventListener`，元素一旦不存在就
        TypeError，会把整个 forEach 打断 —— 排在它后面的开关跟着全部失效。 */
-  [['swNear', 'setAutoNear'], ['swFar', 'setAutoFar']].forEach(function (p) {
+  [['swNear', 'setAutoNear'], ['swFar', 'setAutoFar'], ['swWifiRelock', 'setWifiRelock']].forEach(function (p) {
+    var el = $(p[0]);
+    if (!el) return;
+    el.addEventListener('click', function () {
+      var on = !this.classList.contains('on');
+      this.classList.toggle('on', on);
+      haptic(on ? 'light' : 'medium');
+      call(p[1], on ? '1' : '0');
+    });
+  });
+
+  /* ★★★ 3.24.36（用户）：纯云端指令三开关 —— 总开关在扫码授权页，单独两个在走近/离开页。
+     绑定方式与上面同款；元素不存在时跳过（旧页面/其它页签不炸）。 */
+  [['swPureCloud', 'setPureCloud'],
+   ['swNearCloud', 'setPureCloudNear'],
+   ['swFarCloud', 'setPureCloudFar']].forEach(function (p) {
     var el = $(p[0]);
     if (!el) return;
     el.addEventListener('click', function () {
@@ -3401,6 +3769,7 @@
        这里对应的监听/回显/提交一并移除；toast 改为"整窗一直查"。 */
   (function initDoorStart() {
     var sw = $('swDoorStart');
+    var swU = $('swUnlockStart');
     var srcRow = $('doorStartSrcRow');
     function cmdCn() { return doorStartCmdCn(getDoorStartCmd()); }
     function isCloud() { return getDoorStartSrc() === 'cloud'; }
@@ -3409,7 +3778,12 @@
          · 判据蓝牙车况 ⇒ 只走蓝牙（失败就如实记失败，不转云端）。
        ⚠ 这是「拉门」功能自己的规则，与首页按钮的「蓝牙优先、失败转云端」互不影响。 */
     function chanCn() { return isCloud() ? '只走云端' : '只走蓝牙'; }
-    function show(on) {
+    /* ★★★ 3.24.13：两个开关二选一 —— 配置行由「任一个开着」决定，不是只看拉门那个。 */
+    function anyOn() {
+      return (sw && sw.classList.contains('on')) || (swU && swU.classList.contains('on'));
+    }
+    function show() {
+      var on = anyOn();
       var row = $('doorStartRow'), hint = $('doorStartHint');
       if (row) row.style.display = on ? '' : 'none';
       if (hint) hint.style.display = on ? '' : 'none';
@@ -3421,9 +3795,23 @@
         this.classList.toggle('on', on);
         haptic(on ? 'light' : 'medium');
         call('setDoorStart', on ? '1' : '0');
-        show(on);
-        toast(on ? ('已开启：解锁后 60 秒内拉门 → ' + cmdCn() + '（' + chanCn() + '）')
+        if (on && swU) swU.classList.remove('on');   // 互斥：原生已关掉解锁上电，UI 同步
+        show();
+        toast(on ? ('已开启：解锁后 60 秒内拉门 → ' + cmdCn() + '（' + chanCn() + '）；已关闭「解锁自动上电」')
                  : '拉门自动上电已关闭');
+      });
+    }
+    /* ★★★ 3.24.13：解锁即上电 —— 与拉门上电二选一，配置复用下面两行。 */
+    if (swU) {
+      swU.addEventListener('click', function () {
+        var on = !this.classList.contains('on');
+        this.classList.toggle('on', on);
+        haptic(on ? 'light' : 'medium');
+        call('setUnlockStart', on ? '1' : '0');
+        if (on && sw) sw.classList.remove('on');     // 互斥：原生已关掉拉门上电，UI 同步
+        show();
+        toast(on ? ('已开启：解锁即 ' + cmdCn() + '（' + chanCn() + '）；已关闭「拉门自动上电」')
+                 : '解锁自动上电已关闭');
       });
     }
     /* 拉门后发送 = 三枚 radio（启动 / 上电 / 开空调，用户 2026-10-27）。
@@ -3446,13 +3834,20 @@
         setDoorStartSrc(r.value);
         haptic('light');
         call('setDoorStartSource', getDoorStartSrc());
-        show(sw ? sw.classList.contains('on') : false);
+        show();
+        /* ★ 3.24.80：老钥匙车机不认 0x02 上电帧，原生会把判定与上电强制归到云端。
+           选择照样存下来（换车/换钥匙能自动用回蓝牙），但这一版不会生效 ——
+           不说清楚，界面回跳会被当成"点了没反应"。 */
+        if (r.value === 'ble' && _keyFamily === 'legacy') {
+          toast('本车是老钥匙：车机不支持蓝牙上电 → 仍走云端（选择已保存，换车后生效）', 'warn');
+          return;
+        }
         toast(isCloud()
           ? '判据改为云端车况：解锁后立即开始查，整个 60 秒窗内一直查（每次取新数据）→ 只走云端'
           : '判据改为蓝牙车况：车况帧报「左前门 关→开」就发 → 只走蓝牙');
       });
     });
-    show(sw ? sw.classList.contains('on') : false);
+    show();
   })();
 
   /* ★★★ 3.16.70：「常连模式」开关删除。★★★ 3.16.72（用户「不用区分直连和公用了」）：
@@ -3462,8 +3857,9 @@
 
   /* ★★★ 3.22.22（用户 2026-11-12）：「曲率判定 趋势解锁取消 代码删除」
      ⇒ initNearTrend 整段删除（原 #swNearTrend 开关 + #inNearTrendWin 跨度输入框的绑定）。
-     原生侧 BleRuntime.nearTrend / nearTrendWinMs 还留着（无调用方即死代码），
-     判定段已恒为「阈值」，读它只会让日志说谎，所以那边也一并写死了。 */
+     ★★★ 3.24.05：原生侧 BleRuntime.nearTrend / nearTrendWinMs、WebBridge 的 nearTrend 字段、
+     DiagExport 的「趋势解锁/趋势跨度」两行、以及 BleScanService 整套趋势判定，
+     已全部物理删除（此前只是恒关，留着会让人误以为还生效）。 */
   $('swKeeper').addEventListener('click', function () {
     var on = !this.classList.contains('on');
     this.classList.toggle('on', on);
@@ -3471,19 +3867,19 @@
     if (on) call('keeperStart'); else call('keeperStop');
   });
   /* ★★★ 3.16.86（用户 2026-10-22「低频扫描 做成保活设置里可选项」）：
-     保活卡「息屏常驻扫描」开关（默认关）。
-     ★ 3.23.99：**不开也会扫** —— 直连没连上且 15 秒没收到本车广播时自动起一路，连上就停；
-       这一项只是「让它在息屏时一直挂着」的加强档，不是「能不能扫」的总闸。
+     保活卡「常驻扫描」开关（默认关）。
+     ★ 3.24.21（用户 2026-11-17）：语义换成 **3.15 扫描档** ——
+       开 = 进程内 LOW_LATENCY 广播扫描一直挂着，扫到本车立刻催建 GATT，建上之后走现在的直连；
+       关 = 回到按需稀疏采样（直连不可用/假 LIVE 才挂 LOW_POWER 一路），正常用户不需要开。
      原生侧主循环每轮现读该参数 ⇒ 0.5 秒内生效，不用重启。 */
   var swLS = $('swLowScan');
   if (swLS) swLS.addEventListener('click', function () {
-    // ★★★ 3.21.83：BLE5 车机强制开启 —— 置灰态直接返回，连 toast 都不弹（点了也不该有反应）。
     if (this.classList.contains('locked')) return;
     var on = !this.classList.contains('on');
     this.classList.toggle('on', on);
     haptic(on ? 'light' : 'medium');
     call('setLowScan', on ? '1' : '0');
-    toast(on ? '息屏常驻扫描：已开启（略耗电，解锁更快）' : '息屏常驻扫描：已关闭（需要时会自动扫，不影响正常用）');
+    toast(on ? '常驻扫描已开（3.15 方式）：一直后台扫，扫到车立刻建连，略耗电' : '常驻扫描已关：需要时才扫，正常用不受影响');
   });
   /* ★★★ 3.20.80（用户）：保活卡「隐藏最近任务卡片」开关。
      开 = IconSwitcher 把桌面入口切到 excludeFromRecents=true 的隐藏 alias，
@@ -3574,6 +3970,52 @@
     try { call('watchQrStart'); } catch (e) { wqLog('调起原生扫码失败：' + e); }
     wqWatchdog();
   }
+
+  /* ★★★ 3.24.22：老钥匙「车主手机号」补填弹层。
+     触发点：
+       ① 扫码 ok 且 family=legacy 且 phone 为空（3.24.22）；
+       ② ★ 3.24.75：**车机明确拒号（code=40）** —— onLegacyPhoneNeed 推送 / 进页面时 ownerPhonePending=1。
+          授权账户扫码拿到的是它自己的号，11 位、形态合法、车机就是不认 ⇒ ① 永远不成立，
+          只有 ② 才弹得出来（用户 2026-11-21 追问过这件事）。
+     保存走原生 setLegacyPhone（只收规范 11 位，写完立刻催重连）。 */
+  function openLegacyPhoneSheet(msg) {
+    var sh = $('sheetLegacyPhone');
+    if (!sh) return;
+    var sub = $('lpSub');
+    if (sub) {
+      sub.textContent = msg || '这台车是老钥匙：车机只认「车主本人」的手机号，扫码时没取到，需要你手工填一次。';
+    }
+    var inp = $('cfLegacyPhone');
+    if (inp) { inp.value = ''; }
+    sh.hidden = false;
+    try { if (inp) inp.focus(); } catch (e) {}
+  }
+  /* ★ 3.24.75：原生在「车机 code=40 且没有别的号可换」时推这里 —— 主界面在线就立刻弹。 */
+  var _lpShownFromNeed = false;
+  function showLegacyPhoneNeed(s) {
+    if (_lpShownFromNeed) return;
+    var m = '';
+    try { m = (JSON.parse(s) || {}).msg || ''; } catch (e) {}
+    _lpShownFromNeed = true;
+    openLegacyPhoneSheet(m);
+  }
+  if ($('btnLpCancel')) $('btnLpCancel').addEventListener('click', function () {
+    $('sheetLegacyPhone').hidden = true;
+    toast('已跳过：这台车可能连不上蓝牙，随时可在账户页再扫一次补填', 'warn');
+  });
+  if ($('btnLpSave')) $('btnLpSave').addEventListener('click', function () {
+    var v = String(($('cfLegacyPhone') && $('cfLegacyPhone').value) || '').replace(/\D/g, '').slice(0, 11);
+    if (v.length !== 11 || v[0] !== '1') { toast('请填 11 位手机号（1 开头）', 'warn'); return; }
+    var r = '';
+    try { r = String(call('setLegacyPhone', v) || ''); } catch (e) {}
+    if (r === '1') {
+      $('sheetLegacyPhone').hidden = true;
+      toast('已保存：正在用这个号重新连接车机', 'ok');
+      setTimeout(loadBle, 800);
+    } else {
+      toast('保存失败：号码格式不对或本机存储不可用', 'err');
+    }
+  });
 
   /* ★★★ 2026-10-11（用户要求「恢复扫码入口」）：扫码授权按钮绑定。
      ★★★ 3.16.13 修（用户 2026-10-16「扫码不弹出：点扫码授权按钮，按钮变灰了，
@@ -3885,9 +4327,11 @@
     var ev = (b.mileage != null && b.hev_mileage != null) ? (Number(b.mileage) - Number(b.hev_mileage)) : null;
     /* 3.23.86：差值同样要钳 —— 1e12 与 -1e12 相减得 2e12，比单项更炸 */
     $('stEv').textContent = (ev != null && isFinite(ev) && ev >= 0 && ev <= 999999) ? fmtNum(ev) : '--';
-    var _cons = b.consumption || '--';
+    var _cp = fmtConsumeParts(b.consumption);
     var _ce = $('stConsume');
-    if (_ce) { _ce.textContent = _cons; _ce.classList.toggle('long', String(_cons).length > 8); }
+    if (_ce) _ce.textContent = _cp.v;
+    var _ceu = $('stConsumeU');
+    if (_ceu) _ceu.textContent = _cp.u;
 
     /* ── 今日累计 ── */
     var today = new Date(); today.setHours(0, 0, 0, 0);
@@ -4167,10 +4611,9 @@
       (blk.items || []).forEach(function (it) {
         h += '<div class="chg-item">' + it + '</div>';
       });
-      // ★ 3.15.90：服务器上有这版安装包、且不是当前版本 ⇒ 日志下面附「下载」。
-      if (APK_VERS[blk.v] && blk.v !== verName) {
-        h += '<button class="chg-dl" data-v="' + blk.v + '">⬇ 下载 v' + blk.v + '</button>';
-      }
+      /* ★★★ 3.24.12：服务器早就禁了 APK 直链（只做更新日志 + 公告），
+         原来每条版本下面那个「⬇ 下载 vX」是死链 —— 已删除。
+         安装包统一走卡片顶部「夸克网盘 / 迅雷网盘」两个入口。 */
     });
     if (state === 'ok') {
       h += '<div class="chg-note">以上内容来自服务器 · 更新于 ' + fmtAgo(Number(d.at) || 0) + '</div>';
@@ -4437,24 +4880,44 @@
        · 写  bgScenesSet({wifi,times}) 整表覆盖 → 原生存盘 + 立刻重判 + 重排复核闹钟
      前端**不留第二份真相**：每次改动整表提交，回来的结果覆盖本地缓存再重画。
 
-     ⚠ 老的 hidden input（inpBgWifi / inpBgSched）和全局信号门槛输入框已删 ——
+     ⚠ 老的 hidden input（inpBgWifi / inpBgSched）和「全局门槛」输入框已删 ——
        那条路表达不了「每场景一个门槛」，留着只会让人以为改了没生效。
+       ★ 3.24.65：全局门槛 ≠ 名单门槛。它是「不限 WiFi 名」模式专用的那个数，
+         已单独放回开关下面（#bgWifiRssiIn），只在 any 模式显示、只写 `bgstop.wifiRssi`。
      ══════════════════════════════════════════════════════════════════ */
   var BG = { wifi: [], times: [], max: 8, defRssi: -70, stat: {} };
   var bgTimer = null;
   var wifiPickOne = -1;   // >=0：单选模式，正在给第几条 WiFi 场景选
   var tpPickOne = -1;     // >=0：正在给第几条定时场景选时段
 
+  /* ★ 3.24.41：新的定时场景默认「每天」——与老配置（没有 days 字段）同义。 */
+  var BG_ALL_DAYS = [1, 2, 3, 4, 5, 6, 7];
+
   function bgNorm() {
     if (!BG.wifi.length) BG.wifi = [{ ssid: '', rssi: BG.defRssi, on: true, usable: false }];
-    if (!BG.times.length) BG.times = [{ start: '', end: '', on: true, usable: false }];
+    if (!BG.times.length) BG.times = [{ start: '', end: '', on: true, days: BG_ALL_DAYS.slice(), usable: false }];
+    /* days 兜底：原生一定给，但外部脚本 / 老存档可能没有 —— 统一按「每天」。 */
+    BG.times.forEach(function (t) {
+      if (!t.days || !t.days.length) t.days = BG_ALL_DAYS.slice();
+    });
   }
 
   function bgUse(w) {
     return String(w.ssid || '').trim() !== '' && w.on !== false;
   }
   function bgTUse(t) {
-    return String(t.start || '').trim() !== '' && String(t.end || '').trim() !== '' && t.on !== false;
+    return String(t.start || '').trim() !== '' && String(t.end || '').trim() !== '' &&
+      t.on !== false && !!t.days && t.days.length > 0;
+  }
+  function bgDaysCn(days) {
+    var d = (days || []).map(Number).filter(function (x) { return x >= 1 && x <= 7; })
+      .sort(function (a, b) { return a - b; });
+    if (!d.length) return '不生效';
+    if (d.length === 7) return '每天';
+    if (d.join(',') === '1,2,3,4,5') return '工作日';
+    if (d.join(',') === '6,7') return '周末';
+    var n = ['一', '二', '三', '四', '五', '六', '日'];
+    return '周' + d.map(function (x) { return n[x - 1]; }).join('');
   }
 
   function bgLoad(cb) {
@@ -4535,12 +4998,17 @@
                '<button class="scene-tg" data-act="pick">' + (empty ? '选择' : '更换') + '</button>' +
                (BG.wifi.length > 1 ? '<button class="scene-del" data-act="del">×</button>' : '') +
              '</div>' +
-             '<div class="scene-m">' +
-               '<span class="scene-k">信号门槛</span>' +
-               '<input class="scene-thr" data-act="thr" type="text" inputmode="numeric" ' +
-                 'autocomplete="off" value="' + Number(s.rssi || BG.defRssi) + '">' +
-               '<span class="scene-u">dBm</span>' + cur +
-             '</div>' +
+             /* ★★★ 3.24.65（用户 2026-11-20）：「没选 WiFi 的门槛填了也不生效，别摆个数字骗人。」
+                旧版空场景恒显示 -70（场景默认值），实际判定用的是全局门槛（可能 -80）⇒
+                用户改了半天 -70，描述里还是 80/85，以为自定义信号值失效。空场景不再画门槛行。 */
+             (empty
+               ? '<div class="scene-m"><span class="scene-k">还没选 WiFi，这条不参与判定；先点「选择」</span></div>'
+               : '<div class="scene-m">' +
+                   '<span class="scene-k">信号门槛</span>' +
+                   '<input class="scene-thr" data-act="thr" type="text" inputmode="numeric" ' +
+                     'autocomplete="off" value="' + Number(s.rssi || BG.defRssi) + '">' +
+                   '<span class="scene-u">dBm</span>' + cur +
+                 '</div>') +
            '</div>';
       });
       wb.innerHTML = h;
@@ -4577,6 +5045,10 @@
                  (empty ? '未选择时段' : (bgEsc(t.start) + ' → ' + bgEsc(t.end))) + '</span>' + night +
                '<button class="scene-tg" data-act="pick">' + (empty ? '选择' : '更改') + '</button>' +
                (BG.times.length > 1 ? '<button class="scene-del" data-act="del">×</button>' : '') +
+             '</div>' +
+             /* ★ 3.24.41：星期 —— 原来只有起止时刻（等于每天），想「只在上班时间停扫」配不出来 */
+             '<div class="scene-m"><span class="scene-k">重复</span>' +
+               '<span class="scene-days">' + bgEsc(bgDaysCn(t.days)) + '</span>' +
              '</div>' +
            '</div>';
       });
@@ -4635,9 +5107,13 @@
     } else if (Number(r.paused || 0) === 1) {
       txt = '后台采集已暂停';
       if (Number(r.on || 0) === 1) {
-        /* ★ 3.23.97：不限名字模式没有 SSID、没有门槛，别把「— / 门槛 -70」这类假数据摆出来 */
+        /* ★ 3.24.32：不限名字模式也有信号值与门槛了（wifiLink 只读 rssi 不读名字，免定位权限），
+           与名单模式同一套判定 —— 有真实数据就摆真实数据。
+           ★ 3.24.33：读不到信号 = 不停（热点 AP 网络读不到 rssi，不能当成连接误停）。 */
         if (Number(r.any || 0) === 1) {
-          txt += '（WiFi：已连着 WiFi · 不限名字模式）';
+          txt += (Number(r.wifi || 0) === 1 && Number(r.known || 0) === 1)
+            ? '（WiFi：已连着 WiFi · 不限名字模式 · ' + Number(r.rssi) + ' dBm，门槛 ' + Number(r.thr) + '）'
+            : '（WiFi：已连着 WiFi · 不限名字模式 · 信号不可读 → 不停扫）';
         } else {
           txt += '（WiFi：' + String(r.ssid || '-') + ' ' +
             (Number(r.known || 0) === 1 ? (Number(r.rssi) + ' dBm') : '信号不可读') +
@@ -4652,10 +5128,12 @@
     } else {
       txt = '照常扫描 · ' + (r.verdict || '没有命中任何场景');
       if (Number(r.any || 0) === 1) {
-        /* ★ 3.23.97：新模式故意不读名字，所以「读不到名字」这句提示在这里是误报，必须换掉 */
+        /* ★ 3.24.32：新模式现在判信号值，文案同步 —— 连着但信号弱会照常扫描（门槛起作用） */
         txt += (Number(r.wifi || 0) === 1)
-          ? '｜已连着 WiFi（不限名字模式）'
-          : '｜当前未连 WiFi（不限名字模式下，连上任意 WiFi 就停扫）';
+          ? (Number(r.known || 0) === 1
+            ? '｜已连 WiFi（不限名字模式）' + Number(r.rssi) + ' dBm，门槛 ' + Number(r.thr)
+            : '｜已连着 WiFi（不限名字模式 · 信号不可读 → 不停扫）')
+          : '｜当前未连 WiFi（不限名字模式下，连上 WiFi 且信号不弱于门槛才停扫）';
       } else if (Number(r.wifi || 0) === 1) {
         /* ★ 3.20.72：区分「没连 WiFi」和「连着但系统不给名字」——
            后者去开精确定位就能好，写成"未连"会让用户以为功能坏了、怎么调都没用。 */
@@ -4755,7 +5233,7 @@
   if ($('btnAddTime')) $('btnAddTime').addEventListener('click', function () {
     if (BG.times.length >= BG.max) { toast('最多 ' + BG.max + ' 个定时场景', 'warn'); return; }
     haptic('light');
-    BG.times.push({ start: '', end: '', on: true, usable: false });
+    BG.times.push({ start: '', end: '', on: true, days: BG_ALL_DAYS.slice(), usable: false });
     bgPaint();
     bgSave(true);
     tpOpen(BG.times.length - 1);
@@ -4764,10 +5242,10 @@
   /* 入口 / 返回 —— 「WiFi 和定时 做成一个按钮」 */
   /* ★★★ 3.21.15（用户 2026-11-04）：「加入手机充电关闭采集开关 默认关，
      和定时 wifi 功能一样，不充电就开始采集」 */
-  /* ★★★ 3.23.97（用户 2026-11-16）：「能不能做一个开关，打开就是不限制 WiFi 名，
-     只检测是不是连接了 WiFi，这样就不用获取定位权限了；关闭就是现在的模式，默认关闭。」
-     ⇒ 打开后判定只走 NetworkCapabilities.hasTransport(WIFI)，一律不读 SSID ——
-       安卓 12+ 就不再需要「位置」权限（11 及以下 BLE 扫描本身还要，平台限制，与这里无关）。 */
+  /* ★★★ 3.23.97（用户）→ 3.24.32 修订 → 3.24.33 修订：打开后判定 = 连着任意 WiFi
+     **且信号不弱于门槛** 才停扫。只读 `WifiInfo.rssi`（非位置敏感字段）、不读 SSID ——
+     安卓 12+ 不再需要「位置」权限（11 及以下 BLE 扫描本身还要，平台限制，与这里无关）。
+     ★ 3.24.33：信号读不到 = 不停（本机热点 AP 网络也拿不到 rssi，按连接判会误停）。 */
   function paintWifiAny(v) {
     var sw = $('swBgWifiAny');
     if (!sw) return;
@@ -4782,6 +5260,31 @@
     if (hScene) hScene.style.display = on ? 'none' : '';
     if (hAny) hAny.style.display = on ? '' : 'none';
     if (tag) tag.style.display = on ? 'none' : '';
+    /* ★★★ 3.24.65（用户 2026-11-20）：「如果能设信号值，打开这个按钮的时候让用户输入。」
+       —— 门槛框只属于不限名字模式：开着就露出来（它判的就是这个数），
+       关着就藏起来（名单模式只认每条场景自己的门槛，留着会让人以为它也生效）。 */
+    var thrRow = $('wifiAnyThrRow');
+    if (thrRow) thrRow.style.display = on ? '' : 'none';
+    if (on) { try { paintWifiAnyThr(); } catch (e) {} }
+  }
+
+  /* ★ 3.24.65：把「不限名字模式门槛」画成真值。来源只有一处 —— 原生 bgStopStat 的 `thr`
+     （any 模式下它恒等于全局 `bgstop.wifiRssi`，已由 WebBridge 修正，不再被场景门槛串味）。 */
+  function paintWifiAnyThr() {
+    var box = $('bgWifiRssiIn');
+    if (!box) return;
+    var n = -70;
+    if (BG.stat && Number(BG.stat.any || 0) === 1 && BG.stat.thr != null) n = Number(BG.stat.thr);
+    else {
+      var cur = parseInt(String(box.value || ''), 10);
+      if (isFinite(cur)) n = cur;
+    }
+    if (!isFinite(n)) n = -70;
+    n = Math.max(-95, Math.min(-40, n));
+    if (document.activeElement !== box) box.value = String(n);
+    box.dataset.saved = String(n);
+    var ex = $('wifiAnyExitVal');
+    if (ex) ex.textContent = '退出 ' + (n - 5);
   }
   if ($('swBgWifiAny')) $('swBgWifiAny').addEventListener('click', function () {
     var on = !this.classList.contains('on');
@@ -4789,16 +5292,39 @@
     haptic(on ? 'light' : 'medium');
     paintWifiAny(on ? '1' : '0');
     try { call('saveConfig', JSON.stringify({ bg_wifi_any: on ? '1' : '0' })); } catch (e) {}
-    toast(on ? '已开启：只看有没有连着 WiFi，不读名字（安卓 12+ 不用定位权限）'
+    toast(on ? '已开启：连着 WiFi 且信号不弱于门槛才停扫，不读名字（安卓 12+ 不用定位权限）'
              : '已关闭：回到「连上指定 WiFi 且信号达标」才停扫');
     setTimeout(function () { try { refreshBgStop(); } catch (e) {} }, 400);
   });
+  /* ★★★ 3.24.65（用户 2026-11-20）：「如果能设信号值，打开这个按钮的时候让用户输入。」
+     这个框写的 `bgstop.wifiRssi` 就是不限名字模式判定的门槛（advSet 会立刻重判 + 进存档）；
+     场景卡里每条场景的门槛是另一套，改这里不动它们。 */
+  var _waThr = $('bgWifiRssiIn');
+  if (_waThr) {
+    var _waThrCommit = function () {
+      var n = parseInt(String(_waThr.value || '').replace(/[^\d-]/g, ''), 10);
+      if (!isFinite(n)) n = -70;
+      n = Math.max(-95, Math.min(-40, n));
+      _waThr.value = String(n);
+      if (String(n) === String(_waThr.dataset.saved || '')) return;   // 没改就不重复提交
+      _waThr.dataset.saved = String(n);
+      try { call('advSet', 'bgstop.wifiRssi', String(n)); } catch (e) {}
+      var ex = $('wifiAnyExitVal');
+      if (ex) ex.textContent = '退出 ' + (n - 5);
+      toast('门槛已改为 ' + n + ' dBm（掉到 ' + (n - 5) + ' 以下才恢复扫描）');
+      setTimeout(function () { try { refreshBgStop(); } catch (e) {} }, 400);
+    };
+    _waThr.addEventListener('change', _waThrCommit);
+  }
   var _qWA = $('qBgWifiAny');
   if (_qWA) _qWA._tip = '默认关闭，行为不变：连上你选的那几个 WiFi、并且信号达到该场景门槛才停扫。\n\n'
-    + '打开后：只要「连着任意 WiFi」就停扫，不读 WiFi 名、不比对场景、也不看信号强弱。\n'
-    + '好处 = 安卓 12 及以上可以不给定位权限（读 WiFi 名在 12+ 属位置敏感字段，只有定位权限能读）。\n\n'
-    + '代价：连公司 WiFi、连手机热点、连别人家 WiFi 都会被当成「到家」而停扫 —— '
-    + '如果你经常在停在别处还连着 WiFi，别开这个。\n\n'
+    + '打开后：连着任意 WiFi、且信号不弱于「WiFi 停扫信号门槛」就停扫；'
+    + '信号掉到门槛以下（人在离开 WiFi 覆盖区）照常扫描。'
+    + '不读 WiFi 名、不比对场景 —— 只读信号值，信号值不是位置敏感字段。\n'
+    + '好处 = 安卓 12 及以上可以不给定位权限（读 WiFi 名在 12+ 属位置敏感字段，只有定位权限能读）。\n'
+    + '只认信号：信号读不到就照常扫描 —— 自己手机开热点不会被误判成连了 WiFi（3.24.33）。\n\n'
+    + '注意：门槛就是开关下面那个输入框（默认 -70），和名单模式每条场景自己的门槛互不影响。'
+    + '家里 WiFi 覆盖到门口的话，车停门口也会停扫 —— 门口信号弱（约 -90）就把门槛调到 -80。\n\n'
     + '⚠ 安卓 11 及以下：蓝牙扫描本身就要定位权限，开了这个也一样要给，否则扫不到车。\n'
     + '⚠ 已经配好的 WiFi 场景不会丢，关掉开关就恢复生效。';
 
@@ -4973,7 +5499,21 @@
   });
 
   /* ── 定时：自绘滚轮（时 / 分），跟随 App 主题，不弹系统白色 TimePicker ── */
-  var tp = { s: 23 * 60, e: 30, target: 's', lock: false, timer: null };
+  var tp = { s: 23 * 60, e: 30, target: 's', lock: false, timer: null, days: BG_ALL_DAYS.slice() };
+
+  /* ★ 3.24.41：星期按钮的选中态（弹层里那一排「一~日」） */
+  function tpPaintDays() {
+    var box = $('tpDays');
+    if (!box) return;
+    $$('#tpDays .td').forEach(function (b) {
+      b.classList.toggle('on', tp.days.indexOf(Number(b.dataset.d)) >= 0);
+    });
+  }
+  function tpReadDays() {
+    return $$('#tpDays .td').filter(function (b) { return b.classList.contains('on'); })
+      .map(function (b) { return Number(b.dataset.d); })
+      .sort(function (a, b) { return a - b; });
+  }
 
   function tpPaintBtn() {
     if ($('tsegStart')) $('tsegStart').textContent = bgFmtHM(tp.s);
@@ -5040,22 +5580,44 @@
       var me = /(\d{1,2}):(\d{2})/.exec(String(t.end || ''));
       tp.s = ms ? bgToMin(ms[1], ms[2]) : 23 * 60;
       tp.e = me ? bgToMin(me[1], me[2]) : (6 * 60 + 30);
+      /* ★ 3.24.41：回显这条场景自己的星期（没有 = 每天，兼容老配置） */
+      tp.days = (t.days && t.days.length) ? t.days.slice() : BG_ALL_DAYS.slice();
     } else {
       var el = $('inpBgSched');
       var v = (el ? el.value : '').trim();
       var m = /(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})/.exec(v);
       tp.s = m ? bgToMin(m[1], m[2]) : 23 * 60;
       tp.e = m ? bgToMin(m[3], m[4]) : (6 * 60 + 30);
+      tp.days = BG_ALL_DAYS.slice();
     }
     tp.target = 's';
     if ($('tsegStart')) $('tsegStart').classList.add('on');
     if ($('tsegEnd')) $('tsegEnd').classList.remove('on');
     tpBuild();
     tpPaintBtn();
+    tpPaintDays();
     if ($('sheetBgSched')) $('sheetBgSched').hidden = false;
     // 弹层刚显示时元素还没有高度，下一帧再定位滚轮
     setTimeout(function () { tpSetWheel(tp.s); }, 60);
   }
+
+  /* ★ 3.24.41：星期选择 —— 7 颗日 + 3 个快捷（每天 / 工作日 / 周末） */
+  if ($('tpDays')) $('tpDays').addEventListener('click', function (e) {
+    var b = e.target.closest('.td');
+    if (!b) return;
+    b.classList.toggle('on');
+    tp.days = tpReadDays();
+    haptic('light');
+  });
+  $$('.tday-q button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var q = b.dataset.q;
+      tp.days = q === 'work' ? [1, 2, 3, 4, 5]
+        : q === 'weekend' ? [6, 7] : BG_ALL_DAYS.slice();
+      tpPaintDays();
+      haptic('light');
+    });
+  });
 
   if ($('btnBgSchedPick')) $('btnBgSchedPick').addEventListener('click', function () { haptic('light'); tpOpen(); });
   if ($('tsegStart')) $('tsegStart').addEventListener('click', function () {
@@ -5093,17 +5655,23 @@
   });
   if ($('btnSchedSave')) $('btnSchedSave').addEventListener('click', function () {
     var a0 = bgFmtHM(tp.s), b0 = bgFmtHM(tp.e);
+    /* ★ 3.24.41：星期以弹层里那排按钮的实际选中态为准（快捷按钮只改 tp.days，
+       用户可能又点掉两天 —— 直接读 DOM 最不会错）。 */
+    var days0 = tpReadDays();
+    if (!days0.length) { toast('至少选一天，否则这个时段不会生效', 'warn'); return; }
+    tp.days = days0;
     if (tpPickOne >= 0) {
       var t0 = BG.times[tpPickOne];
       if (t0) {
         t0.start = a0;
         t0.end = b0;
+        t0.days = days0.slice();
         bgSave(true);
       }
       tpPickOne = -1;
       if ($('sheetBgSched')) $('sheetBgSched').hidden = true;
       haptic('light');
-      toast('已保存场景：' + a0 + ' → ' + b0, 'ok');
+      toast('已保存场景：' + bgDaysCn(days0) + ' ' + a0 + ' → ' + b0, 'ok');
       return;
     }
     var v = a0 + '-' + b0;
@@ -5112,7 +5680,7 @@
     refreshBgStop();
     if ($('sheetBgSched')) $('sheetBgSched').hidden = true;
     haptic('light');
-    toast('已保存：每天 ' + a0 + ' → ' + b0 + ' 停扫', 'ok');
+    toast('已保存：' + bgDaysCn(days0) + ' ' + a0 + ' → ' + b0 + ' 停扫', 'ok');
   });
 
   // 首次进页面先把两行摘要填上（loadConfig 回来后会再刷一次）
@@ -5260,6 +5828,21 @@
     $('customHint').textContent = c
       ? '命令不可改（要换命令请删了重建）。改名只改本机 —— 要让云端和小爱里的名字也变：勾上这张卡 → 点「关闭（删除）」→ 再点「开启所选」。'
       : '最多 10 张自定义卡片；名称最多 12 个字。';
+    /* ★ 3.24.22：空调参数区跟着命令走（只有 ac_custom 显示）。
+       新建时重置成 24℃ / 外循环，避免带上上一次的临时选择。 */
+    if (!c) {
+      var rt = $('cfAcTemp'), rv = $('cfAcTempVal');
+      if (rt) { rt.value = 24; }
+      if (rv) rv.textContent = '24℃';
+      var cyc = $('cfAcCycle');
+      if (cyc) {
+        var cs = cyc.querySelectorAll('.chip');
+        for (var ci = 0; ci < cs.length; ci++) {
+          cs[ci].classList.toggle('active', cs[ci].getAttribute('data-v') === '2');
+        }
+      }
+    }
+    try { cfPaintAc(); } catch (e) {}
     $('sheetCustomCard').hidden = false;
     try { $('cfCustomName').focus(); } catch (e) {}
   }
@@ -5542,12 +6125,56 @@
       r = json(call('cardsCustomRename', customEditing, name), null)
         || { ok: false, msg: '改名失败' };
     } else {
-      r = json(call('cardsCustomAdd', name, $('cfCustomCmd').value), null)
-        || { ok: false, msg: '添加失败' };
+      /* ★ 3.24.22：选「开空调（自定义）」时把温度 + 循环一起带上（覆盖命令默认参数）。
+         cycle 用云端口径：1=内循环 / 2=外循环。 */
+      var optId = $('cfCustomCmd').value;
+      if (optId === 'ac_custom') {
+        var extra = {
+          temp: String(Number($('cfAcTemp').value) || 24),
+          cycle: String(cfCycleVal())
+        };
+        r = json(call('cardsCustomAddEx', name, optId, JSON.stringify(extra)), null)
+          || { ok: false, msg: '添加失败' };
+      } else {
+        r = json(call('cardsCustomAdd', name, optId), null)
+          || { ok: false, msg: '添加失败' };
+      }
     }
     toast(r.msg, r.ok ? 'ok' : 'warn');
     if (r.ok) { customClose(); cardsInit(); }
   });
+
+  /* ★ 3.24.22：自定义卡弹层里的「空调参数」区 —— 只在命令 = ac_custom 时出现。
+     循环 chips 用点选切换（与备车页同一套观感），值取 .chip.active 的 data-v。 */
+  function cfCycleVal() {
+    var a = document.querySelector('#cfAcCycle .chip.active');
+    return a ? Number(a.getAttribute('data-v')) : 2;
+  }
+  function cfPaintAc() {
+    var sel = $('cfCustomCmd');
+    var box = $('cfAcExtra');
+    if (!sel || !box) return;
+    box.style.display = (sel.value === 'ac_custom') ? '' : 'none';
+  }
+  (function initCfAc() {
+    var box = $('cfAcExtra');
+    if (!box) return;
+    var r = $('cfAcTemp'), v = $('cfAcTempVal');
+    if (r) r.addEventListener('input', function () {
+      if (v) v.textContent = String(r.value) + '℃';
+    });
+    var cyc = $('cfAcCycle');
+    if (cyc) cyc.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('.chip') : null;
+      if (!b) return;
+      var chips = cyc.querySelectorAll('.chip');
+      for (var i = 0; i < chips.length; i++) chips[i].classList.remove('active');
+      b.classList.add('active');
+      haptic('light');
+    });
+    var sel = $('cfCustomCmd');
+    if (sel) sel.addEventListener('change', cfPaintAc);
+  })();
 
   /* ★★★ 3.16.92（用户：「同一个界面，两种折叠方式」）：tagCards 的**独立点击监听删除**。
      状态标签（未开启 / 已开启 N/M）现在只是**信息**，不再兼折叠按钮 ——
@@ -5593,6 +6220,47 @@
     var ps = json(call('permState'), {}) || {};
     var nOk = ps.postNotif !== false;
     setKV('keepNotif', nOk ? '已授权' : '未授权', nOk ? 'ok' : 'danger');
+
+    /* ★★★ 3.24.80（用户 2026-11-21「确定一下我们的通知栏有没有权限显示在锁屏下」）：
+       **纠正 3.24.76 的判据**。渠道的 lockscreenVisibility 是系统保留字段
+       （AOSP：Only modifiable by the system and notification ranker），App 写不进去，
+       读回恒为 -1000；拿它判「锁屏隐藏」是**误报**（实测 Android 14 模拟器同款代码）。
+       真正决定锁屏上有没有东西的是这四项，缺一项就看不到：
+         ① 通知运行时权限postNotif（Android 13+）；
+         ② 应用通知总开关 enabled；
+         ③ 系统「锁屏通知」总开关 globalLock（0=完全不在锁屏显示）；
+         ④ 系统「锁屏显示内容」privateLock（0=只显示"内容已隐藏"）。
+       读数全部来自原生 notifDiag()，读不到就显示"查不到"，不猜。 */
+    try {
+      var nd = json(call('notifDiag'), {}) || {};
+      var na = nd.actions || {};
+      var gl = (typeof nd.globalLock === 'number') ? nd.globalLock : -1;
+      var pv = (typeof nd.privateLock === 'number') ? nd.privateLock : -1;
+      var pn = (nd.postNotif !== false);   // 老 ROM 没这个字段 ⇒ 视为已授
+      var lkTxt = '--', lv = 'warn';
+      if (nd.enabled === false) {
+        lkTxt = '系统里已关闭通知'; lv = 'danger';
+      } else if (!pn) {
+        lkTxt = '未授「通知权限」（Android 13+）'; lv = 'danger';
+      } else if (nd.appNotif === false) {
+        lkTxt = 'App 内「通知」开关已关'; lv = 'danger';
+      } else if (na.blocked) {
+        lkTxt = '渠道被关闭'; lv = 'danger';
+      } else if (gl === 0) {
+        lkTxt = '系统「锁屏通知」已关'; lv = 'danger';
+      } else if (na.exists === false) {
+        lkTxt = '待首条通知后生成'; lv = 'warn';
+      } else if (nd.hidden === true) {
+        lkTxt = '前台通知已隐藏'; lv = 'warn';
+      } else if (pv === 0) {
+        lkTxt = '锁屏只显示「内容已隐藏」'; lv = 'warn';
+      } else if (gl === 1 && pv === 1) {
+        lkTxt = '已开（锁屏可见）'; lv = 'ok';
+      } else {
+        lkTxt = '系统托管，去系统「锁屏通知」确认'; lv = 'warn';
+      }
+      setKV('keepLock', lkTxt, lv);
+    } catch (e0) { setKV('keepLock', '--', 'warn'); }
     // ★★★ 3.14.125（方案二瘦身）：删除「双进程守护」（guardAlive）与「无障碍保活」（accAlive）
     //   两行状态与 btnAcc 按钮 —— GuardService / KeepAliveAccessibilityService 已整体移除，
     //   保活只保留 托管扫描 + 开机自启 + 前台服务常驻。
@@ -5644,9 +6312,36 @@
        全部取真实事实；取不到的项显示 --（不估算、不编造）。 */
     /* ★★★ 3.21.24：三态显示 —— 只有"正在采集"才是真花钱的那些动作。
        原文案只写了"后台运行/今日被清理"，没有一处回答"它现在到底在不在耗电"。 */
+    /* ★★★ 3.24.01（用户 2026-11-16「手动停止采集，耗电分析还是显示正在采集」）：
+       **三态改四态**，修的是一个判据用错了地方的根本问题。
+
+       原来这一行判两件事：
+         · `!rOk`  —— 这是**保活**判据（24 小时内被系统清掉的次数），跟采集状态无关；
+         · `rep.idle` —— 服务活着、但进入了休眠态（WiFi / 定时 / 充电 / 临时下车）。
+
+       而用户手动关「后台采集总开关」走的是 BleScanService.stop() → 真·stopService，
+       服务实例被销毁，`svcIdle` 根本没机会置 1（它只在 enterIdleMode 里置）
+       ⇒ 两个条件都不成立 ⇒ 一路落到 else 报「正在采集 · 持续耗电」。
+       服务都已经死了还告诉用户在耗电，是纯反向误导。
+
+       现在按原生三个**真**状态位判（都在 keepAliveReport / bgStopStat 里，不需要新增接口）：
+         · userOff = 用户亲手按了停止（bg_pause 落盘值）
+         · alive   = 服务实例在不在（BleScanService.isAliveNow）
+         · idle    = 服务活着但采集全停（休眠态，idleReason 给出原因） */
+    var bpSt = {};
+    try { bpSt = json(call('bgStopStat'), {}) || {}; } catch (e) { bpSt = {}; }
+    var userOff = Number(bpSt.userOff || 0) === 1;
+    var svcAlive = Number(rep.alive || 0) === 1;
+    var svcIdle = Number(rep.idle || 0) === 1;
     var modeTxt = '--', modeCls = '';
-    if (!rOk) { modeTxt = '服务未运行 · 不耗电'; modeCls = 'danger'; }
-    else if (Number(rep.idle || 0) === 1) {
+    if (userOff) {
+      modeTxt = '你手动关掉了 · 不耗电';
+      modeCls = 'ok';
+    } else if (!svcAlive) {
+      // 不是用户关的、服务又不在 ⇒ 被系统清掉了（或还没起来），这是真异常
+      modeTxt = '服务没在运行 · 不耗电（但后台保活有问题）';
+      modeCls = 'danger';
+    } else if (svcIdle) {
       modeTxt = '已停采' + (rep.idleReason ? '（' + rep.idleReason + '）' : '') + ' · 最省电';
       modeCls = 'ok';
     } else {
@@ -5770,6 +6465,12 @@
   //   （与通知栏「去设置保活」同一个原生函数，落点必然一致）。
   if ($('btnKeepFix')) $('btnKeepFix').addEventListener('click', function () { call('openKeepAliveFix'); setTimeout(loadKeepAlive, 1500); });
   if ($('btnNotifPerm')) $('btnNotifPerm').addEventListener('click', function () { call('requestPerm', 'notif'); setTimeout(loadKeepAlive, 1500); });
+  /* ★ 3.24.76：直达「控车动作反馈」渠道详情页 —— 小米/红米上「锁屏通知」开关就在这一页。
+     回来时刷一次读数（用户可能刚把锁屏打开）。 */
+  if ($('btnLockNotif')) $('btnLockNotif').addEventListener('click', function () {
+    call('openNotifChannel', 'actions');
+    setTimeout(loadKeepAlive, 1500);
+  });
   /* ★★★ 3.14.174：打开本机「自启动 / 应用启动管理」页。
      打不开时（该机型没有已知入口）给出**可执行**的手动路径，而不是干瞪眼。 */
   if ($('btnOpenAutoStart')) $('btnOpenAutoStart').addEventListener('click', function () {
@@ -5941,19 +6642,28 @@
     toast('好的，不再自动提醒这一版（设置页可随时手动检查）');
   });
 
-  /* 「立即更新」—— 交给系统浏览器打开下载页：**不加任何权限、不做静默安装** */
-  $('btnUpdGo').addEventListener('click', function () {
-    if (!updState) return;
-    var u = (updState.apkUrl || '').trim();
-    if (!u) { toast('作者还没给下载地址，请到群里找作者要安装包', 'warn'); return; }
+  /* 「立即更新」—— 交给系统浏览器打开网盘：**不加任何权限、不做静默安装**
+     ★★★ 3.24.12（用户 2026-11-17）：「以后用夸克和迅雷双更新」。
+     两个渠道走同一段逻辑，只有链接字段不同（apkUrl = 夸克 / apkUrlXl = 迅雷）。 */
+  function openUpdChannel(key) {
+    var u = '';
+    try { u = String((updState || {})[key] || '').trim(); } catch (_) {}
+    if (!u) u = String(DL_NET[key === 'apkUrlXl' ? 'xl' : 'qk'] || '').trim();
+    if (!u) { toast('这个网盘还没给链接，换另一个试试', 'warn'); return; }
     haptic('light');
     call('openUpdateUrl', u);
-    $('sheetUpdate').hidden = true;
-    toast('已打开下载页；装完覆盖安装即可（同一签名，数据不会丢）');
-  });
+    var sb = $('sheetUpdate'); if (sb) sb.hidden = true;
+    toast('已打开网盘；下载后覆盖安装即可（同一签名，数据不会丢）');
+  }
+  // 元素可能不存在（老版本 index.html 缓存），一律判空再绑
+  (function bindUpdBtns() {
+    var bq = $('btnUpdGo'), bx = $('btnUpdGoXl');
+    if (bq) bq.addEventListener('click', function () { openUpdChannel('apkUrl'); });
+    if (bx) bx.addEventListener('click', function () { openUpdChannel('apkUrlXl'); });
+  })();
 
-  // ★★★ 3.15.90：历史版本回退入口已并入「更新日志」列表（每条日志下附「⬇ 下载」按钮，
-  //   见 renderAboutChangelog 与 initChgDl 委托），这里原来的 btnRollback184 独立入口一并移除。
+  // ★★★ 3.24.12：历史版本回退入口 = 更新日志卡片顶部的「夸克网盘 / 迅雷网盘」两个按钮
+  //   （见 renderAboutChangelog 与 initChgDl 委托），老的 btnRollback184 独立入口早已移除。
 
   // ★ 3.14.6：导出日志按钮已随日志功能一并移除
 
@@ -5987,6 +6697,14 @@
      updManual = 这一次是不是用户手动点的「检查更新」——
                  手动时无论结果如何都要回一句明确反馈，自动检查则**静默**。 */
   var updState = null, updManual = false;
+  /* ★★★ 3.24.23（用户 2026-11-18 截图：更新日志卡片点「夸克网盘」弹
+     「这个网盘还没给链接，换另一个试试」）：
+     更新日志卡片的两个网盘按钮，链接只存在 update.json 里（`DL_NET` 的 qk 是空的、
+     也不该写死 —— 夸克是单文件分享，每版都换，写死必然过期）。
+     而 `updState` 只在检查更新成功后才赋值 ⇒ 用户没点过「检查更新」就直接点网盘按钮，
+     必然拿不到链接。现在改成：拿不到就先拉一次 update.json，回调里补开，
+     并防连点 + 6 秒超时兜底。 */
+  var updPendingNet = '';
 
   /* ═══════════ 原生 → JS 回调 ═══════════ */
   /* ═══════════════════════════════════════════════════════════════════════
@@ -6025,7 +6743,52 @@
     });
   })();
 
+  /* ═══════════════════════════════════════════════════════════════════════
+     ★★★ 3.24.16（用户 2026-11-17）：**扫码线登录失效常驻提示**。
+
+     为什么必须做：老钥匙车 hasDk=false、没有 0x3D 回执 ⇒
+       · 「锁没锁上」只能靠云端复核；
+       · 自动解锁蓝牙失败的兜底也走云端。
+     云端登录失效（code=9002/9003）时这两条同时哑掉，而界面上原本一点提示都没有 ——
+     用户只会觉得"蓝牙不好使、老罚站"，永远想不到是云端掉线。
+
+     数据源：原生 WatchCloud.loginLostJson()（由 WatchApiClient 在 9002/9003 时登记，
+     任何一次成功响应都会自动清掉）。30 秒轮询一次，用户点 × 后本次会话不再弹。
+     ═══════════════════════════════════════════════════════════════════════ */
+  (function initCloudLostBar() {
+    var bar = $('cloudLostBar'), txt = $('cloudLostTxt'), x = $('cloudLostX');
+    if (!bar) return;
+    var dismissed = false;
+    function check() {
+      if (dismissed) return;
+      var r = null;
+      try { r = json(call('cloudLoginState'), null); } catch (e) {}
+      if (r && Number(r.lost) === 1) {
+        if (txt) {
+          txt.textContent = '云端登录已失效（' + (r.code || '?') + '）—— 蓝牙失败时无法用云端兜底，' +
+            '锁车复核也不可用。请到设置里重新扫码登录。';
+        }
+        bar.hidden = false;
+      } else if (!bar.hidden) {
+        bar.hidden = true;
+      }
+    }
+    if (x) x.addEventListener('click', function () {
+      dismissed = true;
+      bar.hidden = true;
+      haptic('light');
+    });
+    check();
+    setInterval(check, 30000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) check();
+    });
+  })();
+
   window.Q = {
+    /* ★ 3.24.75：车机明确拒号（code=40）→ 原生推这里，弹「补填车主手机号」。
+       这是「授权账户拿不到主账户手机号」唯一可靠的可观测判据（见 openLegacyPhoneSheet 注释）。 */
+    onLegacyPhoneNeed: function (s) { try { showLegacyPhoneNeed(s); } catch (e) {} },
     /* ★★★ 3.23.84（模拟器实测：设置页按返回键直接退到桌面；二次确认框按返回关不掉）
        返回键的唯一入口。原实现散在 MainActivity 的一段 JS 字符串里，只认得
        `.nav-item.active` 和 `sheetQr`（这个 id 全站不存在）——
@@ -6143,6 +6906,21 @@
     onUpdate: function (s) {
       var r = json(s, {}) || {};
       updState = r;
+      /* ★ 3.24.23：更新日志卡片点了网盘按钮、但当时还没拉过 update.json ⇒ 这里补开。
+         放在 `if (!r.has) return` **之前**：服务器只要有这一版的 apkUrl 就能开，
+         不必等到"确实有更新"（用户可能就是想重下当前版本）。 */
+      if (updPendingNet) {
+        var _pn = updPendingNet;
+        updPendingNet = '';
+        updManual = false;   // 这是"点网盘按钮"触发的，别再额外弹「已是最新版本」
+        var _pu = String(r[_pn === 'xl' ? 'apkUrlXl' : 'apkUrl'] || '').trim();
+        if (_pu) {
+          call('openUpdateUrl', _pu);
+          toast('已打开网盘；下载后覆盖安装即可（同一签名，数据不会丢）');
+        } else {
+          toast(r.err ? ('没拿到网盘链接：' + r.err) : '服务器上还没有这一版的网盘链接', 'warn');
+        }
+      }
       if (updManual) {
         updManual = false;
         if (!r.has) {
@@ -6153,8 +6931,16 @@
       if (!r.has) return;
       $('updSub').textContent = '新版本 ' + (r.versionName || '--') + '（当前 ' + (r.cur || '--') + '）';
       $('updLog').textContent = (r.changelog || '').trim() || '（作者未填写更新说明）';
-      $('updHint').textContent = (r.apkUrl || '').trim()
-        ? '更新完全自愿：不更新也能照常用，功能不会因为版本旧被停用。'
+      /* ★★★ 3.24.12：双渠道（夸克 / 迅雷）—— 两个链接各自独立判断，
+         缺哪个就藏哪个；两个都在 ⇒ 三列排，只剩一个 ⇒ 退回两列，不留空位。 */
+      var _qk = (r.apkUrl || '').trim();
+      var _xl = (r.apkUrlXl || '').trim();
+      var _bQk = $('btnUpdGo'), _bXl = $('btnUpdGoXl'), _ac = $('updActions');
+      if (_bQk) _bQk.style.display = _qk ? '' : 'none';
+      if (_bXl) _bXl.style.display = _xl ? '' : 'none';
+      if (_ac) _ac.classList.toggle('three', !!(_qk && _xl));
+      $('updHint').textContent = (_qk || _xl)
+        ? '两个网盘内容相同，任选一个下载即可；更新完全自愿，不更新也能照常用。'
         : '作者还没给下载地址 —— 请到群里找作者要安装包。';
       $('sheetUpdate').hidden = false;
     },
@@ -6286,7 +7072,7 @@
     /* ★★★ 3.14.177（用户：「诊断这个按钮取消，相关代码已删除」）：
        原 onDiag 回调（把诊断结果写进设置页日志框 #logBox、复位 #btnDiag）整段删除 ——
        两个元素都已从 HTML 移除，留着会在原生推送时抛 TypeError。
-       原生的 `push()` 带 `window.Q.onDiag &&` 守卫（WebBridge 实现），
+       原生的 `push()` 带 `window.Q.onDiag &&` 守卫（WebBridge.kt:94），
        所以前端不再定义 onDiag 也完全安全。 */
     onBle: function (s) {
       var r = json(s, {}) || {};
@@ -6360,7 +7146,16 @@
         // ★ 3.15.111：授权成功 → 角标从「扫码即用」切「已授权」
         //   （车况/云控此时也已放行，见原生 doStatusWatch / WatchCloud）
         try { var tag = $('tagKeyAuth'); if (tag) tag.textContent = '已授权'; } catch (e) {}
-        setTimeout(function () { $('sheetWatchQr').hidden = true; loadBle(); }, 1800);
+        /* ★★★ 3.24.22（用户 2026-11-17）：「老钥匙 授权账户没有蓝牙权限…如果获取不到，
+           扫码后弹出窗口，让用户主动填写车主账户、手机号码」。
+           判据：车是老钥匙（family=legacy）且原生明确回报 phone 为空。
+           ⚠ 只有字段存在且为空才弹 —— 老版本原生不带这个字段（undefined），别误弹。 */
+        var needPhone = (r.family === 'legacy') && (typeof r.phone === 'string') && (r.phone.length !== 11);
+        setTimeout(function () {
+          $('sheetWatchQr').hidden = true;
+          if (needPhone) openLegacyPhoneSheet();
+          loadBle();
+        }, 1500);
         return;
       }
       if (ph === 'fail' || r.ok === false) {
@@ -6753,9 +7548,11 @@
   /* 3.20.61：inpBgWifi / inpBgSched 已改成 hidden 的数据载体（界面走弹层选择），
      不能再挂「重置」——它俩的父节点是 <body>，按钮会被插到页面最底下。 */
   /* ★ 3.20.63：`bgWifiRssiIn`（停扫信号门槛）也走这条 —— 重置 = 回 -70 并立刻落盘，
-     默认值从 HTML 的 value 属性取（不是当前值），见 initResetBtns。 */
+     默认值从 HTML 的 value 属性取（不是当前值），见 initResetBtns。
+     ★ 3.24.65：它不是独立字段了，改挂在「不限 WiFi 名」下面那条 `.scene-m` 里 ——
+     重置按钮塞进 flex 行会跟输入框挤在一起，这里摘出来，直接改输入框即可。 */
   /* ★ 3.22.22：`inNearTrendWin` 已随趋势解锁删除，从重置清单移除。 */
-  var RST_AUTO = ['cfBemfa', 'inLockGap', 'inLockRecheck', 'bgWifiRssiIn'];
+  var RST_AUTO = ['cfBemfa', 'inLockGap', 'inLockRecheck'];
   /* cfCustomName 是弹层里"卡片名称"，默认值就是空；只清框、由「建立卡片」落盘。 */
   var RST_MANUAL = ['cfUser', 'cfPass', 'cfPin', 'cfCarName', 'cfCustomName'];
 
@@ -6827,18 +7624,41 @@
         if (c && c.classList && c.classList.contains('foldable')) c.classList.toggle('folded');
       });
     })();
-    /* ★★★ 3.15.90：更新日志里的「⬇ 下载」按钮 —— 委托到 document，动态渲染不用重复挂。
-       走系统浏览器打开安装包（复用 openUpdateUrl，不做静默安装）。
-       ⚠ 安卓不允许降级覆盖安装 ⇒ 下载老版本后要提示先卸载再装。 */
+    /* ★★★ 3.24.12（用户 2026-11-17）：「以后用夸克和迅雷双更新」。
+       更新日志卡片顶部的两个网盘按钮 —— 委托到 document，动态渲染不用重复挂。
+       取链接优先级：update.json 下发的 apkUrl/apkUrlXl > DL_NET 兜底常量。
+       走系统浏览器打开网盘（复用 openUpdateUrl，不做静默安装）。
+       ⚠ 安卓不允许降级覆盖安装 ⇒ 回退老版本前要提示先卸载。 */
     (function initChgDl() {
       document.addEventListener('click', function (e) {
-        var b = (e.target && e.target.closest) ? e.target.closest('.chg-dl') : null;
+        var b = (e.target && e.target.closest) ? e.target.closest('.chg-net') : null;
         if (!b) return;
-        var ver = b.getAttribute('data-v') || '';
-        if (!ver) return;
+        var net = b.getAttribute('data-net') || '';
+        var u = '';
+        try { u = String((updState || {})[net === 'xl' ? 'apkUrlXl' : 'apkUrl'] || '').trim(); } catch (_) {}
+        if (!u) u = String(DL_NET[net] || '').trim();
+        /* ★ 3.24.23：还没检查过更新 ⇒ 现拉一次，回调里补开（见 onUpdate 的 updPendingNet）。
+           以前这里直接弹「这个网盘还没给链接」，用户明明刚发过版也点不开。 */
+        if (!u) {
+          if (updPendingNet) return;                 // 已在拉，别连点
+          updPendingNet = net;
+          toast('正在获取网盘链接…');
+          try { call('checkUpdateNow'); } catch (_) {
+            updPendingNet = '';
+            toast('这个网盘还没给链接，换另一个试试', 'warn');
+            return;
+          }
+          setTimeout(function () {
+            if (updPendingNet) {
+              updPendingNet = '';
+              toast('没拿到网盘链接，检查网络后再点一次', 'warn');
+            }
+          }, 8000);
+          return;
+        }
         haptic('light');
-        call('openUpdateUrl', APK_BASE.replace('VER', ver));
-        toast('已打开下载页。装回老版本前请先在系统设置里卸载本 App（安卓不允许直接降级覆盖）。');
+        call('openUpdateUrl', u);
+        toast('已打开网盘。装回老版本前请先在系统设置里卸载本 App（安卓不允许直接降级覆盖）。');
       });
     })();
     // ★★★ 3.15.36（用户 2026-10-10）：「云端功能默认全部禁止…禁止 = 不参加任何耗电活动」。
@@ -7149,8 +7969,17 @@
     var cv = $('scopeCanvas'); if (!cv) return;
     // ★ 3.20.82：直连在线 = 曲线不许看起来"死了"（见函数末尾的在线保持标注）。
     var _drawLink = st && st.link;
-    var _drawLive = (_drawLink === 'live') ||
-      (_drawLink === undefined && st && st.connected === true);
+    /* ★★★ 3.24.04（用户 2026-11-17：「关闭了示波器还是显示？」）：
+       停采（充电 / WiFi / 定时 / 临时下车 / 媒体抑制 / 手动）期间，原来的判据只认
+       `st.link === 'live'` ⇒ 图上照样画一条绿色保持虚线 + 顶部「直连在线 · RSSI 无回」。
+       用户明明已经把采集关掉了，画面看起来却像还在采 —— 这就是那句反馈。
+       ⇒ 停采时不画保持线，改在图上直接写「采集已停 · <原因>」。 */
+    var _pauseCn = ({
+      manual: '手动', sched: '定时', charge: '充电',
+      wifi: 'WiFi', temp: '临时下车', media: '媒体抑制'
+    })[st && st.stopReason] || '';
+    var _drawLive = ((_drawLink === 'live') ||
+      (_drawLink === undefined && st && st.connected === true)) && !_pauseCn;
     var dpr = window.devicePixelRatio || 1;
     var w = cv.clientWidth || 300, h = cv.clientHeight || 150;
     if (w <= 0 || h <= 0) return;
@@ -7351,18 +8180,34 @@
       ctx.lineWidth = 2;
       ctx.beginPath();
       var started = false;
+      /* ★★★ 3.24.64（用户「为什么有时候采样点出来，不会加入判定曲线」）：
+         不是"没加进判定"，是**画不出来**。蓝线只画相邻两点之间的线段；而帧间隔
+         一大（息屏冻结时 6~25 秒才一帧），原生每帧都会补一个 (0,0) 断点哨兵，
+         于是每一帧都走 `moveTo`、没有任何一个 `lineTo` —— `ctx.stroke()` 对
+         "只有 moveTo 的路径"什么都不画，屏幕上就只剩采样散点。
+         ⇒ 把这些**孤立判定点**记下来，stroke 之后补一个小方块：
+            判定值确确实实存在，只是前后没有可连线的邻居。 */
+      var loneFilt = [];
       for (var j = 0; j < n; j++) {
         var q = scopeBuf[j];
         if (q.filt == null || q.filt === 0) { started = false; continue; }  /* 0=失联断点(3.16.0) */
         var fx = xOf(q.t), fy = scopeY(q.filt, plotH);
-        if (!started || (lastFiltT && q.t - lastFiltT > SCOPE_GAP_MS)) {
-          ctx.moveTo(fx, fy); started = true;
+        var joinPrev = started && lastFiltT && (q.t - lastFiltT) <= SCOPE_GAP_MS;
+        if (!joinPrev) {
+          ctx.moveTo(fx, fy); started = true; loneFilt.push([fx, fy]);
         } else {
           ctx.lineTo(fx, fy);
+          if (loneFilt.length) loneFilt.pop();   // 接上了上一段 ⇒ 它不再是孤立点
         }
         lastFiltT = q.t;
       }
       ctx.stroke();
+      if (loneFilt.length) {
+        ctx.fillStyle = 'rgba(59,158,255,.95)';
+        for (var li = 0; li < loneFilt.length; li++) {
+          ctx.fillRect(loneFilt[li][0] - 2, loneFilt[li][1] - 1, 4, 2);
+        }
+      }
 
       /* ★★★ 3.23.78：车外增强信标的实时 RSSI（橙色）——**采样，所以只画点不画线**。
          原生 `scopeAddPoint` 每个点带 `bcn`（0 = 这一拍没有信标读数）。
@@ -7440,6 +8285,27 @@
     // ── 触发标注：判定达成（本该发解锁/锁车）的时刻，画竖虚线 + 顶部标签 ──
     //   没开自动控制时也只标注、不发任何指令（发不发由原生 autoAction 开关决定，与本标注解耦）。
     if (scopeTriggers.length) {
+      /* ★★★ 3.24.53（用户 2026-11-19 截图 v3.24.43：十秒里连解二十几次，
+         一堆「解锁」糊成一条绿带，最左边那几坨直接压到 -40 / -60 的刻度字上）
+         —— 问「安全区为什么没生效」。原实现确实没有安全区：
+           每个触发点都在 y=18、以 txx 居中画一次标签，**既不去重也不钳位**，
+           x 算到哪就画到哪，左边出绘图区、彼此重叠，全都不管。
+
+         现在三层防护，只改"怎么画"，不动判定/台账：
+           ① 横向聚合：相邻触发点横距 < 30px 就并成一个徽标，写「解锁×7」；
+           ② 左右钳位：徽标中心夹进绘图区，绝不再压 Y 轴刻度；
+           ③ 竖线仍逐条画（那是真实次数，不该被藏），但超过 8 条时整体降透明，
+              免得变成一堵绿墙；竖线起点下移到 14，不再穿过「视图 · 数据」那行字。 */
+      var TRIG_GAP_PX = 30;
+      var manyTrig = false, _tc = 0;
+      for (var mk = 0; mk < scopeTriggers.length; mk++) {
+        var mt = scopeTriggers[mk];
+        if (mt && typeof mt.t === 'number' && mt.t >= t0 && mt.t <= t1) _tc++;
+      }
+      manyTrig = _tc > 8;
+      var groups = [];
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.2;
       for (var k = 0; k < scopeTriggers.length; k++) {
         var tg = scopeTriggers[k];
         if (!tg || typeof tg.t !== 'number') continue;
@@ -7447,18 +8313,28 @@
         var txx = SCOPE_PAD_L + (1 - (t1 - tg.t) / spanMs) * plotW;
         var isUnlock = tg.action === 'unlock';
         var col = isUnlock ? 'rgba(63,208,127,.95)' : 'rgba(255,148,77,.95)';
-        ctx.strokeStyle = col; ctx.lineWidth = 1.4;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath(); ctx.moveTo(txx, 4); ctx.lineTo(txx, plotH); ctx.stroke();
-        ctx.setLineDash([]);
-        var tgLabel = isUnlock ? '解锁' : '锁车';
-        ctx.font = '10px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'top';
-        ctx.fillStyle = col;
-        /* ★ 3.23.62：原来画在 y=5，和左上角那行「视图 2:00 · 数据 2:00」压在一起
-           （截图里「锁车」两个字直接糊在「数据」上）。下移到 18，错开。 */
-        ctx.fillText(tgLabel, txx, 18);
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = manyTrig ? 0.45 : 0.9;
+        ctx.beginPath(); ctx.moveTo(txx, 14); ctx.lineTo(txx, plotH); ctx.stroke();
+        var gLast = groups.length ? groups[groups.length - 1] : null;
+        if (gLast && gLast.unlock === isUnlock && txx - gLast.lastX < TRIG_GAP_PX) {
+          gLast.n++; gLast.lastX = txx; gLast.x = (gLast.x0 + txx) / 2;
+        } else {
+          groups.push({ unlock: isUnlock, x: txx, x0: txx, lastX: txx, n: 1 });
+        }
+      }
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (var gi = 0; gi < groups.length; gi++) {
+        var grp = groups[gi];
+        var tgLabel = (grp.unlock ? '解锁' : '锁车') + (grp.n > 1 ? '×' + grp.n : '');
+        var halfW = ctx.measureText(tgLabel).width / 2;
+        var lx = Math.max(SCOPE_PAD_L + halfW + 2, Math.min(w - halfW - 2, grp.x));
+        ctx.fillStyle = grp.unlock ? 'rgba(63,208,127,.95)' : 'rgba(255,148,77,.95)';
+        ctx.fillText(tgLabel, lx, 18);
       }
     }
 
@@ -7511,6 +8387,29 @@
         ctx.fillText('直连在线 · RSSI 无回', SCOPE_PAD_L + 4, holdV != null ? Math.max(2, hy - 14) : 14);
       }
     }
+    /* ★★★ 3.24.40（用户 2026-11-19「示波器没信号的时候他又不走时间了」）：
+       **空窗期得有一个肉眼可见在走的东西。** 没信号时曲线整段消失，X 轴刻度在 2 分钟
+       视窗下 15 秒才跳一格 —— 画面看起来就是死的，分不清"没采样"还是"App 卡了"。
+       这里在右上角写「无信号 m:ss」，每 200ms 重画一次，秒数一直在变。
+       停采（充电/WiFi/定时…）时不画：那不是"没信号"，图上左侧已经有原因。 */
+    if (n > 0 && !_pauseCn) {
+      var _gapMs = nowMs - lastT;
+      if (_gapMs >= 3000) {
+        ctx.font = '10px system-ui, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = 'rgba(255,176,80,.95)';
+        ctx.fillText('无信号 ' + scopeFmtDur(_gapMs), SCOPE_PAD_L + plotW - 4, 2);
+      }
+    }
+    /* ★ 3.24.04：停采时把原因直接写在图上（与上面「直连在线」互斥，不会同时出现）。 */
+    if (_pauseCn) {
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = 'rgba(255,176,80,.95)';
+      ctx.fillText('采集已停 · ' + _pauseCn, SCOPE_PAD_L + 4, 14);
+    }
   }
 
   /* ★★★ 3.15.94：示波器采样调整 —— 全部采样参数（扫描 scan.* + 滤波 prox.*），
@@ -7548,7 +8447,7 @@
            这个取消显示」）：`scan.rssiPollMs` 从界面撤掉，原生固定 500ms。
            理由：500 是「够密」和「不重复采样」的实测平衡点，放开只会让人调到 3000
            然后抱怨「走近解锁慢半拍」——这类旋钮调错了后果全落在我们头上。 */
-        { k: 'prox.emaAlpha', name: '信号平滑度', tip: '调大更跟手（解锁快），调小更稳（反应慢一点）。' }
+        { k: 'prox.emaAlpha', name: '信号平滑度', tip: '调大更跟手（解锁快），调小更稳（反应慢一点）。' },
         /* ★★★ 3.22.22（用户「单步跳变 抗干扰强度取消自定义」）：
            `prox.outlierDb` 从界面撤掉，原生固定默认值（8dB）。
            它和「单步跳变门限」是两道串联的闸，同时放开只会互相打架。 */
@@ -7825,18 +8724,29 @@
     function plotW() { return (cv.clientWidth || 300) - SCOPE_PAD_L; }
     function plotH() { return (cv.clientHeight || 174) - SCOPE_PAD_B; }
     function yOf(v) { var h = plotH(); return h * (v - SCOPE_TOP) / (SCOPE_BOT - SCOPE_TOP); }
-    function nowEnd() { var n = scopeBuf.length; return n ? scopeBuf[n - 1].t : Date.now(); }
+    /* ★★★ 3.24.40（用户 2026-11-19「示波器没信号的时候他又不走时间了」）：
+       **旧写法 = 最后一个数据点。没信号时它永远不动**，于是画布上几像素的横向误触
+       都会经 clampEnd 写进 scopeViewEnd，把视图钉死在那一个旧点上 —— 画布从"跟随现在"
+       变成"定格在过去"，而且不会自己恢复，只能双击。有信号时同样会被钉，但新点一直在来，
+       看起来还在走，所以这个坑只在没信号时暴露。
+       ⇒ 「最新」必须是 max(最后一点, 现在)。 */
+    function nowEnd() { var n = scopeBuf.length; return Math.max(n ? scopeBuf[n - 1].t : 0, Date.now()); }
     function curEnd() { return (scopeViewEnd > 0) ? scopeViewEnd : nowEnd(); }
     function ptrList() { var a = []; for (var k in pointers) a.push(pointers[k]); return a; }
     function clampSpan(v) { return Math.max(SCOPE_VIEW_MIN_MS, Math.min(SCOPE_WINDOW_MS, v)); }
     /* 右边界夹在「数据范围内」；拖到贴近最新 → 恢复跟随（scopeViewEnd = 0）。 */
     function clampEnd(t1) {
       var n = scopeBuf.length;
-      var lastT = n ? scopeBuf[n - 1].t : Date.now();
-      var firstT = n ? scopeBuf[0].t : (lastT - SCOPE_WINDOW_MS);
-      if (t1 >= lastT - 500) { scopeViewEnd = 0; return; }
-      var minEnd = Math.min(firstT + clampSpan(scopeViewSpan), lastT);
-      scopeViewEnd = Math.max(minEnd, Math.min(lastT, t1));
+      var lastT = n ? scopeBuf[n - 1].t : 0;
+      var firstT = n ? scopeBuf[0].t : (Date.now() - SCOPE_WINDOW_MS);
+      /* ★★★ 3.24.40：判「拖回最新」和夹取上限都用**现在**，不能用最后一点（见 nowEnd）。
+         容差 = 视窗的 3%（下限 2 秒）：翻转/双指的几十像素抖动不会把视图钉死，
+         真要往后翻历史才钉住。 */
+      var live = Math.max(lastT, Date.now());
+      var _tol = Math.max(2000, Math.round(clampSpan(scopeViewSpan) * 0.03));
+      if (t1 >= live - _tol) { scopeViewEnd = 0; return; }
+      var minEnd = Math.min(firstT + clampSpan(scopeViewSpan), live);
+      scopeViewEnd = Math.max(minEnd, Math.min(live, t1));
     }
     function redraw() { if (lastBleSt) scopeDraw(lastBleSt); }
     function clearHold() { if (dragHoldTimer) { clearTimeout(dragHoldTimer); dragHoldTimer = null; } }
@@ -8036,6 +8946,8 @@
       // ★ 3.20.17：游标对齐到缓冲最后一个原生点 —— 之后 scopePullNative 只拉增量。
       scopePullCursor = scopeBuf.length ? scopeBuf[scopeBuf.length - 1].t : 0;
       scopeLastPullAt = 0;   // 进页立刻拉一次
+      /* ★ 3.24.40：进页一律回到「跟随现在」—— 上次误触留下的定格不许跨页残留。 */
+      scopeViewEnd = 0;
       // ★ 3.16.12（用户「删除关于媒体蓝牙在示波器的显示」）：
       //   媒体曲线缓冲恢复（scopeMediaBuf = …）已删除 —— 不再有媒体那条线，历史里也没有 media 段。
       /* ★ 3.16.5：renderScope 单独兜一层 —— 它是页面钩子里最先跑的一步，
@@ -8246,6 +9158,18 @@
     };
     var st = {
       season: 'summer',
+      /* ★★★ 3.24.41（用户 2026-11-19「桌面卡片的备车 在 APP 的备车页面单独开一个界面，
+         让设定这个值吧。**和定时备车区分开**，不然这两个功能有点混淆视听了」）：
+         `tab` = 当前页签（manual = 立即备车 / 卡片，plan = 定时备车）。
+         **两份草稿完全分开** —— 原来只有 `draft` 一份，改卡片参数就等于改计划参数，
+         这正是"混淆视听"的根。现在：
+           · draftManual → CarPrep.manualCfg（prepManualGet / prepManualSave）
+           · draft       → 计划自己的 summer/winter（prepList / prepSave） */
+      tab: 'manual',
+      draftManual: {
+        summer: JSON.parse(JSON.stringify(PDEF.summer)),
+        winter: JSON.parse(JSON.stringify(PDEF.winter))
+      },
       curId: 0,
       plans: [],
       days: [1, 2, 3, 4, 5],
@@ -8267,8 +9191,13 @@
       return a ? Number(a.dataset.v) : def;
     }
 
+    /* ★ 3.24.41：当前页签用哪份草稿。**绝不能**再共用一个对象 —— 那等于两份参数还是一份。 */
+    function draftOf() {
+      return st.tab === 'manual' ? st.draftManual : st.draft;
+    }
+
     function paintParams() {
-      var d = st.draft[st.season];
+      var d = draftOf()[st.season];
       $('prepTemp').value = d.temp;
       $('prepTempVal').textContent = d.temp + '℃';
       chipsSet('#prepCycle', d.cycle);
@@ -8282,7 +9211,7 @@
     }
 
     function scrubParams() {
-      var d = st.draft[st.season];
+      var d = draftOf()[st.season];
       d.temp = Number($('prepTemp').value) || 24;
       d.wind = 5;   // 3.21.87：风量云端不支持，固定 5（不发）
       d.cycle = chipsGet('#prepCycle', 1);
@@ -8384,7 +9313,83 @@
        当前处于哪种模式，由列表标题那行提示 + 当前行高亮来表达（见 renderList）。 */
     function paintMode() {
       var b = $('prepSave');
-      if (b) b.textContent = '保存';
+      /* ★ 3.24.41：两个页签保存的东西不一样 —— 按钮文案必须说清楚存的是哪一份。 */
+      if (b) b.textContent = (st.tab === 'manual') ? '保存卡片参数' : '保存';
+    }
+
+    /* ══════════ ★★★ 3.24.41：立即备车（卡片）/ 定时备车 ══════════
+       用户「桌面卡片的备车 在 APP 的备车页面单独开一个界面。让设定这个值吧。
+       **和定时备车区分开**，不然这两个功能有点混淆视听了」「**桌面卡片备车不需要定时**」。
+
+       页签切的不只是显示，是**数据源**：
+         · manual → `CarPrep.manualCfg`（season + 夏/冬两套），没有星期 / 时刻；
+         · plan   → `CarPrep.plans`（原来的计划链，一个字没动）。 */
+    function paintTab() {
+      $$('#prepTabs .pt').forEach(function (b) {
+        b.classList.toggle('on', b.dataset.tab === st.tab);
+      });
+      $$('#prepPanel [data-plan-only]').forEach(function (n) {
+        n.hidden = (st.tab !== 'plan');
+      });
+      var t = $('prepTitle');
+      if (t) t.textContent = (st.tab === 'manual') ? '立即备车' : '定时备车';
+      paintMode();
+    }
+
+    /* 读卡片 / 一键备车那份参数。
+       `st.manualLoaded` 挡住重复读取：切页签回来时，用户没保存的编辑不该被原生覆盖。 */
+    function loadManual(force) {
+      if (st.manualLoaded && !force) { paintParams(); return; }
+      var o = {};
+      try {
+        var raw = call('prepManualGet');
+        o = raw ? JSON.parse(raw) : {};
+      } catch (e) {}
+      if (o && o.ok) {
+        st.draftManual.summer = normP(o.summer, PDEF.summer);
+        st.draftManual.winter = normP(o.winter, PDEF.winter);
+        /* 原生存的季节只在「本地没有用户记忆」时兜底 —— 本地记忆是用户最后一次手动选的，优先级更高 */
+        if (!st.seasonRemembered && (o.season === 'summer' || o.season === 'winter')) {
+          st.season = o.season;
+        }
+      }
+      st.manualLoaded = true;
+      paintParams();
+    }
+
+    /* 保存卡片参数。silent = 切季节时的静默回写（不弹 toast）。 */
+    function persistManual(silent) {
+      scrubParams();
+      var payload = {
+        season: st.season,
+        summer: st.draftManual.summer,
+        winter: st.draftManual.winter
+      };
+      var r = {};
+      try {
+        var raw = call('prepManualSave', JSON.stringify(payload));
+        r = raw ? JSON.parse(raw) : {};
+      } catch (e) {}
+      var ok = !!(r && r.ok);
+      if (!silent) {
+        if (ok) {
+          haptic('light');
+          var d = st.draftManual[st.season];
+          toast('已保存 · 卡片备车用' + (st.season === 'summer' ? '夏' : '冬') + '季参数 ' +
+            d.temp + '℃ · ' + d.minutes + '分', 'ok');
+        } else {
+          toast('保存失败：' + ((r && r.err) || '原生无响应'), 'warn');
+        }
+      }
+      return ok;
+    }
+
+    /* 按当前页签加载对应数据 */
+    function refreshTab() {
+      paintTab();
+      paintSeatCap();          // 座椅能力灰态两个页签都适用（原来只在 load() 里刷，手动页签会漏）
+      if (st.tab === 'manual') loadManual();
+      else load();
     }
 
     function load(noAuto) {
@@ -8415,6 +9420,18 @@
         paintParams();
       } else {
         st.curId = 0;
+        /* ★★★ 3.24.41（模拟器巡检实拍）：没有计划时这里原来只写 `paintMode()` ——
+           ① 时间滚轮停在 **00:00**（pwSyncFromInput 在面板还是 display:none 时跑过一次，
+              scrollTop 赋值对隐藏元素无效；有计划的用户走 load() 的同步才纠正回来，
+              一条计划都没有的用户永远看到 00:00）；
+           ② 星期按钮**一个都没选中**（paintDays 从没被调用），与「默认工作日」的语义不符。
+           现在无计划时也把默认的一套（工作日 07:30）画上去。 */
+        if (!st.days || !st.days.length) st.days = [1, 2, 3, 4, 5];
+        if (!st.time) st.time = '07:30';
+        $('prepTime').value = st.time;
+        try { if (window.__prepSyncTime) window.__prepSyncTime(); } catch (eT) {}
+        paintDays();
+        paintParams();
         paintMode();
       }
       /* ★★★ 3.21.91：`renderList()` 必须放在确定 `st.curId` **之后** ——
@@ -8425,6 +9442,9 @@
     }
 
     function save() {
+      /* ★ 3.24.41：两个页签存的是两份互不相干的数据 —— 在「立即备车」页签点保存，
+         绝不能顺手写掉某条计时计划的参数（反之亦然）。 */
+      if (st.tab === 'manual') { persistManual(false); return; }
       scrubParams();
       st.days = readDays();
       st.time = $('prepTime').value || '07:30';
@@ -8505,11 +9525,14 @@
       try { localStorage.setItem(SEASON_KEY, v); } catch (e) {}
     }
 
-    /* 还原季节：记忆 > 日期兜底（5~9 月 = 夏，与原生 CarPrep 一致） */
+    /* 还原季节：记忆 > 日期兜底（5~9 月 = 夏，与原生 CarPrep 一致）
+       ★ 3.24.41：`st.seasonRemembered` 标记「用户亲手选过」——
+       loadManual 用它决定要不要拿原生存的 season 兜底。 */
     function recallSeason() {
       var v = '';
       try { v = localStorage.getItem(SEASON_KEY) || ''; } catch (e) {}
-      if (v === 'summer' || v === 'winter') { st.season = v; return; }
+      st.seasonRemembered = (v === 'summer' || v === 'winter');
+      if (st.seasonRemembered) { st.season = v; return; }
       var m = new Date().getMonth() + 1;
       st.season = (m >= 5 && m <= 9) ? 'summer' : 'winter';
     }
@@ -8527,7 +9550,7 @@
 
        根因（已核实，非操作问题）：
          · 面板的「夏/冬」只存在 localStorage（SEASON_KEY），是纯 UI 记忆；
-         · 执行时读的是**计划自己的 `season` 字段**（CarPrep `p.isSummer()`）；
+         · 执行时读的是**计划自己的 `season` 字段**（CarPrep.kt:407 `p.isSummer()`）；
          · 两者从来没有同步 —— 用户点「夏」看到通风行、选好档位，
            已保存的那条计划 `season` 仍是 `winter`，到点就发座椅加热。
        现场：diag-20261111-194400 —— 面板夏（temp 24 是 summer 的值），
@@ -8568,11 +9591,22 @@
     function toggle(open) {
       panel.hidden = !open;
       entry.classList.toggle('on', open);
-      if (open) { recallSeason(); load(); }
+      /* ★ 3.24.41：打开时按**当前页签**加载对应数据；每次打开都强制重读一遍原生。 */
+      if (open) { recallSeason(); st.manualLoaded = false; refreshTab(); }
     }
 
     $('prepClose').addEventListener('click', function () { toggle(false); });
     $('prepSave').addEventListener('click', save);
+
+    /* ★★★ 3.24.41：页签切换 —— 先把当前页签手上的改动落回**它自己的**草稿，再切。 */
+    $('prepTabs').addEventListener('click', function (e) {
+      var b = e.target.closest('.pt');
+      if (!b || !b.dataset.tab || b.dataset.tab === st.tab) return;
+      scrubParams();
+      st.tab = b.dataset.tab;
+      haptic('light');
+      refreshTab();
+    });
     /* ★★★ 3.21.89：`#prepDel` 已从底栏移除（改到列表每条右侧的 ✕）。
        ⚠ 这里**绝对不能**再写 `$('prepDel').addEventListener` —— 元素不存在时 `$()` 返回 null，
          直接抛 TypeError 会把 initPrep 后半段（滚轮、chips、列表、备一次）**全部打断**，
@@ -8590,18 +9624,22 @@
          老计划里没被改过的那一季，存的是 `Params()` 的全 0（不是 PDEF 的默认）——
          于是"切到夏"之后通风行虽然出现了，档位却是「关」，保存过去仍然不发风，
          用户还是会觉得"我明明选了通风"。
-         只在三格全 0 时补（= 从没设过），用户自己设过的值一律不动。 */
-      var _d = st.draft[st.season];
+         只在三格全 0 时补（= 从没设过），用户自己设过的值一律不动。
+         ★ 3.24.41：改的是**当前页签那份草稿**（draftOf），不是恒定的计划草稿。 */
+      var _d = draftOf()[st.season];
       if (!_d.seatHeat && !_d.seatVent && !_d.swHeat) {
         var _def = PDEF[st.season];
         _d.seatHeat = _def.seatHeat; _d.seatVent = _def.seatVent; _d.swHeat = _def.swHeat;
       }
       paintParams();
       paintSeasonRows();
-      renderList();
+      if (st.tab === 'plan') renderList();
       haptic('light');
-      /* ★ 3.22.15：切完立刻写回计划 —— 否则面板是夏、执行还是冬（见 persistSeason） */
-      persistSeason();
+      /* ★ 3.22.15：切完立刻写回 —— 否则面板是夏、执行还是冬（见 persistSeason）。
+         ★ 3.24.41：手动页签写 manualCfg 的 season（静默，不弹 toast 打断切换），
+         定时页签仍走原来的计划回写。 */
+      if (st.tab === 'manual') persistManual(true);
+      else persistSeason();
     });
 
     $('prepDays').addEventListener('click', function (e) {
@@ -8975,6 +10013,11 @@
     if (_utRow) _utRow.style.display =
       (st.magTrigUnlock === true || st.magTrigLock === true) ? '' : 'none';
     if (st.magTrigUt != null) ipVal('inMagTrigUt', st.magTrigUt);
+    /* ★★★ 3.24.72：信号门槛与阈值行同生同灭 —— 两颗磁力开关任一开着才显示。 */
+    var _rssiRow = $('magTrigRssiRow');
+    if (_rssiRow) _rssiRow.style.display =
+      (st.magTrigUnlock === true || st.magTrigLock === true) ? '' : 'none';
+    if (st.magTrigRssi != null) ipVal('inMagTrigRssi', st.magTrigRssi);
     /* ★ 3.23.92：实时 200ms 跳变量 —— 门槛填的是个看不见的量，必须给用户对照参考。
        碰一下磁铁看这个数冲到多少，就知道门槛该定在哪（磕碰典型 800~2000，转手机 <100）。 */
     var jn = $('magJumpNow');
@@ -9003,6 +10046,8 @@
     ipVal('ipJumpPeakIn', st.magJump);
     ipSwHold('swIpTempMag', st.magTempOn !== false);
     ipVal('ipTempMin', st.tempMinutes);
+    /* ★ 3.24.19：进本页顺带刷新一次「进 / 出提示音：xxx」（音效可能在别的入口改过）。 */
+    try { tempAwayPaint(); } catch (e) {}
     if (st.tempAway) {
       var s = st.tempLeftSec;
       var mm = Math.floor(s / 60), ss = s % 60;
@@ -9016,6 +10061,30 @@
     ipScanning = !!st.scanning;
     var btn = $('btnIpScan');
     if (btn) btn.textContent = st.scanning ? ('停止扫描 · ' + st.scanSec + 's') : '开始扫描';
+    /* ★★★ 3.24.62（用户 2026-11-20「这种信标为什么识别不到」）：
+       **扫描统计与错误必须显示出来。**
+       旧版只在原生 onScanFailed 里写日志，界面永远只有「未开始扫描 / 正在扫描（列表为空）」，
+       「扫描没跑起来」和「跑起来了但设备没在发」长得一模一样，用户只能干瞪眼。
+       现在把原生三个计数摆出来：收了多少帧 / 见到几台 / 其中几台 iBeacon。 */
+    (function () {
+      var sh = $('ipScanHint');
+      if (!sh) return;
+      var fr = parseInt(st.scanFrames, 10) || 0;
+      var dn = parseInt(st.scanDevs, 10) || 0;
+      var ib = parseInt(st.scanIb, 10) || 0;
+      var err = st.scanErr ? String(st.scanErr) : '';
+      if (err) {
+        sh.innerHTML = '扫描出错：<b>' + esc(err) + '</b>　（关掉蓝牙再开、或换个位置再试）';
+        sh.style.color = 'var(--danger, #ff6b6b)';
+      } else if (st.scanning || fr > 0) {
+        sh.innerHTML = '已收 <b>' + fr + '</b> 帧 · 见到 <b>' + dn + '</b> 台设备' +
+          (ib > 0 ? ' · 其中 <b>' + ib + '</b> 台 iBeacon' : '');
+        sh.style.color = '';
+      } else {
+        sh.innerHTML = '';
+        sh.style.color = '';
+      }
+    })();
     ipPaintList(st.list || []);
   }
 
@@ -9029,9 +10098,10 @@
          这个列表里有可编辑的门槛输入框，每秒重绘会把正在输入的内容清掉。
          所以 sig 只由配置项决定，实时值单独走 [ipPaintBcnNow] 改文本。 */
   var ipBcnSig = '';
-  /* ★★★ 3.23.81：车外「增强」信标**没有门槛、不参判**（用户：「信标增强不设置门槛，
-     不做车内外判定，只用来添加采样数据做波形优化」）。原来这里那个 BCN_OUT_BASE
-     常量连同"固定 -75 dBm 起判"的文案一起删掉 —— 界面不能再暗示它有个判据。 */
+  /* ★★★ 3.24.73（用户 2026-11-21）：车外「增强」信标**恢复门槛，而且是一条独立判定腿**。
+     3.23.81 曾按「只做采样、不参判」把门槛摘掉，结论是：车机被车身挡住时它一点忙帮不上
+     （PLATE_0029 现场：站后备箱，信标 -45、车机 -72，折算成车机量纲后被 44dB 遮蔽偏置吃掉）。
+     现在门槛 = 「≥ 此值算在车边」，独立于车机那条腿；两条腿任一成立就解锁。 */
   function ipPaintBcns(list) {
     var box = $('bcnList');
     if (!box) return;
@@ -9065,10 +10135,14 @@
             '<button class="seg-btn' + (isOut ? ' on' : '') + '" data-bcnuse="out">车外 · 增强</button>' +
           '</div>' +
           (isOut
-            ? '<div class="scene-m" style="margin-top:6px;line-height:1.5">' +
-                '<span class="scene-k">用途</span><span>不设门槛、<b>不判断车内外</b>；' +
-                '只把读数并进采样，和车钥匙信号取更强的那一路上报，' +
-                '用来把解锁波形和判定门槛调得更贴手</span></div>'
+            ? '<div class="kv kv-th" style="margin-top:6px"><span class="kv-k">信号门槛</span>' +
+                '<input class="tune-input" data-bcnrssi="1" type="number" inputmode="numeric" ' +
+                'min="-110" max="-20" step="1" value="' + b.rssi + '"><span class="unit">dBm</span>' +
+                '<span class="scene-k" style="margin-left:8px">≥ 此值算在车边</span></div>' +
+              '<div class="scene-m" style="margin-top:6px;line-height:1.5">' +
+                '<span class="scene-k">用途</span><span><b>增强解锁</b>：它是一条独立的判定腿 —— ' +
+                '读数 ≥ 门槛并持续 1.5 秒就解锁（车机被车身挡住时由它顶）；' +
+                '低于门槛 8dB 满 5 秒才算离开。车机那条腿照常并行，任一条成立就开门。</span></div>'
             : '<div class="kv kv-th" style="margin-top:6px"><span class="kv-k">信号门槛</span>' +
               '<input class="tune-input" data-bcnrssi="1" type="number" inputmode="numeric" ' +
               'min="-110" max="-20" step="1" value="' + b.rssi + '"><span class="unit">dBm</span>' +
@@ -9112,7 +10186,10 @@
   function ipPaintList(list) {
     var box = $('ipList');
     if (!box) return;
-    var sig = list.map(function (d) { return d.mac + '@' + d.rssi + (d.sel ? '*' : ''); }).join('|');
+    /* ★ 3.24.62：iBeacon 身份也进签名，否则扫到一台 iBeacon 后这几行文字永远不刷新。 */
+    var sig = list.map(function (d) {
+      return d.mac + '@' + d.rssi + (d.sel ? '*' : '') + (d.ib ? '#' + d.ib + '/' + d.ibMajor + '/' + d.ibMinor : '');
+    }).join('|');
     if (sig === ipListSig) return;
     ipListSig = sig;
     if (!list.length) {
@@ -9123,13 +10200,29 @@
     for (var i = 0; i < list.length; i++) {
       var d = list[i];
       var nm = d.name || '（无名称）';
+      /* ★★★ 3.24.62（用户 CC2540 MINI USB beacon）：标准 iBeacon 广播里没有 deviceName，
+         全是「（无名称）」。这里把 UUID / Major / Minor 摊出来 —— 用户对照规格书或
+         配置 App 上一眼就能认出自己那台，不用再拿 MAC 一位一位比。 */
+      var ibLine = '';
+      if (d.ib) {
+        var u = String(d.ib);
+        var short = u.length >= 12 ? (u.slice(0, 8) + '…' + u.slice(-4)) : u;
+        ibLine = '<div class="scene-m"><span class="scene-k">iBeacon</span><span>' + esc(short) +
+          ' · M' + d.ibMajor + '/' + d.ibMinor +
+          (d.ibTx ? ' · ' + d.ibTx + 'dBm@1m' : '') + '</span></div>';
+      } else if (d.mfr) {
+        ibLine = '<div class="scene-m"><span class="scene-k">厂商</span><span>' + esc(String(d.mfr)) + '</span></div>';
+      }
       h += '<div class="scene' + (d.sel ? '' : '') + '" data-ipmac="' + d.mac + '">' +
         '<div class="scene-h">' +
-          '<div class="scene-nm">' + esc(nm) + (d.sel ? ' · 已选' : '') + '</div>' +
+          '<div class="scene-nm">' + esc(nm) +
+            (d.ib ? '<span class="chan-tag" style="margin-left:6px">iBeacon</span>' : '') +
+            (d.sel ? ' · 已选' : '') + '</div>' +
           '<div class="scene-cur' + (d.rssi <= -85 ? ' weak' : '') + '">' + d.rssi + ' dBm</div>' +
         '</div>' +
         '<div class="scene-m"><span class="scene-k">MAC</span><span>' + d.mac + '</span>' +
           '<span class="scene-k" style="margin-left:auto">' + d.age + 's 前 · ' + d.hits + ' 次</span></div>' +
+        ibLine +
       '</div>';
     }
     box.innerHTML = h;
@@ -9268,7 +10361,26 @@
       }
       setTimeout(ipPoll, 150);
     });
-    /* ★ 3.23.11：临时下车说明整段压成角标（卡片已搬到「离开锁车」页）。 */
+    /* ★★★ 3.24.72：磁力手势的蓝牙信号门槛 —— 落库即刻生效（判定里每次都读盘），
+       不是只存不用的表样。失焦 / 回车提交，用落库返回值回填。 */
+    var inMgRssi = $('inMagTrigRssi');
+    if (inMgRssi) inMgRssi.addEventListener('change', function () {
+      var n = parseInt(String(this.value || '').replace(/[^0-9-]/g, ''), 10);
+      if (!(n >= -100 && n <= -40)) {
+        toast('信号门槛请填 -100 ~ -40 dBm', 'warn');
+        setTimeout(ipPoll, 150);
+        return;
+      }
+      var r = call('setCarBtMagTrigRssi', String(n));
+      var real = parseInt(String(r), 10);
+      if (!isNaN(real)) {
+        this.value = real;
+        toast('磁力手势：强于 ' + real + ' dBm 才执行', 'ok');
+      } else {
+        toast('信号门槛保存失败，请重试', 'warn');
+      }
+      setTimeout(ipPoll, 150);
+    });
     var qTA = $('qTempAway');
     if (qTA) qTA._tip = '碰一下磁铁（这 200 毫秒里磁场变化超过下面的「触发跳变」门槛）就进入。' +
       '这里填的也是**跳变量**，跟手机型号无关 —— 碰一次看「当前 200ms 跳变」冲到多少，门槛取它一半左右即可。' +

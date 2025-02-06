@@ -131,16 +131,44 @@ object MediaBtProbe {
      * 而且广播自带 `EXTRA_DEVICE`（真实 MAC，不像 `AudioDeviceInfo.getAddress()` 给占位符）。
      * 车机连上媒体也好、只连通话也好、什么都没 profile 化也好，ACL 一定在。
      *
-     * ⚠ 缓存只做「快速判 true」；判 false 时必须回落到设备级查询 ——
-     *   ROM 可能吞掉断开广播，缓存里残留一个过期 true。反过来只是多抑制一次，方向安全。
+     * ⚠ 缓存只做「快速判 true」，但**必须带年龄**（见 [aclAt] / [ACL_CACHE_TRUST_MS]）——
+     *   ROM 会吞掉断开广播，缓存里会残留一个过期 true。旧版对此的结论是
+     *   "只是多抑制一次，方向安全"，实践下来不是：那一次可能是一次解不开，
+     *   而且会一直解不开。3.24.74 起超过保鲜期就交叉验证并如实清掉。
      */
     private val aclAddrs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    /* ★★★ 3.24.74（用户 2026-11-21「车辆蓝牙都断开了，它反馈不及时」）：
+       **ACL 缓存的保鲜期。**
+
+       旧行为：`aclAddrs` 只由 CONNECTED / DISCONNECTED 广播维护，命中就 `return true`。
+       而断开广播在深睡 / 省电策略下会被系统吞掉、或排队几十秒才投递
+       （[noteLinkLost] 的注释自己就写着"ACL 广播延迟几十秒是常态"）——
+       广播一丢，缓存里就永远留着一个 true ⇒ `carBtLinked()` 恒 true
+       ⇒ 「媒体抑制」一直生效 ⇒ 人走到车边也解不开。
+
+       旧注释把这件事写成"方向安全，只是多抑制一次"，可对用户来说
+       那一次就是一次解不开 —— 而且会一直解不开，直到下次系统把广播补投。
+
+       现在：缓存条目带年龄。
+         · 8 秒内的 ACL 广播可信，不碰 binder（保住"停采判据不耗电"的初衷）；
+         · 超过 8 秒就交叉验证一次（设备级 getConnectionState + 音频路由表），
+           两路都说没连 ⇒ 认定断开广播丢了，清掉缓存条目并如实判 false。
+       代价：连着的时候每 8 秒一次 binder 查询。相比"永久误判连着"，值得。 */
+    private const val ACL_CACHE_TRUST_MS = 8_000L
+
+    /** 每个 ACL 缓存条目最后一次被确认的时刻（elapsedRealtime）。 */
+    private val aclAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     // ───────────────────────────── 配置 ─────────────────────────────
 
-    /** 绑定的车机媒体蓝牙 MAC（**经典** BD_ADDR，大写）；空 = 没绑 ⇒ 一切空转。 */
+    /** 绑定的车机媒体蓝牙 MAC（**经典** BD_ADDR，大写）；空 = 没绑 ⇒ 一切空转。
+     *  ★ sim（SimHooks）：sim.mac 非空时顶替 —— 模拟器巡检无真蓝牙，
+     *    inCar/tempParkLinked/supAllLinked 的「绑过没」前置闸靠它放行。 */
     fun carMac(): String = try {
-        CredentialManager.get(CredentialManager.CAR_BT_MAC, "").trim().uppercase()
+        val simMac = SimHooks.mac()
+        if (simMac.isNotBlank()) simMac.uppercase()
+        else CredentialManager.get(CredentialManager.CAR_BT_MAC, "").trim().uppercase()
     } catch (_: Throwable) { "" }
 
     /** 绑定的车机媒体蓝牙名称（仅展示用）。 */
@@ -286,6 +314,28 @@ object MediaBtProbe {
         val n = v.coerceIn(100, 3000)
         try { CredentialManager.putInt(CredentialManager.CAR_BT_MAG_TRIG_UT_DELTA, n) } catch (_: Throwable) {}
         AppLog.add("磁力触发阈值（200ms 内跳变）→ $n μT")
+    }
+
+    /**
+     * ★★★ 3.24.72（用户 2026-11-21）：**磁力手势的蓝牙信号门槛**（dBm）。
+     *
+     * 磁力跳变只证明「附近有块磁铁在动」，不证明「人贴着车」——
+     * 群友小白现场：车外较远（-91 / -95 dBm），裤兜挂扣带磁铁，走路就误解锁。
+     * 所以手势成立后再查一眼 RSSI：弱于门槛 ⇒ 判人不在车边，不动。
+     *
+     * 默认 **-75**（正常贴车门 -50~-65，-75 不会误伤）；范围 -100 ~ -40。
+     * ⚠ 无读数时**放行**，见 [BleScanService.magPulseTrigger] 的用法。
+     */
+    fun magTrigRssi(): Int = try {
+        CredentialManager.getInt(CredentialManager.CAR_BT_MAG_TRIG_RSSI, -75).coerceIn(-100, -40)
+    } catch (_: Throwable) { -75 }
+
+    /** 写入口（WebBridge.setCarBtMagTrigRssi）。返回落库真值，前端据此回填。 */
+    fun setMagTrigRssi(v: Int): Int {
+        val n = v.coerceIn(-100, -40)
+        try { CredentialManager.putInt(CredentialManager.CAR_BT_MAG_TRIG_RSSI, n) } catch (_: Throwable) {}
+        AppLog.add("磁力手势信号门槛 → 强于 $n dBm 才执行")
+        return n
     }
 
     fun setMagUnlockUt(v: Int) {
@@ -530,6 +580,59 @@ object MediaBtProbe {
      */
     @SuppressLint("MissingPermission")
     fun carBtLinked(): Boolean {
+        val now = queryCarBtLinked()
+        /* ★★★ 3.24.43（用户 2026-11-19「为什么停采还会出现这种问题？」）：
+           **「刚断开」不能只靠广播记。** 3.21.82 定的「媒体蓝牙断开拉起的采集，10 秒内
+           解锁和启动不生效」只认 ACTION_ACL_DISCONNECTED；而停采休眠期（diag-20261119-173500：
+           一睡 95 分钟）断开广播常常送不到 —— 休眠期轮询是直接问 [carBtLinked]，
+           那条路不写时间戳 ⇒ 闸门读到 0 ⇒ 等于没装 ⇒ 恢复后 4 秒的「冷启动归位补判」
+           直接把车解了。
+           ⇒ 收敛到唯一观测点：**任何一次「上次连着、这次没连着」都记一次断开时刻**，
+             不管是广播、2000ms 轮询、停采恢复还是界面读到的。
+
+           ★★★ 3.24.44（用户 2026-11-19 21:11 现场「中间隔了这么长时间，为什么才显示 9.8 秒」）：
+           上面那条收敛**只解决一半**。真正搞错的是**「这条断开还算不算数」**：
+           深睡时 ACL 广播会被系统排队几十秒才投递，醒来一收就是「9835ms 前刚断开」，
+           可那时车早就锁好熄火了，人根本不可能还在下车。
+           ⇒ 判据挪到 [mediaLostMuteActive]：用**因果**判 —— 断开记到的时刻晚于锁车成功，
+             就只能是迟到广播/缓存抖动，不算下车事件。不引入任何时间窗口。 */
+        val prev = lastObservedLinked
+        if (prev && !now) noteLinkLost("链路查询")
+        lastObservedLinked = now
+        return now
+    }
+
+    /** 上一次观测到的车机链路态（只用于识别 true→false 这个翻转）。 */
+    @Volatile private var lastObservedLinked = false
+
+    /**
+     * 记一次「断开」—— 广播与轮询共用。
+     *
+     * 时刻就是「App 知道断开的这一刻」。深睡时 ACL 广播会迟到几十秒，
+     * 所以这个时刻**不等于真实断开时刻** —— 但也不需要校正：
+     * 是不是「人正在下车」由 [mediaLostMuteActive] 用**因果**判断
+     * （这次断开是不是发生在锁车之前），不靠时间窗口。
+     */
+    private fun noteLinkLost(why: String) {
+        val prev = lastLinkLostAt
+        val now = System.currentTimeMillis()
+        lastLinkLostAt = now
+        if (prev <= 0L || now - prev > 5_000L) {
+            AppLog.add("车机蓝牙：断开（" + AppLog.maskId(carMac()) +
+                "）→ 记为「人正在下车」候选，还要过下面这一关才真拦" +
+                "（锁车之后才收到的断开一律不算）｜来源=$why")
+        }
+    }
+
+    /** 真实查询（无副作用）。[carBtLinked] 是带「断开观测」的外壳。 */
+    @SuppressLint("MissingPermission")
+    private fun queryCarBtLinked(): Boolean {
+        /* ★ sim 虚拟信号（模拟器巡检专用，默认 -1 不干预，见 [SimHooks]）：
+           必须放在最前面 —— 连 mac 校验都不做，否则模拟器上未绑定车机 MAC 时会被下面拦掉。 */
+        when (SimHooks.carLinked()) {
+            1 -> return true
+            0 -> return false
+        }
         val mac = carMac()
         if (mac.isEmpty()) return false
         val ctx = appCtx ?: return false
@@ -537,8 +640,24 @@ object MediaBtProbe {
             diagOnce("noperm", "缺少 BLUETOOTH_CONNECT ⇒ 连接态恒判 false")
             return false
         }
-        // ① ACL 广播缓存 —— 最准，命中就返回，不走 binder。
-        if (aclAddrs.contains(mac)) return true
+        /* ① ACL 广播缓存 —— 保鲜期内直接信，超时就交叉验证。
+           ★ 3.24.74：见 [ACL_CACHE_TRUST_MS]。断开广播丢了时，这一步是**唯一**能纠正的地方：
+              两路设备级查询都说没连 ⇒ 清缓存 + 如实返回 false ⇒ 外层 [carBtLinked]
+              的 `prev && !now` 会立刻 [noteLinkLost]，媒体抑制同一轮解除。 */
+        if (aclAddrs.contains(mac)) {
+            val seenAt = aclAt[mac] ?: 0L
+            val age = if (seenAt > 0L) SystemClock.elapsedRealtime() - seenAt else Long.MAX_VALUE
+            if (age <= ACL_CACHE_TRUST_MS) return true
+            if (deviceLevelLinked(mac) || amRouteHasCar(mac)) {
+                aclAt[mac] = SystemClock.elapsedRealtime()
+                return true
+            }
+            aclAddrs.remove(mac)
+            aclAt.remove(mac)
+            AppLog.add("车机蓝牙：ACL 缓存已超 ${ACL_CACHE_TRUST_MS / 1000}s 且设备级查询为「未连」" +
+                " → 判定断开（断开广播很可能被系统丢了）")
+            return false
+        }
         // ② 设备级 getConnectionState —— 救「启动前就连着 / ACL 广播被吞」。
         if (deviceLevelLinked(mac)) return true
         // ③ AudioManager 路由表 —— 最后兜底。
@@ -682,15 +801,74 @@ object MediaBtProbe {
     /** [ms] 毫秒内媒体蓝牙是否刚断开过。0/负数 ⇒ 恒 false。 */
     fun linkLostWithin(ms: Long): Boolean {
         if (ms <= 0L) return false
+        /* ★ sim：伪造「X 毫秒前断开」（-1 不干预）。 */
+        val simAgo = SimHooks.linkLostAgoMs()
+        if (simAgo >= 0L) return simAgo <= ms
         val t = lastLinkLostAt
         return t > 0L && System.currentTimeMillis() - t <= ms
     }
 
     /** 距上一次媒体蓝牙断开过去了多少毫秒；从没断开过返回 -1。 */
     fun linkLostAgoMs(): Long {
+        /* ★ sim：伪造断开时刻（≥0 = 距今 X ms；-1 不干预）。 */
+        val simAgo = SimHooks.linkLostAgoMs()
+        if (simAgo >= 0L) return simAgo
         val t = lastLinkLostAt
         return if (t <= 0L) -1L else System.currentTimeMillis() - t
     }
+
+    /**
+     * ★★★ 3.24.44（用户 2026-11-19 21:11:16 现场）：**这条闸此刻该不该生效。**
+     *
+     * 语义没变（3.21.82）：媒体蓝牙刚断开 = 人正在下车，10 秒内不自动解锁、不布防拉门。
+     *
+     * ★★★ 3.24.45（用户同晚追问「APP 都锁车熄火了，你为什么还要临时下车呢？」）：
+     *   **判据改成因果关系，不再加任何时间窗口。**
+     *
+     *   车都已经锁好、熄火了，人当然已经下完车 —— 这时还收到「断开」，只有两种可能：
+     *     · 广播迟到（深睡时 ACL_DISCONNECTED 会被系统排队几十秒才投递）；
+     *     · 链路缓存抖了一下。
+     *   两者都不是「人正在下车」。
+     *
+     *   ⇒ **这次的「断开」是在锁车成功之后才被记到的 ⇒ 一律不算下车事件。**
+     *     熄火下车时，断开一定发生在锁车**之前**（熄火→断蓝牙→人下车→锁车），
+     *     所以「断开早于锁车」就是「人确实在往下走」的因果证据；
+     *     反过来，锁完车之后才冒出来的断开，只能是迟到或抖动。
+     *
+     * @return true = 按「人正在下车」处理（拦自动解锁 / 布防）
+     */
+    fun mediaLostMuteActive(ms: Long): Boolean {
+        if (!linkLostWithin(ms)) return false
+        /* 「上次锁车」只有在**锁车之后没再解锁过**时才能用来判因果。
+           反例（必须拦住）：早上锁车走人 → 晚上回来解锁上车 → 车内熄火断蓝牙，
+           这次断开同样「晚于锁车」，但它恰恰是「人在车里／正在下车」。
+           ⇒ 锁车之后又解锁过 ⇒ 上一次锁车已经作废，不拿它判因果。 */
+        val lockAt = com.qinl.car.pub.ActionFeedback.lastLockOkAt
+        val unlockAt = com.qinl.car.pub.ActionFeedback.lastUnlockOkAt
+        if (unlockAt > lockAt) return true
+        /* 本进程没锁过车（用户自己用钥匙锁 / 没让 App 锁 / 进程刚重启）⇒ 无法判因果，
+           保守按闸生效。 */
+        if (lockAt <= 0L) return true
+        val lostAt = System.currentTimeMillis() - linkLostAgoMs().coerceAtLeast(0L)
+        if (lostAt > lockAt) {
+            val after = (lostAt - lockAt) / 1000
+            AppLog.add("媒体蓝牙断开闸 → 不算下车：这条「断开」是在锁车 ${after}s 之后才记到的 —— " +
+                "熄火下车时断开一定在锁车之前，晚于锁车只能是广播迟到或缓存抖动 → 照常判定")
+            return false
+        }
+        return true
+    }
+
+    /**
+     * ★★★ 3.24.44（用户 2026-11-19 21:11:16 现场）：这条闸**没有「锁车多久」的前提**。
+     *
+     * 一开始以为是「人走近时车机蓝牙迎宾重连又掉」，被用户一句
+     * 「熄火车机蓝牙会掉啊，怎么可能会连接呀？」直接否掉 —— 车主实测铁律是
+     * **一熄火媒体蓝牙立刻就断，之后不会自己连回来**。真相是
+     * **ACTION_ACL_DISCONNECTED 广播被系统排队到 21:11:06 才投递**（深睡/省电策略下
+     * ACL 广播延迟几十秒是常态），而旧代码把「广播送达」当成了「刚刚断开」。
+     * ⇒ 治本在 [noteLinkLost] 的时刻口径，不在加场景前提。
+     */
 
     /** 带缓存的连接态 —— 不查 binder；未初始化时先同步查一次。 */
     fun mediaLinkedCached(): Boolean {
@@ -738,9 +916,15 @@ object MediaBtProbe {
                 val addr = try { dev?.address?.uppercase() } catch (_: Throwable) { null } ?: return
 
                 // ① ACL 缓存维护 —— 不看是不是车机，全部记着（判据要用它做快速命中）。
+                //    ★ 3.24.74：必须同时记时刻，否则缓存永不过期（见 ACL_CACHE_TRUST_MS）。
                 if (isAcl) {
-                    if (a == BluetoothDevice.ACTION_ACL_CONNECTED) aclAddrs.add(addr)
-                    else aclAddrs.remove(addr)
+                    if (a == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                        aclAddrs.add(addr)
+                        aclAt[addr] = SystemClock.elapsedRealtime()
+                    } else {
+                        aclAddrs.remove(addr)
+                        aclAt.remove(addr)
+                    }
                 }
 
                 val mac = carMac()
@@ -749,13 +933,11 @@ object MediaBtProbe {
                    profile 断开（A2DP 断了但 ACL 还在）不代表人走了 ——
                    车机常把 A2DP 断掉却保持通话链路，拿它压 10 秒不解锁会造成"站着不动解不开"。 */
                 if (a == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
-                    val prev = lastLinkLostAt
-                    lastLinkLostAt = System.currentTimeMillis()
-                    // 5 秒内重复的断开广播只留一条日志
-                    if (prev <= 0L || System.currentTimeMillis() - prev > 5_000L) {
-                        AppLog.add("车机蓝牙：ACL 链路已断开（" + AppLog.maskId(mac) +
-                            "）→ 记为「人正在下车」，10 秒内不自动解锁、不布防拉门启动")
-                    }
+                    // ★ 3.24.43：统一走 noteLinkLost（与轮询路径同一枚时间戳、同一条日志节流）
+                    // ★ 3.24.44：**广播到达 ≠ 断开发生**。深睡时 DISCONNECTED 会排队几十秒才投递，
+                    //   所以这里也不传「现在」，由 noteLinkLost 按「最后一次见到连着」算。
+                    noteLinkLost("ACL 广播")
+                    lastObservedLinked = false
                 }
                 val before = linkCache
                 refreshLink()

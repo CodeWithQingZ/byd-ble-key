@@ -18,6 +18,7 @@ import com.qinl.car.pub.AdvancedConfig
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CarStateGate
 import com.qinl.car.pub.CredentialManager
+import com.qinl.car.pub.SimHooks
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -168,6 +169,39 @@ object BleDirectSession {
      */
     private const val ALIVE_REPLY_TIMEOUT_MS = ALIVE_POLL_MS + 2_000L
 
+    /**
+     * ★★★ 3.24.69：**空闲兜底保活**（用户 2026-11-21「为什么他认证了还能被踢掉？」）。
+     *
+     * ## 病根（蓝牙断联-20261120-230041 硬证据）
+     *   这台车机认证通过后有 **~10 秒空闲墙**：10 秒内没收到手机任何一帧 ATT 事务，
+     *   它自己**停发空包** ⇒ 手机侧控制器报 supervision timeout ⇒ `✗ 断开（status=8）`。
+     *   而 3.16.75「纯被动收」把 `ble.ccrPollMs` 默认设 0，认证后我方一帧业务帧都不发，
+     *   只剩 6 秒一次的 2a00 读；这台车机的 2a00 时灵时不灵（自定义认证不走 BLE 配对，
+     *   ATT 层是未加密的，多数车机对未加密的 2a00 读直接丢弃、连 error 都不回）。
+     *   ⇒ 读不回 = 车机 10 秒真空 = 必断。
+     *
+     *   包里 5 次断链是同一个节拍（全是认证通过后 11s、全都没有保活读回调）：
+     *     21:04:43→21:04:51｜21:04:57→21:05:05｜21:05:32→21:05:40｜
+     *     21:05:46→21:05:54｜21:06:00→21:06:08
+     *   对照组（活下来的）：
+     *     21:06:14 认证、21:06:17 探针 status=0 → 活 150s；
+     *     21:11:37 认证、21:11:40 探针 status=0 → 活 108s。
+     *
+     * ## 口径
+     *   距「上一次链路证据」≥ [IDLE_KEEPALIVE_MS] 时补一帧 op=0x01 车况查询
+     *   （车机必回 0x2b 通用应答，**有回执就等于链路活**，比读 2a00 可靠）。
+     *   · 证据 = [lastAttAt]（收到下行帧 / ATT 读回调）与 [lastIdleKaAt]（本兜底上次发帧）取大者；
+     *   · 探针正常时 6s 一读会不断刷新 [lastAttAt] ⇒ 永远到不了 7.5s ⇒ **一帧都不多发**，
+     *     不破坏 3.16.75 的省电定案；
+     *   · 车机主动推帧 / 有控车回执 ⇒ 同样刷新 ⇒ 不发；
+     *   · 真死链（查询也没回执）⇒ 每 7.5s 一帧，由 [ALIVE_REPLY_TIMEOUT_MS] 在途超时判死，
+     *     下条连接重新计。
+     */
+    private const val IDLE_KEEPALIVE_MS = 7_500L
+
+    /** 空闲兜底保活的检查节拍。2s 粒度 ⇒ 最晚 9.5s 前必有一帧，压在 10s 墙之内。 */
+    private const val IDLE_KEEPALIVE_TICK_MS = 2_000L
+
     /** 存活检查节拍。比 [ALIVE_REPLY_TIMEOUT_MS] 短得多 ⇒ 判死延迟由超时决定，不由节拍决定。 */
     private const val LIVENESS_TICK_MS = 2_000L
 
@@ -301,8 +335,51 @@ object BleDirectSession {
      * ★★★ 3.21.20：**12s → 5s**。autoConnect=false 的主动连接必有结果：车在范围
      * 1~2 秒就 status=0，不在范围/被拒 1~3 秒就 133。5 秒已经给了近两倍余量；
      * 再长就等于让"到车边按了门把手"多等 7 秒。
+     *
+     * ★★★ 3.24.39（用户 2026-11-19「**假如车辆 15 秒或者 30 秒广播一次，在没有广播的这个
+     *   时间直连是连接不上的吗？…… 那不是 18 秒就够了吗**」，diag-20261119-074305）：
+     *   **5 秒是错的，而且会自己把自己锁死。**
+     *
+     *   机理：`connectGatt(autoConnect=false)` 发出去后，控制器进入 initiating 态，
+     *   **必须等车机下一次可连接广播事件**才能发 CONNECT_IND 完成握手。车机待机广播
+     *   15 秒一帧 ⇒ 我们需要在 initiating 态里等最多 ~15 秒。而这里 5 秒就判"挂死"，
+     *   走 [rebuildClient] → `closeGatt()` + 新建 connectGatt —— 等于**每 5 秒把
+     *   一次正在进行的握手掐掉重来**，永远撞不到那个广播事件上（现场：1460 次重建 /
+     *   0 次成功，最后那次连上是车机切进 2.4Hz 活跃广播之后）。
+     *
+     *   取 32 秒 = 车机最慢待机广播 15s × 2 + 余量。依据：
+     *     · 待机广播实测 15s/帧（`mfr={}` 模式，vivo 887 现场），30s/帧的车机也存在；
+     *     · Android 蓝牙栈自己的 BTA_GATTC_CONN_TIMEOUT 是 30s，32s 让我们**永远晚于**
+     *       系统先给出 133 —— 挂死判据只在系统真的不吭声时才生效，不与正常超时抢跑；
+     *     · 代价只有一个：车真的不在范围时，一次白等从 5s 变成 ~30s。而主动连接
+     *       **在范围内随时会成功**（请求一直挂着），所以这不是"晚连上"，是"更早连上"。
+     *   ⚠ 别再往回调小：小于车机广播间隔的任何值都会重新变成"自己掐自己"。
      */
-    private const val CONNECT_HANG_MS = 5_000L
+    private const val CONNECT_HANG_MS = 32_000L
+
+    /**
+     * ★★★ 3.24.39（用户 2026-11-19「**运动判定停止 1 分钟后，不建立直连和扫描**」）：
+     * **静止闸** —— 运动判据报「已静止 ≥ 60 秒」时，主动建连整个停手。
+     *
+     * 目的：夜里手机搁在床头/桌上不动、车在楼下几十米外，每一次盲连都是
+     * [CONNECT_HANG_MS]=32 秒的控制器 initiating；整夜约 1000 次 ≈ 8 小时射频，
+     * 是这份代码里最大的一笔「静止耗电」。人不动、车不在手边 ⇒ 没有任何理由建连。
+     *
+     * 豁免（任何一条成立都照常连）：
+     *  · 运动判据不可用（[com.qinl.car.pub.MotionGate.stillMs] = -1：没有传感器，
+     *    或本次进程还没收到过任何运动事件）⇒ 完全退回原行为（用户原话「没有运动
+     *    判定的手机按正常来」）；
+     *  · 亮屏 —— 人在看手机，可能马上点控车；
+     *  · [STILL_CAR_FRESH_MS] 内扫到过本车帧 —— 车就在旁边，人坐着不动也照样连；
+     *  · [nudgeReconnect] / [warmUpForLockChain] 开的放行窗（发指令、锁车链预热）。
+     */
+    private const val STILL_BLOCK_MS = 60_000L
+
+    /** 静止闸的「车在旁边」保护窗：这段时间内扫到过本车 ⇒ 不拦（见 [STILL_BLOCK_MS]）。 */
+    private const val STILL_CAR_FRESH_MS = 30_000L
+
+    /** 用户/外部显式催连后的放行窗（发指令、锁车链预热、运动唤醒、亮屏）。 */
+    private const val STILL_BYPASS_MS = 120_000L
 
     /**
      * ★★★ 3.21.20：**「车还在射频范围」的有效期**。
@@ -471,6 +548,22 @@ object BleDirectSession {
     private const val SEND_GAP_MS = 260L
 
     /**
+     * ★★★ 3.24.75：**认证帧被栈拒收时的补发节奏**（见 [startAuth] 里的写队列）。
+     *
+     * 为什么认证这条链必须补：控车帧有 [writeFrame] 的重试保险丝，认证帧以前什么都没有 ——
+     * `g.writeCharacteristic()` 返回 false 就按"已发出"往下走。而唤醒① 是在
+     * `writeDescriptor(CCCD)` 之后同一个调用栈里发的，那一笔操作没回来之前
+     * Android 框架的 `mDeviceBusy` 恒为 true ⇒ **唤醒① 每一轮都被丢掉**。
+     * 车机少叫一嗓子就不进「等版本帧」那一格，于是一个字节都不回（PLATE_0011 连六次超时）。
+     *
+     * 40ms 一拍：一次连接事件量级，足够等到 `onDescriptorWrite` / `onCharacteristicWrite` 回来；
+     * 25 拍 = 1 秒上限，比 [STEP_LEGACY_SLOW_MS] 短，不会把整轮认证拖长。
+     */
+    private const val AUTH_WRITE_RETRY_MS = 40L
+    private const val AUTH_WRITE_MAX_TRIES = 25
+    private const val AUTH_WRITE_GAP_MS = 20L
+
+    /**
      * ★★★ 3.20.75 补丁（用户 2026-11-01「锁车不熄火」）——**写帧被栈拒收时重试**。
      *
      * ## 现场（diag-20261101-111418，11:12:15）
@@ -485,8 +578,14 @@ object BleDirectSession {
      * 原来 `writeFrame` 一次失败就 return，`SEND_GAP_MS` 又在写**之后**，于是保险丝等于没接。
      *
      * ⇒ 失败就等 [WRITE_RETRY_GAP_MS] 再试，最多 [WRITE_RETRY_MAX] 次。实测通道约 300ms 恢复。
+     * ★★★ 3.24.34（用户「你都知道他失败了，为什么不退避等待发送？」）：
+     *   3 次（累计 ~630ms）在现场不够 —— 弱信号下通道占用能到 600ms+，重试耗尽就把帧扔了，
+     *   联动链只剩云端复核兜底（要再等 21s）。改成 **5 次、退避 90/180/360/720/720**
+     *   （累计 ~2.07s）：write=false 是栈拒收（队列忙），多等是有用的 —— 通道放开就写进去了。
+     *   ⚠ 真死链路（车机收不到包、回调永不来）不靠加次数救 —— 那种场景由
+     *     [BleLinkage] 的「整链 0 回执 → 快速云端补发」（3.24.34 新增）接手。
      */
-    private const val WRITE_RETRY_MAX = 3
+    private const val WRITE_RETRY_MAX = 5
     private const val WRITE_RETRY_GAP_MS = 90L
 
     /** 两笔写之间至少隔这么久（写通道空闲门）。覆盖上一帧还在空口重传的窗口。 */
@@ -650,6 +749,17 @@ object BleDirectSession {
     /** 上一次 ATT 读回调的 status（只在变化时打日志）。 */
     @Volatile private var lastAttStatus = Int.MIN_VALUE
 
+    // ── ★★★ 3.24.69：空闲兜底保活（见 [IDLE_KEEPALIVE_MS]）──────────────────
+
+    /** 本兜底上一次"补发查询"的时刻（0 = 这条连接还没补过）。 */
+    @Volatile private var lastIdleKaAt: Long = 0L
+
+    /** 本兜底上一次打日志的时刻 —— 帧照发，日志每 60s 最多一行，防诊断包被刷爆。 */
+    @Volatile private var lastIdleKaLogAt: Long = 0L
+
+    /** 本兜底累计补发帧数（每连接清零，只用于日志）。 */
+    @Volatile private var idleKaCount: Int = 0
+
     // ── ★★★ 3.20.24：探针心跳（用户 2026-10-26「探针打印不能影响用户」）──────
     //
     // 3.20.23 的探针只在"首次确认"和"status 变化"时打日志 ⇒ 一整条连接只有 1 行。
@@ -787,6 +897,12 @@ object BleDirectSession {
 
     /** 屏幕当前是否亮着。由 BleScanService 的 SCREEN_ON/OFF 广播维护；默认 true（乐观）。 */
     @Volatile private var screenOn: Boolean = true
+
+    /** ★ 3.24.39：静止闸放行窗截止时刻（见 [STILL_BLOCK_MS]）。 */
+    @Volatile private var stillBypassUntil: Long = 0L
+
+    /** ★ 3.24.39：「静止中不建连」的日志限频（5 分钟一条，别在夜里刷爆日志和 relay）。 */
+    @Volatile private var lastStillBlockLogAt: Long = 0L
 
     /** 连续"建连零回调"次数（收到任何回调 / 进 LIVE 即清零）。用来判"控制器已经不理我们了"。 */
     @Volatile private var zeroStreak: Int = 0
@@ -943,6 +1059,19 @@ object BleDirectSession {
      *   主动连接（autoConnect=false）失败会在 1~2 秒内给出回调（status=133 / 超时），
      *   不会像托管连接那样干等 —— 所以「多试几次」的代价是可控的。
      */
+    /**
+     * ★★★ 3.24.39：**这次主动建连该不该被静止闸拦下**（判据见 [STILL_BLOCK_MS]）。
+     * 返回 true = 拦（不建连）。
+     */
+    private fun stillGateBlocked(nowMs: Long): Boolean {
+        if (nowMs < stillBypassUntil) return false          // 用户/外部动作刚催过 ⇒ 放行
+        val stillMs = try { com.qinl.car.pub.MotionGate.stillMs() } catch (_: Throwable) { -1L }
+        if (stillMs < STILL_BLOCK_MS) return false          // -1 = 没有运动判定 ⇒ 不拦
+        if (screenOn) return false                          // 亮屏 = 人可能马上要控车
+        if (lastCarSeenAt > 0L && nowMs - lastCarSeenAt <= STILL_CAR_FRESH_MS) return false
+        return true
+    }
+
     private fun shouldTryConnect(nowMs: Long): Boolean {
         if (lastBlindTryAt <= 0L) return true   // 冷启动 / 从来没试过 ⇒ 直接给机会
         return nowMs - lastBlindTryAt >= blindRetryGapMs()
@@ -1015,6 +1144,48 @@ object BleDirectSession {
         private set
 
     /**
+     * ★★★ 3.24.42（用户 2026-11-19「能不能判断认证成功还是认证失败？」）：
+     *   **认证判决本身就是一个明确事实** —— [BleAuthSession] 回调 `ok=true/false` + detail，
+     *   本类据此要么 `setPhase(LIVE)`（成功），要么走失败分支（失败）。不是靠超时猜。
+     *
+     *   这里把判决**发布**出来，供 [awaitLiveForSend] 当场消费：
+     *     · seq 每次判决 +1（等待方只看"有没有新判决"，不怕读旧值）；
+     *     · hard=true = 凭据/钥匙本身不对，重试必然还是错（见 [isHardAuthFail]）；
+     *     · hard=false = 丢帧/时序类，链路自己会重跑，值得继续等。
+     */
+    @Volatile private var authVerdictSeq: Int = 0
+    @Volatile private var authVerdictHard: Boolean = false
+    @Volatile private var authVerdictDetail: String = ""
+
+    /**
+     * 这条失败是不是**重试也没用**的硬失败。
+     *
+     * 判据只认 [BleAuthSession] 里实际会产出的 detail 文案（不猜、不兜底成"硬"）：
+     *   · `全部被车机拒签` / `钥匙未激活` / `缺 phone/pwd` / 造帧失败 —— 凭据或本机环境问题；
+     *   · `isUserInfoAuthPass=40` **且只有唯一 uid 候选** —— 凭据里压根没有车主号，换号也换不出来；
+     *     还有别的候选时算软失败（本类会自动换下一个号再试）。
+     * 其余（`超时…无车机应答`、`随机数交换失败`、`KA 应答解析失败`、`版本号 ver=`）
+     * 一律算软失败 —— 这些现场都是丢帧，同连接重跑就能救回来。
+     */
+    private fun isHardAuthFail(detail: String): Boolean {
+        if (detail.isBlank()) return false
+        if (detail.contains("无车机应答") || detail.contains("超时")) return false
+        if (detail.contains("全部被车机拒签")) return true
+        if (detail.contains("全部被车机拒绝")) return true
+        if (detail.contains("钥匙未激活")) return true
+        if (detail.contains("缺 phone/pwd")) return true
+        if (detail.contains("没造出认证帧")) return true
+        if (detail.contains("Frame null")) return true
+        if (detail.startsWith("create")) return true
+        if (detail.contains("isUserInfoAuthPass=")) {
+            // 还有候选就交给轮换逻辑（软）；只剩一个候选 ⇒ 号本身不对，等也没用
+            val n = runCatching { LegacyBleFrames.uidCandidates().size }.getOrDefault(1)
+            return n <= 1
+        }
+        return false
+    }
+
+    /**
      * ★★★ 3.16.89：**本次连接内是否已完成过认证**（连上时清、认证成功时置）。
      *
      * 用途只有一个：给「收到 notify」这条**活链路证据**做门控 ——
@@ -1049,6 +1220,14 @@ object BleDirectSession {
     /** 是否已从磁盘读过 [legacyUidIdx]（只读一次，之后以内存值 + 成功落盘为准）。 */
     @Volatile private var legacyUidIdxLoaded: Boolean = false
 
+    /**
+     * ★ 3.24.75：上一次弹「补填车主手机号」的时刻。
+     *
+     * 车机拒号（code=40）之后，重连循环会**每隔几秒**再撞一次同样的 40；
+     * 不节流就会把弹层反复糊到用户脸上、把日志刷满。10 分钟一次足够。
+     */
+    @Volatile private var lastOwnerPhonePromptAt: Long = 0L
+
     /** 本次认证是否走 DK 新钥匙（老钥匙才需要 uid11，落盘同位只在老钥匙路径做）。 */
     @Volatile private var authUsesNewKey: Boolean = false
 
@@ -1078,6 +1257,16 @@ object BleDirectSession {
     @Volatile var lastCarConditionAt: Long = 0L
         private set
 
+    /**
+     * ★ sim（模拟器巡检专用，见 [com.qinl.car.pub.SimHooks]）：伪造一份「直连会话刚收到 0x3D」。
+     *   只允许 WebBridge.simCondition 调用 —— 真实链路里这个缓存由收帧处（4224 行）自己更新。
+     */
+    @JvmStatic
+    fun simInjectCondition(st: CarConditionStatus, now: Long) {
+        lastCarCondition = st
+        lastCarConditionAt = now
+    }
+
     // ── 认证 / 收帧 ──
     private var authSession: BleAuthSession? = null
     private var frameAssembler = BleFrameAssembler()
@@ -1094,11 +1283,35 @@ object BleDirectSession {
     private val cmdBusy = AtomicBoolean(false)
 
     /**
+     * ★★★ 3.24.28（用户 2026-11-18 截图：解锁就上电报「上一条控车指令还在写帧」）：
+     * 控车链路是否正忙（占着 [cmdBusy]）。
+     *
+     * 为什么要对外暴露：[sendCommandNoWait] 写帧成功后还要
+     * `delay(gapMs)`（260ms）才在 finally 里释放。而「解锁即上电」的调用点
+     * 恰好在解锁帧刚写出就执行 ⇒ 上电帧必撞 busy 必失败。
+     * 调用方拿到 true 就延后重试，而不是硬撞。
+     */
+    fun isCtrlBusy(): Boolean = cmdBusy.get()
+
+    /**
      * ★ 3.20.75 补丁：上一笔**成功**写出的时刻（`System.currentTimeMillis`）。
      *   用于写通道空闲门（见 [WRITE_IDLE_MS]）—— 控车帧只有在距上一笔满 [WRITE_IDLE_MS] 才写，
      *   根治「上一帧还占着 GATT 就写下一帧」。
      */
     @Volatile private var lastWriteAt = 0L
+
+    /**
+     * ★★★ 3.24.34（用户 2026-11-18 diag-20261118-212109「不能自动锁车」）：
+     * 最近一次收到**车机控车回执（0x24）**的时刻。联动链用它判「整链期间车机有没有吭过声」：
+     * 链跑完全程 0 回执 = 链路半死（连接还挂着、RSSI 是本地读数、但空口早就送不出包），
+     * 复核不再走 3/6/10/15/21s 全程退避，3s 首采没确认就立即云端补发。
+     * 现场：21:18:50 三帧写出全无回执，2 秒后 status=8 断开；云端复核等满 21s 才补发。
+     */
+    @Volatile var lastCtrlAckAt: Long = 0L
+        private set
+
+    /** t0 之后有没有收到过任何控车回执（见 [lastCtrlAckAt]）。 */
+    fun ctrlAckSince(t0: Long): Boolean = lastCtrlAckAt > t0
 
     /* ══════════════════════════════════════════════════════════════════════
        ★★★ 3.23.93（用户 2026-11-16 诊断包 diag-20261115-143346）
@@ -1236,14 +1449,19 @@ object BleDirectSession {
        版本帧超时 36 次只成功 1 次；diag-20261106-120111：304 次只成功 7 次）。
        而换一条新连接（车机重新走一遍唤醒）成功率明显更高。
 
-       所以连续 2 轮版本帧没应答 ⇒ 不再同连接重跑，直接断开重建。
+       所以【3.24.15 起：1 轮】版本帧首次没应答就不再同连接重跑，直接断开重建。
+       ★ 依据（PLATE_0032 / 3.24.02 六百行）：304 次版本帧超时只换来 90 次开始 / 18 次通过，
+         同连接重跑那一轮几乎全废，纯粹白占 1.6s × N，解锁被拖成「罚站」。
+         原厂 so 的节奏是「醒够了再发」（唤醒①→② 200ms），不是「发不动就在原地多喊几遍」。
        认证成功 / 换客户端 一律清零（见 [onAuthSucceeded] 与 [openGatt] 的复位处）。 */
     @Volatile private var legacyVerTimeoutStreak: Int = 0
-    private val legacyVerTimeoutMax: Int = 2
+    private val legacyVerTimeoutMax: Int = 1
 
     // ── 定时任务 ──
     private var pollTask: Runnable? = null
     private var aliveTask: Runnable? = null
+    /** ★ 3.24.69：空闲兜底保活任务（见 [IDLE_KEEPALIVE_MS]）。 */
+    private var idleKaTask: Runnable? = null
     private var hangTask: Runnable? = null
     private var ccrPollTask: Runnable? = null
     private var reconnectTask: Runnable? = null
@@ -1279,6 +1497,86 @@ object BleDirectSession {
     fun isRunning(): Boolean = enabled && (
         phase == Phase.CONNECTING || phase == Phase.DISCOVERING || phase == Phase.AUTHING
         )
+
+    /**
+     * ★★★ 3.24.42（用户 2026-11-19「认证成没成功，我们自己不知道吗？等认证成功之后再发」）：
+     *   **按认证状态等，不是拍时间阶梯。**
+     *
+     *   链路自己会告诉我们结果 —— **认证成功/失败都是明确事实**（[BleAuthSession] 回调
+     *   `ok` + detail），这里直接消费 [authVerdictSeq] 发布的判决：
+     *     · [Phase.LIVE]（= 认证回调 ok=true 后 setPhase）→ 立刻可发；
+     *     · 判决 hard（[isHardAuthFail]：凭据/钥匙本身不对）→ 当场放弃，让调用方转云端；
+     *     · 判决 soft（`…超时…无车机应答` 这类丢帧）→ 链路自己会同连接重跑，继续等；
+     *     · [Phase.AUTHING]/[CONNECTING]/[DISCOVERING] = 还在推 → 继续等；
+     *     · 车机把会话拉黑（`lastSessionRevokedAt` 更新）→ 不等了；
+     *     · `authFailStreak >= 6` 且已退回 WAIT_RETRY = 软失败也耗尽了 → 不等了；
+     *     · 未运行 / 蓝牙关 / IDLE 超 3s 宽限 → 不等了。
+     *
+     *   [maxMs] 只是安全绳（正常靠上面的状态退出），防止极端情况无限挂住调用方。
+     *
+     *   ⚠ 只在**手动**路径调用。自动解锁/联动链/门把手仍用固定 6s：
+     *     它们等不到就该立刻转云端，多等等于把自动解锁拖死。
+     */
+    suspend fun awaitLiveForSend(maxMs: Long = MANUAL_AUTH_WAIT_MAX_MS): Boolean {
+        if (isLive()) return true
+        if (!enabled || btOff) return false
+        val t0 = System.currentTimeMillis()
+        val rev0 = lastSessionRevokedAt
+        var seenVerdict = authVerdictSeq
+        nudgeReconnect("手动指令：等认证完成")
+        var lastNudgeAt = System.currentTimeMillis()
+        while (System.currentTimeMillis() - t0 < maxMs) {
+            if (isLive()) return true
+            if (!enabled || btOff) return false
+            if (lastSessionRevokedAt > rev0) {
+                AppLog.add("[直连] 等认证期间车机明确拒绝（SessionRevoked）→ 不再等，让调用方转云端")
+                return false
+            }
+            // ★ 3.24.42：**直接消费认证判决** —— 成功/失败都由 BleAuthSession 明确给出，
+            //   不靠秒表也不靠猜。硬失败当场走人；软失败（丢帧）继续等它同连接重跑。
+            if (authVerdictSeq != seenVerdict) {
+                seenVerdict = authVerdictSeq
+                if (phase == Phase.LIVE) return true
+                if (authVerdictHard) {
+                    AppLog.add("[直连] 等认证中止：车机明确判失败（${authVerdictDetail}）→ 重试也没用，让调用方转云端")
+                    return false
+                }
+                AppLog.add("[直连] 认证这一轮失败（${authVerdictDetail}）→ 属丢帧类，链路正在重跑，继续等")
+            }
+            when (phase) {
+                // ★ 3.24.42：IDLE = 让路中/已停用。给 3 秒宽限 —— nudgeReconnect 走 handler.post，
+                //   首轮检查时 connect 可能还没落地；真·停滞（让路期）3 秒内必然仍是 IDLE。
+                Phase.IDLE -> if (System.currentTimeMillis() - t0 > 3_000L) {
+                    AppLog.add("[直连] 等认证中止：链路处于 IDLE（让路/未启用），催连 3s 无反应 → 转云端")
+                    return false
+                }
+                Phase.WAIT_RETRY -> {
+                    // 静默保持 6 轮也救不回来 ⇒ 链路已判废，再等只是空耗
+                    if (authFailStreak >= 6) {
+                        AppLog.add("[直连] 等认证中止：连续失败 ${authFailStreak} 次、静默保持已耗尽 → 转云端")
+                        return false
+                    }
+                    // 普通断线重连：把退避掐掉，让它立刻重来（人就在车边，没必要等退避闹钟）
+                    val now = System.currentTimeMillis()
+                    if (now - lastNudgeAt >= 5_000L) {
+                        lastNudgeAt = now
+                        nudgeReconnect("手动指令：断线重连中，催一把")
+                    }
+                }
+                else -> {}
+            }
+            kotlinx.coroutines.delay(120L)
+        }
+        AppLog.add("[直连] 等认证超过 ${maxMs / 1000}s 安全上限 → 放弃（${statusText()}）")
+        return isLive()
+    }
+
+    /**
+     * ★★★ 3.24.42（用户 2026-11-19「蓝牙长连接未就绪（连接中…）· 6.1s」）：
+     *   手动指令等认证的**安全绳**：正常靠 [awaitLiveForSend] 里的状态退出，
+     *   这个上限只防"状态一直不落地"的极端情况（静默保持本身 6 轮 ≈ 30s）。
+     */
+    private const val MANUAL_AUTH_WAIT_MAX_MS = 45_000L
 
     /**
      * 已认证、可以直发控车帧（= 官方 `channelNote()` 里的「蓝牙控车就绪（已认证）」）。
@@ -1674,6 +1972,8 @@ object BleDirectSession {
      */
     fun nudgeReconnect(reason: String) {
         if (!enabled) return
+        // ★ 3.24.39：显式催连 = 用户/系统级动作（发指令、亮屏、运动唤醒）⇒ 静止闸放行 2 分钟
+        stillBypassUntil = System.currentTimeMillis() + STILL_BYPASS_MS
         try {
             handler.post {
                 if (!enabled) return@post
@@ -1776,6 +2076,8 @@ object BleDirectSession {
         val now = System.currentTimeMillis()
         if (now - lastWarmAt < WARM_GAP_MS) return false
         lastWarmAt = now
+        // ★ 3.24.39：锁车链要跑 = 人车就在一处 ⇒ 静止闸放行（否则屏灭+静止时这条链白预热）
+        stillBypassUntil = now + STILL_BYPASS_MS
         try {
             handler.post {
                 if (!enabled) return@post
@@ -2162,6 +2464,26 @@ object BleDirectSession {
         confirm: Boolean = true,
         payload8: ByteArray? = null,
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        /* ★★★ sim 虚拟写帧（模拟器巡检专用，见 [SimHooks]）：0=真实；1=假成功；2=假失败。
+           放在 isLive 之前 —— 模拟器上长连接永远起不来，不 here 直接拦死的话
+           解锁/锁车/上电整条执行链（含 onUnlockSent 的 isCtrlBusy 等待）都到不了。
+           cmdBusy 照常 compareAndSet → finally 释放 ⇒ busy 碰撞/等待照常发生。 */
+        val simFo = SimHooks.frameOk()
+        if (simFo != 0) {
+            if (!cmdBusy.compareAndSet(false, true)) {
+                return@withContext Result.failure(IllegalStateException("上一条控车指令还在写帧，稍后再发"))
+            }
+            try {
+                val d = SimHooks.frameDelayMs()
+                if (d > 0) delay(d)
+                AppLog.add("[直连] (sim) 模拟控车帧 cmd=0x%02x → %s".format(
+                    cmdCode and 0xFF, if (simFo == 1) "成功" else "失败"))
+                if (simFo == 1) return@withContext Result.success(Unit)
+                return@withContext Result.failure(Exception("(sim) 模拟写帧失败"))
+            } finally {
+                cmdBusy.set(false)
+            }
+        }
         if (!isLive()) {
             return@withContext Result.failure(IllegalStateException("直连未就绪（${phase}）"))
         }
@@ -2186,6 +2508,7 @@ object BleDirectSession {
                     )
             )
             // ★ 3.20.75 补丁：联动链中间步（熄火/关窗）全部走可重试路径 —— 这正是 11:12:15 丢帧的那条
+            val writeAt = System.currentTimeMillis()   // ★ 3.24.43：回填用「写帧起点」
             val wrote = writeFrame(fr, "控车帧(不等回执)", retryable = true)
             if (!wrote) {
                 return@withContext Result.failure(
@@ -2195,7 +2518,7 @@ object BleDirectSession {
             // ★★★ 3.21.48：写成功之后挂一个**后台**观察窗（不阻塞、不改返回、不动首发时序）。
             //   正常路径：这里只是起一个协程，`delay(gapMs)` 照旧 ⇒ 调用方耗时零变化。
             //   失败路径：1.2s 无回执 → onPostConfirmMiss → 自学习 + 补发。
-            if (confirm) armPostConfirm(cmdCode)
+            if (confirm) armPostConfirm(cmdCode, writeAt)
             if (gapMs > 0) delay(gapMs)
             Result.success(Unit)
         } catch (t: Throwable) {
@@ -2214,12 +2537,24 @@ object BleDirectSession {
      *
      * 1.2s 内 [onCtrlReply] 把结果投进 [confirmDeferred]；到点没投就判"车机没受理"。
      */
-    private fun armPostConfirm(cmd: Int) {
+    private fun armPostConfirm(cmd: Int, since: Long) {
         val d = CompletableDeferred<Int>()
         val t0 = System.currentTimeMillis()
         confirmCmd = cmd
         confirmAt = t0
         confirmDeferred = d
+        /* ★★★ 3.24.43（用户 2026-11-19 diag-20261119-173500「熄火后直接解锁了」）：
+           **回执可能比布防先到。** 本窗在 [writeFrame] 之后才挂，而写帧是异步的、
+           车机回包可能比 IO 协程恢复更快 —— 那一刻 [deliverConfirm] 找不到 deferred，
+           回执被丢掉，3 秒后反而判「车机无回执 → 判定未执行」→ 同连接重认证 → **补发同一条指令**。
+           现场：17:32:26 解锁已回收执（回显=0x05 结果=1），17:32:29 判未执行，17:32:31 又解了一次。
+           ⇒ 布防时回填：写帧开始之后登记过的成功回执，直接当命中，不再等。 */
+        val okAt = ackOkAt[cmd] ?: 0L
+        if (okAt > 0L && okAt >= since) {
+            d.complete(1)
+            AppLog.add("[直连] ⟲ cmd=0x%02x 的回执比观察窗更早到（%dms 前）→ 直接判受理，不补发"
+                .format(cmd, System.currentTimeMillis() - okAt))
+        }
         // ★ 3.21.81：给启动/熄火自学习留「动作前」车况快照（只读内存长记忆，不做云请求）
         val beforeSnap = try { CarStateGate.engineOffMemo() } catch (_: Throwable) { null }
         confirmEngineOffBefore = beforeSnap
@@ -2301,6 +2636,32 @@ object BleDirectSession {
            这里不再重复查（同一个动作查两遍只会让链路日志更乱）。 */
         // ★ 3.21.81：把「写出去了但车机不受理」补给启动/熄火自学习（只对不支持 0x3D 的车生效）
         notePowerLearnIfUnachieved(cmd)
+
+        /* ★★★ 3.24.69：**ATT 队列已经堵住时，不在同一条连接上烧认证。**
+         *
+         * 判据：有在途读发了没回 ⇒ ATT 事务做不完 ⇒ 后面排的重认证帧（老钥匙要
+         * 唤醒×2 / 版本 / 用户ID / 口令 共 5 帧）只会跟着一起堵，等车机 10 秒空闲墙
+         * 到点把链路整个踢掉，连"认证到哪一步"都留不下来。
+         *
+         * 铁证（蓝牙断联-20261120-230041）：
+         *   · 21:05:15 探针 status=0 → 21:05:21 下一轮读发出无回调（attPendingAt 挂着）
+         *     → 21:05:22 同连接重认证 → 21:05:23 `✗ 断开 status=8｜未认证掉线`，
+         *     认证一帧都没跑完；
+         *   · 21:08:16 没有在途读 → 同连接重认证 1 秒就跑完（21:08:17 认证通过）。
+         *
+         * 断开重建多花 2~3 秒，但能真的跑完认证并把补发做掉；烧死在半死链上等于
+         * 「等 8 秒 → 什么都没发生 → 链路还断了」。 */
+        if (attPendingAt != 0L) {
+            AppLog.add(
+                "[直连]   在途 ATT 读 ${System.currentTimeMillis() - attPendingAt}ms 未回（队列已堵）" +
+                    "→ 不在同连接上烧认证，断开重建后再补发"
+            )
+            setPhase(Phase.WAIT_RETRY)
+            detachKeepAlive()
+            scheduleReconnect()
+            return
+        }
+
         val authBefore = lastAuthOkAt
         tryReauth("控车无回执 · cmd=0x%02x".format(cmd))
         // 等的是「认证真的落定」（lastAuthOkAt 前进），不是 phase 变 LIVE ——
@@ -2454,6 +2815,20 @@ object BleDirectSession {
             return
         }
         btOff = false
+        /* ★★★ 3.24.39：静止闸（见 [STILL_BLOCK_MS]）—— 人 60 秒没动、屏灭、车也不在旁边，
+           就不发这条 connectGatt。必须拦在这里：所有建连路径（重连定时器 / 扫描命中 /
+           外部催连 / 兜底重建）最终都汇到本函数。 */
+        if (stillGateBlocked(System.currentTimeMillis())) {
+            val nowB = System.currentTimeMillis()
+            if (nowB - lastStillBlockLogAt >= 300_000L) {
+                lastStillBlockLogAt = nowB
+                AppLog.add(
+                    "[直连] 😴 静止 ≥${STILL_BLOCK_MS / 1000}s（无运动·屏灭·${STILL_CAR_FRESH_MS / 1000}s 内无本车帧）" +
+                        " → 不建连（3.24.39 省电；一动/亮屏/扫到车/发指令即恢复）"
+                )
+            }
+            return
+        }
         /* ★★★ 3.22.14（用户 2026-11-11「在车附近就能连接，不要判断距离」）：
          * **「息屏 + 连续零回调 ⇒ 别再发请求」这道闸已删除。**
          *
@@ -3039,6 +3414,11 @@ object BleDirectSession {
                 handler.postDelayed(this, RECONNECT_WAIT_MS)
                 return
             }
+            // ★ 3.24.39：静止期不建连，也别每 1.5s 醒一次 —— 60 秒一跳，等运动/亮屏来叫醒。
+            if (stillGateBlocked(System.currentTimeMillis())) {
+                handler.postDelayed(this, STILL_BLOCK_MS)
+                return
+            }
             val g = gatt
             if (g == null) {
                 // 没有对象：干净地建一次（openGatt 内部自带 CONNECT_HANG_MS 挂死兜底）
@@ -3538,16 +3918,78 @@ object BleDirectSession {
         val d = CompletableDeferred<Boolean>()
         authDeferred = d
 
+        /* ★★★ 3.24.75（PLATE_0011 2026-11-21 08:46 硬证据）：
+           **认证帧不能再"写了就算"** —— `g.writeCharacteristic()` 返回 false 时那一帧根本
+           没进 ATT 层（Android 框架的 `mDeviceBusy` 在上一笔操作的 `onCharacteristicWrite` /
+           `onDescriptorWrite` 回来之前一直是 true，此时所有写请求直接 false 丢弃）。
+
+           而「唤醒①」是在 `writeDescriptor(CCCD)` 之后**同一个调用栈**里发出去的
+           （见上方 3.20.44：不等回执就开认证）⇒ 那一刻 `mDeviceBusy` 必然为 true
+           ⇒ **唤醒① 每一轮都被静默丢掉**，车机一条连接只收到一条唤醒帧。
+
+           现场（蓝牙认证失败-20261121-085048，PLATE_0011）：
+             08:46:06 / 12 / 18 / 24 / 30 / 35 连续 6 次「版本帧应答 超时 1600ms 无车机应答」，
+             这 6 次**一条 `[抓包] ← RAW` 都没有** —— 车机一个字节都没回，不是"回慢了"，
+             是它压根没被叫醒。08:46:39 人走到 -62dBm 后第一次就连上了
+             （贴近后连接事件变密，被丢掉的那一帧才有机会"蒙对"）。
+
+           ⇒ 改成**串行队列 + 返回值校验 + 补发**：
+             · 顺序不变（先入先出），认证帧内容一个字节都不改；
+             · 返回 false 就 40ms 后再试，最多 1 秒 —— 不再静默丢帧；
+             · 补发成功 / 放弃各留一行日志，下次看包就能分清"车机没醒"和"车机拒收"。 */
+        val authWriteQ = java.util.ArrayDeque<ByteArray>()
+        var authWriteBusy = false
+        fun pumpAuthWrite(attempt: Int) {
+            if (!authWriteBusy) return
+            if (!enabled || gatt !== g) {
+                authWriteQ.clear()
+                authWriteBusy = false
+                return
+            }
+            val f = authWriteQ.peekFirst() ?: run { authWriteBusy = false; return }
+            val ok = try {
+                sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                sc.value = f
+                g.writeCharacteristic(sc)
+            } catch (t: Throwable) {
+                AppLog.add("[直连] ⚠ 认证帧写入异常：${t.message}")
+                false
+            }
+            if (ok) {
+                authWriteQ.pollFirst()
+                if (attempt > 0) {
+                    AppLog.add("[直连]    · 认证帧已补发（等 ${attempt * AUTH_WRITE_RETRY_MS}ms 链路才空）")
+                }
+                if (authWriteQ.isEmpty()) {
+                    authWriteBusy = false
+                } else {
+                    handler.postDelayed({ pumpAuthWrite(0) }, AUTH_WRITE_GAP_MS)
+                }
+                return
+            }
+            if (attempt == 0) {
+                AppLog.add("[直连] ⚠ 认证帧写入被上一笔操作占着 → 排队补发（旧版在这里直接丢帧）")
+            }
+            if (attempt >= AUTH_WRITE_MAX_TRIES) {
+                AppLog.add(
+                    "[直连] ✗ 认证帧等 ${AUTH_WRITE_MAX_TRIES * AUTH_WRITE_RETRY_MS}ms 仍写不进去 → " +
+                        "放弃这一帧（${f.size}B），本轮到点判失败"
+                )
+                authWriteQ.pollFirst()
+                if (authWriteQ.isEmpty()) authWriteBusy = false
+                else handler.postDelayed({ pumpAuthWrite(0) }, AUTH_WRITE_GAP_MS)
+                return
+            }
+            handler.postDelayed({ pumpAuthWrite(attempt + 1) }, AUTH_WRITE_RETRY_MS)
+        }
+
         val io = object : BleAuthIo {
             override fun write(frame: ByteArray) {
                 // 认证帧原样写出，一个字节都不改（铁律）
-                try {
-                    sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                    sc.value = frame
-                    g.writeCharacteristic(sc)
-                } catch (t: Throwable) {
-                    AppLog.add("[直连] ⚠ 认证帧写入异常：${t.message}")
-                }
+                authWriteQ.addLast(frame.copyOf())
+                if (authWriteBusy) return
+                authWriteBusy = true
+                pumpAuthWrite(0)
             }
             override fun attachRx(listener: (ByteArray) -> Unit) { authRxSink = listener }
             override fun detachRx() { authRxSink = null }
@@ -3569,6 +4011,10 @@ object BleDirectSession {
                     authOkCount++
                     authOkInConn = true
                     authFailStreak = 0
+                    // ★ 3.24.42：判决发布 —— 成功也是明确事实，等待方据此立刻发帧
+                    authVerdictDetail = detail
+                    authVerdictHard = false
+                    authVerdictSeq++
                     // ★★★ 3.22.14：**落盘"这台车认证成功过"** —— 供 [scheduleReconnect] 判断
                     //   "认证失败该不该退避"。进程重启后 authOkCount 会归零，但凭据好坏不会变，
                     //   所以必须持久化，否则每次冷启动头几次失败又要退到 10s/30s。
@@ -3600,6 +4046,14 @@ object BleDirectSession {
                     //   闹钟必须当场消失。原来这里是裸赋值，闹钟留着，1.5s 后醒来把活连接拆了重建，
                     //   拆完再认证成功、再留着闹钟 …… 8.5 分钟 225 轮。
                     setPhase(Phase.LIVE)
+                    /* ★ 3.24.75：号是对的（车机认了）⇒ 清掉「需要补填车主号」标记，
+                       否则那个弹层会在下次进 App 时又冒出来。 */
+                    try {
+                        if (CredentialManager.get(CredentialManager.BLE_OWNER_PHONE_NEED).trim() == "1") {
+                            CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "")
+                            AppLog.add("[直连] ✓ 认证已通过 → 清除「补填车主手机号」待办")
+                        }
+                    } catch (_: Throwable) {}
                     AppLog.add("[直连] ✓✓ 认证通过（$detail）→ 进入 LIVE：保持连接、复用连接控车、蓝牙取车况")
 
                     // ★ 官方在认证前一律关掉「已存在连接就重建」的分支；我们这里连接已建立，
@@ -3617,6 +4071,10 @@ object BleDirectSession {
                 } else {
                     if (authFailStreak < 12) authFailStreak++
                     AppLog.add("[直连] ✗ 认证失败（$detail）")
+                    // ★ 3.24.42：失败也发布 —— hard=真·判死（凭据不对），soft=丢帧还会重跑
+                    authVerdictDetail = detail
+                    authVerdictHard = isHardAuthFail(detail)
+                    authVerdictSeq++
                     // ★★★ 3.20.88：code=40 = 车机不认这个 uid11（车主号不对），换个候选再试。
                     //   只在还有别的候选时才轮换；换到最后一个仍 40，说明凭据里压根没有车主号，
                     //   那是「扫码授权拿到的号不对」，得重新扫码，不是靠重连能好的。
@@ -3626,7 +4084,48 @@ object BleDirectSession {
                             legacyUidIdx = (legacyUidIdx + 1) % n
                             AppLog.add("[直连] ↻ 车机 code=40（不认这个 uid11）→ 换第 ${legacyUidIdx + 1}/$n 个候选重试")
                         } else {
-                            AppLog.add("[直连] ⚠ 车机 code=40 且只有 1 个 uid 候选 —— 凭据里没有车主号，需重新扫码授权")
+                            /* ★ 3.24.75：把「为什么 40」写准。
+                               PLATE_0042（授权账号，nubia NX741J，12:27:30~12:29:46）：
+                                 扫码响应里**只有一个** 11 位号（192****6159），重跑 20+ 轮全是 code=40；
+                                 KA 应答里 checkIkeyValid=0 —— 车机明确说「这把钥匙无效」。
+                               而本机既没账号也没密码（"还没填比亚迪账号 / 密码"），
+                               账号线那条唯一能挖到车主号（empowerMobile）的路也走不了。
+                               ⇒ 这时再喊「重新扫码」是错的：扫码还是同一个号。 */
+                            val hasAcct = CredentialManager.get(CredentialManager.BYD_USERNAME).trim().isNotEmpty() &&
+                                CredentialManager.get(CredentialManager.BYD_PASSWORD).trim().isNotEmpty()
+                            AppLog.add(
+                                "[直连] ⚠ 车机 code=40 且只有 1 个 uid 候选 —— 车机不认这把钥匙的号。" +
+                                    if (hasAcct) {
+                                        "本机有账号密码 → 可走「账号线」重挖车主号后再试（授权账号挖 empowerMobile）"
+                                    } else {
+                                        "本机没有账号密码，扫码线只拿到确认扫码那个账号的号；" +
+                                            "授权账号请到「设置」填这个账号的手机号+密码（账号线才挖得到车主号），" +
+                                            "或让车主本人手机扫码（扫码线那时拿到的才是车主号）"
+                                    }
+                            )
+                            /* ★★★ 3.24.75（用户 2026-11-21 追问「为什么没弹输入框」）：
+                               **这才是补填弹层该出手的时刻。**
+                               3.24.22 只在「扫码 ok 且 phone 为空」时弹 —— 实测永远不成立：
+                               授权账户扫码拿到的是它**自己的** 11 位号，形态合法、车机不认。
+                               现在以「车机明确拒号（40）+ 候选只剩一个」为判据：
+                                 · 置持久标记 → 后台没弹成，下次进 App 也补弹（ownerPhonePending）；
+                                 · 主界面活着 → 立刻弹（pushLegacyPhoneNeed）；
+                                 · 10 分钟节流 —— 重连循环会反复撞同一个 40。 */
+                            val nowNp = System.currentTimeMillis()
+                            if (nowNp - lastOwnerPhonePromptAt > 10 * 60_000L) {
+                                lastOwnerPhonePromptAt = nowNp
+                                try { CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "1") } catch (_: Throwable) {}
+                                val msg = "车机拒绝了当前手机号（code=40）：这个账号多半是**授权账号**，" +
+                                    "车机只认车主本人的手机号。请填一次车主（主账户）手机号。"
+                                val shown = try {
+                                    com.qinl.car.pub.wui.WebBridge.pushLegacyPhoneNeed(msg)
+                                } catch (_: Throwable) { false }
+                                AppLog.add(
+                                    "[直连] → 已请求界面弹出「补填车主手机号」窗口" +
+                                        if (shown) "（主界面在线，立即弹出）"
+                                        else "（主界面不在，已记在本机：下次打开 App 自动弹出）"
+                                )
+                            }
                         }
                     }
                     // ★★★ 3.21.30：**先同连接重跑，不要立刻销毁客户端**。
@@ -3667,7 +4166,7 @@ object BleDirectSession {
         //
         //   官方 App 就是**一条连接走到底**：
         //     唤醒①② → 版本帧 → KA（G_dh）→ 用户ID帧(uid11) → 口令帧(pwd14) → CRC32 控制帧。
-        //   这里照抄：uid11 + pwd14 在认证入口一并传入，认证通过后直接用同一条连接发控制帧。
+        //   这里参照：uid11 + pwd14 在认证入口一并传入，认证通过后直接用同一条连接发控制帧。
         val isNewKey = proto == 1 && protoState == 1 && dk.isNotEmpty()
         authUsesNewKey = isNewKey
         var legacyUid = ""
@@ -3820,6 +4319,8 @@ object BleDirectSession {
         //   压根不挂 cmdDeferred，放后面就永远登记不到，而自动控车走的正是那条路。
         //   这里只写一个时间戳，不 await、不加锁等待、不进任何主链 ⇒ 对体感零影响。
         if (echo in 0x01..0x3F) {
+            // ★ 3.24.34：全局「最近回执」时刻 —— 联动链判链路半死用（见 [lastCtrlAckAt]）
+            lastCtrlAckAt = System.currentTimeMillis()
             if (result == 1) ackOkAt[echo] = System.currentTimeMillis()
             // ★★★ 3.21.48：把结果投给「事后确认」观察窗。
             //   必须放在 `cmdDeferred ?: return` 之前 —— sendCommandNoWait 压根不挂 cmdDeferred，
@@ -3956,7 +4457,7 @@ object BleDirectSession {
             legacyVerTimeoutStreak++
             if (legacyVerTimeoutStreak >= legacyVerTimeoutMax) {
                 AppLog.add(
-                    "[直连] 版本帧连续 ${legacyVerTimeoutStreak} 轮无应答 → **不再同连接重跑，断开重建**" +
+                    "[直连] 版本帧第 ${legacyVerTimeoutStreak} 轮无应答 → **不再同连接重跑，断开重建**" +
                         "（老钥匙唤醒状态机不保证复位，原地重跑只会空转）"
                 )
                 return false
@@ -4274,9 +4775,9 @@ object BleDirectSession {
 
             // ★★★ 3.20.85 空调三态 + 键名补齐（diag-122412「空调问题」）：
             //   ① 编码：0x3D `airConditionerStatus` **1=开 / 2=关**。三条独立证据同向：
-            //      静态分析 payload[13]=0x20 ⇒ 空调关（byd-qinl-protocol/SKILL.md:91）、
+            //      静态分析 payload[13]=0x20 ⇒ 空调关（byd-qinl-protocol/SKILL.md）、
             //      同帧交叉标定（PLATE_0024 蓝牙空调=1 与云端 air_on=true 同拍）、
-            //      云端面板 `status` 2=关/1=开（SKILL.md:888）。原 native `isACStateOn` 不区分
+            //      云端面板 `status` 2=关/1=开（SKILL.md）。原 native `isACStateOn` 不区分
             //      残缺值，改为按原值直判。
             //   ② 上电后头几分钟 0x3D 是**残缺帧**，实测空调字段=0（PLATE_0003 18:36 三拍）
             //      —— 0/其它值不是「已关闭」，不写键（= 读不出），交回云端口径，绝不硬猜。
@@ -4301,6 +4802,60 @@ object BleDirectSession {
             //   只认 1/2，其它值不写这个键（判不出就交给云端记忆窗，绝不硬猜）。
             val rearDoor = s.doorRearDoor.toInt() and 0xFF
             if (rearDoor == 1 || rearDoor == 2) o.put("trunk_open", rearDoor == 2)
+
+            /* ═══════════════════════════════════════════════════════════════════
+               ★★★ 3.24.24：把 0x3D 里**一直没用**的 6 个字段补上。
+               依据：静态分析官方 `parseCarConditionStatus @0x56b04`（1736B）逐字段位提取，
+               与 `CarConditionStatus.toChineseSummary()` 的字段顺序/中文名完全对齐；
+               `payload[13] 高 4 位 = 空调档` 那条老结论（0x20⇒关）在新位图里同样成立，
+               说明这张表是对的（详见 3.24.24 分析报告）。
+               ═══════════════════════════════════════════════════════════════════ */
+
+            // ① 前机盖 —— `doorFrontEngine`，与门同编码（1=关 / 2=开）。
+            //    ⚠ 编码未实车确认，所以沿用尾门那套保守策略：只有 1/2 才写键。
+            //    为什么值得加：机盖没关死也能锁车，属于安全项。
+            val hood = s.doorFrontEngine.toInt() and 0xFF
+            if (hood == 1 || hood == 2) o.put("hood_open", hood == 2)
+
+            // ② 尾门锁 —— `doorLockRearDoor`，与四门锁同编码（1=已锁 / 2=未锁）。
+            //    注意这与 `trunk_open`（尾门开闭）是两个独立位：尾门关着但没锁是常见状态。
+            val rearLock = s.doorLockRearDoor.toInt() and 0xFF
+            if (rearLock == 1 || rearLock == 2) o.put("trunk_locked", rearLock == 1)
+
+            // ③ 天窗开度 —— `sunroofPercent`，整字节 0~100（与四窗百分比同一个解析器）。
+            //    秦L 中高配带天窗；没天窗的车这字节实测恒 0，0 与"关着"语义一致，不误报。
+            val sunPct = s.sunroofPercent.toInt() and 0xFF
+            if (sunPct in 0..100) {
+                o.put("sunroof_pct", sunPct)
+                o.put("sunroof_open", sunPct > 0)
+            }
+
+            // ④ 天窗位置 —— `sunroofLocation`，枚举（1=关 / 2=开 / 其它=运动中或无效）。
+            val sunLoc = s.sunroofLocation.toInt() and 0xFF
+            if (sunLoc == 1 || sunLoc == 2) o.put("sunroof_loc", sunLoc)
+
+            // ⑤ READY 灯 —— `readyLight`（1=灭 / 2=亮）。上电不启动时 READY 灭、档位已 ON，
+            //    是「临时下车判熄火」之外另一条独立旁证。
+            val ready = s.readyLight.toInt() and 0xFF
+            if (ready == 1 || ready == 2) o.put("ready", ready == 2)
+
+            // ⑦ ★★★ 3.24.35：**逐门开合**（卡片自绘车模四门描边用）——
+            //    `doorLeftFront / doorRightFront / doorLeftRear / doorRightRear`，
+            //    与门同族编码 1=关 / 2=开；只有 1/2 才写（其它值=null 未上报，绝不硬猜）。
+            //    顺序与云端 doors_open 一致 = 左前 / 右前 / 左后 / 右后。
+            fun doorOpen(b: Byte): Boolean? = when (b.toInt() and 0xFF) {
+                1 -> false; 2 -> true; else -> null
+            }
+            o.put("doors_open", org.json.JSONArray(listOf(
+                doorOpen(s.doorLeftFront), doorOpen(s.doorRightFront),
+                doorOpen(s.doorLeftRear), doorOpen(s.doorRightRear),
+            )))
+
+            // ⑥ 车辆状态字节 —— `carStatus`（低 4 位，0~15）。语义未知，**只给原始值不解释**：
+            //    它是微动核对里那个 `vehRaw = pl[13] & 0x0F` 的同一个量，
+            //    记录下来供日后对齐，任何判定都不读它。
+            val carSt = s.carStatus.toInt() and 0x0F
+            o.put("car_status", carSt)
 
             val pct = intArrayOf(
                 s.doorWindowPercentLeftFront.toInt() and 0xFF,
@@ -4605,11 +5160,71 @@ object BleDirectSession {
         }
         aliveTask = job
         handler.postDelayed(job, ALIVE_POLL_MS)
+        startIdleKeepAlive()
     }
 
     private fun stopAlive() {
         aliveTask?.let { handler.removeCallbacks(it) }
         aliveTask = null
+        stopIdleKeepAlive()
+    }
+
+    /**
+     * ★★★ 3.24.69：空闲兜底保活（口径与证据见 [IDLE_KEEPALIVE_MS]）。
+     *
+     * 每 [IDLE_KEEPALIVE_TICK_MS] 检查一次：LIVE 态 + 距上次链路证据 ≥ [IDLE_KEEPALIVE_MS]
+     * ⇒ 补一帧 op=0x01 车况查询。**只在完全没有其它 ATT 交互时才会触发**，
+     * 探针正常时一次都不会发。
+     */
+    private fun startIdleKeepAlive() {
+        stopIdleKeepAlive()
+        // 以"现在"起算，不用 [lastAttAt] —— 那个可能是上一条连接留下的旧时刻，
+        // 会让新连接刚建好就立刻补一帧，插进服务发现/认证的 ATT 队列里。
+        lastIdleKaAt = System.currentTimeMillis()
+        lastIdleKaLogAt = 0L
+        idleKaCount = 0
+        val job = object : Runnable {
+            override fun run() {
+                try {
+                    if (enabled && phase == Phase.LIVE) {
+                        val now = System.currentTimeMillis()
+                        val lastEvidence = maxOf(lastAttAt, lastIdleKaAt)
+                        val idle = if (lastEvidence > 0L) now - lastEvidence else -1L
+                        /* ⚠ **不要拿 `attPendingAt` 当闸。**
+                           2a00 读挂住恰恰是"这台车机不回读"的证据，而 ATT 队列堵着时
+                           写也大概率发不出去（[queryCarConditionNow] → writeFrame 会自己失败）。
+                           真堵死时多发一帧没有任何副作用；反过来，真因为读挂住而把这条
+                           唯一的救命帧拦掉，链路就必死（8s 判死窗 > 车机 10s 空闲墙的余量
+                           只剩 2s，来不及重连认证）。 */
+                        if (idle >= 0L && idle >= IDLE_KEEPALIVE_MS) {
+                            lastIdleKaAt = now
+                            idleKaCount++
+                            // 帧照发，日志每 60s 最多一行 —— 真死链时 7.5s 一帧，逐条打会刷爆诊断包。
+                            if (now - lastIdleKaLogAt >= 60_000L) {
+                                lastIdleKaLogAt = now
+                                AppLog.add(
+                                    "[直连] 💓 空闲保活：${idle}ms 无链路证据（探针=${if (attProbeOk) "曾可用" else "未证明"}）" +
+                                        "→ 补车况查询，本连接累计 $idleKaCount 帧"
+                                )
+                            }
+                            queryCarConditionNow("空闲保活")
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    // 只在"本任务仍是当前任务"时续挂 —— 否则 run() 内部触发的断开
+                    // （stopAlive → stopIdleKeepAlive）会被 finally 又拉起来，变成断链后空转。
+                    if (idleKaTask === this) handler.postDelayed(this, IDLE_KEEPALIVE_TICK_MS)
+                }
+            }
+        }
+        idleKaTask = job
+        handler.postDelayed(job, IDLE_KEEPALIVE_TICK_MS)
+    }
+
+    private fun stopIdleKeepAlive() {
+        idleKaTask?.let { handler.removeCallbacks(it) }
+        idleKaTask = null
     }
 
     private fun startCcrPoll() {

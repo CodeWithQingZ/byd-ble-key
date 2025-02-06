@@ -23,7 +23,32 @@ import java.util.*
  */
 object AppLog {
 
-    private val MAX_LINES: Int get() = AdvancedConfig.int("log.maxLines")
+    /**
+     * ★★★ 3.24.56（用户「日志为什么要读？」）：**缓存，不再每条日志读一次 SharedPreferences。**
+     *
+     * 原来 `private val MAX_LINES: Int get() = AdvancedConfig.int("log.maxLines")` 是
+     * `get()` 属性 —— **每次访问都执行**。而 [add] 里 `val cap = MAX_LINES`，
+     * 等于每条日志一次 `getString + toIntOrNull`，还发生在 `synchronized(lines)` 里面。
+     * 扫描 16Hz 时就是每秒 16 次全局锁 + prefs 查找，调用方大量在主线程。
+     *
+     * 日志上限本来就不需要实时生效（改完下次裁剪时用新值就够），所以缓存。
+     * 设置页改完调 [refreshCaps]（或重启服务）即可。
+     */
+    @Volatile private var maxLinesCache: Int = -1
+
+    private val MAX_LINES: Int
+        get() {
+            val c = maxLinesCache
+            if (c >= 0) return c
+            val v = try { AdvancedConfig.int("log.maxLines") } catch (_: Throwable) { 8000 }
+            maxLinesCache = v
+            return v
+        }
+
+    /** 配置变更后让上限重新读一次（幂等，可随时调）。 */
+    fun refreshCaps() {
+        maxLinesCache = -1
+    }
 
     /**
      * ★ 3.14.168：**单行字符上限**。

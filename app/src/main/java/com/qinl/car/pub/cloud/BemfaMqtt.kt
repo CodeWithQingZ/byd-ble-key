@@ -114,7 +114,15 @@ object BemfaMqtt {
     private val TOPIC_ACTIONS: Map<String, List<Map<String, String>>> = mapOf(
         "carstart006" to listOf(mapOf("action" to "start")),
         "carpower006" to listOf(mapOf("action" to "off")),
-        "cartunk006" to listOf(mapOf("action" to "trunk_open")),
+        /* ★★★ 3.24.22（用户 2026-11-17）：「小爱卡片里面的开后备箱 指令有问题 改」。
+           原来只发一条 `trunk_open`（云端 OPENTRUNK）。车门还锁着时这条会被车机拒掉
+           （官方 App 也是先解锁再开箱），小爱那边表现就是"点了没反应"。
+           固定卡描述本来就写着「内部先解锁再开箱」——现在真的照做：**解锁 → 开箱**两步。
+           ⚠ 顺序不能反：先开箱后解锁，车机按锁止态直接回失败。 */
+        "cartunk006" to listOf(
+            mapOf("action" to "unlock"),
+            mapOf("action" to "trunk_open"),
+        ),
         "carac18006" to listOf(acArgs("18")),
         "carac006" to listOf(acArgs("25")),
         "carac30006" to listOf(acArgs("30")),
@@ -173,6 +181,11 @@ object BemfaMqtt {
         val m = LinkedHashMap<String, String>()
         m["action"] = c.action
         for ((k, v) in c.args) m[k] = v
+        /* ★ 3.24.22：自定义卡选「开后备箱」时同样先补一步解锁 —— 与固定卡
+           cartunk006 同口径，否则锁着车时这条指令一样会被车机拒掉。 */
+        if (c.action == "trunk_open") {
+            return listOf(mapOf("action" to "unlock"), m)
+        }
         return listOf(m)
     }
 
@@ -206,6 +219,53 @@ object BemfaMqtt {
         val p = payload.trim().lowercase()
         // `on` 与窗帘/灯/风扇那类带参数的 `on#...` 都算「开」，兼容用户账号里的历史卡
         return p == "on" || p.startsWith("on#")
+    }
+
+    /**
+     * ★★★ 3.24.35（用户 2026-11-18：「小爱同学巴法云的关后备箱指令还是有问题」）：
+     * **反向语义卡** —— 动作本身是「关」（trunk_close）的卡片。
+     *
+     *   根因（架构性，两条路全死）：
+     *     ① 3.14.102 定案「所有卡只认 on、执行后自复位成 off」⇒ 关后备箱卡永远停在 off；
+     *     ② 米家/小爱对开关设备只在**值变化**时产生事件 —— 卡片停在 off 时用户喊
+     *        「关闭后备箱」，小爱当成无效操作**根本不发消息**；
+     *     ③ 就算收到 off，[handlePublish] 的「只认 on」也直接忽略。
+     *
+     *   修法 —— 这类卡**整体反过来**：
+     *     · 只认「关」（payload 恰为 `off`；`off#...` 是我们自己的执行回执，不算指令）；
+     *     · 执行前把开关复位成 **on**（armed 待关态，见 [resetSwitch]），
+     *       订阅成功时也主动补一次 on（否则新卡第一次喊「关」永远没事件）；
+     *     · 执行回执写 `on#ok` / `on#err:…`（保持 armed，见 [submitStep]）。
+     */
+    private val OFF_OK_ACTIONS = setOf("trunk_close")
+
+    /** [OFF_OK_ACTIONS] 卡判断：链的第一个动作是反向语义动作即为真。 */
+    private fun offOkCard(acts: List<Map<String, String>>?): Boolean =
+        acts?.firstOrNull()?.get("action")?.let { it in OFF_OK_ACTIONS } ?: false
+
+    /**
+     * ★ 3.24.35：**自己刚写出去的 payload 的回投防护**。
+     * topic → (我们写的内容, 时间)。broker 会把自己发的 PUBLISH 回投给订阅者，
+     * armed 复位写出的 `on` 一旦被当成指令就会再执行一轮（关后备箱卡写 on → 回投 on → 又关一次）。
+     * **精确匹配**才忽略（4s 内同 payload）：只挡自己刚写的那个值的回声，
+     * 期间用户真发来的反方向指令不受影响（写的是 on，用户发的 off 照常执行）。
+     */
+    private val selfPub = HashMap<String, Long>()
+    private val SELF_PUB_GUARD_MS = 4000L
+    private fun selfPubHit(topic: String, payload: String): Boolean {
+        val p = payload.trim().lowercase()
+        synchronized(selfPub) {
+            val at = selfPub["$topic\u0000$p"] ?: return false
+            return System.currentTimeMillis() - at < SELF_PUB_GUARD_MS
+        }
+    }
+    private fun markSelfPub(topic: String, payload: String) {
+        synchronized(selfPub) { selfPub["$topic\u0000${payload.trim().lowercase()}"] = System.currentTimeMillis() }
+    }
+
+    private fun isOffCmd(payload: String): Boolean {
+        val p = payload.trim().lowercase()
+        return p == "off" || p.startsWith("off#")
     }
 
     private fun acArgs(temp: String): Map<String, String> =
@@ -525,6 +585,17 @@ object BemfaMqtt {
                     }
                     if (subOk) okTopics.add(t)
                     else AppLog.add("小爱语音：⚠ 主题「$t」订阅失败（该卡片会显示离线，其余主题不受影响）")
+                    // ★★★ 3.24.35：反向语义卡（关后备箱）订阅成功后**主动补 armed 态（on）**。
+                    //   米家/小爱只在开关「值变化」时产生事件：新卡停在 off 时喊「关闭后备箱」
+                    //   根本不发消息 —— 每次连接都补一次 on，保证卡片随时停在「待关」位置。
+                    //   写出的 on 若卡在 off 卡上也不会误执行（反向卡只认恰为 `off` 的指令）。
+                    if (subOk && offOkCard(actsFor(t))) {
+                        try {
+                            send(out, publishPacket(t, "on", nextPacketId()))
+                            markSelfPub(t, "on")
+                            AppLog.add("小爱语音：$t 已补 armed 态（关后备箱卡停在「开」才收得到「关」）")
+                        } catch (_: Throwable) {}
+                    }
                 }
                 if (okTopics.isEmpty()) {
                     throw java.io.IOException("所有主题都未收到 SUBACK（${topics.size} 个）")
@@ -653,7 +724,7 @@ object BemfaMqtt {
         connected = false
     }
 
-    /** 收到一条指令：翻译 → 只认「开」→ 复位开关 → 防抖/去重 → 交给 [CloudCmdQueue] 排队执行 */
+    /** 收到一条指令：翻译 → 挡回投 → 方向过滤（普通卡只认「开」/ 反向卡只认「关」）→ 复位开关 → 防抖/去重 → 交给 [CloudCmdQueue] 排队执行 */
     private fun handlePublish(body: ByteArray, qos: Int, out: DataOutputStream) {
         val head = readStr2(body, 0) ?: return
         val topic = head.second
@@ -662,6 +733,9 @@ object BemfaMqtt {
         if (qos > 0) off += 2
         if (off > body.size) return
         val text = String(body, off, body.size - off, Charsets.UTF_8)
+        // ★★★ 3.24.35：**自己刚写出的同 payload 回投，先挡掉**（见 [selfPubHit]）——
+        //   armed 复位写出的 `on` 被回投时，若不挡会被下面当指令再执行一轮。
+        if (selfPubHit(topic, text)) return
         // ★★★ 3.14.66：**没配置的主题也记一条**。
         //   原来 `?: return` 静默丢掉 —— 万一用户那边小爱/米家的主题名跟我们表里的对不上，
         //   现象就是"喊了没反应、日志里一条都没有"，根本没法排查。现在原文留痕。
@@ -671,18 +745,28 @@ object BemfaMqtt {
             AppLog.add("小爱语音：收到未配置的主题「$topic」=「$text」，已忽略（主题名对不上？）")
             return
         }
-        // ★★★ 3.14.102（用户：「命令只有开，关不绑定任何命令」）：**只认「开」**。
+        // ★ 3.24.35：反向语义卡（关后备箱）**只认「关」**—— 恰为 `off` 才是用户指令；
+        //   `off#...` 是自己的执行回执、`on*` 是 armed 态回声/误喊，一律不执行。
+        // ★★★ 3.14.102（用户：「命令只有开，关不绑定任何命令」）：其余卡**只认「开」**。
         //   3.14.66 那套"任何非空 payload 都触发"在此作废 —— 见 [isOnCmd] 的说明：
         //   现在"关空调"是它自己的开关卡（caracoff006），用户点「开」就关空调，
         //   不再需要靠 off 方向兜底。
-        if (!isOnCmd(text)) {
+        val offOk = offOkCard(acts)
+        if (offOk) {
+            if (text.trim().lowercase() != "off") {
+                AppLog.add("小爱语音：$topic 收到「$text」—— 关后备箱卡只认「关」（忽略）")
+                return
+            }
+        } else if (!isOnCmd(text)) {
             AppLog.add("小爱语音：$topic 收到「$text」—— 只绑「开」，该方向无任何动作（忽略）")
             return
         }
-        // ★★★ 3.14.102：**先把开关复位成 off，再执行**（见 [resetSwitch]）。
+        // ★★★ 3.14.102：**先把开关复位，再执行**（见 [resetSwitch]）。
         //   复位必须抢在防抖/去重判断之前 —— 哪怕这条因为重复被丢，
-        //   也要保证开关最终停在「关」，否则米家/小爱下次说"打开"会被当成无效操作、根本不发指令。
-        resetSwitch(out, topic)
+        //   也要保证开关最终停在可再次触发的位置，否则米家/小爱下次会说"打开/关闭"
+        //   被当成无效操作、根本不发指令。
+        //   ★ 3.24.35：反向卡复位成 **on**（armed 待关），其余复位成 off。
+        resetSwitch(out, topic, offOk)
         val now = System.currentTimeMillis()
         val last = lastFired[topic] ?: 0L
         if (now - last < DEBOUNCE_MS) {
@@ -712,21 +796,25 @@ object BemfaMqtt {
     }
 
     /**
-     * ★★★ 3.14.102：**把开关写回 off（自复位）**。
+     * ★★★ 3.14.102：**把开关写回可再次触发的位置（自复位）**。
      *
-     *   为什么非做不可：米家/小爱对开关设备只在**值从 off 变成 on** 时产生一次"打开"事件。
-     *   卡片若一直停在 on，用户再说"打开解锁"，小爱会当成无效操作 —— **压根不发消息**，
-     *   现象就是"点了/喊了没反应"。
-     *   所以每收到一次 on，立即把它写回 off：卡片永远显示「关」，每次操作都是干净的触发。
+     *   为什么非做不可：米家/小爱对开关设备只在**值变化**时产生一次事件。
+     *   普通卡（只认「开」）：收到 on 立即写回 off —— 卡片永远显示「关」，
+     *   每次操作都是干净的一次触发。
+     *   ★ 3.24.35 反向卡（关后备箱，[OFF_OK_ACTIONS]）：收到 off 立即写回 **on**
+     *   （armed 待关态）—— 卡片停在「开」，用户下次喊「关闭后备箱」才有 off 事件可发。
      *
      *   本方法只在 MQTT 线程里调用（`out` 是主循环那个 socket 的输出流），
      *   与 PINGREQ / SUBSCRIBE 共用同一条写路径，不存在并发写。
-     *   自己发出的 `off` 会被 broker 回投给我们，但 [isOnCmd] 只认 on ⇒ 天然无回环。
+     *   自己写出的 payload 会被 broker 回投，但 [handlePublish] 开头的
+     *   [selfPubHit]（4s 内同 payload 精确匹配）会把回声挡掉，无回环。
      */
-    private fun resetSwitch(out: DataOutputStream, topic: String) {
+    private fun resetSwitch(out: DataOutputStream, topic: String, armed: Boolean = false) {
         try {
-            send(out, publishPacket(topic, "off", nextPacketId()))
-            AppLog.add("小爱语音：$topic 已自动复位为「关」")
+            val payload = if (armed) "on" else "off"
+            send(out, publishPacket(topic, payload, nextPacketId()))
+            markSelfPub(topic, payload)
+            AppLog.add("小爱语音：$topic 已自动复位为「${if (armed) "开(待关)" else "关"}」")
         } catch (t: Throwable) {
             AppLog.add("小爱语音：$topic 复位失败（${t.javaClass.simpleName} ${t.message ?: ""}）")
         }
@@ -770,15 +858,18 @@ object BemfaMqtt {
             ) {
                 AppLog.add("小爱语音：$name → ${if (ok && !cancelled) "成功" else "失败（$detail）"}")
                 /* ★★★ 客户需求（2026-10-29）「巴法云要双向」：**执行结果写回原来那张卡**。
-                   格式 `off#ok` / `off#err:<原因>`：
-                     · 前缀必须是 `off` —— 巴法云开关卡的合法值，而且 [isOnCmd] 只认 `on`，
-                       写回去的消息不会再被自己当指令执行（无回环）；
+                   格式 `off#ok` / `off#err:<原因>`（★ 3.24.35 反向卡写 `on#…` 保持 armed）：
+                     · 前缀必须是 `off`/`on` —— 巴法云开关卡的合法值；
+                       写回去的消息不会被自己当指令执行（方向过滤 + [selfPubHit] 双保险）；
                      · `#` 后面是附带信息，巴法云 App 里能直接看到"成 / 没成 + 原因"。
                    为什么别用状态 topic 代劳：状态 topic 是车况快照（5 分钟一次），
                    用户点完卡片的 3 秒内要看到结果，等不到下一次车况。 */
-                val ackText = if (ok && !cancelled) "off#ok"
-                else "off#err:" + (if (cancelled) "超时/被取消" else detail.ifBlank { "失败" })
-                    .replace("\n", " ").take(40)
+                val armed = offOkCard(acts)
+                val ackText = if (ok && !cancelled)
+                    (if (armed) "on#ok" else "off#ok")
+                else (if (armed) "on#err:" else "off#err:") +
+                    (if (cancelled) "超时/被取消" else detail.ifBlank { "失败" })
+                        .replace("\n", " ").take(40)
                 try { publish(chainKey, ackText) } catch (_: Throwable) {}
                 // 只有真正跑成功才继续下一跳；失败/被拒/超时一律**结束整条链并释放**，
                 // 否则重复的链会把后面每一跳都堆进队列（正是延迟高的成因）。

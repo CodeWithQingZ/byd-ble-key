@@ -47,7 +47,7 @@ class BootReceiver : BroadcastReceiver() {
         val isBoot = action == Intent.ACTION_BOOT_COMPLETED ||
                 action == "android.intent.action.QUICKBOOT_POWERON" ||
                 action == "com.htc.intent.action.QUICKBOOT_POWERON"
-        // ★★★ 3.16.62（照抄 DriveLinkPro v1.4.1 的两条唤醒通道）：
+        // ★★★ 3.16.62（参照 DriveLinkPro v1.4.1 的两条唤醒通道）：
         //   · MY_PACKAGE_REPLACED —— 覆盖安装/升级后系统会发，等于"升级即自启"。
         //     没有它，用户每次更新完都得手动点开一次，否则后台是死的。
         //   · ACTION_POWER_CONNECTED —— **充电即拉起**。

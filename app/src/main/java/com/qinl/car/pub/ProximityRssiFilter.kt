@@ -11,16 +11,10 @@ import kotlin.math.roundToInt
  *     外推到**当前时刻**的 RSSI —— 补偿采集延迟，走动中也能拿到「此刻真实距离」。
  *  ② **连续野值阻尼**（[feed]）：实测值与回归预测值相差超过 [outlierDb] 门限
  *     判为野值，用**降低的 alpha** 平滑；连续达 [maxReject] 次后强制接受并清空窗口。
- *  ③ **二阶曲率**（[curvatureD2] / [curvatureRadius]）：最近 3 个净化样本的**弯折量**
- *     `d2y = v2 - 2*v1 + v0`（直线 = 0，尖峰 = 大）。**两个层次都用它**：
- *       · **净化层**（[feed]）：本点弯折超过 [prox.curvFilterDb] ⇒ 向上一帧回拉（抹平尖峰）；
- *       · **判定层**：穿越边界那一步弯折超过门限 ⇒ 判为突变，拦掉、不自动控车
- *         （见 BleScanService 判定链；走近/走远用**两条独立门限**）。
- *     ★★★ 3.16.x（用户 2026-10-15 定案·判定重写）：**取代 3.15.100 的「一阶斜率」**
- *     （[slopeDps] / [slopeUsable] 已删）。一阶斜率只回答「在变强还是变弱」，管不了
- *     「这一步是不是突变」；二阶差分才直接度量「拐得急不急」。
- *     ⚠ 曲率半径 R=(1+dy²)^1.5/|d2y| **只用于日志展示**，不做判据 —— 在 dB 刻度下它把
- *       越大的尖峰算成越大的 R（分子 dy² 顶上去），方向反了，判据用 |d2y|。
+ *  ③ **二阶差分**（[lastTriple]）：最近 3 个净化样本的弯折量 `d2y = v2 - 2*v1 + v0`。
+ *     ★★★ 3.22.22 起曲率判据恒关（BleScanService: curvOn=false）⇒ d2 **不参与判定**；
+ *     3.24.05 又把 curvatureD2 / curvatureRadius 两个纯展示函数删掉，现在只剩
+ *     「单步跳变 dy」在用（[stepDeltaDb]，stepJump 闸）。
  *  ④ **单步跳变**（[stepDeltaDb]）：相邻两个净化样本的差。一帧跳变超过 [prox.stepJumpDb]
  *     判为突变（野值 / 换面 / 反射），判定侧直接拦，**与采样密度无关**，是拦瞬时误触发的
  *     第一道闸（与 ③ 叠加：|dy| 单步 + |d2y| 弯折 双条件）。
@@ -38,12 +32,12 @@ class ProximityRssiFilter {
 
     private var lastFeedAt = 0L
 
-    /** ★ 曲率窗（最近几个净化样本，供 [lastTriple] / [curvatureD2] 算二阶差分）。 */
+    /** ★ 曲率窗（最近几个净化样本，供 [lastTriple] 取三点算 dy / d2）。 */
     private val slopeWin = ArrayDeque<Point>()
 
     /**
-     * ★★★ 3.16.21（用户实锤·揣兜/遮挡补偿）：**近期最小值窗**，供解锁方向的
-     * 「相对提升量」判据（[recentMinDb]）使用。
+     * ★★★ 3.16.21（用户实锤·揣兜/遮挡补偿）：**近期最小值窗**，供 [pathBend] 取窗
+     * （窗容量决定能看多长的历史；判定侧只用其中的形状量）。
      *
      *  为什么另开一条窗、不复用 [slopeWin]：[slopeWin] 有 [SLOPE_WIN_MAX_POINTS]（32）点上限，
      *  密采样（4Hz+）下只覆盖 ~8 秒；而本判据需要十几~几十秒的跨度，才装得下「人从远处
@@ -156,32 +150,8 @@ class ProximityRssiFilter {
         }
     }
 
-    /**
-     * ★★★ 3.16.21 / 3.16.22（用户实锤）：最近 [windowMs] 内的**最低净化值**，供解锁方向的
-     * 「趋势解锁」判据使用（判定侧算 `judged - recentMinDb(趋势跨度)`）。
-     *
-     *  用途：手机揣兜 / 被身体遮挡时，**同一物理位置**的 RSSI 会整体下移 10~15dB
-     *  （用户实测：手拿到车边 -63dBm、揣兜只有 -73~-78dBm）—— 绝对阈值判定会「罚站」；
-     *  而「这段时间里信号提升了多少」**不受整体偏移影响**。
-     *
-     *  ⚠ Android **没有**公开的「是否在口袋里」API，距离 / 光线传感器只能做辅助且精度有限；
-     *    本方法给的是**纯信号侧**判据：零额外权限、零额外耗电、息屏照常工作。
-     *  ⚠ 本方法**只在「趋势解锁」开关打开时**被调用（[BleRuntime.nearTrend]）；
-     *    开关关闭时判定完全走老路（绝对阈值），本窗只是白白维护、不参与任何决策。
-     *
-     *  @param windowMs 回看窗口 = 界面上那个「**趋势跨度**」（默认 10 秒，用户可改 5~300 秒）
-     *  @return 窗口内最低净化值；窗内无样本 ⇒ null（判定侧据此「不启用」本判据）。
-     */
-    fun recentMinDb(windowMs: Long = 10000L): Int? {
-        if (minWin.isEmpty()) return null
-        val cutoff = lastFeedAt - windowMs
-        var m: Int? = null
-        for (p in minWin) {
-            if (p.t < cutoff) continue
-            if (m == null || p.dbm < m) m = p.dbm
-        }
-        return m
-    }
+    /* ★★★ 3.24.05：recentMinDb（「相对提升量」判据）删除 —— 唯一调用方是趋势解锁，
+       该通道自 3.22.22 起恒关。minWin 本身保留：pathBend 仍在它上面取窗。 */
 
     /**
      * ★★★ 3.16.33（用户定案·区间曲率）：**绕路比** R = L / D。
@@ -288,32 +258,9 @@ class ProximityRssiFilter {
         return Triple(slopeWin[n - 1].dbm, slopeWin[n - 2].dbm, slopeWin[n - 3].dbm)
     }
 
-    /**
-     * ★ 3.16.x：**二阶差分**（弯折量）`d2y = v2 - 2*v1 + v0`。
-     *  直线 = 0（最平滑）；尖峰 / 突跳 = 大。判定侧用它拦「不平滑的穿越」。样本 <3 ⇒ null。
-     */
-    fun curvatureD2(): Int? {
-        val t = lastTriple() ?: return null
-        return t.first - 2 * t.second + t.third
-    }
-
-    /**
-     * ★ 3.16.x：曲率半径（以点索引为 x）`R = (1+dy²)^1.5 / |d2y|`；直线（|d2y|→0）返回
-     *  [Double.MAX_VALUE]；样本 <3 ⇒ null。
-     *
-     *  ⚠ **仅用于日志展示，不做判据**：该公式在 dB 刻度下方向反直觉 —— 尖峰越大 dy 越大，
-     *    分子 `(1+dy²)^1.5` 把 R 顶得越大。真值算例：尖峰 (dy=34, d2y=32) → R≈1230，
-     *    而平滑加速段 (dy=6, d2y=-2) → R≈112 ⇒「R ≥ 门槛算平滑」会放过尖峰、拦掉平滑段。
-     *    判定用 [curvatureD2] 的绝对值。
-     */
-    fun curvatureRadius(): Double? {
-        val t = lastTriple() ?: return null
-        val dy = (t.first - t.second).toDouble()
-        val d2y = t.first - 2 * t.second + t.third
-        val den = abs(d2y).toDouble()
-        if (den < 1e-6) return Double.MAX_VALUE
-        return Math.pow(1.0 + dy * dy, 1.5) / den
-    }
+    /* ★★★ 3.24.05：curvatureD2 / curvatureRadius 删除 —— 曲率判据自 3.22.22 恒关，
+       这两个量只剩诊断日志在读（那两栏也一并删了）。lastTriple 保留：判定侧仍用它算
+       单步跳变 dy（stepJump 闸）。 */
 
     /** ★ 3.16.x：上一帧净化值（倒数第 2 个样本）。样本 <2 ⇒ null（判定侧据此判「有没有可比的上一帧」）。 */
     fun prevValue(): Int? = if (slopeWin.size < 2) null else slopeWin[slopeWin.size - 2].dbm
@@ -395,10 +342,8 @@ class ProximityRssiFilter {
         /**
          * ★★★ 3.16.21 / 3.16.22：**近期最小值窗**的保留时长（窗里最多装这么久的历史样本）。
          *
-         *  ⚠ 它 **≠ 判定用的「趋势跨度」** —— 趋势跨度是用户在界面上自定义的
-         *  （`BleRuntime.nearTrendWinMs`，5~300 秒），作为 `windowMs` 传进 [recentMinDb]。
-         *  本常量只是**窗容量上限**，必须 ≥ 跨度上限（300s），否则用户把跨度调大后
-         *  取不到那么久的历史、判据形同虚设。这里取 5 分钟 = 跨度上限。
+         *  ⚠ 它只是**窗容量上限**（原「趋势跨度」上限 300s 的遗留），
+         *  取 5 分钟保证 pathBend 有足够历史可选。
          *  ⚠ 断流超 [STALE_MS] 会 [reset] 整条链（含本窗），不会跨断流拿几分钟前的旧点算提升量。
          */
         const val MIN_WIN_MS = 300000L
@@ -410,11 +355,7 @@ class ProximityRssiFilter {
          */
         const val MIN_WIN_MAX_POINTS = 2048
 
-        /**
-         * ★ 3.16.x：净化层「急拐回拉」比例。新点弯折超过 [prox.curvFilterDb] 时，
-         * 这一步只保留这么多比例的越界步长（其余回拉到上一帧）⇒ 抑制尖峰。
-         * 0.35 = 保留 35% 的跳变，压低 65%。
-         */
-        const val CURV_PULL = 0.35
+        /* ★★★ 3.24.05：CURV_PULL 删除 —— 净化层「急拐回拉」随曲率判据 3.22.22 一并停用，
+           该常量已无读取方。 */
     }
 }

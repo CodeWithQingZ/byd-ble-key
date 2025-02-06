@@ -68,7 +68,7 @@ object WatchCloud {
         //   **扫码域原来根本没有这一条** —— 备车发 seat_climate 时直接抛
         //   「不支持的指令」，冬季座椅加热 / 方向盘加热、夏季座椅通风一直全废。
         "seat_climate" to "VENTILATIONHEATING",
-        "seat" to "VENTILATIONHEATING"
+        "seat" to "VENTILATIONHEATING",
     )
 
     /** 门锁/关空调用的全 0 控制参数（对齐官方 executeWatchCloudControl 的 WatchControlParamsMap 默认构造）。 */
@@ -79,6 +79,20 @@ object WatchCloud {
         put("defrost", 0); put("mainSettingTemp", 0); put("mainVentilation", 0)
         put("remoteMode", 0); put("timeSpan", 0); put("ventilate", 0)
         put("windLevel", 0); put("windMode", 0)
+    }.toString()
+
+    /** 车窗透气用的控制参数（官方 `C1/b` 原样：四个窗各降到 5）。
+     *
+     *  ★★★ 3.24.68 实测定案：`air_vent` 走云端一直"受理成功但车不动"，
+     *  五个诊断包里全是 `云端已受理：{}` + `车况未见变化（窗已关）`。
+     *  原因是只发了 [ZERO_PARAMS]（17 个全 0 字段），**没带 downWindows\\***。
+     *  官方对 DOWNWINDOW 单独补这四个键，值写死 "5"（透气档，不是全降）。
+     *  ⚠ 官方请求体里没有 functionNo —— 3.24.67 猜的 1027 已证伪，不要再加。 */
+    val DOWNWINDOW_PARAMS: String = JSONObject().apply {
+        put("downWindowsZq", "5")   // 左前
+        put("downWindowsYq", "5")   // 右前
+        put("downWindowsZh", "5")   // 左后
+        put("downWindowsYh", "5")   // 右后
     }.toString()
 
     /** 空调温度上下限（官方 AirCloudRepository.AIR_TEMP_MIN/MAX，openRemoteAir 同款强校验）。 */
@@ -136,13 +150,18 @@ object WatchCloud {
             put("remoteMode", 1)
             put("mainHeat", a("heat") ?: 3)
             put("mainVentilation", a("vent") ?: 0)
-            put("copilotHeat", a("copilotHeat") ?: 3)
+            /* ★ 3.24.54：副驾默认值 3 = **关**，等于每动一次主驾就顺手把副驾关掉。
+               改成 0（这一路不参与）；真要关副驾时调用方会显式传 3。 */
+            put("copilotHeat", a("copilotHeat") ?: 0)
             put("copilotVentilation", a("copilotVent") ?: 0)
             put("lrSeatHeatState", v("lrHeat"))
             put("lrSeatVentilationState", v("lrVent"))
             put("rrSeatHeatState", v("rrHeat"))
             put("rrSeatVentilationState", v("rrVent"))
-            put("steeringWheelHeatState", if (v("swHeat") > 0) 1 else 3)
+            /* ★ 3.24.54：区分「没传」和「传了 0」——
+               没传 ⇒ 3（参考实现的默认：关）；传 0 ⇒ 0（这一路不参与，别动它）。
+               以前一律 `>0 ? 1 : 3`，于是「只开主驾座椅」那条命令会顺手把方向盘关掉。 */
+            put("steeringWheelHeatState", a("swHeat")?.let { if (it > 0) 1 else 0 } ?: 3)
         }.toString()
     }
 
@@ -228,6 +247,14 @@ object WatchCloud {
      */
     private const val DOOR_STALE_SEC = 30L
 
+    /**
+     * ★ 3.24.03：「布防后头几轮就看到门开着」可以当成「刚拉开」的宽限轮数。
+     *
+     * 一窗约 2 秒一次真采样，3 轮 ≈ 6 秒 —— 正常「解锁 → 走到车门 → 拉门」不会这么快，
+     * 但轮询启动本来就有延迟；给 3 轮足够覆盖「用户手比程序快」，再晚就是门本来就开着。
+     */
+    private const val FIRST_GRACE_POLLS = 3
+
     /** 串号有效期（内存持有；过期后下次云控自动重新触发车况取新串号）。 */
     private const val SERIAL_TTL_MS = 10 * 60 * 1000L
 
@@ -242,6 +269,50 @@ object WatchCloud {
     }
 
     // ───────────────────────── 会话恢复 ─────────────────────────
+
+    /* ★★★ 3.24.16（用户 2026-11-17）：**扫码线登录失效必须让用户看见**。
+
+       现场（diag-20261117-191049 / PLATE_0031）：19:16~19:25 云端所有请求都回
+       `code=9002 / 9003「登录失效，请重新扫码登录」`，而这个状态**只在日志里出现**：
+       界面上一切正常，用户以为云端可用。
+
+       危害不是"少个功能"——老钥匙车 `hasDk=false`，没有 0x3D 回执，
+       「到底锁没锁上」100% 依赖云端复核；自动解锁的兜底也走云端。
+       云端静默失效 ⇒ **蓝牙一次失败就直接罚站**，而且用户完全不知道为什么。
+
+       ⇒ 这里只做一件事：把"最近一次登录失效"记下来（时刻 + 错误码 + 原文），
+         由 WebBridge 交给界面显示红条。任何一次成功响应都会清掉它。 */
+    @Volatile private var loginLostAt: Long = 0L
+    @Volatile private var loginLostCode: String = ""
+    @Volatile private var loginLostMsg: String = ""
+
+    fun markLoginLost(code: String, msg: String) {
+        if (loginLostAt > 0L && loginLostCode == code) return
+        loginLostAt = System.currentTimeMillis()
+        loginLostCode = code
+        loginLostMsg = msg
+        com.qinl.car.pub.AppLog.add("[WatchCloud] ⚠ 云端登录失效（code=$code $msg）→ 界面已提示重新扫码")
+    }
+
+    /** 只有"从失效恢复"时才记日志，避免每次成功都刷屏。 */
+    fun clearLoginLost() {
+        if (loginLostAt <= 0L) return
+        loginLostAt = 0L
+        loginLostCode = ""
+        loginLostMsg = ""
+        com.qinl.car.pub.AppLog.add("[WatchCloud] ✓ 云端登录已恢复（不再提示重新扫码）")
+    }
+
+    fun isLoginLost(): Boolean = loginLostAt > 0L
+
+    fun loginLostJson(): String = try {
+        org.json.JSONObject()
+            .put("lost", if (loginLostAt > 0L) 1 else 0)
+            .put("code", loginLostCode)
+            .put("msg", loginLostMsg)
+            .put("at", loginLostAt)
+            .toString()
+    } catch (_: Throwable) { "{\"lost\":0}" }
 
     /** 本机有没有可用的扫码会话（账户未登录时的放行判据）。 */
     fun hasSession(): Boolean {
@@ -498,6 +569,95 @@ object WatchCloud {
         return m
     }
 
+    /* ───────────────────── 预约充电（★★★ 3.24.37 扫码域直发） ───────────────────── */
+
+    /**
+     * ★★★ 3.24.37（用户「预约充电。账户登录的能用，扫码的肯定也能用。」）：
+     * 扫码会话域预约充电下发。海外 App DEX 实证 smartCharge 端点族路径全品牌一致
+     * ⇒ watch 域按同族加 watch/ 前缀直发；字段与账户域同源。
+     * 受理后响应带串号 → 轮询 changeResult（res=2 终态成功，同账户域 6 轮 × 2s 口径）；
+     * 没带串号 → 按受理上报（unconfirmed，如实不谎报成功）。
+     *
+     * @throws WatchApiError 没扫码会话 / 通道不可用 / 云端拒绝（code!=0）
+     */
+    suspend fun smartChargeSave(
+        startHm: String, endHm: String, chargeWay: String, enabled: Boolean,
+        pollMax: Int = 6, sleep: suspend (Long) -> Unit = { delay(it) },
+    ): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val (c, vin, _) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
+        val fields = linkedMapOf(
+            "startChargeTime" to startHm,
+            "endChargeTime" to endHm,
+            "chargeWay" to chargeWay,
+            "status" to if (enabled) "1" else "0",
+            "timeZone" to ""
+        )
+        val r = netWrap("预约充电下发") { c.smartChargeSave(vin, fields) }
+        AppLog.add("[$TAG] 预约充电（扫码域）受理：" + r.toString().take(200))
+        val serial = r.optString("requestSerial", "").ifEmpty { r.optString("uuid", "") }
+        if (serial.isEmpty()) {
+            // 没回串号，没法轮询终态 —— 如实按「受理未确认」上报
+            return@withContext linkedMapOf(
+                "sent" to true, "ok" to true, "unconfirmed" to true,
+                "serial" to "", "resp" to jsonToMap(r))
+        }
+        var lastRes: String? = null
+        for (i in 0 until pollMax) {
+            sleep(2000L)
+            val p = try { netWrap("预约充电轮询") { c.smartChargeResult(vin, serial) } }
+                catch (e: Throwable) { AppLog.add("[$TAG] 预约充电轮询第${i + 1}轮失败：${e.message}"); continue }
+            lastRes = p.opt("res")?.toString()
+            when (lastRes) {
+                "2" -> return@withContext linkedMapOf(
+                    "sent" to true, "ok" to true, "serial" to serial, "resp" to jsonToMap(r))
+                "3" -> throw WatchApiError("预约充电下发被拒（res=3）—— 车端未接受该计划")
+                else -> continue
+            }
+        }
+        linkedMapOf(
+            "sent" to true, "ok" to false, "unconfirmed" to true,
+            "serial" to serial, "lastRes" to (lastRes ?: ""), "resp" to jsonToMap(r))
+    }
+
+    /**
+     * ★★★ 3.24.37：扫码域读预约充电计划（homePage）。
+     * 返回结构与账户域 BydCar.chargingHome 同构：顶层平铺 + smartChargeDto/smartJourneyDto
+     * 子 Map（前端 cbRefreshSnap 解析零改动）。云端没回这两个 dto 时带 raw 原文。
+     */
+    suspend fun smartChargeHome(): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val (c, vin, _) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
+        val r = netWrap("预约充电读取") { c.smartChargeHome(vin) }
+        val out = LinkedHashMap<String, Any?>()
+        out["vin"] = vin
+        for (k in listOf("smartChargeDto", "smartJourneyDto")) {
+            val dto = r.optJSONObject(k)
+            if (dto != null) out[k] = jsonToMap(dto)
+        }
+        if (out.size == 1) out["raw"] = r.toString()
+        out
+    }
+
+    /**
+     * ★★★ 3.24.53（用户「我是扫码版本，要用扫码打通预约充电」）：**只读探针**。
+     *
+     * 试 `watch/control/rc/getBookingList`（rc 族已实证存在，列表接口按同族规律补前缀）。
+     * 成功 → 返回解析后的 Map（`allowSetting` / `configData` / `listInfo`）；
+     * 失败 → 返回 null，**不抛**（探针不能把页面主流程带崩）。
+     * 成败都落一条 AppLog，用真实返回码判断 watch 域到底有没有预约能力。
+     */
+    suspend fun bookingListProbe(): Map<String, Any?>? = withContext(Dispatchers.IO) {
+        try {
+            val (c, vin, _) = prep() ?: return@withContext null
+            val r = netWrap("预约列表探测") { c.bookingList(vin) }
+            AppLog.add("[$TAG] 预约列表探测 ▶ watch/control/rc/getBookingList 可用：" + r.toString().take(300))
+            jsonToMap(r)
+        } catch (e: Throwable) {
+            AppLog.add("[$TAG] 预约列表探测 ✗ watch/control/rc/getBookingList：" +
+                (e.message ?: e.javaClass.simpleName))
+            null
+        }
+    }
+
     /**
      * ★★★ 用户 2026-10-26（诊断 `diag-20261026-235333` 定位）：**「拉门上电」的云端判据**。
      *
@@ -508,7 +668,7 @@ object WatchCloud {
      *   · `拉门上电：云端判据异常：还没填比亚迪账号 / 密码` × 6 次，每次都 `云端 0 次都没读到…`；
      *   · 同一分钟里 `[WatchCloud] 车况 OK：106 字段` —— **扫码线本来就是通的**。
      * ⇒ 不是轮询写错，是**通道选错**：一条永远走不通的路，功能等于不存在。
-     * 这与 3.16.32 给「临时下车判熄火」修的坑一字不差，结论照抄：只走扫码线。
+     * 这与 3.16.32 给「临时下车判熄火」修的坑一字不差，结论参照：只走扫码线。
      *
      * ## 它做什么
      *   ① `vehicleRealTimeRequest` 触发、拿 requestSerial；**每采到一份有效快照就重新触发一次**；
@@ -630,6 +790,13 @@ object WatchCloud {
             val pg = intOf(m, "powerGear")
             val pw = pg?.let { it == 3 }
             if (pg != null) lastPowered = pw
+            /* ★ 3.24.03（用户 2026-11-17）：「应该是主驾驶门开才上电」——
+               另外三个门也读出来，用来区分「拉主驾门」和「开后门/副驾门」。 */
+            val otherOpen = listOf(
+                intOf(m, "rightFrontDoor"),
+                intOf(m, "leftRearDoor"),
+                intOf(m, "rightRearDoor"),
+            ).filter { it == 1 }.size
 
             /* ③ 新鲜度闸（3.20.38 新增）：`time != 0` 只能证明「车机曾把数推上云」，
                **拦不住陈旧快照** —— diag-20261027-191114 实证 19:10:18 拿到的
@@ -649,11 +816,44 @@ object WatchCloud {
             freshPolls++
 
             if (d == 1) {
+                /* ★★★ 3.24.03（用户 2026-11-17）：**必须是这一窗里「关→开」的那个沿**。
+                 *
+                 * 原来只要任何一次采样读到 `leftFrontDoor == 1` 就命中 —— 门在布防前就开着
+                 * （人还在车里 / 刚下车没关 / 车机把多门聚合上报）同样会命中，
+                 * 这就是「任意门开都上电」在云端判据下的成因。
+                 *
+                 * 现在只认两种：
+                 *   ① 上一份采信快照是 0、这一份是 1 —— 明确的 关→开 沿；
+                 *   ② 本窗第一份采信快照就是 1 —— 只在前 [FIRST_GRACE_POLLS] 轮认
+                 *      （用户拉门比布防快，正常也就差一两秒），再往后就是「本来就开着」。
+                 */
+                val isEdge = lastDoor == 0
+                val firstGrace = lastDoor == null && poll <= FIRST_GRACE_POLLS
+                if (isEdge || firstGrace) {
+                    AppLog.add(
+                        "[$TAG] 拉门判据·第 $poll 次：leftFrontDoor 0→1（主驾驶门开）→ 命中" +
+                            (if (otherOpen > 0) "｜同帧另有 $otherOpen 扇门开着（多门齐开）" else "") +
+                            "｜上电=$pg 锁=$lk 数据龄=${ageSec}s 串号=${serial.take(8)}…"
+                    )
+                    return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(true, pw, poll)
+                }
+                // 门是开着的，但不是本窗刚拉开的 → 不认，记一次证据后继续等
+                if (poll == 1 || poll % 10 == 0) {
+                    AppLog.add(
+                        "[$TAG] 拉门判据·第 $poll 次：leftFrontDoor=1，但${if (lastDoor == null) "布防时门就已经开着" else "上一份是 $lastDoor，没有 0→1 的沿"}→ 不认" +
+                            "（只认本窗内「关→开」；上电=$pg 锁=$lk 其它门开=$otherOpen）"
+                    )
+                }
+                lastDoor = d
+                lastLock = lk
+                needNewSerial = true
+                continue
+            }
+            // 主驾门没开、别的门开了 ⇒ 明确不是「拉主驾门」，留一行证据（排查用户报的误触发）
+            if (otherOpen > 0 && poll <= 3) {
                 AppLog.add(
-                    "[$TAG] 拉门判据·第 $poll 次：leftFrontDoor=1（主驾驶门开）→ 命中" +
-                        "｜上电=$pg 锁=$lk 数据龄=${ageSec}s 串号=${serial.take(8)}…"
+                    "[$TAG] 拉门判据·第 $poll 次：其它门有 $otherOpen 扇开着，leftFrontDoor=$d → 不触发"
                 )
-                return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(true, pw, poll)
             }
 
             /* ★★★ 3.20.31（用户 2026-10-27 窗口 60 秒）：**不能每轮都打一行**
@@ -932,6 +1132,10 @@ object WatchCloud {
                 val sp = seatParams(args)
                 AppLog.add("[$TAG] 座椅参数 VENTILATIONHEATING → $sp")
                 sp
+            } else if (type == "DOWNWINDOW") {
+                // ★ 3.24.68：透气必须带四个 downWindows*，否则云端收下但不执行
+                AppLog.add("[$TAG] 透气参数 DOWNWINDOW → $DOWNWINDOW_PARAMS")
+                DOWNWINDOW_PARAMS
             } else {
                 ZERO_PARAMS
             }
