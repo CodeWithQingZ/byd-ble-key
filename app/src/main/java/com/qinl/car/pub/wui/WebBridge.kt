@@ -4554,6 +4554,28 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
     }
 
+    /**
+     * ★★★ 3.24.83（用户 2026-11-21）：「读名字」—— 连上去读芯片里的 GATT 0x2A00。
+     *
+     * 为什么需要它：iBeacon 模式下广播包 31 字节被厂商数据占满，**名字根本不在空中**，
+     * 只存在芯片的 GAP 服务里。配置 App 能显示「名字 = sunjing-U8」正是因为它连上去了；
+     * 手机蓝牙设置里能看到名字，也是系统替它连了一次。我们不连，就永远只能显示（无名称）。
+     *
+     * 异步：立刻返回，读到后写日志 + 落盘，列表下一轮刷新（1 秒内）自己就变了。
+     */
+    @JavascriptInterface
+    fun bcnReadName(mac: String?): String {
+        incarInit()
+        return try {
+            val m = mac.orEmpty().trim()
+            if (m.isEmpty()) return "MAC 为空"
+            com.qinl.car.pub.InCarProbe.readName(m, "界面按钮")
+            "已开始读取（最多 8 秒，结果看这一行的名字和日志）"
+        } catch (t: Throwable) {
+            "异常：" + (t.message ?: t.javaClass.simpleName)
+        }
+    }
+
 
 
     /**

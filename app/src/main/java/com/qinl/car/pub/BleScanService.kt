@@ -5222,17 +5222,13 @@ class BleScanService : Service() {
     /** 单路发射器读数的新鲜窗口。车机广播 1~2s 一帧、稀疏档 ~4.5s 一轮，6s 够跨一轮。 */
     private val EMITTER_FRESH_MS = 6_000L
 
-    /* ★★★ 3.24.73（用户 2026-11-21「Ble5 用之前的方案」）：
-       **换路门槛 6dB/3s → 10dB/8s。**
-       6dB 只相当于一倍距离，多径正常起伏（±8dB）就能越过它 ⇒ 判据一直在换主路，
-       换路那一刻读数从 A 路跳到 B 路，波形就出现台阶。
-       10dB/8s 的含义：只有「确实走过去了 1.5 倍距离以上、且持续 8 秒」才换。
-       立刻救援 12dB 保留 —— 那是硬切换（原路掉帧/被挡死），等 8 秒只会漏判。 */
-    private val EMITTER_SWITCH_DB = 10
-    private val EMITTER_RESCUE_DB = 12
-    private val EMITTER_SWITCH_HOLD_MS = 8_000L
+    /* ★★★ 3.24.73（用户 2026-11-21「Ble5 用之前的方案」）曾把这里改成「换路门槛 10dB/8s」。
+       ★★★ 3.24.83：**锁主路整条撤销** —— 判定值改成「所有新鲜路里取最强」，
+       换路门槛不再需要（见 [carAdvBest]）。留此注释只为说明历史，别再把它加回来：
+       现场结论是「强天线只在零星几帧冒头 ⇒ 既不够触发换路、也进不了判定值」，
+       于是判定线常年贴在最弱那一路（-80）上。 */
 
-    /** 当前锁定的发射器（carEmitters 的 key）。空 = 还没有主路。 */
+    /** 这一轮用的是哪一路（只作诊断 ★ 标记，不参与判定）。 */
     @Volatile
     private var lockedEmitter: String = ""
 
@@ -5246,6 +5242,30 @@ class BleScanService : Service() {
        原实现（3.24.64，留档）：补判解锁前先看锁态，锁态读不到就「无从排除人在车里」→ 不动作。
        老钥匙蓝牙不推 0x3D ⇒ 锁态恒读不到 ⇒ 这条护栏在老钥匙车上等于永久禁止补判解锁。 */
 
+    /**
+     * ★★★ 3.24.83（用户 2026-11-21「Ble5 为什么在 82 版本选了最弱的蓝牙？之前的都是强的呀」）
+     *   —— **撤销 3.24.73 的「按真身合并」和 3.24.63 的「锁主路」，恢复「多路取最强」。**
+     *
+     * 3.24.73 现场（PLATE_0033，diag 3.24.82）到底发生了什么：
+     *   · 5 根天线按**真身**合并成一条序列后，[EmitterSample] 那套「3 点中位数」就变成了
+     *     **跨天线取中位数**：样本交错成 -56 / -80 / -58 / -82 / -84 …，任意 3 个的中位数
+     *     基本都落在 -80 一档 ⇒ **每隔 3 帧就把最强的两根天线投票投掉了**；
+     *   · 再叠上 3.24.63 的「锁主路」（锁定路还在投递就只返回它自己的值），
+     *     以及 3.24.73 把换路门槛抬到 10dB/8s —— 强天线只在零星几帧里冒头，
+     *     既不够触发换路、也进不了判定值。
+     *   ⇒ 判定线常年贴在 -80，示波器上却能看到 -56 的采样点（诊断包里就是这个形状：
+     *     `各路=BE1B:-80@0s★`，而蓝点是 -82 一大片 + 零星 -56）。
+     *   而 3.24.67（用户说"强"的那版）之前**没有合并**，每根天线各一条序列 + 取最强，
+     *   所以永远拿得到 -5x。
+     *
+     * 现在：
+     *   ① 发射器**按广播地址建路**（撤销按真身合并）——一根天线一条序列，
+     *      3 点中位数只压同一根天线自己的跳频噪声，语义才对；
+     *   ② **不再锁主路**，判定值 = 所有新鲜路里**最强**的那条（同源多天线，最强那路才代表距离）；
+     *      曲线的抖动交给下游既有的净化链（EMA 0.2 + 12 点回归 + 野值门限）去压，
+     *      那条链本来就是为这件事设计的；
+     *   ③ 真身仍然用于**认车**（`mfrIdentityMac`），只是不再拿它当发射器的 key。
+     */
     private fun carAdvBest(nowMs: Long): Int? {
         var bestMac = ""
         var bestVal = Int.MIN_VALUE
@@ -5259,41 +5279,19 @@ class BleScanService : Service() {
             emitterSwitchSince = 0L
             return null
         }
-        val cur = carEmitters[lockedEmitter]
-        val curOk = cur != null && nowMs - cur.at <= EMITTER_FRESH_MS
-        if (!curOk) {
-            if (lockedEmitter.isNotEmpty() && lockedEmitter != bestMac) {
-                log("BLE5 多发射器 → 主路失活，改用 ${emitterTag(bestMac)}（$bestVal dBm）")
+        /* lockedEmitter 只留作诊断里的 ★ 标记（表示"这一轮用的是哪一路"），不再参与判定。 */
+        if (lockedEmitter != bestMac) {
+            if (lockedEmitter.isNotEmpty()) {
+                val prev = carEmitters[lockedEmitter]
+                val lead = bestVal - (prev?.smooth ?: bestVal)
+                if (lead >= 6) {
+                    log("BLE5 多发射器 → 主路 ${emitterTag(lockedEmitter)} → ${emitterTag(bestMac)}（强 ${lead}dB）")
+                }
             }
             lockedEmitter = bestMac
-            emitterSwitchSince = 0L
-            return bestVal
         }
-        if (bestMac != lockedEmitter) {
-            val lead = bestVal - cur!!.smooth
-            if (lead >= EMITTER_RESCUE_DB) {
-                log("BLE5 多发射器 → 换主路 ${emitterTag(lockedEmitter)} → ${emitterTag(bestMac)}" +
-                    "（强 ${lead}dB，立即救援）")
-                lockedEmitter = bestMac
-                emitterSwitchSince = 0L
-                return bestVal
-            }
-            if (lead >= EMITTER_SWITCH_DB) {
-                if (emitterSwitchSince == 0L) emitterSwitchSince = nowMs
-                if (nowMs - emitterSwitchSince >= EMITTER_SWITCH_HOLD_MS) {
-                    log("BLE5 多发射器 → 换主路 ${emitterTag(lockedEmitter)} → ${emitterTag(bestMac)}" +
-                        "（持续强 ${lead}dB）")
-                    lockedEmitter = bestMac
-                    emitterSwitchSince = 0L
-                    return bestVal
-                }
-            } else {
-                emitterSwitchSince = 0L
-            }
-        } else {
-            emitterSwitchSince = 0L
-        }
-        return cur!!.smooth
+        emitterSwitchSince = 0L
+        return bestVal
     }
 
     /**
@@ -5848,17 +5846,16 @@ class BleScanService : Service() {
                 lastAdvHitAt = System.currentTimeMillis()
                 /* ★★★ 3.24.41：逐路记账 —— 5 个发射器各存一份，判定取最强（见 carAdvBest）。 */
                 if (mac.isNotEmpty()) {
-                    /* ★★★ 3.24.73（用户 2026-11-21「Ble5 用之前的方案」）：
-                       **按真身合并，不再按广播地址建路。**
-                       BLE5 车机 5 个发射器共用同一个真身、RPA 地址轮换，而车机未连接时
-                       30~54 秒才发一帧 ⇒ 每一帧都是一个新 MAC ⇒ 每帧都变成一条「新路」
-                       ⇒ [EmitterSample] 的 3 点中位数永远凑不满、`smooth` 恒等于单帧原始值
-                       ⇒ 波形锯齿（PLATE_0033 3.24.67 现场）。
-                       合并后 5 根天线归成一条曲线，中位数才真正生效。
-                       ⚠ 没有真身（普通外设 / 非 BYD 广播）回落 MAC，行为与旧版完全一致。 */
-                    val key = advId.trim().uppercase().ifEmpty {
-                        com.qinl.car.pub.InCarProbe.identityForMac(mac).ifEmpty { mac.uppercase() }
-                    }
+                    /* ★★★ 3.24.83（用户 2026-11-21「82 版本选了最弱的蓝牙」）：
+                       **改回按广播地址建路，撤销 3.24.73 的「按真身合并」。**
+                       合并后 5 根天线的样本交错进同一条序列，[EmitterSample] 的 3 点中位数
+                       变成了跨天线取中位数 —— 任意 3 帧里最强的那两根每次都被投票投掉，
+                       判定线于是长年贴在 -80（诊断包 diag 3.24.82 的形状：
+                       `各路=BE1B:-80@0s★` + 蓝点里零星 -56）。
+                       详见 [carAdvBest] 的注释。
+                       ⚠ 地址轮换也没问题：每换一个地址就是一条新路，取最强照样拿到最好的那帧；
+                         旧路 6 秒后自然失活（[EMITTER_FRESH_MS]），不会无限增长。 */
+                    val key = mac.uppercase()
                     val em = carEmitters[key]
                     if (em == null) {
                         carEmitters[key] = EmitterSample(rssi, lastAdvHitAt).also { it.push(rssi) }
@@ -5866,7 +5863,8 @@ class BleScanService : Service() {
                         em.at = lastAdvHitAt
                         em.push(rssi)
                     }
-                    if (carEmitters.size > 12) {
+                    /* ★ 3.24.83：上限从 12 提到 24 —— 按地址建路后，轮换会留下更多短命路。 */
+                    if (carEmitters.size > 24) {
                         carEmitters.entries.removeIf { lastAdvHitAt - it.value.at > 60_000L }
                     }
                 }

@@ -396,6 +396,212 @@ object InCarProbe {
 
     private val devs = ConcurrentHashMap<String, Dev>()
 
+    /* ══════════════════════════════════════════════════════════════════
+     * ★★★ 3.24.83（用户 2026-11-21，原话：「你非要说信标不支持蓝牙名称，你是不是有病？
+     *   用户都设置好了，为什么他手机蓝牙都能发现我们扫描不到？」）
+     *
+     *   **上一版的结论是错的，这里改正并给出三条取名字的路：**
+     *
+     *   ❌ 旧说法：「标准 iBeacon 广播里没有 deviceName」——这句话只在"广播包塞满"时成立，
+     *      被我们写成了"永远拿不到名字"，于是连**本来带了名字的包**也一起放弃了。
+     *
+     *   ✅ 事实：名字（Local Name）可以出现在三个地方，任何一处有都该显示：
+     *      ① 广播包 AD type **0x09**（完整名）/ **0x08**（短名）；
+     *      ② 扫描响应 SCAN_RSP 里同上（主动扫描才收得到）——Android 常把它并进 ScanRecord，
+     *         但**部分 ROM（ColorOS/EMUI）在包里明明有名却返回 null**；
+     *      ③ 设备连上后的 GATT **0x2A00**（Device Name）—— 就是配置 App 里"名字"那栏改的东西。
+     *         iBeacon 模式下广播 31 字节被厂商数据占满，名字**只可能**在这里。
+     *
+     *   ⇒ 三路都走：自己解 ①②（不信任系统 API 的返回值），③ 由用户点「读名字」连上去读，
+     *     读到的名字**落盘**，以后就算广播里不带也不会再显示成「（无名称）」。
+     * ══════════════════════════════════════════════════════════════════ */
+
+    /** GATT 读到的名字缓存（MAC 大写 → 名字）。落盘，跨进程/重启都保留。 */
+    private val gattNames = ConcurrentHashMap<String, String>()
+
+    private const val K_GATT_NAMES = "bcn_gatt_names"
+
+    private fun loadGattNames() {
+        val p = prefs ?: return
+        val raw = p.getString(K_GATT_NAMES, "") ?: ""
+        if (raw.isBlank()) return
+        try {
+            val o = org.json.JSONObject(raw)
+            val it = o.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = o.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) gattNames[k.uppercase()] = v
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun saveGattName(mac: String, name: String) {
+        gattNames[mac.uppercase()] = name
+        try {
+            val o = org.json.JSONObject()
+            for ((k, v) in gattNames) o.put(k, v)
+            prefs?.edit()?.putString(K_GATT_NAMES, o.toString())?.apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * 自己从广播原始字节里取名字。
+     *
+     * 为什么不用 `ScanRecord.getDeviceName()`：它只覆盖 0x09（完整名），
+     * 而且 ColorOS / EMUI 上实测会返回 null（包里明明有）—— 这正是"手机蓝牙能看到名字、
+     * 我们列表却是（无名称）"的直接原因。这里按 AD 结构逐条扫，0x08/0x09 都认。
+     */
+    private fun adName(rec: android.bluetooth.le.ScanRecord?): String {
+        val b = try { rec?.bytes } catch (_: Throwable) { null } ?: return ""
+        var i = 0
+        while (i < b.size) {
+            val len = b[i].toInt() and 0xFF
+            if (len == 0) break
+            if (i + 1 >= b.size) break
+            val type = b[i + 1].toInt() and 0xFF
+            if (type == 0x08 || type == 0x09) {
+                val end = minOf(i + 1 + len, b.size)
+                if (end > i + 2) {
+                    val s = try {
+                        String(b, i + 2, end - i - 2, Charsets.UTF_8).trim()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    /* 去掉不可见控制字符 —— 有些固件名字尾巴带 \u0000。 */
+                    val clean = s.filter { it.code in 32..126 || it.code > 127 }
+                    if (clean.isNotBlank()) return clean
+                }
+            }
+            i += len + 1
+        }
+        return ""
+    }
+
+    /** 这台设备现在该显示什么名字：广播名 > GATT 读到的 > 系统缓存 > 空。 */
+    private fun bestName(mac: String, rec: android.bluetooth.le.ScanRecord?, dev: android.bluetooth.BluetoothDevice?): String {
+        val fromAd = adName(rec)
+        if (fromAd.isNotEmpty()) return fromAd
+        val fromGatt = gattNames[mac.uppercase()] ?: ""
+        if (fromGatt.isNotEmpty()) return fromGatt
+        val fromSys = try { dev?.name ?: "" } catch (_: Throwable) { "" }
+        if (fromSys.isNotBlank()) return fromSys
+        val fromRec = try { rec?.deviceName ?: "" } catch (_: Throwable) { "" }
+        return if (fromRec.isNotBlank()) fromRec else ""
+    }
+
+    /**
+     * ★ 3.24.83：连上去读 GATT 0x2A00（Device Name）—— 也就是配置 App 里"名字"那一栏。
+     *
+     * 为什么要连：iBeacon 模式下广播包 31 字节全给厂商数据，名字**不在空中**，
+     *   只存在芯片的 GAP 服务里。配置 App 能改、能显示，正是因为它连上去了。
+     *   （这也是为什么"手机蓝牙设置里能看到名字"：系统替它连了一次。）
+     *
+     * ⚠ 只在用户点「读名字」时执行（[readName]），不自动扫一台连一台 ——
+     *   用户可能正用配置 App 连着这台，抢连接会把他踢掉。
+     */
+    fun readName(mac: String, by: String = "手动") {
+        val ctx = appCtx ?: return
+        val addr = try { android.bluetooth.BluetoothAdapter.checkBluetoothAddress(mac) } catch (_: Throwable) { false }
+        if (!addr) {
+            AppLog.add("信标测试 ▶ 读名字失败：MAC 格式不对（$mac）")
+            return
+        }
+        val adapter = adapter() ?: return
+        val dev = try { adapter.getRemoteDevice(mac) } catch (_: Throwable) { null } ?: return
+        AppLog.add("信标测试 ▶ 开始读名字 $mac（$by）")
+        Thread {
+            var gatt: android.bluetooth.BluetoothGatt? = null
+            val done = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun finish(ret: String, why: String) {
+                if (!done.compareAndSet(false, true)) return
+                try { gatt?.disconnect(); gatt?.close() } catch (_: Throwable) {}
+                if (ret.isNotEmpty()) {
+                    saveGattName(mac, ret)
+                    /* 顺手把列表里那台的名字补上 —— 不等下一轮扫描，界面当场变。 */
+                    try { devs[mac.uppercase()]?.name = ret } catch (_: Throwable) {}
+                    AppLog.add("信标测试 ▶ 读到名字「$ret」（$mac）")
+                } else {
+                    AppLog.add("信标测试 ▶ 读名字失败（$mac）：$why")
+                }
+            }
+            try {
+                gatt = if (android.os.Build.VERSION.SDK_INT >= 23)
+                    dev.connectGatt(ctx, false, object : android.bluetooth.BluetoothGattCallback() {
+                        override fun onConnectionStateChange(g: android.bluetooth.BluetoothGatt?, status: Int, newState: Int) {
+                            if (newState == android.bluetooth.BluetoothProfile.STATE_CONNECTED) {
+                                try { g?.discoverServices() } catch (_: Throwable) { finish("", "服务发现失败") }
+                            } else if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
+                                finish("", "已断开（status=$status）")
+                            }
+                        }
+
+                        override fun onServicesDiscovered(g: android.bluetooth.BluetoothGatt?, status: Int) {
+                            if (status != android.bluetooth.BluetoothGatt.GATT_SUCCESS) { finish("", "服务发现 status=$status"); return }
+                            val ch = try {
+                                g?.getService(java.util.UUID.fromString("00001800-0000-1000-8000-00805f9b34fb"))
+                                    ?.getCharacteristic(java.util.UUID.fromString("00002a00-0000-1000-8000-00805f9b34fb"))
+                            } catch (_: Throwable) { null }
+                            if (ch == null) { finish("", "这台设备没有 0x2A00 名字特征"); return }
+                            try {
+                                if (g == null || !g.readCharacteristic(ch)) finish("", "读请求被拒")
+                            } catch (_: Throwable) { finish("", "读请求异常") }
+                        }
+
+                        override fun onCharacteristicRead(
+                            g: android.bluetooth.BluetoothGatt?,
+                            ch: android.bluetooth.BluetoothGattCharacteristic?,
+                            status: Int
+                        ) {
+                            if (status != android.bluetooth.BluetoothGatt.GATT_SUCCESS) { finish("", "读回 status=$status"); return }
+                            val s = try {
+                                ch?.getStringValue(0) ?: ch?.value?.toString(Charsets.UTF_8) ?: ""
+                            } catch (_: Throwable) { "" }
+                            finish(s.trim(), "名字为空")
+                        }
+                    }, android.bluetooth.BluetoothDevice.TRANSPORT_LE)
+                else
+                    dev.connectGatt(ctx, false, object : android.bluetooth.BluetoothGattCallback() {
+                        override fun onConnectionStateChange(g: android.bluetooth.BluetoothGatt?, status: Int, newState: Int) {
+                            if (newState == android.bluetooth.BluetoothProfile.STATE_CONNECTED) {
+                                try { g?.discoverServices() } catch (_: Throwable) { finish("", "服务发现失败") }
+                            } else if (newState == android.bluetooth.BluetoothProfile.STATE_DISCONNECTED) {
+                                finish("", "已断开（status=$status）")
+                            }
+                        }
+
+                        override fun onServicesDiscovered(g: android.bluetooth.BluetoothGatt?, status: Int) {
+                            val ch = try {
+                                g?.getService(java.util.UUID.fromString("00001800-0000-1000-8000-00805f9b34fb"))
+                                    ?.getCharacteristic(java.util.UUID.fromString("00002a00-0000-1000-8000-00805f9b34fb"))
+                            } catch (_: Throwable) { null }
+                            if (ch == null) { finish("", "这台设备没有 0x2A00 名字特征"); return }
+                            try { if (g == null || !g.readCharacteristic(ch)) finish("", "读请求被拒") } catch (_: Throwable) { finish("", "读请求异常") }
+                        }
+
+                        override fun onCharacteristicRead(
+                            g: android.bluetooth.BluetoothGatt?,
+                            ch: android.bluetooth.BluetoothGattCharacteristic?,
+                            status: Int
+                        ) {
+                            if (status != android.bluetooth.BluetoothGatt.GATT_SUCCESS) { finish("", "读回 status=$status"); return }
+                            val s = try { ch?.value?.toString(Charsets.UTF_8) ?: "" } catch (_: Throwable) { "" }
+                            finish(s.trim(), "名字为空")
+                        }
+                    })
+                /* 硬超时：8 秒还没结果就收摊，别把连接挂在那儿。 */
+                Thread {
+                    try { Thread.sleep(8000L) } catch (_: InterruptedException) {}
+                    finish("", "超时（8 秒）")
+                }.apply { isDaemon = true }.start()
+            } catch (t: Throwable) {
+                finish("", t.message ?: t.javaClass.simpleName)
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
     @Volatile private var scanning = false
     @Volatile private var scanErr = ""
     @Volatile private var scanAt = 0L
@@ -523,6 +729,8 @@ object InCarProbe {
         magTempOn = p.getBoolean(K_MAG_TEMP_ON, true)
         tempNotifyOn = p.getBoolean(K_TEMP_NOTIFY, true)
         bcns = parseBcns(p.getString(K_BEACONS, "") ?: "")
+        /* ★ 3.24.83：把 GATT 读到的名字读回内存（列表里直接显示，不依赖广播带名）。 */
+        runCatching { loadGattNames() }
         val schema = p.getInt(K_SCHEMA, 1)
         if (schema < 4) {
             /* 3.22.19：判据口径换了（校准值 → 未校准值），旧落盘的 magBase / magDelta / magJump
@@ -676,8 +884,9 @@ object InCarProbe {
         e.at = now
         e.hits += 1
         try {
-            val n = r.scanRecord?.deviceName ?: d.name
-            if (!n.isNullOrBlank()) e.name = n
+            /* ★★★ 3.24.83：三路取名字（自解广播 0x08/0x09 → GATT 读到的 → 系统缓存）。 */
+            val n = bestName(mac, r.scanRecord, d)
+            if (n.isNotBlank()) e.name = n
         } catch (_: Throwable) { }
         if (Build.VERSION.SDK_INT >= 26) {
             try { e.tx = r.txPower } catch (_: Throwable) { }
@@ -1286,6 +1495,8 @@ object InCarProbe {
             scanner.startScan(null, st, scanCb)
             scanning = true
             scanAt = SystemClock.elapsedRealtime()
+            scanAutoRetry = 0
+            armScanWatchdog(10_000L)
             AppLog.add("信标测试 ▶ 开始扫描（只扫不连，不占 GATT 槽）")
             "已开始"
         } catch (t: Throwable) {
@@ -1293,6 +1504,50 @@ object InCarProbe {
             scanErr = t.message ?: t.javaClass.simpleName
             AppLog.add("信标测试 ▶ 启动扫描异常：$scanErr")
             "启动失败：$scanErr"
+        }
+    }
+
+    /**
+     * ★★★ 3.24.83（用户 2026-11-21「为什么人家的信标支持设置蓝牙名称，而我们扫描的时候
+     *   有时候扫描不到蓝牙名称」）：
+     *
+     * **零帧自愈**。`scanning` 只是一个布尔标志：系统把这次注册掐掉（息屏、省电策略、
+     * 控制器忙）时它不会变 false，界面就一直停在"正在扫描…（列表为空）"，
+     * 用户看到的正是「有时候扫不到」。
+     *
+     * 这里在开扫后 10 秒检查一次：真的一帧都没收到 ⇒ 收掉重挂，最多 2 次。
+     * ⚠ 不清 devs：重挂前后列表保持，用户不会看到"设备忽然全没了又慢慢回来"。
+     */
+    private var scanAutoRetry = 0
+
+    private fun armScanWatchdog(delayMs: Long) {
+        try {
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                try {
+                    if (!scanning) return@postDelayed
+                    if (scanFrames > 0) return@postDelayed
+                    if (scanAutoRetry >= 2) {
+                        AppLog.add("信标测试 ▶ 10s 零帧，已重挂 2 次仍无数据 → 不再重试（换位置 / 重开蓝牙再试）")
+                        return@postDelayed
+                    }
+                    scanAutoRetry += 1
+                    AppLog.add("信标测试 ▶ 10s 一帧都没收到 → 重挂扫描（第 ${scanAutoRetry} 次）")
+                    try {
+                        val sc = adapter()?.bluetoothLeScanner ?: return@postDelayed
+                        try { sc.stopScan(scanCb) } catch (_: Throwable) {}
+                        val st = ScanSettings.Builder()
+                            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                            .setReportDelay(0)
+                            .build()
+                        sc.startScan(null, st, scanCb)
+                        scanAt = SystemClock.elapsedRealtime()
+                        armScanWatchdog(10_000L)
+                    } catch (_: Throwable) {
+                    }
+                } catch (_: Throwable) {
+                }
+            }, delayMs)
+        } catch (_: Throwable) {
         }
     }
 
@@ -3032,6 +3287,9 @@ object InCarProbe {
             e.put("ibMinor", d.ibMinor)
             e.put("ibTx", d.ibTx)
             e.put("mfr", d.mfrIds)
+            /* ★ 3.24.83：这个名字是不是"连上去从芯片里读出来的"（而不是广播带的）。
+               界面据此标一句，用户就知道为什么广播里没名字也能显示。 */
+            e.put("nameGatt", runCatching { gattNames.containsKey(d.mac.uppercase()) }.getOrDefault(false))
             arr.put(e)
         }
         o.put("list", arr)

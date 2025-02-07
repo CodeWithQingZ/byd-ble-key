@@ -10186,9 +10186,11 @@
   function ipPaintList(list) {
     var box = $('ipList');
     if (!box) return;
-    /* ★ 3.24.62：iBeacon 身份也进签名，否则扫到一台 iBeacon 后这几行文字永远不刷新。 */
+    /* ★ 3.24.62：iBeacon 身份也进签名，否则扫到一台 iBeacon 后这几行文字永远不刷新。
+       ★ 3.24.83：名字也进签名 —— 读完名字要当场刷新那一行，不能等下次 RSSI 变化。 */
     var sig = list.map(function (d) {
-      return d.mac + '@' + d.rssi + (d.sel ? '*' : '') + (d.ib ? '#' + d.ib + '/' + d.ibMajor + '/' + d.ibMinor : '');
+      return d.mac + '@' + d.rssi + (d.sel ? '*' : '') + (d.ib ? '#' + d.ib + '/' + d.ibMajor + '/' + d.ibMinor : '') +
+        '~' + (d.name || '') + (d.nameGatt ? 'G' : '');
     }).join('|');
     if (sig === ipListSig) return;
     ipListSig = sig;
@@ -10200,6 +10202,17 @@
     for (var i = 0; i < list.length; i++) {
       var d = list[i];
       var nm = d.name || '（无名称）';
+      /* ★★★ 3.24.83（用户 2026-11-21「用户都设置好了，为什么他手机蓝牙都能发现我们扫描不到」）：
+         名字有三种来源 —— 广播里带的（直接显示）、连上去从芯片 GATT 0x2A00 读的（标「芯片名」）、
+         都没有的给一颗「读名字」按钮。iBeacon 模式下广播 31 字节被厂商数据占满，
+         名字只存在芯片里，不连上去读是拿不到的 —— 这不是"不支持"，是要主动去读。 */
+      var nmHtml = esc(nm);
+      if (!d.name) {
+        nmHtml = '<span style="opacity:.55">（无名称）</span>' +
+          '<span class="mini-btn" data-readname="' + d.mac + '" style="margin-left:8px">读名字</span>';
+      } else if (d.nameGatt) {
+        nmHtml += '<span class="chan-tag" style="margin-left:6px">芯片名</span>';
+      }
       /* ★★★ 3.24.62（用户 CC2540 MINI USB beacon）：标准 iBeacon 广播里没有 deviceName，
          全是「（无名称）」。这里把 UUID / Major / Minor 摊出来 —— 用户对照规格书或
          配置 App 上一眼就能认出自己那台，不用再拿 MAC 一位一位比。 */
@@ -10215,7 +10228,7 @@
       }
       h += '<div class="scene' + (d.sel ? '' : '') + '" data-ipmac="' + d.mac + '">' +
         '<div class="scene-h">' +
-          '<div class="scene-nm">' + esc(nm) +
+          '<div class="scene-nm">' + nmHtml +
             (d.ib ? '<span class="chan-tag" style="margin-left:6px">iBeacon</span>' : '') +
             (d.sel ? ' · 已选' : '') + '</div>' +
           '<div class="scene-cur' + (d.rssi <= -85 ? ' weak' : '') + '">' + d.rssi + ' dBm</div>' +
@@ -10491,9 +10504,20 @@
       setTimeout(ipPoll, 150);
     });
 
-    /* 扫描列表点一台 → 加入信标（默认 车内 / 抑制 / -70，加完去上面那个列表里改） */
+    /* 扫描列表点一台 → 加入信标（默认 车内 / 抑制 / -70，加完去上面那个列表里改）
+       ★ 3.24.83：「读名字」按钮要拦在"加入信标"之前，否则点它等于加了一台信标。 */
     var box = $('ipList');
     if (box) box.addEventListener('click', function (e) {
+      var rb = (e.target && e.target.closest) ? e.target.closest('[data-readname]') : null;
+      if (rb) {
+        var rm = rb.getAttribute('data-readname');
+        var rr = call('bcnReadName', rm);
+        haptic('light');
+        toast(rr || '已开始读取…', 'warn');
+        setTimeout(ipPoll, 1200);
+        setTimeout(ipPoll, 4000);
+        return;
+      }
       var it = (e.target && e.target.closest) ? e.target.closest('[data-ipmac]') : null;
       if (!it) return;
       var mac = it.getAttribute('data-ipmac');
