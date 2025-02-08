@@ -452,7 +452,7 @@ object CarPrep {
         AppLog.add("备车：一键备车 ${seasonCn}季参数下发 → " +
             if (ok) "成功（${why.ifBlank { "已下发" }}）" else "失败：${why.ifBlank { "未知" }}")
         if (ok) {
-            try { AcSuppressWindow.arm("一键备车开空调") } catch (_: Throwable) {}
+            /* ★ 3.26.70：空调豁免窗只服务媒体抑制，已随媒体链路删除。 */
         }
         // 空调结果先落（即时反馈，不让座椅那两条的云端往返把通知拖到几十秒后）
         notifyResult(ctx, if (ok) "备车已开启（手动·卡片）" else "备车下发失败（手动·卡片）",
@@ -628,9 +628,7 @@ object CarPrep {
            ⇒ 预约到点开的空调从来没有起算过窗口，人上车时照样被「媒体抑制·解锁」拦住。
            这里补同一句，来源写「备车」便于对照日志。 */
         if (ok) {
-            try {
-                AcSuppressWindow.arm("备车到点开空调（" + p.time + "）")
-            } catch (_: Throwable) {}
+            /* ★ 3.26.70：同上，媒体抑制专用豁免窗已删。 */
         }
         notifyResult(
             ctx,
@@ -670,7 +668,7 @@ object CarPrep {
 
          ① `chairType` 一次只能指定一个座位（"1"主驾 / "2"副驾 / "5"方向盘），
             主驾和方向盘必然是**两条命令、两次云端往返**，落地顺序不保证；
-         ② 云端要求**整包下发** —— pyBYD `SeatClimateParams` 原话：
+         ② 云端要求**整包下发** —— 协议参数表 `SeatClimateParams` 原话：
             "The BYD API requires *all* seat climate values to be sent with every
             command."，所有座位字段一次带全，漏一个判非法。所以"不想动的那一路"
             不能省略，只能填一个值：**0 = 这一路不参与，3 = 去把它关掉**。
@@ -746,7 +744,7 @@ object CarPrep {
                        · 命令侧（我们发出去的）：1=高 2=低 3=关，**0=不参与**
                        · 状态侧（车机回读的）  ：1=关 2=低 3=高，**0=这次没数据**
                        原来把命令值也按状态尺印，于是"发了高档"被打成「请求关」。
-                       方向盘更特殊（pyBYD `StearingWheelHeat`）：
+                       方向盘更特殊（协议 `StearingWheelHeat`）：
                          状态 **-1/2 = 开，1 = 关，0/3 = 无数据** —— 不是座椅那套高低档。 */
                     fun cmdSeat(v: Int): String = when (v) {
                         1 -> "高(1)"; 2 -> "低(2)"; 0 -> "不参与(0)"; else -> v.toString()

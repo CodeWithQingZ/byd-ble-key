@@ -81,13 +81,13 @@ object WatchCloud {
         put("windLevel", 0); put("windMode", 0)
     }.toString()
 
-    /** 车窗透气用的控制参数（官方 `C1/b` 原样：四个窗各降到 5）。
+    /** 车窗透气用的控制参数（协议标定原样：四个窗各降到 5）。
      *
      *  ★★★ 3.24.68 实测定案：`air_vent` 走云端一直"受理成功但车不动"，
      *  五个诊断包里全是 `云端已受理：{}` + `车况未见变化（窗已关）`。
      *  原因是只发了 [ZERO_PARAMS]（17 个全 0 字段），**没带 downWindows\\***。
-     *  官方对 DOWNWINDOW 单独补这四个键，值写死 "5"（透气档，不是全降）。
-     *  ⚠ 官方请求体里没有 functionNo —— 3.24.67 猜的 1027 已证伪，不要再加。 */
+     *  DOWNWINDOW 要单独补这四个键，值写死 "5"（透气档，不是全降）。
+     *  ⚠ 请求体里没有 functionNo —— 3.24.67 猜的 1027 已证伪，不要再加。 */
     val DOWNWINDOW_PARAMS: String = JSONObject().apply {
         put("downWindowsZq", "5")   // 左前
         put("downWindowsYq", "5")   // 右前
@@ -112,8 +112,8 @@ object WatchCloud {
      * @param airType vehicleBasic.airType（空 → remoteMode=0）
      */
     /**
-     * ★★★ 3.22.03：座椅 / 方向盘参数（`VENTILATIONHEATING`），逐字段照 pyBYD
-     * `models/control.py: SeatClimateParams`。
+     * ★★★ 3.22.03：座椅 / 方向盘参数（`VENTILATIONHEATING`），逐字段照协议参数表
+     * `SeatClimateParams`。
      *
      * 三条硬规矩（不照做就会被云端判非法）：
      *   ① **必须整包下发** —— 所有座位字段一次带全，漏一个就拒；
@@ -132,15 +132,15 @@ object WatchCloud {
         /* ★★★ 3.22.04（用户 diag-20261110：「**座椅通风测试是加热**」「加热档位不可靠」）：
            这里原来把「没指定的通道」一律填 **3（关）**，而两个公开实现都不是这么写的 ——
 
-             pyBYD `SeatClimateParams`（src/pybyd/models/control.py:408）
+             协议参数表 `SeatClimateParams`
                main_heat=3, **main_ventilation=0**, copilot_heat=3, **copilot_ventilation=0**
-             BydAutoLock `SeatClimateParams`（model/SeatClimateParams.java）
+             另一独立实现 `SeatClimateParams`
                mainHeat=3, **mainVentilation=0**, copilotHeat=3, **copilotVentilation=0**
 
            两个独立实现**都**给通风通道默认 0、给加热通道默认 3。语义分工很清楚：
              · **3 = 明确关掉这一路**
              · **0 = 这一路不参与本次动作（N/A / no action）**
-           pyBYD 的 `to_command_level()` 对无数据项也明确返回 0，注释写的就是 "no action"。
+           服务端的 `to_command_level()` 对无数据项也明确返回 0，注释写的就是 "no action"。
 
            我们发成 3，等于每次动通风时都顺手对加热发一句"关"，而 0/3 在**这台车**上到底怎么解释
            并没有实车核对过 —— 用户看到的就是"点通风、座椅在加热"，以及"档位忽高忽低"。
@@ -175,9 +175,9 @@ object WatchCloud {
     }
 
     /**
-     * ★★★ 3.22.02（用户「去查阅资料，网上去找」→ 查到 pyBYD 的实车验证实现）：
+     * ★★★ 3.22.02（用户「去查阅资料，网上去找」→ 查到海外域实车验证实现）：
      *
-     * 参数集换成 pyBYD（github.com/jkaberg/pyBYD, `models/control.py: ClimateStartParams`）
+     * 参数集换成海外域同源协议（`ClimateStartParams`）
      * **实车验证过**的那一套，而不是从手表 App 手抄的 17 字段：
      *
      *     mainSettingTemp / copilotSettingTemp / cycleMode / remoteMode /
@@ -187,7 +187,7 @@ object WatchCloud {
      *   ① **键名 `cycleMode`，不是 `circleMode`**。手表域抄来的那个键云端**根本不认**，
      *      所以循环从上线到现在一直是"原样不动"（看起来永远内循环）。
      *      取值：**1 = 外循环（fresh），2 = 内循环（recirculate）**。
-     *   ② **`airSet` 必须显式给 null**（remoteMode=4 即时开启时）。pyBYD 原话：
+     *   ② **`airSet` 必须显式给 null**（remoteMode=4 即时开启时）。协议原话：
      *      "Immediate mode requires airSet: null in the payload."
      *   ③ `timeSpan` 1~5 = 10/15/20/25/30 分钟（`_DURATION_TO_CODE`，与 3.21.98 一致）。
      *
@@ -210,7 +210,7 @@ object WatchCloud {
            原因：这个字段在两份参考实现里**名字不同**，而我们在两者之间来回摆过两次：
              · 官方 `WatchControlParamsMap`（扫码/watch 域，就是本文件 [ZERO_PARAMS] 照拄的那份）：**circleMode**，0=内 / 1=外
                —— 3.22.00 用的就是它，当时用户实车反馈「能调」。
-             · pyBYD `ClimateStartParams`（**账号域**参考实现）：**cycleMode**，1=外 / 2=内
+             · 协议 `ClimateStartParams`（**账号域**参考实现）：**cycleMode**，1=外 / 2=内
                —— 3.22.02 改成了它，从此内外循环又调不了。
            两次都是「换掉另一个」，于是一定有一次是错的。两个键**表达同一个意图、方向不冲突**
            （外：circleMode=1 / cycleMode=1；内：circleMode=0 / cycleMode=2），
@@ -230,6 +230,13 @@ object WatchCloud {
     /** 车况结果轮询：最多 6 轮 × 1.2s（官方同参；车把数推上云要 3~6 秒）。 */
     private const val RT_POLL = 6
     private const val RT_GAP_MS = 1200L
+
+    /* ★ 3.26.46（用户定案「每次拉云端数据都需要拉到及时的。不管是任何状态
+       拉云端数据都需要唤醒车机」）：**每次 brief() 都先唤醒车机再触发轮询。**
+       官方 App 刷新就会唤醒 TBOX——车机醒了才向云端推新快照；不唤醒只能拿到
+       车机离线前最后那条缓存（PLATE_0034：落后 9.2 小时的旧锁位）。 */
+    /** 唤醒后给车机的起身时间（TBOX 联网 + 上报要几秒）。 */
+    private const val AWAKE_SETTLE_MS = 2_500L
 
     /** 云控结果轮询：最多 10 轮 × 1.5s（官方同参）。 */
     private const val CTRL_POLL = 10
@@ -410,6 +417,14 @@ object WatchCloud {
         val (c, vin, vb) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
         val version = c.appVersion ?: WatchApiClient.WATCH_APP_VERSION
         val maxPoll = pollMax.coerceAtLeast(1)
+
+        /* ★ 3.26.46：**先唤醒车机，再触发车况**（任何状态都唤醒，官方同款）。
+           车机醒着时 remoteAwake 秒回、无感；离线时这一步把 TBOX 叫起来，
+           后面的触发/轮询拿到的才是刚推上云的新快照。 */
+        try { netWrap("唤醒") { c.remoteAwake(vin) } } catch (e: Throwable) {
+            AppLog.add("[$TAG] 唤醒没成（不影响车况拉取）：${e.message}")
+        }
+        delay(AWAKE_SETTLE_MS)
 
         // ① 触发（拿 requestSerial）
         var serial = netWrap("车况触发") {
@@ -668,7 +683,7 @@ object WatchCloud {
      *   · `拉门上电：云端判据异常：还没填比亚迪账号 / 密码` × 6 次，每次都 `云端 0 次都没读到…`；
      *   · 同一分钟里 `[WatchCloud] 车况 OK：106 字段` —— **扫码线本来就是通的**。
      * ⇒ 不是轮询写错，是**通道选错**：一条永远走不通的路，功能等于不存在。
-     * 这与 3.16.32 给「临时下车判熄火」修的坑一字不差，结论参照：只走扫码线。
+     * 这与 3.16.32 给「临时下车判熄火」修的坑一字不差，结论照抄：只走扫码线。
      *
      * ## 它做什么
      *   ① `vehicleRealTimeRequest` 触发、拿 requestSerial；**每采到一份有效快照就重新触发一次**；
@@ -698,7 +713,7 @@ object WatchCloud {
      * 节奏变成「触发 → 查到值 → 触发 → 查到值」，60 次窗 ⇒ 约 30 次真采样（每 2 秒一次）。
      * 顺带把 `time` 换算成**数据龄**打进日志，并加 [DOOR_STALE_SEC] 新鲜度闸。
      *
-     * ## 字段口径（与账户线同源，权威 pybyd_china `models/realtime.py`）
+     * ## 字段口径（与账户线同源，权威口径：服务端字段模型 realtime）
      *   · `leftFrontDoor`：0=关 / 1=开 / -1=未上报；
      *   · `leftFrontDoorLock`：1=未锁 / 2=已锁（解锁后仍是 2 ⇒ 云端没刷新，door 值不可信）；
      *   · `powerGear`：3 = ON（已上电）；

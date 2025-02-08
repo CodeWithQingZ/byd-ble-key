@@ -64,6 +64,13 @@ object WifiRelock {
 
     private val KEY_LAST_ACT_AT = "wifi_relock_last_at"
 
+    /** ★ 3.26.04：停采补判的「尝试」时刻（与 [KEY_LAST_ACT_AT] 的「已处理」分开 ——
+     *  查不到云端时不写 ACT，否则一次失败就把后面 10 分钟都锁死）。 */
+    private val KEY_LAST_TRY_AT = "wifi_relock_last_try"
+
+    /** 停采补判的尝试冷却：停采复核 2 分钟一次，这里压到 5 分钟一次。 */
+    private const val TRY_GAP_MS = 5 * 60 * 1000L
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     @Volatile private var busy = false
@@ -129,6 +136,74 @@ object WifiRelock {
     }
 
     /**
+     * ★★★ 3.26.04：**进入 WiFi 停采时补一刀**（不是"WiFi 刚连上"那一刻）。
+     *
+     * 现场（diag-20261123-123703，PLATE_0041 / 3.24.93）——「不锁车」的完整链条：
+     *   · 12:29:08 WiFi 连上 → [onWifiAvailable] → 判「蓝牙仍连着车机，交给离开自动锁车」→ 放手；
+     *   · 12:29:11~13 净化 -81 / -82 已越过锁车线 -80，但 5 秒确认窗只攒了 2~3 秒；
+     *   · 12:29:13~50 **进程被杀/重启**（`服务启动#38` + `判定协程不在运行 → 重新启动`），
+     *     判定中断、`farSinceAt` 被空窗恢复清零；恢复首轮判「疑似解冻恢复」→ 断联判锁豁免；
+     *   · 12:29:55 WiFi 又以 -39dBm 连回来 → **停扫生效，判定协程整个停掉**；
+     *   · 12:34:01 云端查到 `lock=0` —— 这 5 分钟车一直是没锁的。
+     *   ⇒ 「交给离开自动锁车」这句承诺**没有兑现**：它被停扫掐死在半路，而且停扫之后
+     *     再没有任何代码会去判锁车。补锁是这条链唯一还站着的出口。
+     *
+     * 口径：
+     *   · 只在**WiFi 导致的停采**时调用（别的停采原因不涉及"连上 WiFi 就该到家了"的语义）；
+     *   · 冷却沿用 [COOLDOWN_MS]（10 分钟，持久化）—— 停扫每 2 分钟复核一次不会反复查云端；
+     *   · 延 2 秒再查：给 `enterIdle` 的 Intent 落地 + 直连断开留时间（[check] 的保险 ② 靠它）。
+     */
+    fun onEnterWifiPause(ctx: Context) {
+        val app = ctx.applicationContext
+        if (!on(app)) return
+        if (busy) return
+
+        val link = try {
+            BleRuntime.wifiLink(app)
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        val ssid = matchedSsid(app, link) ?: return
+
+        val now = System.currentTimeMillis()
+        val lastAct = try {
+            BleRuntime.prefs(app).getLong(KEY_LAST_ACT_AT, 0L)
+        } catch (_: Throwable) {
+            0L
+        }
+        if (now - lastAct < COOLDOWN_MS) return
+
+        /* ★ 3.26.04：停采复核每 2 分钟一次，这里再压一道「尝试」冷却 ——
+           查不到云端（地库没网 / 车云没同步）时 `check()` 不会 markActed，
+           没有这道闸就会每 2 分钟打一次云请求，容易进风控。 */
+        val lastTry = try {
+            BleRuntime.prefs(app).getLong(KEY_LAST_TRY_AT, 0L)
+        } catch (_: Throwable) {
+            0L
+        }
+        if (now - lastTry < TRY_GAP_MS) return
+        try {
+            BleRuntime.prefs(app).edit().putLong(KEY_LAST_TRY_AT, now).apply()
+        } catch (_: Throwable) {
+        }
+
+        busy = true
+        lastTryAt = now
+        AppLog.add("$TAG：进入 WiFi 停采（$ssid）→ 停采后不再判锁车，补判一次")
+        scope.launch {
+            try {
+                kotlinx.coroutines.delay(2_000L)
+                check(app, ssid)
+            } catch (t: Throwable) {
+                AppLog.add("$TAG：异常（${t.javaClass.simpleName}：${t.message ?: ""}）")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /**
      * 当前 WiFi 是否算「配置里的那个」。
      *
      * @return 命中的 SSID（名字读不到时返回空串，**不是** null —— 名字读不到但确实连着，
@@ -173,10 +248,18 @@ object WifiRelock {
         }
 
         // ② 蓝牙还连着车机 = 车就在旁边，交给「离开自动锁车」，这边不插手
+        /* ★★★ 3.26.04：**但停采期间这条不成立。**
+           停采 = 判定协程整个停掉，没人再去判「离开」⇒ 把责任推给一个已经停摆的模块
+           等于不补（现场 12:29:55 停扫后 5 分钟车一直没锁，就是这么来的）。
+           ⇒ 只有在「判定还活着」时，才允许把这件事交给它。 */
         try {
-            if (com.qinl.car.pub.bluetooth.BleDirectSession.isConnected()) {
+            val paused = com.qinl.car.pub.BleScanService.isIdleNow()
+            if (!paused && com.qinl.car.pub.bluetooth.BleDirectSession.isConnected()) {
                 AppLog.add("$TAG：$wifi —— 蓝牙仍连着车机（车就在旁边），交给「离开自动锁车」，本次不补")
                 return
+            }
+            if (paused) {
+                AppLog.add("$TAG：$wifi —— 服务在停采态（判定已停摆，不会再判「离开」）→ 不再推给它，继续补判")
             }
         } catch (_: Throwable) {
         }

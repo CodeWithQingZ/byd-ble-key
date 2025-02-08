@@ -11,7 +11,7 @@ import kotlinx.coroutines.delay
  *   去掉关空调，只留熄火关窗锁车，四联动全部改成三联动」⇒ **关空调一步已删除**。
  *
  * ── 来源 ──
- *   这套链不是比亚迪的行为（官方 autokey / 林枢 / 磁贴里锁车都是**单条**
+ *   这套链不是比亚迪的默认行为（原厂 App 锁车都是**单条**
  *   `LOCKDOOR`；见 BydCommands.LOCK），是**我们项目自己加**的定制：
  *     · 服务器侧 `cloud/qinl_actions.py` 的 `carlock006` = ["off","ac_off","windows","lock"]
  *     · 本地侧 `local/car_hub.py` `run_lock_chain()` = off → wait_off → ac_off → windows → lock
@@ -81,8 +81,7 @@ object CloudLockChain {
      * ★★★ 3.14.177（用户 2026-10-08：「锁车是必选项，剩下的三个按钮是多选项」）：
      *   受**多选配置** [CredentialManager.LOCK_STEPS]（经 [CredentialManager.lockSteps] 读）控制 ——
      *   勾了哪几步就发哪几步，都不勾 = 只发一条 `lock`。
-     *   与蓝牙侧 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]、
-     *   小爱侧 [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006 共用**同一份**配置。
+     *   与蓝牙侧 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain] 共用**同一份**配置。
      *
      *   ⚠ 老用户兼容在 [CredentialManager.lockSteps] 里：没写过新键就回落旧开关
      *     （开 = 全勾，关 = 只锁车），所以这里不用再判旧开关。
@@ -133,7 +132,7 @@ object CloudLockChain {
      * @param manual ★★★ 3.16.44（用户 2026-10-18：「手动只锁车 自动保持联动」）：
      *   **手动路径传 true —— 只发单条 lock，忽略熄火/关车窗等可选联动步**。
      *   联动（收拾车：熄火→关窗→锁上）是**自动**离车落锁的语义；用户手动点「锁车」
-     *   就该是单条 LOCKDOOR（与官方 APP 一致），不该顺手把车熄火关窗。
+     *   就该是单条 LOCKDOOR（与原厂 APP 一致），不该顺手把车熄火关窗。
      *   手动想要联动 → 用设置里的多选 + 自动路径，或者将来给手动加独立配置。
      */
     suspend fun run(
@@ -302,7 +301,7 @@ object CloudLockChain {
                 // ★★★ 3.16.44（PLATE_0010 实锤的「云端锁车假成功」）：
                 //   watch 通道 remoteControl 对 lock 的响应是无 uuid 空载荷（3.15.113 实测常态），
                 //   「云端已受理」≠「车端执行」—— PLATE_0010 17:16 三条全✓、车况 DoorLock 始终=1（未锁），
-                //   官方 APP 同样锁不上（TBOX 链路问题）。3.15.26 的「受理即成功」在这里就变成谎报。
+                //   原厂 APP 同样锁不上（TBOX 链路问题）。3.15.26 的「受理即成功」在这里就变成谎报。
                 //   ⇒ lock 步「下发成功」后**用真实车况验收**：触发车况 + 每秒轮询，最多 6s。
                 //     · 车况确认 locked → 维持成功（多一层实证，不亏）；
                 //     · 车况确认未锁 → **幂等重发一条 lock**（车端可能没收到）再验 5s；

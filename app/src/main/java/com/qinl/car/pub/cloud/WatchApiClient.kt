@@ -71,9 +71,9 @@ class WatchApiClient(
         const val P_SMART_HOME = "watch/control/smartCharge/homePage"
 
         /* ★★★ 3.24.53（用户「我是扫码版本，要用扫码打通预约充电」）：
-           **上面三个 P_SMART_* 很可能云端根本没有。** 铁证 = 本机手表 app
+           **上面三个 P_SMART_* 很可能云端根本没有。** 铁证 = 原厂手表端
            `com.byd.revolution.watchkitapp 2.6.0 (470)`（正好就是本客户端模拟的版本，
-           WATCH_APP_VERSION=470）的 classes.dex 全量扫描：
+           WATCH_APP_VERSION=470）的全量注册表扫描：
              · watch 域端点**只有 4 个**：getStatusNow / remoteAwakeRequest /
                remoteControl / remoteControlResult（就是上面 P_STATUS_NOW 那一组）；
              · `smartCharge` 0 次、`saveOrUpdate` 0 次、`homePage` 0 次；

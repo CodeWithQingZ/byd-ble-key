@@ -13,7 +13,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 凭据管理器 —— 比亚迪账号/巴法云/硅基流动 API Key 全部用 Android Keystore 加密存储
+ * 凭据管理器 —— 比亚迪账号 / 硅基流动 API Key 全部用 Android Keystore 加密存储
  * 死命令三：服务器上不许留明文账密 → 本机 Keystore 硬件加密，天然满足
  */
 object CredentialManager {
@@ -61,6 +61,24 @@ object CredentialManager {
     /** ★ 3.21.83：本车是否 BLE5（扩展广播）。未知/传统一律 false —— 普通用户完全不受影响。 */
     fun isBle5Car(): Boolean = get(BLE_CAR_GEN, "").trim() == "5"
 
+    /**
+     * ★★★ 3.25.08（用户「把 BLE5 还是 BLE3 显示到示波器右上角 MAC 前面，
+     * 这样用户给我截图的时候我就能明白」）：
+     *
+     * 世代判定给界面的三态口径（和 [isBle5Car] 同一份落盘值，不另猜）：
+     *   · `"ble5"` —— 落盘 `5`：扫到扩展广播 / 新服务 UUID `00003008-427D-…`
+     *   · `"ble3"` —— 落盘 `3`：传统广播（BYD BLE3 那一代）
+     *   · `""`     —— 还没认出过车（从没扫到 / 老包升级上来还没落盘）
+     *
+     * ⚠ 空串**不能**当 BLE3 显示：那样新装用户在没扫到车之前会被标成"BLE3"，
+     *   截图给出去就是错的信息。宁可空着。
+     */
+    fun carGenLabel(): String = when (get(BLE_CAR_GEN, "").trim()) {
+        "5" -> "ble5"
+        "3" -> "ble3"
+        else -> ""
+    }
+
     // ★★★ 2026-10-11（用户规格）：「登录」= **四步全部走完**才算数：
     //   ① 登录（账号/密码/控制密码）② 判定账户身份（主/授权）③ 取 VIN ④ 取蓝牙钥匙。
     //   "1" = 四步全绿 → 界面按钮切成「退出登录」；空 = 未完成 → 按钮仍是「保存账户并测试」。
@@ -73,10 +91,6 @@ object CredentialManager {
     //   由 [WebBridge.saveConfig] 落盘；[com.qinl.car.pub.byd.BydLoginKeyFetch.runLoginFlow]
     //   第④步、[com.qinl.car.pub.byd.BydLoginKeyFetch.needsAutoPrepare] 据此决定是否取钥匙。
     const val LOGIN_GET_BLE_KEY = "login_get_ble_key"
-    // 巴法云：**只认私钥 UID（32 位，MQTT clientId），不认登录账号密码**
-    //   ⚠ UID 等同密钥：不许回显到任何日志 / Toast / 崩溃报告里。
-    const val BEMFA_UID = "bemfa_uid"
-
     // ★ 日志接收地址（公开版**默认留空** ⇒ 不上传，只写本机文件；由用户在设置页填）。
     //   ⚠ 公开发布版不内置任何开发者的私有地址 —— 留空时 [LogUploader] 绝不联网。
     const val LOG_HOST = "log_host"
@@ -84,13 +98,13 @@ object CredentialManager {
 
     // ★ 2026-09-26：设备指纹（JSON 字符串，见 [DeviceFingerprint]）。
     //   比亚迪按「设备」识别账号，指纹必须跨重启稳定 —— 服务器 /dev/shm 一清空就丢，
-    //   而 pybyd_china 会回退到 imei_md5 全 0 的假值，导致登录被拒（code=2）。
+    //   而服务端参考实现会回退到 imei_md5 全 0 的假值，导致登录被拒（code=2）。
     //   本机首建后写这里（加密存储），由 syncUp 随凭据一起上传 → 服务器写回 /dev/shm。
     const val DEVICE_FP = "device_fp"
 
     // ★★★ 2026-10-29（用户：「Ai api？？？」—— 他翻配置存档说明时看到这三个字，问哪儿来的 AI）：
     //   ⚠ 下面三个常量是**死代码**。App 里**没有任何 AI 功能** ——
-    //     全工程 grep 零读取者（只有本文件的声明 + BemfaSync 的过滤表），
+    //     全工程 grep 零读取者（只有本文件的声明），
     //     界面上也没有任何输入框，所以它们永远是空值。
     //   留着不删只是因为「删常量」属于额外改动，没经用户批准不动；
     //   但**不许**再往任何备份/白名单里引用它们（2026-10-29 已经误引过一次，已删）。
@@ -126,7 +140,7 @@ object CredentialManager {
     const val BLE_WATCH_VIN = "ble_watch_vin"           // 车辆 VIN（远控 objective）
     const val BLE_WATCH_USER_ID = "ble_watch_user_id"   // 扫码登录后账号 identifier（18 位）
     const val BLE_WATCH_PWD = "ble_watch_pwd"           // 云端 blueToothPassword（控制帧 kaKey，14 字节 hex）
-    const val BLE_WATCH_PHONE = "ble_watch_phone"       // 云端 shared_bt_phone（老钥匙 uid11 首选；官方 pickUid11 的 phone 分支）
+    const val BLE_WATCH_PHONE = "ble_watch_phone"       // 云端 shared_bt_phone（老钥匙 uid11 首选；uid11 取 phone 的分支）
     const val BLE_WATCH_PHONE_CANDS = "ble_watch_phone_cands" // ★ 3.14.162：云端响应里正则抓到的全部 11 位号码（逗号分隔），uid11 兜底来源
     /* ★★★ 3.24.75（用户 2026-11-21 追问「授权账户没有拉到主账户的手机号码…为什么没做」）：
        `"1"` = **车机已经明确拒绝过当前手机号**（isUserInfoAuthPass=40），需要用户手填车主号。
@@ -135,7 +149,7 @@ object CredentialManager {
        置位：BleDirectSession code=40 且候选只剩一个；清除：手填保存成功 / 认证通过。 */
     const val BLE_OWNER_PHONE_NEED = "ble_owner_phone_need"
     // ★★★ 3.14.0：扫码授权后用**真实 dk** 组装的 spVehiclieBtDKs
-    //   = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":...})  ← 对照分析自 ka
+    //   = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":...})  ← 按协议报文格式组装
     //   它是 createAuthenticationFrame 的**唯一有效入参**；以前写死内置那份是过期的（第 300 字符起 127 字符不同）。
     const val BLE_SP_VEHICLE_BT_DKS = "ble_sp_vehicle_bt_dks"
     // ★★★ 3.14.2：dk 的**来源标记** —— 根治"假钥匙循环污染"的关键。
@@ -281,9 +295,9 @@ object CredentialManager {
     //   车辆能耗接口**本机确认不可用**的标记。值 "1" = 已确认（404 / 路径不存在）。
     //
     //   为什么要有这个位：
-    //     3.15.17 引入的「车辆能耗」抄的是 `/vehicleInfo/vehicle/getEnergyConsumption`（源自 pyBYD）。
+    //     3.15.17 引入的「车辆能耗」抄的是 `/vehicleInfo/vehicle/getEnergyConsumption`（海外域同源协议）。
     //     2026-10-10 实测该端点**直接回 HTTP 404**（pub-logs 里所有机型、所有账号一致）——
-    //     即这个路径在比亚迪车云域里根本不存在，官方 dex 里 `/vehicleInfo/vehicle/` 下也**没有**能耗路径。
+    //     即这个路径在比亚迪车云域里根本不存在，`/vehicleInfo/vehicle/` 路径族下也**没有**能耗路径。
     //   ⇒ 继续发只会每次刷新都刷一行 404 报错（用户看到的就是那句红色 toast）。
     //
     //   策略（与「不猜端点」一致）：**探到一次就记住，此后一个请求都不再发**；
@@ -315,10 +329,9 @@ object CredentialManager {
     //   · **"lock"（锁车）恒执行、不入库** —— 它是必选项，不存在"不锁车"这种配置；
     //   · **空串 = 只锁车**（等价于旧开关的"关"）。
     //
-    //   ★ 三条控制通道**共用这一份配置**（3.14.177 前小爱那条是硬编码三步、完全不读配置）：
+    //   ★ 两条控制通道**共用这一份配置**：
     //     · 蓝牙 —— [com.qinl.car.pub.bluetooth.BleLinkage.lockChain]
     //     · 云端 —— [CloudLockChain.chain]
-    //     · 小爱语音 —— [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006
     const val LOCK_STEPS = "lock_steps"
 
     // ★★★ 3.20.39（用户 2026-10-27）：「把锁车和熄火的顺序做成可调的，让用户可以选择先做哪个。
@@ -328,8 +341,8 @@ object CredentialManager {
     //   · **关车窗永远是最后一步** —— 云端关车窗有前置校验（车必须已熄火，否则固定回 code=283），
     //     而且它是"收尾"动作，排在中间会让后续步骤重新把车唤醒。
     //   · 两个值之外的一律回落 `"lock"`（默认 = 3.16.87 起的老行为，老用户升级体感不变）。
-    //   · 三条通道共用：蓝牙 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain] /
-    //     云端 [CloudLockChain.chain] / 小爱 [com.qinl.car.pub.cloud.BemfaMqtt.lockChainActs]
+    //   · 两条通道共用：蓝牙 [com.qinl.car.pub.bluetooth.BleLinkage.lockChain] /
+    //     云端 [CloudLockChain.chain]
     //     全部经 [lockChainOrder] 取顺序，不存在"界面改了、某条通道还按老顺序跑"。
     const val LOCK_ORDER = "lock_order"
 
@@ -615,9 +628,8 @@ object CredentialManager {
      * ★ 3.14.150（3.14.177 起改由 [lockSteps] 推导）：锁车**联动**是否开启。
      *
      * 语义 = 「锁车时除了锁车还干别的事」：有联动步骤 → true；只锁车 → false。
-     * 三条锁车通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain] /
-     * [com.qinl.car.pub.cloud.BemfaMqtt] 的 carlock006）共用本判据，
-     * 保证界面那一份设置同时决定三边的行为，不会一边联动一边单锁。
+     * 两条锁车通道（[com.qinl.car.pub.bluetooth.BleLinkage] / [CloudLockChain]）共用本判据，
+     * 保证界面那一份设置同时决定两边的行为，不会一边联动一边单锁。
      */
     fun lockChainEnabled(): Boolean = lockSteps().isNotEmpty()
 

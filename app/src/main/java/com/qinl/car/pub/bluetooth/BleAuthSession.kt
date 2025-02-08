@@ -22,7 +22,7 @@ interface BleAuthIo {
 /**
  * 车端收帧器：把 BLE 通知的分片拼回 20 字节完整帧，校验后交付 16 字节 payload。
  *
- * 规则完全照搬参考实现：
+ * 规则与参考实现对齐：
  *   · 帧固定 20B
  *   · 头 [0..1] = 0xA55A 或 0xB55B（咚咚 HEADER_A=-23206 / HEADER_B=-19109）
  *   · 尾 [18..19] = 0xF5FA
@@ -86,29 +86,35 @@ class BleAuthSession(
     private val onResult: (ok: Boolean, detail: String) -> Unit,
 ) {
     private companion object {
-        const val AUTH_INTERVAL_MS = 180L        // 认证帧间隔（参考 authFrameIntervalMs）
-        const val VERSION_TO_KA_MS = 200L        // 版本应答 → KA（参考 versionToKaDelayMs）
-        const val WAKE_TO_APPRND_MS = 200L       // 唤醒① → AppRnd（参考 postDelayed 200ms）
-        const val SECOND_WAKE_TO_VERSION_MS = 400L // 唤醒② → 版本帧（参考 postDelayed 400ms）
+        /* ★★★ 3.26.26（用户 2026-11-24「再看一下原厂微动开关实现方案 老钥匙和dk的认证思路
+           检查我们为什么慢？」）：**把固定延时压到原厂水平。**
+
+           原厂链路的节奏（实测口径，逐条对齐）：
+             · 唤醒① → 200ms → AppRnd / 唤醒②        （我们本来就一样）
+             · 唤醒② → **200ms** → 版本帧             （我们 400ms，慢 200）
+             · **版本应答到 → 立刻** KA                （我们 200ms，慢 200）
+             · **KA 应答到 → 立刻** UserId             （我们 180ms，慢 180）
+             · **UserId → 立刻** Pwd                   （我们 180ms，慢 180）
+             · **carRnd 到 → 立刻** Authentication     （我们 180ms，慢 180）
+           ⇒ 老钥匙一轮我们比原厂多 ~760ms，新钥匙多 ~180ms。这里全部压到 60ms
+             （不是 0：留一点 ATT 写通道回收的余量，避免下一帧撞 mDeviceBusy 又补发 40ms）。 */
+        const val AUTH_INTERVAL_MS = 60L         // 认证帧间隔（原厂是应答即发，60ms 留余量）
+        const val VERSION_TO_KA_MS = 60L         // 版本应答 → KA（同上）
+        const val WAKE_TO_APPRND_MS = 200L       // 唤醒① → AppRnd（原厂同值）
+        const val SECOND_WAKE_TO_VERSION_MS = 200L // 唤醒② → 版本帧（原厂 200，我们原来 400）
         const val RETRY_APPRND_MS = 200L         // keyState≠1 → 换 keyNo 重发 AppRnd 的间隔
 
         /* ★★★ 3.21.30：**逐帧应答超时**（对应原厂 CommandDurationManager 的帧级预算）。
-           以前每一步的回包都靠 BleDirectSession 那个**全局 5 秒**看门狗兜底 ——
-           丢一帧就白等满 5 秒，然后销毁重建（再 3~8 秒）。弱信号下车机听不见手机时，
-           一轮失败成本 9~16 秒，元Pro 连 4 轮就是 40 秒。
-           现在每发一帧就起一个短表：正常往返 100~200ms，给 900ms 已经很宽松；
-           车机要做运算的那两步（口令 / 认证结果）给 1600ms。
-           超时立刻判失败交回去 → 同一条 GATT 上重跑整套，不重建客户端。 */
-        const val STEP_FAST_MS = 900L            // 版本 / KA / AppRnd 这类纯应答
-        /* ★★★ 3.23.6（用户 2026-11-13）：**老钥匙的版本帧 / KA 帧改用 1600ms**。
-           证据（diag-20261111-085123 / PLATE_0011）：
-           两次都是"版本帧发出 → 约 1 秒后才有回包"，一次落在 900ms 内算过、
-           一次落在 900ms 外算超时。同一台车机、同一个阈值，成败在毫秒级之差。
-           900ms 是按"正常车机 100~200ms 往返"给的余量，对运算慢的车机不够。
-           1600ms 与 DK 的口令帧/认证结果同档 —— 那两步车机也要运算。
-           ⚠ 只放宽这两步：DK 的 AppRnd 仍是 900ms（它是纯应答，快车机就该快）。 */
-        const val STEP_LEGACY_SLOW_MS = 1_600L   // 老钥匙：版本帧 / KA 帧（车机要运算）
-        const val STEP_SLOW_MS = 1_600L          // 口令帧 / DK 认证结果（车机要算）
+
+           ★★★ 3.26.26：**超时对齐原厂** —— 这是「慢」的另一半根因：
+           超时太短 → 车机只是慢一点就判死 → 整轮重来（一轮 4~9 秒），体感比"多等 1 秒"糟得多。
+             原厂口径：版本帧 3000ms / KA 1500ms / AppRnd 8000ms
+             我们原来：版本 1600 / KA 1600 / AppRnd 900
+           现场证据（3.23.6 注释里那两包PLATE_0011）：同样的车机、同样的帧，
+           一次 900ms 内回、一次 900ms 外，成败只在毫秒之差 —— 这种"边界失败"最伤。 */
+        const val STEP_FAST_MS = 2_000L          // 版本 / KA / AppRnd 这类纯应答
+        const val STEP_LEGACY_SLOW_MS = 3_000L   // 老钥匙：版本帧 / KA 帧（对齐原厂 3000）
+        const val STEP_SLOW_MS = 3_000L          // 口令帧 / DK 认证结果（车机要算）
     }
 
     @Volatile private var cancelled = false
@@ -436,7 +442,7 @@ class BleAuthSession(
            第二条 50ms 就到 —— 很可能被当成重复帧丢掉。
            而版本帧紧跟在第二条后面 400ms 发出，车机状态机没进到「等版本帧」那一格，
            于是版本帧发出去、一个字节都不回（现场 90 次开始 / 304 次版本帧超时就是这么来的）。
-           ⇒ 与 DK 路径、官方参考节奏统一成 200ms。 */
+           ⇒ 与 DK 路径、原厂节奏统一成 200ms。 */
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
             sendSecondWakeOldKey(sid, phone, pwd)

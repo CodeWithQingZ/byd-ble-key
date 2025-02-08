@@ -103,7 +103,7 @@ object BleBriefSink {
      *   空调总开关只能由云端风量判定，放进白名单会把 AC 档当总开关盖掉云端真值。
      */
     val BLE_ACTION_KEYS = arrayOf(
-        "locked", "engine_on", "power_gear", "air_con_on", "trunk_open",
+        "locked", "engine_on", "power_gear", "air_con_on", "trunk_open", "gear",
         "windows", "windows_open_n", "windows_known",
         // ★★★ 3.24.24：0x3D 里补出来的 6 个字段（见 BleDirectSession.buildBrief）。
         //   它们**只有蓝牙能给**（云端 brief 没有这些键），进白名单不会盖掉任何云端真值。

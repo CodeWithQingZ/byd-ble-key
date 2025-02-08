@@ -68,7 +68,7 @@ object CarActionRunner {
     /** 卡片四个格子，顺序固定：解锁 / 锁车 / 开后备箱 / 自动化。 */
     val SLOTS = listOf(ACTION_UNLOCK, ACTION_LOCK, ACTION_TRUNK, ACTION_AUTO)
 
-    // 车控码回落值（硬编码标定表；★ 3.16.74 起改为「官方 so 优先、取不到才用它」）
+    // 车控码回落值（硬编码标定表；★ 3.16.74 起改为「native 码表优先、取不到才用它」）
     private const val BLE_UNLOCK = 0x05
     private const val BLE_LOCK = 0x07
     private const val BLE_TRUNK = 0x1a
@@ -78,6 +78,22 @@ object CarActionRunner {
     /** ★ 3.20.58：蓝牙可用性的时间窗，与主界面 `WebBridge.cmd()` 的 `gateFreshMs` 保持同一个数。
      *  两边必须是同一个常量值 —— 口径一旦分叉，同一个"车在不在旁边"会给出两个答案。 */
     private const val BLE_GATE_FRESH_MS = 90_000L
+
+    /**
+     * ★★★ 3.26.77：**本 App 自己最后发「上电/启动」的时刻**（0 = 从没发过）。
+     *
+     * 用途：`CarStateGate` 新增的「上电 ⇒ 车内」硬沿必须排除自己发的上电 ——
+     * 拉门上电 / 解锁上电 / 刹车上电 / 首页启动这四种都是「人可能还在车外」的形态，
+     * 拿它当车内证据会把微动通道整条抑制掉。
+     */
+    @Volatile
+    var lastStartCmdAt: Long = 0L
+        private set
+
+    /** ★ 3.26.77：**所有「上电 / 启动」出口都要调一次** —— CarStateGate 的「上电⇒车内」要排除自己发的。 */
+    fun noteSelfStart() {
+        lastStartCmdAt = System.currentTimeMillis()
+    }
 
     /** ★ 3.20.58：蓝牙适配器是否开着（取不到就当开着，与 WebBridge 同款 fail-open）。 */
     private fun btAdapterOn(ctx: Context): Boolean = try {
@@ -90,7 +106,7 @@ object CarActionRunner {
      * ★★★ 3.20.3（用户 2026-10-24：「主页上 8 个按钮，都有蓝牙和云端指令，不可能没有，这个是测试过的」）：
      *   **不是协议不行，是这个执行器漏了 8 个动作的码。**
      *
-     *   主界面 `WebBridge.cmd()` 一直对**全部**动作走蓝牙 —— 码来自官方 so
+     *   主界面 `WebBridge.cmd()` 一直对**全部**动作走蓝牙 —— 码来自 native 码表
      *   （`BydNativeBtBridge.getCommandCodes()` 的 11 个键：空调开/关、锁车、解锁、
      *   尾箱开/关、升窗、闪灯、寻车、启动、熄火）。
      *   而这里原来只放行「解锁 / 锁车 / 开后备箱」三码（见下方旧注释），其余 8 个
@@ -178,6 +194,8 @@ object CarActionRunner {
             AppLog.add("$trigger：动作 id 为空，已忽略，不发任何指令")
             return
         }
+        /* ★ 3.26.77：记下「这次上电是自己发的」—— CarStateGate 的「上电⇒车内」要排除。 */
+        if (action == "start") noteSelfStart()
         if (action == ACTION_AUTO) {
             val on = BleRuntime.setAutoAll(app, !BleRuntime.autoAll(app))
             AppLog.add("$trigger：自动化 → ${if (on) "开" else "关"}（走近解锁 + 离开锁车）")
@@ -219,12 +237,7 @@ object CarActionRunner {
                实际人走远、蓝牙一断照样锁。现在改绑本动作（离开自动锁车主闸）。
                老用户之前把旧抑制点开了的，顺手清掉 —— 否则他会遇到"点了不自动锁车、
                却还是被锁"的第二重困惑。抑制页那颗照旧可单独开。 */
-            try {
-                if (com.qinl.car.pub.MediaBtProbe.suppressLock()) {
-                    com.qinl.car.pub.MediaBtProbe.setSuppressLock(false)
-                    AppLog.add("$trigger：顺带清除旧的「媒体抑制·上锁」（3.24.80 卡片按钮已改绑离开自动锁车）")
-                }
-            } catch (_: Throwable) {}
+            /* ★ 3.26.70：媒体抑制链路删除，这里不再需要清理旧开关。 */
             val on = !BleRuntime.autoFar(app)
             BleRuntime.setAutoFar(app, on)
             AppLog.add("$trigger：离开锁车 → ${if (on) "开" else "关"}")
@@ -395,7 +408,13 @@ object CarActionRunner {
                             maxMs = 30_000L,   // 手动场景有界面反馈，不必像自动锁车那样一直等
                             /* ★ 3.24.75：手动路径是**人就站在车边点按钮**，不看信号、不等观察期 ——
                                只要门/箱确认关好就放行（否则"信号没掉下去"会让手动锁车永远被拦）。 */
-                            useBle = false,              // 每轮现拉云端（与旧行为一致）
+                            /* ★ 3.26.68：人就在车边，蓝牙门位是 1~2Hz 的实时真值 —— 门一关
+                               立刻放行，比每轮干等云端快；蓝牙停推（老钥匙不推）时自动回落云端。 */
+                            useBle = true,
+                            refreshIfUnknown = true,
+                            linkAlive = {
+                                try { CarStateGate.doorBleLive() } catch (_: Throwable) { false }
+                            },
                             afterClosedMs = 0L,
                             requireBelowLockLine = false,
                             refresh = {
@@ -451,11 +470,6 @@ object CarActionRunner {
             }
             else -> {}
         }
-
-        // ★★★ 3.24.30：过完门控、确定要发了，才打 6 秒微动静默（noteSelfCommand 已从
-        //   自动动作链开头挪到各「真正发出」点 —— 被拦的轮次不再误吞真拉门）。
-        //   手动/卡片/锁屏/云端兜底都走本函数 ⇒ 一处覆盖。
-        try { com.qinl.car.pub.MicroSwitchGate.noteSelfCommand(action) } catch (_: Throwable) {}
 
         // ── 2) 蓝牙直控优先（带物理连接门控） ──
         val mac = try { CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim() }

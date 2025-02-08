@@ -10,6 +10,33 @@
 
 <title>BYD 控车</title>
 
+<!-- ★★★ 3.26.83（用户 2026-11-27「冷启动太慢，会先加载黑色主题然后切换到白色」）：
+     主题必须在**第一帧之前**就定下来。
+     原来 data-theme 只由 app.js（612KB，在 </body> 前）里的 applyTheme() 写，
+     而 styles.css 的 :root 默认是深色 —— 浏览器先按深色画出一帧（首帧 227ms 上屏的
+     就是这一帧），等 app.js 解析执行完才改成浅色 ⇒ 用户看到「先黑后白」闪一下。
+     这段内联脚本在 <head> 里同步执行（样式表还没开始画），第一帧就是正确颜色，
+     后面 app.js 里的 applyTheme() 照旧跑，两者结果一致，不会二次翻转。 -->
+<script>
+(function () {
+  var t = null;
+  try { t = localStorage.getItem('qinl_theme'); } catch (e) {}
+  if (!t || t === 'system') {
+    var d = null;
+    try {
+      d = (window.AndroidBridge && window.AndroidBridge.sysDark)
+        ? window.AndroidBridge.sysDark() : null;
+    } catch (e) {}
+    t = (String(d) === '1') ? 'dark' : 'light';
+  }
+  if (t !== 'dark' && t !== 'light') t = 'light';
+  try {
+    document.documentElement.setAttribute('data-theme', t);
+    document.documentElement.style.colorScheme = t;
+  } catch (e) {}
+})();
+</script>
+
 <link rel="stylesheet" href="styles.css">
 
 </head>
@@ -535,17 +562,17 @@
 
         <!-- ★★★ 3.21.87（用户 2026-11-10）：「风量和循环模式没有用 我选了，但是实际车辆没有执行」
              查证结果：**比亚迪远程开空调的协议里没有风量字段** ——
-               官方 App 说明原文：「支持温度、开启时长以及循环模式设置」（没有风量）；
-               参考实现 dex 里 `windLevel` 只出现在 `widget_air_arg`（桌面小组件参数组），
+               App 端说明原文：「支持温度、开启时长以及循环模式设置」（没有风量）；
+               协议参数表里 `windLevel` 只出现在 `widget_air_arg`（桌面小组件参数组），
                和 `mainSettingTemp / copilotSettingTemp / cycleMode / timeSpan` 那套云控参数不是一处；
-               pybyd_china 里 `wind_level` 也只是个可选字段，没有任何调用点会用到。
+               服务端参考实现里 `wind_level` 也只是个可选字段，没有任何调用点会用到。
              ⇒ 云端收到也不执行，留着只会让人"选了没反应"。**风量整行删除。**
                走蓝牙控车时同样没有风量通道（协议帧里没有这个位）。 -->
 
 
 
         <!-- ★★★ 3.21.83：内外循环。协议 `cycleMode`：**1 = 外循环、2 = 内循环**
-             （以 pyBYD ClimateStartParams 的 `cycle_mode` 注释为准；
+             （以海外域同源协议 ClimateStartParams 的 `cycle_mode` 注释为准；
                旧代码注释里 1/2 写反过，界面文案一律以这里为准）。
 
              ⚠ 2026-11-09 用户纠正：「内循环降温更快 那么升温呢？」
@@ -698,6 +725,10 @@
 
         <div class="kv" id="kvSpeed"><span class="kv-k">车速</span><span class="kv-v">--</span></div>
 
+        <!-- ★ 3.26.73：真实挡位（P/R/N/D）—— 只有蓝牙实时帧 0x32/0x36 能给。
+             云端 `power_gear` 是电源挡位，不是真实挡位，别混用。 -->
+        <div class="kv" id="kvGear"><span class="kv-k">档位</span><span class="kv-v">--</span></div>
+
         <div class="kv" id="kvCharge"><span class="kv-k">充电</span><span class="kv-v">--</span></div>
 
         <div class="kv" id="kvChargeLeft"><span class="kv-k">剩余充电</span><span class="kv-v">--</span></div>
@@ -763,7 +794,7 @@
              ⇒ 开关只切**拦截**（判定照跑、判定格照显示）；角标文案按「这台车会不会报车况」
                两套，点击时现取（_tipFn）。
              ★ 3.23.60：开关已从本标题栏搬到「抑制」页的「媒体抑制」标签上方。 -->
-        <div class="sec-inline">蓝牙信号波形<span class="sec-now" id="scopeMac">--</span></div>
+        <div class="sec-inline"><span class="sec-t">蓝牙信号波形</span><span class="sec-now" id="scopeMac">--</span></div>
 
         <div class="scope-chart no-swipe">
 
@@ -987,7 +1018,13 @@
 
         <div class="fold-body">
 
-<div class="kv switch-row"><span class="kv-k">走近自动解锁</span>
+<!-- ★★★ 3.24.99（用户 2026-11-22「你他妈的把我自动解锁呢。谁让你关的？」
+                  ＋「我让你取消的是信号突然出现在解锁线上方，这种发解锁指令的这个代码」）：
+                 **走近自动解锁恢复** —— 3.24.95 把整条关掉是理解错了。
+                 开关 #swNear / #swNearCloud / #swUnlockCloudFb 与说明全部还原；
+                 「凭空出现在解锁线上方就发解锁」那四条补判已在原生侧整条剔除
+                 （见 BleScanService 的 nearHit，只留平滑上穿）。 -->
+          <div class="kv switch-row"><span class="kv-k">走近自动解锁</span>
 
             <span class="switch" id="swNear"><i></i></span></div>
 
@@ -1004,10 +1041,7 @@
 
           <!-- ★★★ 3.20.95（用户 2026-11-04）：「这三个只应该放出来一个 就是云端解锁兜底
                做成开关的形式 应该放到自动靠近解锁下面」。
-               ble.unlockCloudFallback = 自动解锁时蓝牙帧确定没发出去（车没收到）→ 云端补发一次。
-               另外两项（ble.liveWatchdog 连上未认证强制重建 / ble.recoveryVerbose 自愈详细日志）
-               从界面撤掉：它们是自愈内部阈值，默认就是开着的，放出来只会让人误关出问题。
-               参数仍在 AdvancedConfig 里，dump() / advSet 照旧可读写，诊断包照样带。 -->
+               ble.unlockCloudFallback = 自动解锁时蓝牙帧确定没发出去（车没收到）→ 云端补发一次。 -->
           <div class="kv switch-row"><span class="kv-k">云端解锁兜底</span>
 
             <span class="switch" id="swUnlockCloudFb"><i></i></span></div>
@@ -1051,18 +1085,63 @@
 
           <!-- ★★★ 3.20.93（用户：「这几个不应该都是按钮吗？不应该让用户自定义」）：
                微动/后备箱按压解锁只给**一个开关**，数字项不常驻。
-               ★★★ 3.22.23（用户 2026-11-12）：「微动开关 就在解锁的这个标签里面下面有个
-               阈值自定义 把这个取消了 默认-90」⇒ 门槛行 #microRssiRow 整行删除，
-               原生固定 -90（旧值由 AdvancedConfig.migrate32223 清掉）。 -->
+               ★★★ 3.24.91（用户 2026-11-22「微动 0x3d 删 没用了 / 信号必须＞-85」）：
+               判定换成「车机主动掐链 + 掐链前收到微动事件」，门槛写死 -85dBm，
+               所以下面的说明整段重写 —— 旧文案「车已上锁 + 成对推两条 0x3D」已经不存在了。 -->
           <div class="bgstop">
 
-            <div class="bgstop-t">微动按压解锁</div>
+            <div class="bgstop-t">微动解锁</div>
 
             <div class="kv switch-row"><span class="kv-k">按门把手 / 后备箱微动自动解锁</span>
 
-              <span class="switch" id="swMicroUnlock"><i></i></span></div>
+              <span class="switch" id="swMicroUnlock"><i></i></span>
+              <span class="qmark" id="qMicroUnlock">?</span></div>
 
-            <div class="tune-tip" id="microTip">车已上锁 + 手机贴近（信号 ≥ -90dBm）+ 车机在 Notify 通道成对推两条 0x3D，三条同时成立才补发解锁。</div>
+            <!-- ★★★ 3.26.32（用户「方案只保留 0x10 和 0x28，其余删除，前端显示也删除」）：
+                 只留两个方案。原来那个「③ 官方 12B 应答」整条删掉。
+                 ★★★ 3.26.40（用户 2026-11-24）：默认方案一；切到方案②时弹警示二次确认
+                 （风险只在方案②）。说明角标试过一版（qMicroMode），.fld 布局下渲染成
+                 孤立椭圆，用户定案直接删除——方案说明只保留弹层与警示文案。
+                 ★ 3.26.56：方案②恢复「0x10 主动」（自造明文帧实验作废回退）。 -->
+            <div class="fld"><span>微动方案</span>
+              <div class="opt-row" id="optMicroMode">
+                <label class="opt on"><input type="radio" name="microMode" value="1" checked>① 0x28 被动</label>
+                <label class="opt"><input type="radio" name="microMode" value="2">② 0x10 主动</label>
+              </div>
+            </div>
+
+            <!-- ★★★ 3.26.32：这台车被判定「不支持 0x10」时在这里出红字（Linux 端写 micro.turnUnsupported） -->
+            <div id="microTurnBad" style="display:none;color:#FF5A5A;font-size:12px;
+                 line-height:1.5;padding:6px 0 2px;font-weight:bold"></div>
+
+            <!-- ★★★ 3.26.63（用户「微动功能再做个两个单选框 云端发送 蓝牙发送 默认蓝牙
+                 选哪个就直接用哪个」）：解锁指令的发送通道二选一，只选发送、判定照旧。
+                 默认蓝牙（原行为）；选云端 = 微动确认后按方向直接走云端指令，蓝牙一帧不发
+                 —— 避免蓝牙断连/写帧慢时用户站在车边罚站。 -->
+            <div class="fld"><span>发送通道</span>
+              <div class="opt-row" id="optMicroChannel">
+                <label class="opt on"><input type="radio" name="microChannel" value="1" checked>蓝牙发送</label>
+                <label class="opt"><input type="radio" name="microChannel" value="2">云端发送</label>
+              </div>
+            </div>
+
+            <!-- ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
+                 微动直锁成功后是否补发关车窗 —— 用户可选，默认开（保持 3.26.31 行为） -->
+            <div class="kv switch-row"><span class="kv-k">微动锁车后自动关车窗</span>
+
+              <span class="switch" id="swMicroWinClose"><i></i></span>
+              <span class="qmark" id="qMicroWinClose">?</span></div>
+
+            <div class="kv">
+
+              <span class="kv-k">微动信号门槛</span>
+
+              <input class="tune-input" id="inMicroRssiMin" type="number" inputmode="numeric"
+                     min="-95" max="-40" step="1" value="-55">
+              <span class="unit" style="display:inline-flex;align-items:center">dBm
+                <span class="qmark" id="qMicroRssi">?</span></span>
+
+            </div>
 
           </div>
 
@@ -1090,7 +1169,7 @@
                ★★★ 3.20.29（用户 2026-10-27）：「取消启动 保留上电 开空调」⇒ 收回两枚 radio。
                  · 上电（默认）= 只发蓝牙 0x02（不进云端，拉门的人就在车边）；
                  · 开空调 = 0x03（蓝牙失败可回落云端）。
-                 ⚠ 官方 so 电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
+                 ⚠ native 码表电源类只有 0x02 一个码 —— 当初那个「启动」和「上电」本来就是一回事，
                    所以取消启动不损失任何车上动作，只是少一个让人纠结的选项。 -->
           <!-- ★★★ 3.24.13（用户 2026-11-17）：「在拉门上电这个标签上方加一个解锁上电，
                和拉门上电**只能二选一**；上电方式**复用拉门上电里面的配置**。」
@@ -1099,15 +1178,33 @@
                  · 开一个，原生自动关掉另一个（BleRuntime.setUnlockStart / setDoorStart）；
                  · 发什么（上电 0x02 / 开空调 0x03）和走哪条（蓝牙车况 / 云端车况）
                    完全用下面那两行，不另立一套配置。 -->
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">解锁自动上电</span>
-            <span class="switch" id="swUnlockStart"><i></i></span></div>
+          <!-- ★★★ 3.26.48（用户 2026-11-24「下面是自动上电，然后是三个选项：
+               拉门上电 解锁上电 刹车上电」）：上电三开关独立成组、与微动隔开。
+               · 拉门/解锁仍是**二选一**（互斥由原生 setUnlockStart / setDoorStart 保证），
+                 共用「拉门后发送 / 判据来源」两行配置；
+               · 刹车上电是**第三条独立触发**（老钥匙熄火踩刹车 → 上电），
+                 与前两颗可并存、不共享配置（闸门在 MicroRemoteGate.onBrakePressed）。
+               ★ 3.26.49（用户「三个上电统一云端上电」）：三颗开关的上电动作
+                 全部走云端通道（判据不变：拉门沿 / 解锁后延时 / 熄火踩刹车沿）。 -->
+          <div class="sec-inline" style="margin-top:14px">自动上电</div>
 
-          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">拉门自动上电</span>
+          <div class="kv switch-row"><span class="kv-k">拉门上电</span>
 
             <span class="switch" id="swDoorStart"><i></i></span></div>
 
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">解锁上电</span>
+            <span class="switch" id="swUnlockStart"><i></i></span></div>
+
+          <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">刹车上电</span>
+            <span class="switch" id="swBrakeStart"><i></i></span></div>
+
+          <div class="hint" id="brakeStartHint" data-keep>
+            老钥匙车、<b>熄火</b>状态下踩一脚刹车 → 走云端给车上电（3.26.49 起三个上电统一云端）。
+            只发一次、不重试；20 秒内不重复。与拉门/解锁上电互不影响。
+          </div>
+
           <!-- ★★★ 3.20.29（用户 2026-10-27）：「开门上电取消启动 保留上电 开空调」⇒ 二选一。
-               去掉 start（启动）：官方 so 电源类只有 0x02 一个码，启动与上电车上效果相同，
+               去掉 start（启动）：native 码表电源类只有 0x02 一个码，启动与上电车上效果相同，
                留着只是多一个让人纠结的选项。默认 = 上电。存量选过「启动」的，原生归一成上电。 -->
           <div class="fld" id="doorStartRow" style="display:none"><span>拉门后发送</span>
             <div class="opt-row">
@@ -1248,7 +1345,7 @@
 
                · 落盘 = CredentialManager.LOCK_ORDER，三条通道同源读：
 
-                 蓝牙 BleLinkage / 云端 CloudLockChain / 小爱 BemfaMqtt 的 carlock006。 -->
+                 蓝牙 BleLinkage / 云端 CloudLockChain。 -->
 
           <div class="kv" id="lockOrder">
 
@@ -1373,65 +1470,21 @@
         <!-- ★★★ 3.22.16（用户 2026-11-11）：「别再区分了 取消所有相关的区分 包括界面 用户以前的配置
              统一检测连接」⇒ 「通话音频也算连着」开关与 HFP 状态行**全部删除**，
              判据只剩一路：绑定的那台车机连没连。 -->
+        <!-- ★★★ 3.26.70（用户：「媒体蓝牙相关功能全部可以取消了，现在有蓝牙车况做标定，
+             比媒体蓝牙更稳定」）：整张「车机蓝牙」卡删除 —— 绑定车机媒体蓝牙 / 媒体抑制
+             （不自动解锁 / 不自动锁车）全部下线。车内外与「人还在车边」改由信标 +
+             蓝牙车况帧（0x23 门位·刹车·电源 / 0x28 / 0x36）判定。
+             只保留两条与媒体无关的拦截开关。 -->
         <div class="card">
-          <div class="sec-inline">车机蓝牙</div>
-          <div class="hint">下列功能都认「手机连着车机蓝牙」。先在系统蓝牙里与车机配对，再回来绑定。</div>
-
-          <div id="btSupBind">
-            <div class="kv"><span class="kv-k">已绑定</span><span class="kv-v" id="btSupBound">未绑定</span></div>
-            <div class="kv"><span class="kv-k">车机蓝牙</span><span class="kv-v" id="btSupConn">--</span></div>
-            <div class="ble-actions" style="margin-top:8px">
-              <button class="btn btn-ghost" id="btnBtSupPick">选择车机蓝牙</button>
-              <button class="btn btn-ghost" id="btnBtSupClear">清除绑定</button>
-            </div>
-            <div id="btSupList" hidden style="margin-top:8px"></div>
-          </div>
-
-          <!-- ★★★ 3.21.87（用户 2026-11-10）：「把媒体抑制下面的上锁那个按钮当成临时下车不就好了吗？
-               把临时下车这个按钮取消 本来他俩就是一个功能 就算后面有新加的，你合并了就行啊」
-               ⇒ 「临时下车」独立开关**删除**，职责并入下面的「媒体抑制 · 上锁」：
-                 勾「上锁」= 连着车机音频时不自动锁车 + 暂停采集（省电），
-                 断开即恢复，全部与原「临时下车」一致。
-               （★ 3.23.40 起 30 分钟上限已取消：用户 2026-11-13「取消30分钟限定时间」。） -->
-
-          <!-- ★★★ 3.23.18（用户 2026-11-13）：「标签页合理性、合理布局」
-               「媒体抑制」原来是 `.kv` 行（标题 + 状态 tag），和同一张卡里的
-               「车机蓝牙」「WiFi 停采」两个 `.sec-inline` 标题不是同一套结构 ——
-               状态 tag 的右边距、问号位置都差一档。现在统一成 `.sec-inline`：
-               [媒体抑制 ......... [关] ?]，与另外两个标题行完全同构。 -->
-          <!-- ★★★ 3.23.60（用户 2026-11-15）：「示波器标题栏有问题了呀 恢复之前版本的标题栏样式
-               把这个自动判断车内外按钮做到抑制卡片里面蓝牙抑制标签的上面」
-               ⇒ 从示波器标题栏搬到这里（「媒体抑制」标签上方），
-                 形式改成和卡片里其它开关一样的 `.kv switch-row`，角标仍蓝「?」。 -->
-          <!-- ★★★ 3.23.91（用户 2026-11-16「新老钥匙的车内外全部取消判定 只用信标做车内外的判定」）：
-               判定来源只剩信标 ⇒ 这颗开关对所有车都有意义（管"信标判在车内时拦不拦"），
-               所以恒显示。3.23.90 那条「对老钥匙隐藏」的规则已撤销。 -->
-          <div class="kv switch-row" id="rowCabinGuard" style="margin-top:14px"><span class="kv-k">车内外拦截</span>
+          <div class="sec-inline">自动动作拦截</div>
+          <div class="kv switch-row" id="rowCabinGuard"><span class="kv-k">车内外拦截</span>
             <span class="switch on" id="swCabinGuard"><i></i></span>
             <span class="qmark" id="qCabinGuard">?</span></div>
-
-          <div class="sec-inline" style="margin-top:10px">媒体抑制<span class="chan-tag ghost" id="tagBtSup">关</span></div>
-          <div class="hint">车机蓝牙连着时（下面逐条生效，可叠加）：<br>
-            · <b>只选「解锁」</b> = 不自动解锁，走远照常锁车<br>
-            · <b>只选「上锁」= 临时下车</b>：不自动锁车 + <b>暂停采集</b>（人在车边，判定没决定要做，最省电）。
-              链路一断开立即恢复采集（<b>不设时长上限</b>）<br>
-            · <b>两颗全选</b> = 两个方向都拦 + 暂停采集<br>
-            · 全不选 = 关<br>
-            <b>只看车机连没连，不分媒体音频 / 通话音频。</b></div>
-          <!-- ★★★ 3.23.11（用户 2026-11-13）：「按钮名称写清楚」
-               ⇒ 两颗从「解锁 / 上锁」改成「不自动解锁 / 不自动锁车」——
-                 一眼看出是**拦住**这个动作，不是去执行它。data-sup 与落库键一个没动。 -->
-          <div class="seg-row" id="btSupSeg" style="margin:8px 0 0">
-            <button class="seg-btn" data-sup="unlock">不自动解锁</button>
-            <button class="seg-btn" data-sup="lock">不自动锁车</button>
-          </div>
-
-          <!-- ★★★ 3.23.11（用户 2026-11-13）：「磁力阈值标定这个玩意现在有什么用？
-               你为什么要在我的信号调节栏放个这玩意儿？」+「磁力判据开启，它就是要抑制上锁和解锁
-               所以你这个磁力抑制标签压根没有用」
-               ⇒ 这里的两颗「解锁·磁力 / 上锁·磁力」开关与两个 μT 输入框**整块删除**：
-                 自学习后阈值恒为 30 μT，输入框没有意义；
-                 磁力方向开关合并进下面的「磁力判据」卡，命名改为「磁力解锁 / 磁力上锁」。 -->
+          <div class="kv switch-row" id="rowEngineGuard"><span class="kv-k">车辆启动时拦截自动锁车</span>
+            <span class="switch" id="swEngineGuard"><i></i></span>
+            <span class="qmark" id="qEngineGuard">?</span></div>
+          <div class="hint">车内外拦截：信标判在车内 ⇒ 不自动解锁、不自动锁车。<br>
+            车辆启动时拦截：车没熄火 ⇒ 不自动锁车（熄火后照常判）。</div>
         </div>
 
         <div class="card">
@@ -1617,12 +1670,10 @@
           <div class="sec-inline">信标<span class="chan-tag ghost" id="ipBcnTag">0 个</span></div>
           <div class="kv switch-row"><span class="kv-k">启用信标判据</span>
             <span class="switch on" id="swIpBcn"><i></i></span></div>
-          <div class="hint"><b>可加多个信标</b>，每个单独设：<br>
-            · <b>装在哪</b> —— 车内 / 车外；<br>
-            · <b>信号门槛</b> —— RSSI 达到多少算"贴着它"；<br>
-            · <b>命中后</b> —— 抑制（判在车内 ⇒ 不自动解锁/锁车）或 增强（独立的解锁腿：≥ 门槛就解锁）。<br>
-            <b>增强</b>是"多一条腿"：原车发射器在车上一处，车身会挡住它 —— 补一台放车尾/盲区，
-            从那个方向走来也能解；绕车一圈时两条腿互相兜底，不会误锁。</div>
+          <div class="hint"><b>可加多个信标</b>，每个单独设「装在哪」和「命中后」。
+            <b>车内 · 抑制</b>要设信号门槛：RSSI 达到多少算贴着它，判在车内就不自动解锁 / 锁车。
+            <b>车外 · 增强</b>不设门槛：车机信号弱、或被车身挡住时自动换上它，两个信号谁强用谁 ——
+            补一台放车尾 / 盲区，从那个方向走来也能解。</div>
           <div id="bcnList" class="scenelist" style="margin-top:10px"></div>
           <!-- ★ 3.23.28：判据扫描是**常驻**的（配了信标就一直扫），跟下面这颗「开始扫描」
                只是"找设备用"的临时扫描不是一回事。这里如实显示，省得再猜"到底在不在跑"。 -->
@@ -1815,9 +1866,9 @@
 
            App 现在自己直连比亚迪云，中间那台机器不存在了，留着只会让人以为还得配。
 
-           现在的账户页就四件事：比亚迪账号 / 密码 / 控制 PIN / 巴法云 UID（车辆 VIN 登录后云端自动下发），
+           现在的账户页就三件事：比亚迪账号 / 密码 / 控制 PIN（车辆 VIN 登录后云端自动下发），
 
-           外加两条实时状态（云直连、小爱语音），填完点保存会真的登录一次并读车况。 -->
+           外加云直连状态，填完点保存会真的登录一次并读车况。 -->
 
       <div class="card">
 
@@ -1873,9 +1924,6 @@
         <div id="acctLoginBox" hidden>
 
         <div class="kv" id="cfgCloud"><span class="kv-k">比亚迪云</span><span class="kv-v">--</span></div>
-
-        <div class="kv" id="cfgMqtt"><span class="kv-k">小爱语音</span><span class="kv-v">--</span></div>
-
         <div class="kv" id="cfgQueue"><span class="kv-k">控车队列</span><span class="kv-v">--</span></div>
 
         <label class="fld"><span>比亚迪账号</span><input id="cfUser" placeholder="手机号 / 邮箱" autocomplete="off"></label>
@@ -1924,15 +1972,6 @@
 
              不该让用户去抄 17 位车架号。VIN 由 BydLocal 在首次云会话时自动取回并加密落盘。 -->
 
-        <!-- ★★★ 3.14.177（用户 2026-10-08：「把巴法云 UID 放到小爱卡片这里。因为这个如果
-
-             用户不选择开启小爱功能的话，他不用填。放到上面容易影响用户判断。」）：
-
-             「巴法云 UID」输入框**整体移到下面的「小爱卡片」卡内**（见该卡）。
-
-             这里只剩比亚迪账号三件套 —— 一个「不用小爱就完全看不到」的字段，
-
-             不该挤在登录凭据中间。 -->
 
         <!-- ★★★ 3.15.31（用户 2026-10-10）：「取消登录这个按钮。保存账户并测试这个按钮
 
@@ -1991,132 +2030,6 @@
       </div>
 
 
-
-      <!-- ★★★ 2026-10-02（用户：「巴法云 ID 配置之后下面应该有个设置界面，他想点配置几个卡片，
-
-           选上就行，选完之后显示正在建立或者是已开启状态；关闭一次再重新点开就重新建立一次，
-
-           重新建立时卡片名称不能变，不然还得去小爱自定义训练里重新配置」）：
-
-           勾选 → 一键在巴法云账号里建卡 → 米家加「巴法」平台即可同步出卡片。
-
-           卡名固定（原生 BemfaCards.ALL，与 cloud/qinl_actions.py 的 CARD_NAMES 逐字一致）；
-
-           云端已存在的卡一律跳过不覆盖 —— 所以小爱训练里的绑定永远不会失效。 -->
-
-      <div class="card foldable folded" id="cardCards">
-
-        <div class="sec-inline fold-head"><span class="set-ttl"><i class="set-ico c-pink"><svg viewBox="0 0 24 24"><path d="M12 3.6l2.5 5.3 5.5.8-4 4.1 1 5.7-5-2.8-5 2.8 1-5.7-4-4.1 5.5-.8z"/></svg></i>小爱卡片</span>
-
-          <span class="chan-tag" id="tagCards">未开启</span>
-
-        </div>
-
-        <!-- ★★★ 3.14.177（用户 2026-10-08：「APP 刚安装后小爱这个卡片是不展示的。
-
-             我们已经有未开启这种标签，点击未开启这个标签才展示这个卡片」）：
-
-             整张卡的**内容**默认折叠（`hidden`），只留标题 + 状态标签；
-
-             点标签展开。**不用小爱的用户永远看不到那一堆设置**，不再干扰判断。
-
-             另外「巴法云 UID」也搬进这里（用户：「不选择开启小爱功能的话，它不用填」）。
-
-             ⚠ 折叠只影响显示 —— 里面的输入框始终在 DOM 里，`saveConfig` 照常读到它的值，
-
-               不会因为"没展开"就把已存的 UID 清掉。 -->
-
-        <div class="fold-body" id="cardsBody">
-
-          <label class="fld"><span>巴法云 UID</span><input id="cfBemfa" type="password" placeholder="32 位私钥 UID（小爱语音用，不填就不启用）" autocomplete="off"></label>
-
-          <!-- ★★★ 客户需求（2026-10-29，用户原话）：
-                 「八法云同步的意思是 用户卸载重装之后，每次都要重新配置 重新训练小爱。
-                  我的意思是用户卸载重装后，填入 ID 之后点同步就把八法云的配置拉到我们 APP。」
-
-                 丢的从来不是云端那 12 个设备（它们一直在账号里、名字固定，小爱训练绑的是
-                 设备名，所以**一条训练都不用重做**），丢的是 App 本机这两样：
-                   · 勾了哪几张卡（决定去订阅谁）
-                   · 自定义卡的名字 / 执行命令 / 参数（重配最费事）
-                 点这个按钮 = 把这两样从云端存档（topic qinlcarconf）拉回来，然后自动重新订阅。 -->
-
-          <div class="ble-actions" style="margin-top:8px">
-            <button class="btn btn-ghost" id="btnBemfaPull">⤓ 从巴法云同步配置</button>
-          </div>
-
-          <div class="hint">换手机 / 卸载重装后：填上巴法云 UID → 点上面这个按钮，<b>勾选和自定义卡一次性拉回来</b>，不用重新训练小爱。</div>
-
-          <!-- ★★★ 3.21.24（用户 2026-11-04）：「手机本地备份这个描述和这个卡片直接取消」
-               ⇒ 整块 .confbak（标题 / 路径 / 状态行）已删除。
-                 自动写盘的能力照旧（ConfFile + bemfaArchive），只是不再在界面上宣传 ——
-                 宣传了反而误导：卸载重装时 Download 里那份文件会被系统一并清掉，
-                 用户照着提示去找会以为"备份还在、只是没恢复"。 -->
-
-          <div class="hint">
-
-            勾选要用的卡片 → 点「开启所选」，App 直接在你巴法云账号里建好这些设备卡；
-
-            建完到 <b>米家 → 我的 → 其他平台设备 → 添加「巴法」</b> 就能看到卡片。
-
-            <b>卡名固定不变</b>（改了小爱自定义训练里的绑定就全废）。关闭会删掉卡片，再开启按原名字重建。
-
-          </div>
-
-          <div id="cardList" data-keep-tree></div>
-
-
-
-          <!-- ★★★ 3.16.30（用户 2026-10-17）：「开启巴法云自定义卡片。可以自定义名称和执行命令。
-
-               名称做成输入框，执行命令做成选择框。」
-
-               固定 12 张卡一个都不动（小爱训练绑的就是那些名字），自定义卡是**追加**的：
-
-                 · topic 自动生成 `carxNNN006`（末三位 006 = 开关类型，米家才有按钮语义）；
-
-                 · 名称由用户填（= 他以后在小爱里喊的那个名字）；
-
-                 · 执行命令从下拉里选（与固定卡共用同一套动作名）。 -->
-
-          <div class="sec-inline" style="margin-top:16px">自定义卡片
-
-            <span class="chan-tag ghost" id="tagCustom">0 张</span>
-
-          </div>
-
-          <div class="hint">
-
-            自己起名字、选一条执行命令。名字就是你在小爱同学里喊的那个名字 ——
-
-            <b>建好后别乱改</b>，改了要在小爱训练里重新绑定。
-
-          </div>
-
-          <div id="customList" data-keep-tree></div>
-
-          <div class="ble-actions" style="margin-top:8px">
-
-            <button class="btn btn-ghost" id="btnCustomAdd">+ 添加自定义卡片</button>
-
-          </div>
-
-
-
-          <div class="ble-actions" style="margin-top:10px">
-
-            <button class="btn btn-primary" id="btnCardsOn">开启所选</button>
-
-            <button class="btn btn-ghost" id="btnCardsOff">关闭（删除）</button>
-
-            <button class="btn btn-ghost" id="btnCardsFresh">刷新状态</button>
-
-          </div>
-
-          <div class="hint" id="cardsHint" data-keep="1">填好上面的巴法云 UID 并保存后，点「刷新状态」。</div>
-
-        </div>
-
-      </div>
 
 
 
@@ -2357,7 +2270,7 @@
 
           <button class="btn btn-ghost" id="btnOpenAutoStart">打开启动管理</button>
 
-          <!-- ★★★ 3.16.62：**无障碍保活**（参照 DriveLinkPro v1.4.1 的核心手段）。
+          <!-- ★★★ 3.16.62：**无障碍保活**（成熟保活方案的核心手段）。
 
                这是目前唯一一条「进程被杀后由**系统主动重启**」的通道 ——
 
@@ -2507,6 +2420,21 @@
           <button class="btn btn-primary" id="btnExportDiag" disabled>📤 导出诊断包</button>
         </div>
         <div class="hint" id="diagExportHint" data-keep="1">标题和内容都填了才能导出。文件存在「下载」文件夹（/sdcard/Download/）。</div>
+        </div>
+      </div>
+
+      <!-- ★★★ 3.26.72（用户 2026-11-26「引导用户一步一步该去做什么」）：
+           入口只做一件事 —— 拉起原生 SubTestActivity（车况标定向导）。 -->
+      <div class="card foldable folded" id="subTestCard">
+        <div class="sec-inline fold-head"><span class="set-ttl"><i class="set-ico c-green"><svg viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 0 1 15 0"/><path d="M7.8 12a4.2 4.2 0 0 1 8.4 0"/><path d="M11.4 12a.6.6 0 1 1 1.2 0"/><path d="M12 12v7.4"/></svg></i>车况标定</span></div>
+        <div class="fold-body">
+        <div class="hint">
+          一步一步跟着做，每步只做一个动作（关好门、踩一下刹车、锁车、降一扇窗）。
+          做完自动记住，车况和车内外判断就改用你车上实测的位置。<b>不用懂任何技术细节。</b>
+        </div>
+        <div class="ble-actions" style="margin-top:10px">
+          <button class="btn btn-primary" id="btnOpenSubTest">🚗 打开车况标定</button>
+        </div>
         </div>
       </div>
 
@@ -2766,6 +2694,48 @@
 
 </div>
 
+<!-- ★★★ 3.26.00（用户 2026-11-23）：微动解锁 **默认关**，开启必须走两道确认。
+     为什么两道：这一条链会真的往车上发遥控指令（点亮通道那一下是方向码），
+     车会「嘀」一声。一道确认用户是"点过去"的，两道才能让人真读一遍代价。
+     为什么措辞这么重：3.24.93~3.25.09 这一段发出去的包，微动行为和界面提示对不上，
+     现场已经出过「行驶中弹遥控驾驶暂停使用」和「车自己响一声」。这个功能必须被当成
+     一个需要明确知情的车控动作，而不是一个顺手打开的开关。 -->
+<div class="sheet" id="sheetMicroWarn1" hidden>
+  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 开启前请先读完（1/2）</div>
+    <div class="sheet-sub" id="mw1Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMw1Cancel">取消</button>
+      <button class="btn btn-danger" id="btnMw1Ok">我已读完，继续</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet" id="sheetMicroWarn2" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 最后确认（2/2）</div>
+    <div class="sheet-sub" id="mw2Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMw2Cancel">取消</button>
+      <button class="btn btn-danger" id="btnMw2Ok">确认开启微动解锁</button>
+    </div>
+  </div>
+</div>
+
+<!-- ★★★ 3.26.40（用户 2026-11-24）：切到方案②（0x10 主动）时弹警示二次确认 ——
+     「熄火态可能触发车辆报警」这个风险只存在于方案②，方案①不弹。取消 = 留在方案①。
+     ★ 3.26.56：方案②恢复 0x10 口径。 -->
+<div class="sheet" id="sheetMicroModeWarn" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 切到方案② 0x10 主动前请确认</div>
+    <div class="sheet-sub" id="mm2Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMm2Cancel">取消，留在方案①</button>
+      <button class="btn btn-danger" id="btnMm2Ok">确认用方案②</button>
+    </div>
+  </div>
+</div>
+
 <!-- ★★★ 3.21.79：通用确认弹窗（WebChromeClient 是空实现，window.confirm 在部分 ROM 上不弹 ——
      项目铁律：破坏性操作一律用这里的 sheet 弹窗确认，点两次那种只适合列表内的小删除）。 -->
 <div class="sheet" id="sheetConfirm" hidden>
@@ -2879,57 +2849,6 @@
 
 
 
-<!-- ★★★ 3.16.30（用户 2026-10-17）：「可以自定义名称和执行命令，名称做成输入框，
-
-     执行命令做成选择框。」新建 / 编辑自定义巴法云卡片的弹层。
-
-     ⚠ 用页面内 .sheet 而不是 window.prompt —— WebView 没实现 onJsPrompt，
-
-       系统 prompt 会直接返回 null（这类机型必踩）。 -->
-
-<div class="sheet" id="sheetCustomCard" hidden>
-
-  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
-
-    <div class="sheet-title" id="customSheetTitle">➕ 自定义卡片</div>
-
-    <div class="sheet-sub">填一个名字、选一条命令。点「建立卡片」后这张卡会出现在下面的列表里，
-
-      勾上它再点「开启所选」，才会真正建到巴法云。</div>
-
-    <label class="fld"><span>卡片名称</span><input id="cfCustomName" maxlength="12" placeholder="例如：回家模式 / 提前开空调" autocomplete="off"></label>
-
-    <label class="fld"><span>执行命令</span><select id="cfCustomCmd"></select></label>
-
-    <!-- ★★★ 3.24.22（用户 2026-11-17）：「小爱卡片里面的空调，用户新建卡片的时候，
-         让空调温度可以自定义 + 内循环」。
-         只在命令选到「开空调（自定义）」时出现；循环 1=内循环 / 2=外循环（云端 cycleMode 口径）。 -->
-    <div id="cfAcExtra" style="display:none">
-      <div class="fld"><span>空调温度 <b id="cfAcTempVal">24℃</b></span>
-        <input type="range" id="cfAcTemp" class="range" min="17" max="33" step="1" value="24">
-      </div>
-      <div class="fld"><span>循环</span>
-        <div class="chips seg2" id="cfAcCycle">
-          <button type="button" class="chip active" data-v="2">外循环</button>
-          <button type="button" class="chip" data-v="1">内循环</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="hint" id="customHint" data-keep="1">最多 10 张自定义卡片；名称最多 12 个字。</div>
-
-    <div class="sheet-actions">
-
-      <button class="btn btn-ghost" id="btnCustomCancel">取消</button>
-
-      <button class="btn btn-primary" id="btnCustomSave">建立卡片</button>
-
-    </div>
-
-  </div>
-
-</div>
-
 
 
 <!-- ★★★ 3.14.177：关于作者弹层（设置页「关于」卡片里那枚按钮打开）。
@@ -2992,7 +2911,7 @@
 
 <!-- ★★★ 3.20.68（用户 2026-10-30）：「把这张图片美化一下。点击作者的抖音ID之后，复制的同时弹出这个图片」
      ── 抖音名片弹层 ──
-     图是 assets/ui 下的名片图（分享版已移除，避免带上作者二维码）。
+     图是 assets/ui/douyin-card.webp（1125×1680，90KB）。
      为什么是图片不是 HTML 画的：
        中间那圈抖音码是**原图裁下来的位图**，重画会扫不出来；而外围背景/文字/图标重画一遍
        比原图清晰得多（原图文字是糊的）。⇒ 「二维码保留 + 其余重排」最后导出成一张位图最稳。

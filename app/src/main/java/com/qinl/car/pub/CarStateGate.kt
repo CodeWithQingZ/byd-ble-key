@@ -10,12 +10,10 @@ import org.json.JSONObject
  * 用户原话：「解锁锁车前判定一下。车辆是不是已锁车已解锁？用 1 秒的时间来判定。
  *          超时默认执行。车辆运行中一律不执行任何远程控制命令。」
  *
- * 落地成四条判据（按优先级，命中即返回）：
- *   ① **车辆运行中**（= 车速 > [SPEED_BLOCK_KMH]=2 km/h）→ **一律拒绝**任何远程控制命令（`Block`）；
- *      ⚠ 上电（power_gear==3 / engine_on==true）**不算**运行中 —— 见下方字段口径与 3.15.42 说明。
- *   ② `unlock` 且已知「当前已解锁」→ 目标已达成，跳过（`Done`）；
- *   ③ `lock`   且已知「当前已锁车」→ 目标已达成，跳过（`Done`）；
- *   ④ `lock`   且已知「**后备箱开启中**」→ **拒绝锁车**（`Block`，3.15.50）。
+ * ★★★ 3.26.79（用户 2026-11-26「把用车速判定的前置条件全部取消。云端车速判定很容易导致误判」）：
+ *   **① 车辆运行中（车速阈值）已整体移除** —— 云端 speed 会带行程残值，误拦远多于真拦。
+ *   现在的判据只剩「门/箱关好没有」这几条：
+ *   ① `lock`   且已知「**后备箱开启中**」→ **拒绝锁车**（`Block`，3.15.50）。
  *      后备箱开着时锁车可能夹人/夹物、也常锁不上 —— 用户 2026-10-11 指令「后备箱开启的状态不进
  *      行锁车指令」。后备箱状态**单独记忆**（见 [trunkOpenFresh]），不随 20 秒新鲜窗口一起过期，
  *      这样"人已走远、车况缓存过期"时仍能挡住锁车。
@@ -41,8 +39,7 @@ import org.json.JSONObject
  *   换账号 / 换车时由 [WebBridge.resetVehicleCache] 调 [clear] 一并清掉。
  *
  * ═══ 字段口径（都来自 BydLocal.toAppBrief 的归一化 brief）═══════════════════════
- *   · `speed`      > 2     ⇔ **正在行驶 —— "运行中"的唯一判据；阈值见 [SPEED_BLOCK_KMH]**
- *                            （3.15.42 起判速度不看上电；3.21.09 把 > 0 放宽到 > 2，滤掉 1 km/h 抖动）
+ *   · `speed`      —— **不再参与任何判定**（仅界面展示；3.26.79 起车速闸整体取消）
  *   · `engine_on`  = true  ⇔ powerGear == 3（PowerGear.ON，已上电）—— 仅用于日志诊断，不再参与判定
  *   · `power_gear` = 3     ⇔ 已上电（**不代表运行中**；停车通电/开空调时会 = 3）
  *   · `locked`     = true  ⇔ 四门门锁全部 == 2（已锁车）；false = 至少一门未锁（未锁/解锁中）
@@ -67,14 +64,9 @@ object CarStateGate {
      */
     private val FRESH_MS: Long get() = AdvancedConfig.long("carstate.freshMs")
 
-    /**
-     * ★ 3.21.09（用户 2026-11-04 指令）：「运行中」的车速门槛，单位 km/h，**严格大于**才拦。
-     *
-     * 由 3.15.42 的 `> 0` 放宽到 `> 2`：云端 speed 有 0.5~1.5 km/h 的静态抖动，
-     * 停车怠速/通电时常被读成 1 km/h，导致「车停着也把所有远程控制全拒」。
-     * ⇒ 阈值只在这里定义一处，调用方一律读它，别再写死数字。
-     */
-    const val SPEED_BLOCK_KMH = 2.0
+    /* ★★★ 3.26.79（用户 2026-11-26「把用车速判定的前置条件全部取消。云端车速判定很容易导致误判」）：
+       `SPEED_BLOCK_KMH`（「运行中一律拒绝远程控制」的车速阈值）已删除，
+       见 [gate] 里 ① 那一段的说明。 */
 
     /**
      * ★ 3.15.50：后备箱状态**记忆窗口** —— 比车况新鲜窗口（[FRESH_MS]=20s）长得多。
@@ -119,6 +111,13 @@ object CarStateGate {
     private var trunkAt: Long = 0L
 
     /**
+     * ★ 3.26.73：后备箱读数是不是**蓝牙实时帧**给的（标定页量出来的位）。
+     * 只用来给界面判「这份后备箱状态新不新鲜」，不参与锁车门控的长记忆。
+     */
+    @Volatile
+    private var trunkBleAt: Long = 0L
+
+    /**
      * ★★★ 客户需求（2026-10-29）：「上锁加入 5 门验证」—— 四扇车门里**开着几扇**。
      *
      *   5 门 = 四门 + 后备箱（后备箱走独立的 [trunkOpen]，引擎盖不在这条里，见下）。
@@ -134,6 +133,55 @@ object CarStateGate {
     /** [doorOpenN] 的时间戳（判记忆是否过期）。 */
     @Volatile
     private var doorAt: Long = 0L
+
+    /**
+     * ★★★ 3.26.64（用户 2026-11-26「老钥匙不是能蓝牙获取到门况了吗」）：
+     * **0x23 / 0x28 实时门位图**（bit=1 开，0x3F/0xFF=未就绪）。
+     *
+     *   数据本来就一直在收（老钥匙 0x23 1~2Hz，历史包 `收到 0x23×1354`；
+     *   11-25 21:24:25 `i4=0x01` 时 App 自己打了「主驾门开(i4=0x01)」），
+     *   但之前只喂了[车内外]和[拉门上电基线]，**没进锁车门控** ——
+     *   [doorOpenFreshN] 只读云端/0x3D 那份记忆 ⇒ 锁车布防在蓝牙门态明明新鲜时
+     *   仍拿十几秒前的云端快照判「开着」，白等 33 秒（工单 20261126010346）。
+     *
+     *   编码：低 4 位 = 四门（bit0 主驾，已实证；bit1~3 待标定），bit=1 开、0 关；
+     *   `0x3F`（145 帧全出现在车机刚醒、档位态=FF 时）与 `0xFF` 一律当未就绪，不采信。
+     */
+    @Volatile
+    private var doorBleN: Int? = null
+
+    /** [doorBleN] 的时刻（实时窗 [DOOR_BLE_FRESH_MS] / 快照窗 [DOOR_BLE_MEMO_MS]）。 */
+    @Volatile
+    private var doorBleAt: Long = 0L
+
+    /**
+     * ★ 3.26.91：门位或后备箱**状态发生变化**的时刻（值真的变了才写，不是每帧写）。
+     *
+     * 布防 [awaitDoorsClosed] 原来是 `delay(10 秒)` 盲等 —— 门在轮询中途关上时，
+     * 最坏要等满一整轮才发现。有了这个时间戳，布防改成 300ms 小步看它有没有变，
+     * 一变就立刻复判（不新增任何指令、不订阅任何东西，只是让已经在用的真值早点被看到）。
+     */
+    private var doorBoxChangeAt: Long = 0L
+
+    /** 门/箱状态变化时刻。0 = 本次进程还没见过任何变化。 */
+    fun doorBoxChangeStamp(): Long = doorBoxChangeAt
+
+    /** [doorBleN] 的来源（"0x23" / "0x28"），只用于日志与诊断。 */
+    @Volatile
+    private var doorBleSrc: String = ""
+
+    /** 蓝牙门位的「实时」判定窗：订阅帧 0.4~1 秒一帧，超过它就说明这条链路已经停了。 */
+    private val DOOR_BLE_FRESH_MS: Long get() = 6_000L
+
+    /**
+     * ★★★ 3.26.68：蓝牙门位的**快照记忆窗**（与后备箱同一口径）。
+     *
+     *   为什么不能停在 6 秒：自动锁车是「人走远」触发的，**那时候 BLE 链路已经断了**，
+     *   0x23/0x28 早在断链那一刻就停推。6 秒窗必然过期 ⇒ 门控退回十几秒前的云端快照
+     *   （工单 20261126010346 白等 33 秒）。
+     *   断链前最后一帧才是「人下车后到底关没关门」的真值，所以它必须能活到锁车那一刻。
+     */
+    private val DOOR_BLE_MEMO_MS: Long get() = TRUNK_MEMO_MS
 
     /**
      * ★★★ 3.16.8（用户 2026-10-16）：「车辆是否已熄火」的**独立记忆**。
@@ -210,6 +258,12 @@ object CarStateGate {
         val changed = lockMemo == null || lockMemo != v
         lockMemo = v
         lockMemoAt = if (atMs > 0L) atMs else System.currentTimeMillis()
+        /* ★★★ 3.26.39（用户老钥匙微动方向状态机）：**任意途径检测到门锁**
+           ⇒ 下次微动 = 解锁方向。锁态来源：云端 brief 的 locked（noteLock 的唯一调用方
+           就是云端/蓝牙 brief 落库）。仅老钥匙方向状态机消费。 */
+        if (v) {
+            try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockedSeen() } catch (_: Throwable) {}
+        }
         /* 只在「第一次 / 值变了 / 隔了 5 分钟」时记一行 —— 这条是 3.23.34 那次
            「磁力没反应」唯一缺的证据：锁位到底有没有学到、值是多少。 */
         val now = System.currentTimeMillis()
@@ -259,6 +313,24 @@ object CarStateGate {
 
     /** 车况刷新**成功**时登记（只登记真刷新的；冷启动读盘的旧数据不登记）。 */
     fun record(json: String, atMs: Long) {
+        val snapMs = cloudSnapMs(json)
+        /* ★★★ 3.26.46（PLATE_0034「云端显示未锁车」diag-20261124-221632，多人复现）：
+           **锁位采信加「绝对时效」门槛 —— 3.23.34 的「闸门前采信」只防了 5 秒闸门
+           误伤慢变量，没防「车机长时间离线后云端缓存里的旧锁位」。**
+           现场：车机 TBOX 离线 9.2 小时（上报时间比刷新早 32997s），云端整条都是
+           最后一条缓存，锁位=9.2 小时前的「未锁」→ 3.23.34 那条"闸门前采信"把它
+           当实时值学到记忆（日志顺序铁证：先「学到未锁 0s」→ 后「丢弃缓存快照」
+           —— 丢弃只挡了 briefJson，挡不住已经学进锁位记忆的值）→ 卡片显示「未锁车」，
+           与实际（已锁）不一致，且 30 分钟记忆窗内一直错。
+           处理：上报时间比 [LOCK_MEMO_MS]（30 分钟）还旧的快照，锁位连「慢变量」
+           都算不上（学了也立即过期，只会污染）→ 不学；5s~30min 之间的照学
+           （3.23.34 初衷保留：170 秒前的「已锁」仍有效）。 */
+        if (snapMs <= 0L || atMs - snapMs <= LOCK_MEMO_MS) {
+            try {
+                val o0 = JSONObject(json)
+                if (!o0.isNull("locked")) noteLock(o0.optBoolean("locked"), atMs)
+            } catch (_: Throwable) {}
+        }
         /* ★★★ 3.21.18（用户 2026-11-04）：「云端不是能判断最后更新时间吗？在所有需要判定的工作中
          *   调取的云端信息如果最后更新时间跟我们刷新的时间差 5 秒以上视为缓存信息，不作为判据」。
          *
@@ -270,14 +342,9 @@ object CarStateGate {
          *   ⚠ 时钟偏差：车机比手机慢 5 秒以上的车型会被一直判过期 —— 用
          *     `carstate.cloudStaleMs` 调大或填 0 关闸（AdvancedConfig 里有说明）。
          */
-        /* ★ 3.23.34：锁位在闸门**之前**采信 —— 见 [lockMemo] 的注释。
-           慢变量不该被 5 秒闸门连坐；这份快照的其它字段照旧按原规则整份丢弃。 */
-        try {
-            val o0 = JSONObject(json)
-            if (!o0.isNull("locked")) noteLock(o0.optBoolean("locked"), atMs)
-        } catch (_: Throwable) {}
+        /* ★ 3.23.34 → ★ 3.26.46：锁位采信已上移到函数开头并加绝对时效门槛
+           （见上方 3.26.46 注释），此处不再重复采信。 */
 
-        val snapMs = cloudSnapMs(json)
         if (snapMs > 0L) {
             val lag = atMs - snapMs
             val maxLag = try { AdvancedConfig.long("carstate.cloudStaleMs") } catch (_: Throwable) { 5000L }
@@ -304,15 +371,31 @@ object CarStateGate {
             //   只认「车机真的报过至少一扇门」的读数（door_open_known > 0）——
             //   未上报（known=0）时 open_n 恒为 0，照收就会把"不知道"记成"全关"，
             //   那这条拦截对老钥匙/车机休眠的车等于没有。
+            /* ★★★ 3.26.95（工单「锁车为什么失败 日志没显示也没警报」·PLATE_0001 13:08~13:10）：
+               **车机离线时云端门位是冻结快照，绝不能进长记忆。**
+
+               现场：connectState 连续 -1（TBOX 离线），报文里 leftFrontDoor=0 / leftRearDoor=0，
+               但另外两扇被算成"开着" ⇒ 门控写「2 扇开着」⇒ 拒绝 lock ⇒ 30 秒验证窗连续
+               15 轮读同一份冻结值 ⇒ 13:08:55 与 13:09:52 两次取消锁车。
+               蓝牙当时 RSSI=-98 连不上（status=147 每 30 秒断一次），没有第二源可校。
+
+               判据只认**明确 -1**：字段缺失（老车型/老 brief）一律当"不报"，行为与以前完全一致。
+               清空后 [doorOpenFreshN] 返回 null ⇒ 门控判「不知道」⇒ 按既定原则放行，
+               由车机自己决定收不收 —— 门真开着时车机会拒并回执，用户至少能看到失败原因。 */
+            val carOffline = !o.isNull("connect_state") && o.optInt("connect_state", 0) == -1
             val openKnown = if (o.isNull("door_open_known")) -1 else o.optInt("door_open_known", -1)
-            if (openKnown > 0 && !o.isNull("door_open_n")) {
+            if (carOffline) {
+                val was = doorOpenN
+                if (was != null && was > 0) {
+                    AppLog.add("[车况] ⚠ 车机离线(connectState=-1)：云端门位「${was} 扇开着」是冻结快照" +
+                        " → 清空门位记忆，不再据此拦锁车（改由蓝牙实时门位判）")
+                }
+                doorOpenN = null
+                doorAt = 0L
+            } else if (openKnown > 0 && !o.isNull("door_open_n")) {
                 val openNow = o.optInt("door_open_n", 0).coerceIn(0, 4)
                 doorOpenN = openNow
                 doorAt = atMs
-                // ★★★ 3.21.83（用户）：「车况车门开」也算人已到车 ⇒ 空调豁免窗口提前结束。
-                if (openNow > 0) {
-                    try { AcSuppressWindow.clear("车况读到车门开（$openNow 扇）") } catch (_: Throwable) {}
-                }
             }
             // ★ 3.16.8：`engine_on == false` ⇔ 已熄火 / 下电（口径同 BydLocal 里 `off` 指令的前置判定）。
             // ★ 3.23.9：同时写「云端来源」那一份，供「0x3D 优先」的熄火判据分级使用。
@@ -336,19 +419,19 @@ object CarStateGate {
      * 所以蓝牙只做「**补键**」：把它确实知道的键写进同一份 brief。
      *
      * 字段口径（与 `BydLocal.toAppBrief` 的云端 brief 同名同义）：
-     *   · `locked`     ← `isDoorLockLocked(s)`（官方 so 的语义判定，不猜字节位）
+     *   · `locked`     ← `isDoorLockLocked(s)`（native 语义判定，不猜字节位）
      *   · `engine_on`  ← `!isCarStalled(s)`（同一套 so 语义）
      *   · `power_gear` ← `s.powerGear`（3 = ON / 已上电）
      *
      * ⚠ **车速拿不到**：`CarConditionStatus` 的 24 个字段里**没有车速**，
      *   而「运行中一律拒绝」的唯一判据是 `speed > 0`（3.15.42 定案）。
      *   ⇒ 蓝牙车况**无法**独立承担「运行中拒绝」，那一关仍必须靠云端 time 同步下来的 speed。
-     *     这是原厂 so 的结构限制，不是实现偷懒 —— 所以这里绝不编一个 speed 出来。
+     *     这是 native 层的结构限制，不是实现偷懒 —— 所以这里绝不编一个 speed 出来。
      *
      * 新鲜度处理：云端 brief 若已过期（超 [FRESH_MS]），**不继承它的旧键**（尤其旧 `speed`），
      *   直接只装蓝牙字段重建 —— 否则会把几分钟前的 speed 当"现在"用，误拒一切指令。
      *
-     * @param s    官方 so 解出的车况
+     * @param s    native 解出的车况
      * @param atMs 收帧时刻
      */
     fun recordBle(s: CarConditionStatus, atMs: Long) {
@@ -371,7 +454,7 @@ object CarStateGate {
             //
             //   之前这里只写 locked/engine_on/power_gear，trunk 只有云端 brief 能更新
             //   ⇒ 「开过后备箱→关好→锁车」要等云端某次刷新才解锁拦截，最长 15 分钟。
-            //   官方 so 的 24 字段里 `doorRearDoor` 就是尾门（`toChineseSummary` 打 `尾=`），
+            //   24 字段车况里 `doorRearDoor` 就是尾门（车况摘要打 `尾=`），
             //   实测关门态为 1、编码与车窗同族（1=关 / 2=开）。
             //   仍守「不猜」：只有 1/2 才写；其它值（未上报/车型差异）不动记忆。
             val rearDoor = s.doorRearDoor.toInt() and 0xFF
@@ -430,14 +513,945 @@ object CarStateGate {
         briefAt = 0L
         trunkOpen = null
         trunkAt = 0L
+        trunkBleAt = 0L
         doorOpenN = null
         doorAt = 0L
+        doorBleN = null
+        doorBleAt = 0L
+        doorBleSrc = ""
         engineOff = null
         engineOffAt = 0L
         engineOffBle = null
         engineOffBleAt = 0L
         engineOffCloud = null
         engineOffCloudAt = 0L
+        asPowerGear = -1
+        asStartNewEnergy = -1
+        asStartOil = -1
+        asSmallSwitch = -1
+        asAt = 0L
+        asCount = 0
+        asLastType = 0
+        asLockState = -1
+        asWindowState = -1
+        asLockAt = 0L
+        asLockCount = 0
+        clearCabin()
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.07：**状态帧（0x23 主状态 / 0x28 辅助状态A）的独立记账。**
+
+       ## 为什么要单独存
+        这两个帧是**订阅**来的（认证后主动下发，车机按 interval 连推），
+        与 0x3D 的「状态变化触发」是两回事：
+          · 14:12:40 熄火推 0x3D，下一次 14:25:10 —— 中间 12.5 分钟一条没有；
+          · 订阅帧则是每 2 秒一条，档位 / 启动态 / 微动全在里面。
+        它们能补上「车静置时没有车况」这个洞，也就是「罚站」的根。
+
+       ## 为什么先独立存、不并进 briefJson
+        这一版的任务是**验证链路**（帧到底来不来、这台车吃 0x23 还是 0x28、订阅会不会让车有反应）。
+        直接并进 briefJson 会立刻改变 `gate()` / `stateBlockReason()` 的判据，
+        一旦字段语义猜错，罚站还没好、又添新错，且分不清是哪一半的问题。
+        ⇒ 先独立存 + 打日志，实测确认字段口径后，下一版再决定并进哪一项。
+
+       ⚠ `-1` = 这一帧没带该字段（so 的 bean 默认值），**不是 0**，绝不能当「P 档 / 已熄火」用。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 最近一帧状态帧的档位（1=P / 2=R / 3=N / 4=D，见官方 `mp.r()`；-1 = 未上报）。 */
+    @Volatile
+    private var asPowerGear: Int = -1
+
+    /** 最近一帧状态帧的「新能源启动态」（-1 = 未上报；语义待实测确认，本版只记录）。 */
+    @Volatile
+    private var asStartNewEnergy: Int = -1
+
+    /** 最近一帧状态帧的「燃油启动态」。 */
+    @Volatile
+    private var asStartOil: Int = -1
+
+    /** 最近一帧状态帧的微动开关按下态（-1 = 未上报）。 */
+    @Volatile
+    private var asSmallSwitch: Int = -1
+
+    /** 最近一帧状态帧的时刻。 */
+    @Volatile
+    private var asAt: Long = 0L
+
+    /** 累计收到多少条状态帧（0x23 + 0x28 合计）。 */
+    @Volatile
+    private var asCount: Int = 0
+
+    /** 最近一帧的类型（0x23 / 0x28）。 */
+    @Volatile
+    private var asLastType: Int = 0
+
+    /**
+     * 记录一条状态帧。**只写独立字段，不动 briefJson / 锁位 / 熄火任何一项。**
+     *
+     * @param type 0x23 或 0x28
+     * @param a    0x23 的解析结果（type=0x28 时传 null）
+     * @param b    0x28 的解析结果（type=0x23 时传 null）
+     */
+    fun recordAutoStates(
+        type: Int,
+        a: com.byd.aeri.projectCore.bluetooth.bean.AutoStates?,
+        b: com.byd.aeri.projectCore.bluetooth.bean.NTAutoTcpStates?,
+        atMs: Long
+    ) {
+        try {
+            val gear: Int
+            val startNe: Int
+            val startOil: Int
+            val micro: Int
+            if (a != null) {
+                gear = a.mPowerGear.toInt() and 0xFF
+                startNe = a.mNewEnergyAutoStartState.toInt() and 0xFF
+                startOil = a.mOilAutoStartState.toInt() and 0xFF
+                micro = a.mSmallSwitchState.toInt() and 0xFF
+            } else if (b != null) {
+                gear = b.mPowerGear.toInt() and 0xFF
+                startNe = b.mNewEnergyAutoStartState.toInt() and 0xFF
+                startOil = b.mOilAutoStartState.toInt() and 0xFF
+                micro = b.mSmallSwitchState.toInt() and 0xFF
+            } else {
+                return
+            }
+            /* 0xFF 也是「未上报」的等价写法（so 初始化用 -1，机器上是 0xFF）。 */
+            if (gear in 1..9) asPowerGear = gear
+            if (startNe != 0xFF) asStartNewEnergy = startNe
+            if (startOil != 0xFF) asStartOil = startOil
+            if (micro != 0xFF) asSmallSwitch = micro
+            asAt = atMs
+            asLastType = type
+            asCount++
+        } catch (t: Throwable) {
+            AppLog.add("[车况门控] ⚠ recordAutoStates 失败：" + t.javaClass.simpleName + ": " + t.message)
+        }
+    }
+
+    /** 有没有收到过状态帧 —— 订阅是否真的生效，只认这一条。 */
+    fun stateFrameSeen(): Boolean = asCount > 0
+    /** 累计收到多少条状态帧（诊断用）。 */
+    fun stateFrameCount(): Int = asCount
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.22：**0x32 车况帧B（锁态 / 车窗）的独立记账。**
+       协议标定口径：`bArr[2]` 锁态（00=已上锁 / 0F=已解锁），`bArr[3]` 车窗原值。
+       **只独立存，不并进 briefJson** —— 与 recordAutoStates 同一条纪律：先实测确认口径，
+       再决定接哪个判据。谁要读，用 [autoLockFresh] / [autoWindowState]。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 0x32 锁态：1 = 已上锁 / 0 = 已解锁 / -1 = 没收到过。 */
+    @Volatile
+    private var asLockState: Int = -1
+
+    /** 0x32 车窗原值（原厂没有枚举表，只存原始字节；-1 = 没收到过）。 */
+    @Volatile
+    private var asWindowState: Int = -1
+
+    /** 0x32 最近一帧的时刻。 */
+    @Volatile
+    private var asLockAt: Long = 0L
+
+    /** 0x32 最近一帧**带车窗字节**的时刻（短帧不带 p3 时不动）。 */
+    @Volatile
+    private var asWindowAt: Long = 0L
+
+    /** 0x32 累计帧数。 */
+    @Volatile
+    private var asLockCount: Int = 0
+
+    /**
+     * 记录一条 0x32。`lock` / `win` 传原始字节（`-1` = 该帧太短没带）。
+     *
+     * ★ 3.26.71：锁态映射先问 [CabinCalib.mapLock] —— 用户标定过就用本车量出来的
+     * 「锁/解」两个字节值；没标定仍走实测硬编码 00/0F。车窗同理，标定过才启用
+     * [autoWindowOpenFresh]，否则保持"未知→云端"。
+     */
+    fun recordLockWindow(lock: Int, win: Int, atMs: Long) {
+        try {
+            val locked = try { CabinCalib.mapLock(lock) } catch (_: Throwable) { null }
+            if (locked != null) {
+                asLockState = if (locked) 1 else 0
+                /* ⚠ 只有**认得出的锁态**才推进时刻 —— 否则旧结论会被新帧时刻"续命"，
+                   `autoLockFresh` 会拿一个几分钟前的锁态冒充"刚才读到的"。 */
+                asLockAt = atMs
+            }
+            if (win >= 0) {
+                asWindowState = win
+                asWindowAt = atMs
+            }
+            asLockCount++
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 新鲜的锁态（默认 15 秒窗）。null = 没有 0x32 / 值未知。 */
+    fun autoLockFresh(maxAgeMs: Long = FRESH_MS): Boolean? {
+        if (asLockAt <= 0L) return null
+        if (System.currentTimeMillis() - asLockAt > maxAgeMs) return null
+        return when (asLockState) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+    }
+
+    /** 最近一帧 0x32 的车窗原值（-1 = 没收到过）。 */
+    fun autoWindowState(): Int = asWindowState
+
+    /** 0x32 车窗原值的帧时刻（0 = 没带过 p3）。 */
+    fun autoWindowAtMs(): Long = asWindowAt
+
+    /**
+     * ★★★ 3.26.71：**标定过车窗后，锁车复核直接用蓝牙判「有没有窗开着」**。
+     *
+     * @return true=有窗开 / false=全关 / null=没标定、没帧、帧过期或值不在标定点上
+     *         （null 一律交回云端，绝不把"不知道"当"关着"）。
+     */
+    fun autoWindowOpenFresh(maxAgeMs: Long = FRESH_MS): Boolean? {
+        val at = asWindowAt
+        if (at <= 0L) return null
+        if (System.currentTimeMillis() - at > maxAgeMs) return null
+        return try { CabinCalib.mapWindowOpen(asWindowState) } catch (_: Throwable) { null }
+    }
+
+    /** 车窗标定是否已启用（界面/日志用）。 */
+    fun windowCalibrated(): Boolean = try { CabinCalib.windowReady() } catch (_: Throwable) { false }
+
+    /** 0x32 累计帧数（诊断用）。 */
+    fun lockWindowCount(): Int = asLockCount
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.23：**车内外判据（正式链路，不依赖测试页）。**
+
+       用户 2026-11-24 定：
+         · **踩一脚刹车 ⇒ 车内**（锁存）
+         · **P 挡 + 主驾车门开 ⇒ 车外**（锁存）
+         · **其它门不算** —— 只认主驾位（`i4 bit0`）。
+
+       字段出处（0x23 主状态，全部实测）：
+         · `i1` 档位：`01` = P / `03` = N（`_fz0047` 熄火挂 P 是 01，23:49 挂 N 是 03）
+         · `i4` 车门位图：`00` 全关 / `01` 主驾开（`_fz0047` 00:45:17 开门实证）
+         · `i6` 不允许原因：**bit3 = 0 表示刹车踩下**（`F7` 踩 / `FF`、`3E` 未踩）
+       两个都是**锁存**：条件成立才改，条件消失保持上一次结论。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 车内外：0 = 未知 / 1 = 车内 / 2 = 车外。 */
+    @Volatile
+    private var cabinVerdict: Int = 0
+
+    /** 判定依据（直接展示给人看）。 */
+    @Volatile
+    var cabinWhy: String = ""
+        private set
+
+    /** 最近一帧 0x23 的时刻。 */
+    @Volatile
+    private var cabinAt: Long = 0L
+
+    /* ★★★ 3.26.32（用户「车况内转外 且车辆熄火 发一次0x10 这个是锁车用的」）：
+       每次结论翻转打一个序号 —— 微动链按序号判断「有没有发生一次 车内→车外」，
+       比每拍轮询结论可靠：两拍之间翻两次也不会漏。 */
+    @Volatile var cabinFlipSeq: Long = 0L
+        private set
+    @Volatile var cabinFlipFrom: Int = 0
+        private set
+    @Volatile var cabinFlipTo: Int = 0
+        private set
+    @Volatile var cabinFlipAt: Long = 0L
+        private set
+
+    fun cabinVerdict(): Int = cabinVerdict
+
+    fun cabinAtMs(): Long = cabinAt
+
+    /** ★ 3.26.39：刹车松开保持粘滞态的降噪日志节流位。 */
+    @Volatile private var lastBrakeReleaseLogAt: Long = 0L
+
+    /** ★ 3.26.39：上一帧刹车状态（true=踩下）—— 只给「刹车按下沿」检测用。 */
+    @Volatile private var prevBrakeDown: Boolean = false
+
+    /** ★ 3.26.51：最近一帧 0x23 的主驾门位（1=关 / 2=开，与 0x3D doorLeftFront 同编码）。 */
+    @Volatile private var driverDoor23: Int = -1
+    @Volatile private var driverDoor23At: Long = 0L
+
+    /* ★★★ 3.26.77（用户 2026-11-26「第一次刹车上电了，为什么没有判定车内？需要踩第二次刹车」）：
+
+       现场 `_225152`（3.26.76）：22:50:20 主驾门开 → 22:50:21 关 → **22:50:31 上电**
+       （0x23 i1: 1→3、0x36 p1: 1→3），但 0x23 的刹车位（i6 bit3）直到 22:50:35 才出现
+       —— 车机 1Hz 采样，一脚短踩很容易整段落在两帧之间。旧口径「车内」只有刹车一条
+       硬证据，于是一次真实的「上车 → 关门 → 踩刹车 → 上电」被判成判不出，
+       用户要再踩一脚刹车才认。
+
+       ⇒ 补一条**上电硬沿**：主驾门刚开合过（3 分钟窗）+ 电源挡位 OFF/ACC → ON/START
+         + 车门已关 ⇒ 车内。三个条件同时成立时，绝不可能是「远程上电」
+         （远程上电不会有人开主驾门），所以不会误判。
+       ⚠ 本 App 自己发的上电（拉门上电 / 解锁上电 / 刹车上电 / 首页启动）要排除：
+         那些是「人还在车外」的形态，不能当成车内证据。 */
+    @Volatile private var lastDriverDoorOpenAt: Long = 0L
+    @Volatile private var prevI1: Int = -1
+
+    /* ★★★ 3.26.87（用户 2026-11-27「老车没有档位数据……档位只是判定不了车外」）：
+       **主驾门「开→关」关门沿 + N 秒内没踩刹车 ⇒ 车外**（N 可在标定页调，默认 8 秒）。
+       这条完全不依赖档位，专门补「通电/READY 状态开门下车」——旧口径只有
+       「驻车挡 + 主驾门开」，i1=3 时一条都不成立，人下车了还一直判在车内。
+
+       上车：开门 → 坐下 → 关门 → 踩刹车（窗口内）⇒ 撤销 → 判车内；
+       下车：开门 → 下车 → 关门 → 走人（窗口内无刹车）⇒ 判车外。 */
+    @Volatile private var prevDriverDoorOpen: Boolean = false
+    @Volatile private var driverDoorClosedAt: Long = 0L
+    @Volatile private var doorEdgePending: Boolean = false
+
+
+    /** ★ 3.26.51：0x23 的主驾门位（[maxAgeMs] 窗）。null = 没有 / 过期。编码同 0x3D（1=关/2=开）。 */
+    fun driverDoorLive(maxAgeMs: Long = 5_000L): Int? {
+        if (driverDoor23At <= 0L) return null
+        if (System.currentTimeMillis() - driverDoor23At > maxAgeMs) return null
+        return driverDoor23
+    }
+
+    /** ★ 3.26.51：主驾门位那一帧的时刻（布防基线校准判「多新鲜」用，0 = 没有）。 */
+    fun driverDoor23AtMs(): Long = driverDoor23At
+
+    /**
+     * 记录一条 0x23 并推进车内外状态机。**只在结论翻转时写日志**（2Hz 全打会刷屏）。
+     *
+     * ★★★ 3.26.25（用户 2026-11-24「N 挡和 P 挡 都算 P。为什么在启动状态？主驾驶门开了，
+     * 不判断车外？」）：**驻车挡判定放宽到 P **或** N。**
+     *
+     * 上一版只认 `i1 == 1`(P)，而本车上电/启动后 `i1` 是 `03`(N)（`_fz0047` 00:46:42 之后
+     * 全是 03），于是「启动状态 + 主驾门开」永远不成立 —— 这就是"没判车外"的真因。
+     * 用户定的口径：**N 和 P 都当驻车**，两种挡位下主驾门开都判车外。
+     *
+     * @param gear       `i1` 档位原始字节（1 = P，3 = N，两种都算驻车）
+     * @param doorByte   `i4` 车门位图（bit0 = 主驾）
+     * @param reasonByte `i6` 不允许遥控行驶原因（bit3 = 0 ⇒ 刹车踩下）
+     */
+    fun recordCabin23(gear: Int, doorByte: Int, reasonByte: Int, atMs: Long) {
+        try {
+            /* ★★★ 3.26.69：**标定优先**。测试页「车况标定」量出来的位掩码在这里生效；
+               未标定（0）就保持原口径（bit0 主驾门 / bit3 刹车），老用户不受影响。 */
+            val calDoorMask = try { CabinCalib.doorMask() } catch (_: Throwable) { 0 }
+            val calBrakeMask = try { CabinCalib.brakeMask() } catch (_: Throwable) { 0 }
+            val calBrakeDown = try { CabinCalib.brakeDownValue() } catch (_: Throwable) { 0 }
+            val doorMask = if (calDoorMask != 0) calDoorMask else 0x01
+            cabinAt = atMs
+            /* ★ 3.26.51：主驾门位给「拉门上电」布防当基线（0x3D 死后 arm() 校准就靠它）。 */
+            driverDoor23 = if ((doorByte and doorMask) != 0) 2 else 1
+            driverDoor23At = atMs
+            /* ★ 3.26.77：记住「最后一次看到主驾门开」的时刻 —— 上电硬沿要用。 */
+            if (driverDoor23 == 2) lastDriverDoorOpenAt = atMs
+            /* ★★★ 3.26.33（用户 2026-11-24「刚连接上显示车内」`_101912`）：
+               **i6 = 0x00 是「刚醒来无数据」，不是刹车踩下。**
+               现场：车在无信号处放了半小时，靠近重连，车机刚醒的前 159 条 0x23 全是
+               `23 01 00 00 00 00 00 00`（i6=0x00）—— 所有位全 0 = 未就绪的默认值。
+               旧规则「bit3=0 ⇒ 刹车踩下」被它命中 ⇒ 一连上就锁存「车内」⇒
+               抑制闸拦死整条微动链（不发 0x10），10:17:56 走近的自动解锁也被拦。
+               真正的踩下值实测只有 0xF7（其它位有 1）；正常未踩 0xFF/0x3E/0x3A/0x3C。
+               ⇒ **刹车踩下必须同时满足：bit3=0 且 i6 != 0x00。** */
+            val brake = reasonByte != 0x00 &&
+                (if (calBrakeMask != 0) (reasonByte and calBrakeMask) == calBrakeDown
+                 else (reasonByte and 0x08) == 0)
+            val brakeUnknown = reasonByte == 0x00
+            /* ★★★ 3.26.48（用户「刹车自动上电」）：**刹车按下沿** —— 上一帧未踩、这一帧踩下
+               才触发一次（i6=0x00 未知帧既不构成「踩下」也不构成「松开」，保持原值，
+               防刚醒来那串垃圾帧造出假沿）。闸门/去重都在 MicroRemoteGate.onBrakePressed 内。 */
+            val brakePressEdge = brake && !prevBrakeDown
+            prevBrakeDown = if (brakeUnknown) prevBrakeDown else brake
+            if (brakePressEdge) {
+                try {
+                    com.qinl.car.pub.MicroRemoteGate.onBrakePressed(gear, atMs)
+                } catch (_: Throwable) {}
+            }
+            /* ★★★ 3.26.32（用户「P 挡 + 主驾门开 ⇒ 车外」）：
+               **驻车挡改吃真档位**（0x36 p[2] / 0x32 p[10]，1=P / 3=N），
+               不再拿 i1 顶 —— i1 是电源挡位，上电时也是 3，会把「车里开门」误判成车外。
+               ★★★ 3.26.87（用户「老车没有档位数据……档位只是判定不了车外」）：
+                 档位只是**车外**的一条可选判据。老钥匙订阅只有 0x23+0x28，没有 0x32/0x36
+                 ⇒ `gearFresh()` 恒 null。这时车外改走另外两条（不依赖档位）：
+                   ① 熄火 + 主驾门开
+                   ② 主驾门关好后 N 秒内没踩刹车（通电/READY 下车也认）
+                 三条都在标定页由用户勾选（[CabinCalib.outModes]），任一成立即车外。
+                 ⚠ 不能按 keyFamily 一刀切 —— 部分老用户的车机照样推 0x32/0x36，
+                   有档位数据就参与，没数据自动不参与（`realGear != null` 才成立）。 */
+            val realGear = try { gearFresh(15_000L) } catch (_: Throwable) { null }
+            /* ★ 只认主驾位 —— 用户「其他门不能作为判决」；标定后改用本车掩码。 */
+            val driverDoorOpen = (doorByte and doorMask) != 0
+            val outModes = try { CabinCalib.outModes() } catch (_: Throwable) { 7 }
+            val parkedByGear = (outModes and CabinCalib.OUT_PARK_GEAR) != 0 &&
+                realGear != null && (realGear == 1 || realGear == 3)
+            /* 熄火判据接电源标定（0x23 i1 + i2/i3 + 0x32 p4 + 0x36 p1 四源合并）。
+               全部没过期都没有时，退回旧口径 i1==1，避免刚连上判不出。 */
+            val powerOff = try { poweredFresh(15_000L) } catch (_: Throwable) { null }
+            val parkedByOff = (outModes and CabinCalib.OUT_OFF_POWER) != 0 &&
+                (powerOff == false || (powerOff == null && gear == 0x01))
+            val parked = parkedByGear || parkedByOff
+            /* ★ 3.26.87：主驾门「开→关」记账。门又打开 ⇒ 上一次下车等待作废；
+               刚看到关上 ⇒ 开始计 N 秒（刹车踩下会撤销，见下）。 */
+            if (driverDoorOpen) {
+                prevDriverDoorOpen = true
+                doorEdgePending = false
+            } else if (prevDriverDoorOpen) {
+                prevDriverDoorOpen = false
+                driverDoorClosedAt = atMs
+                doorEdgePending = (outModes and CabinCalib.OUT_DOOR_EDGE) != 0
+            }
+            /* ★ 踩刹车是更强的「人在车里」证据 —— 撤销本次下车等待（上车形态）。 */
+            if (brake) doorEdgePending = false
+            /* ★★★ 3.26.77：**上电硬沿** —— i1 从 OFF/ACC（0/1）跳到 ON/START（>=2）。
+               与「主驾门刚开合过 + 此刻门已关 + 不是本 App 自己发的上电」三条合起来才认，
+               见上方字段注释。i1 是电源挡位（1=OFF，3=ON/START），不是真档位。 */
+            val i1Prev = prevI1
+            val poweredEdge = i1Prev in 0..1 && gear >= 2
+            prevI1 = gear
+            val selfStartAgo = atMs - com.qinl.car.pub.CarActionRunner.lastStartCmdAt
+            val powerInEvidence = poweredEdge && !driverDoorOpen &&
+                lastDriverDoorOpenAt > 0L && atMs - lastDriverDoorOpenAt in 1..180_000L &&
+                selfStartAgo > 120_000L
+            /* ★★★ 3.26.78（用户 2026-11-26「可以加」）：**车已锁 + 已熄火 ⇒ 车外**。
+               专治「跨会话粘住的陈旧车内」：车停着、蓝牙断着的时候没人去清结论，
+               下次走近开车门会被当成「下车」，顺带发一次锁车用的 0x10（`_225152` 22:50:21 实证）。
+               只清 1→2（不从 0 强判 —— 「不知道」不该被猜成车外）；
+               刹车踩下 / 上电硬沿成立时不参与（那两条是更强的「人在车里」证据）。
+               ⚠ 故意**不推进 cabinFlipSeq**：车本来就锁着，不需要再发一次锁车帧，
+                 MicroRemoteGate 的「车内→车外发 0x10」不该被这条清场规则触发。 */
+            val lockedNow = try { lockedFresh(15_000L) } catch (_: Throwable) { null }
+            val clearedByLock = cabinVerdict == 1 && lockedNow == true &&
+                !driverDoorOpen && gear <= 1 && !brake && !powerInEvidence
+            val gearTxt = when {
+                !parkedByGear -> "已熄火"
+                realGear == 1 -> "P"
+                realGear == 3 -> "N"
+                realGear != null -> gearName(realGear)
+                else -> "驻车"
+            }
+            /* ★ 3.26.33：自愈 —— 「车内」的唯一证据是刹车，若后续帧明确说刹车没踩
+               （bit3=1），说明那次「车内」是被唤醒垃圾帧骗出来的，回退到未知。
+               （真在车内、脚已离开刹车的情况：车必然是启动态，0x10 由启动闸拦着，放回未知无害。） */
+            /* ★★★ 3.26.39（用户「车内状态稳不住……要么是车内要么是车外，判决一定要稳」）：
+               **粘滞化 —— 判出后永不回未知。**
+               3.26.33 的「刹车松开 → 车内结论作废回未知」就是抖动源：人开车途中刹车上
+               上下下，verdict 在 1 ↔ 0 之间反复横跳，示波器和测试页全是锯齿。
+               新规则：车内态**保持**（人在车里不需要一直踩刹车），翻转只走五条硬路径 ——
+                 · 车内 → 车外：驻车/熄火 + 主驾门开（人下车必开门，硬沿）
+                 · 车内 → 车外：主驾门关好后 N 秒内没踩刹车（★3.26.87，通电下车）
+                 · 车内 → 车外：车已锁 + 已熄火 + 门全关（★3.26.78 清跨会话陈旧车内，不发 0x10）
+                 · 车外 → 车内：刹车踩下（上车必踩，硬证据）
+                 · 车外 → 车内：主驾门刚开合过 + 电源 OFF→ON（★3.26.77，短踩漏帧的兜底）
+               唤醒垃圾帧骗出的车内，同样由「车外硬沿」纠错（3.26.33 的主修复
+               i6=0x00 不判刹车仍保留），不再需要回退未知。 */
+            if (cabinVerdict == 1 && !clearedByLock && !brakeUnknown && (reasonByte and 0x08) != 0) {
+                val now0 = System.currentTimeMillis()
+                if (now0 - lastBrakeReleaseLogAt > 30_000L) {
+                    lastBrakeReleaseLogAt = now0
+                    AppLog.add("[车内外] 刹车松开（i6=0x%02X）→ 保持「车内」粘滞态".format(reasonByte and 0xFF))
+                }
+            }
+            val next: Int
+            val why: String
+            if (clearedByLock) {
+                /* 清场：只改结论，不动翻转序号（见上方字段注释）。 */
+                cabinVerdict = 2
+                cabinWhy = "已锁车 + 已熄火（i1=%d）+ 车门全关".format(gear)
+                cabinAt = atMs
+                AppLog.add("[车内外] 车外 ← 已锁车 + 已熄火 → 清掉上次留下的「车内」（不发 0x10）")
+                return
+            }
+            if (brake) {
+                next = 1
+                why = "刹车踩下（i6 bit3=0，i6=0x%02X）".format(reasonByte and 0xFF)
+            } else if (powerInEvidence) {
+                next = 1
+                why = "上电（电源挡位 %d→%d，主驾门 %d 秒前刚开合、此刻已关）".format(
+                    i1Prev, gear, (atMs - lastDriverDoorOpenAt) / 1000L)
+            } else if (parked && driverDoorOpen) {
+                next = 2
+                why = if (parkedByGear)
+                    "%s 挡 + 主驾门开(i4=0x%02X)".format(gearTxt, doorByte and 0xFF)
+                else
+                    "已熄火 + 主驾门开(i4=0x%02X)".format(doorByte and 0xFF)
+            } else if (doorEdgePending &&
+                atMs - driverDoorClosedAt >=
+                (try { CabinCalib.outWaitMs() } catch (_: Throwable) { 8000L })) {
+                /* ★ 3.26.87：关门后 N 秒内没踩刹车 ⇒ 人已经下车（通电/READY 也成立）。
+                   窗口、开关都在标定页由用户定，见 [CabinCalib.outWaitMs]。 */
+                doorEdgePending = false
+                next = 2
+                why = "主驾门已关好 %d 秒、期间没踩刹车".format(
+                    (atMs - driverDoorClosedAt) / 1000L)
+            } else {
+                return
+            }
+            if (next == cabinVerdict) return
+            cabinFlipFrom = cabinVerdict
+            cabinVerdict = next
+            cabinWhy = why
+            cabinFlipSeq++
+            cabinFlipTo = next
+            cabinFlipAt = atMs
+            AppLog.add("[车内外] " + (if (next == 1) "车内" else "车外") + " ← " + why)
+            /* ★★★ 3.26.39（用户老钥匙微动方向状态机）：**车内 → 车外 且 已熄火**
+               ⇒ 下次微动 = 锁车方向（「人刚下车按把手是想锁车」）。
+               熄火判据 = 电源挡位 i1 == 1（OFF，3.26.33 同款口径）。
+               仅老钥匙方向状态机消费（MicroRemoteGate 内部再判 keyFamily）。 */
+            if (next == 2 && cabinFlipFrom == 1) {
+                try {
+                    if (pow23 == 1) com.qinl.car.pub.MicroRemoteGate.onLegacyCabinExitOff()
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 换账号 / 换车时清空车内外结论。 */
+    fun clearCabin() {
+        cabinVerdict = 0
+        cabinWhy = ""
+        cabinAt = 0L
+        lastDriverDoorOpenAt = 0L
+        prevI1 = -1
+        prevDriverDoorOpen = false
+        driverDoorClosedAt = 0L
+        doorEdgePending = false
+        drive23 = -1
+        drive23Why = ""
+        drive23At = 0L
+        gearVal = -1
+        gearSrc = ""
+        gearAt = 0L
+        lockLive = null
+        lockLiveAt = 0L
+        lockLiveLogged = false
+        pow23 = -1
+        pow23At = 0L
+        pow23Why = ""
+        pow23Logged = false
+        powSrc23 = -1
+        powSrc23At = 0L
+        powSrc36 = -1
+        powSrc36At = 0L
+        powSrc32 = -1
+        powSrc32At = 0L
+        powerWhy = ""
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.27（用户 2026-11-24「**车辆 D 和 R 挡不能再激活遥控通道了**」）
+
+       ## 为什么不能直接看 `i1`
+       `i1` 不是变速箱挡位，是**电源挡位**：`0=OFF / 1=ACC / 2=ON / 3=START`
+       （协议标定口径：「电源档位」）。实测两个包：
+         · `_fz0047` 熄火挂 P → `i1=01`；上电驻车（允许遥控行驶=1）→ `i1=03`；
+         · `_20261124_074028` **在跑 21→38km/h** → `i1=03`，允许遥控行驶=0。
+       ⇒ 「i1==3 就是 N/P」是错的 —— 同一台车，驻车和行驶都是 3。
+
+       ## 行驶推断口径（本车实测两包都吻合）
+       协议标定：`电源档位 >= 3 && 允许遥控驾驶 == 0` ⇒ 可能行驶中。
+         驻车（_fz0047）3/1 → 非行驶；行驶（_074028）3/0 → 行驶。
+       ⇒ 我们再补一个 `R=2`（倒车一定在动），其余（P=1 / 读不到）一律不拦。
+
+       ## 口径（宁可直接放行，不可误挡）
+       只在**明确看到**行驶时返回 true；0x23 超过 15 秒没来 / 字段是 0xFF 一律算未知。
+       这与 3.26.14「先取消微动所有前置条件」不冲突：只加这一条用户点名要的，
+       车速/熄火/锁位仍然不参与。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 0x23 行驶推断：-1 未知 / 0 非行驶 / 1 可能行驶。 */
+    @Volatile
+    private var drive23: Int = -1
+
+    @Volatile
+    var drive23Why: String = ""
+        private set
+
+    @Volatile
+    private var drive23At: Long = 0L
+
+    /**
+     * 记录一条 0x23 的行驶推断。
+     *
+     * @param gear  `i1` 电源挡位（1=P / 2=R / 3=START / 0xFF=未上报）
+     * @param allow `i5` 是否允许遥控行驶（0 / 1 / 0xFF=未上报）
+     */
+    fun recordDrive23(gear: Int, allow: Int, atMs: Long) {
+        try {
+            if (gear == 0xFF) return
+            drive23At = atMs
+            /* 0xFF 是「未上报」哨兵，不能当成 0 用（否则一到哨兵就判行驶）。 */
+            val allowKnown = allow == 0x00 || allow == 0x01
+            val moving = (gear == 0x02 || gear >= 0x03) && allowKnown && allow == 0x00
+            val next = if (moving) 1 else 0
+            if (next != drive23) {
+                drive23 = next
+                drive23Why = if (moving) {
+                    "电源挡位=%d%s + 不允许遥控行驶=0".format(
+                        gear, if (gear == 0x02) "(R)" else "")
+                } else {
+                    "电源挡位=%d 允许遥控行驶=%s".format(
+                        gear, if (allowKnown) allow.toString() else "—")
+                }
+                AppLog.add("[行驶判定] " + (if (moving) "可能行驶中" else "非行驶") + " ← " + drive23Why)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 最近一次 0x23 行驶推断（-1 未知 / 0 非行驶 / 1 行驶）。 */
+    fun drive23Verdict(): Int = drive23
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.27（用户 2026-11-24「**档位用 0x32 和 0x36 判断** 现在测试台档位没有变化
+       我真是切换档位，他们也没有变化。但是 0x32 和 0x36 就是有变化的」）
+
+       ## 为什么 0x23 的 i1 不能当档位
+       它是**电源挡位**（0=OFF 1=ACC 2=ON 3=START），换挡根本不动它：
+       `_074028` 全程 38km/h 在跑，i1 恒为 3；`_fz0047` 熄火挂 P 反而是 1。
+
+       ## 真正的档位在这两条帧里
+         · `0x36` `p[2] bit0-3`  —— 协议文档 §1.5A 的「档位态」，位域打包；
+         · `0x32` `p[10]`        —— 同一套编码（实测两包一致）。
+       枚举（协议标定）：**1=P / 2=R / 3=N / 4=D**。
+       实测对照：
+         `_fz0047` 熄火 P 挡：0x32 `32 00 0F 0E 01 00 40 00 00 F0 **01** 00 …` → 1(P)
+         `_074028` 行驶 38：  0x32 `32 00 00 0E 0B 02 40 00 00 F0 **04** 00 …` → 4(D)
+       两帧谁后到用谁；不一致时以 **0x36** 为准（官方报告有明确位域定义），并记一行日志。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 档位（-1 未知 / 1=P / 2=R / 3=N / 4=D）。 */
+    @Volatile
+    private var gearVal: Int = -1
+
+    /** 档位来自哪条帧（日志/测试页）。 */
+    @Volatile
+    var gearSrc: String = ""
+        private set
+
+    @Volatile
+    private var gearAt: Long = 0L
+
+    fun gearName(v: Int): String = when (v) {
+        1 -> "P"; 2 -> "R"; 3 -> "N"; 4 -> "D"; else -> "—"
+    }
+
+    /**
+     * 记录一条档位。
+     *
+     * @param gear 1=P / 2=R / 3=N / 4=D；其它值（含 0xF 未上报）直接丢
+     * @param src  `0x32 p[10]` / `0x36 p[2]`
+     */
+    fun recordGear(gear: Int, src: String, atMs: Long) {
+        try {
+            /* ★ 3.26.74：先进标定映射 —— 本车若把 P 报成 0、D 报成 3（整体偏移的固件），
+               标定页量过之后就按量出来的值纠正；没标定则原样按 1~4 处理。 */
+            val g = try { CabinCalib.mapGear(gear) } catch (_: Throwable) { gear }
+            if (g !in 1..4) return
+            /* 0x36 是权威位域；0x32 只在 0x36 没来过 / 已过期时补位。
+               两条同时新鲜且值不同 ⇒ 以 0x36 为准，但把矛盾写进日志（诊断要看得到）。 */
+            val conflict = gearVal in 1..4 && gearVal != g
+            if (conflict && src.startsWith("0x32") && gearSrc.startsWith("0x36")) {
+                AppLog.add("[档位] ⚠ 0x32 与 0x36 不一致（本次原始=%d，已记录=%d）→ 以 0x36 为准".format(gear, gearVal))
+                return
+            }
+            val changed = g != gearVal
+            gearVal = g
+            gearSrc = src
+            gearAt = atMs
+            if (changed) AppLog.add("[档位] %s(%d) ← %s".format(gearName(g), g, src))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 新鲜档位：null = 15 秒内没有 0x32/0x36。 */
+    fun gearFresh(maxAgeMs: Long = FRESH_MS): Int? {
+        if (gearAt <= 0L) return null
+        if (System.currentTimeMillis() - gearAt > maxAgeMs) return null
+        return if (gearVal in 1..4) gearVal else null
+    }
+
+    /** 最近一次档位原值（不管新鲜度；-1 = 没收到过）。 */
+    fun gearLast(): Int = gearVal
+
+    fun gearAtMs(): Long = gearAt
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.29（用户 2026-11-24「**为什么连接后的车辆实时反馈的订阅我们不用呢。
+       非要等到车况变化才用？**」）
+
+       0x23 / 0x32 / 0x36 是**认证后车机按 1~2Hz 连推**的实时帧（本包 1216 条 / 4 分钟），
+       而 `0x3D` 只在"状态变化"时推、云端 brief 还是快照。
+       以前锁位只认 0x3D、启动只认云端 ⇒ 车机不推 0x3D 时就一直用旧值。
+       现在把这两条实时帧直接接进车况记忆：
+         · 0x32 p[2] → 锁位（0x00 已上锁 / 0x0F 已解锁）；
+         · 0x23 i2/i3 → 启动态（新能源启动 / 燃油启动，都为 0 才算熄火）。
+       新鲜度 5 秒（帧 1~2Hz，5 秒没更新就当过期）。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    @Volatile private var lockLive: Boolean? = null
+    @Volatile private var lockLiveAt: Long = 0L
+    private var lockLiveLogged = false
+
+    /** 0x32 锁态入车况（同时喂锁位长记忆，供磁力手势判方向）。 */
+    fun onLockFrame(locked: Boolean, atMs: Long) {
+        try {
+            lockLive = locked
+            lockLiveAt = atMs
+            noteLock(locked, atMs)
+            if (!lockLiveLogged) {
+                lockLiveLogged = true
+                AppLog.add("[实时订阅] 0x32 锁态已接入车况（不等 0x3D）：现在=${if (locked) "已上锁" else "已解锁"}")
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 0x32 的锁态（5 秒窗）。null = 没有 / 过期。 */
+    fun lockedLiveFresh(maxAgeMs: Long = 5_000L): Boolean? {
+        val v = lockLive ?: return null
+        if (lockLiveAt <= 0L) return null
+        if (System.currentTimeMillis() - lockLiveAt > maxAgeMs) return null
+        return v
+    }
+
+    /**
+     * ★★★ 3.26.51（用户 2026-11-25「DK 现在拿不到 0x3D 了」）：
+     * **这台车见过 DK 专属订阅帧吗** —— 0x32 锁位 / 0x36 档位 / 0x32 p4 电源挡位。
+     *
+     * 为什么必须是这三个源：0x23/0x28 是新老钥匙订阅**都有**的帧，
+     * 见过它们分不出钥匙类型；0x32/0x36 只有 DK（自密封订阅）会推，
+     * 老钥匙订阅走 so 密封只有 0x23+0x28。⇒ 见过任一 = 新车机 / 认码。
+     *
+     * 用途：启动/熄火自学习的「新车机永不参与」闸门（原判据 cond3dSeen 在
+     * 订阅时代失效 —— DK 车机基本不再推 0x3D，见过标记永远打不上，
+     * 偶发丢帧就会被误学成「本车不支持蓝牙启动」→ 之后启动全走云端）。
+     */
+    fun dkLiveSeen(): Boolean = lockLiveAt > 0L || powSrc32At > 0L || powSrc36At > 0L
+
+    /** ★ 3.26.51：订阅实时帧最近一次到达时刻（新老钥匙都算；卡片/界面实时推送用，0 = 没有过）。 */
+    fun liveFrameAtMs(): Long = maxOf(lockLiveAt, powSrc32At, powSrc36At, powSrc23At, pow23At, cabinAt)
+
+    @Volatile private var pow23: Int = -1          // -1 未知 / 0 熄火 / 1 启动
+    @Volatile private var pow23At: Long = 0L
+    @Volatile var pow23Why: String = ""
+        private set
+    private var pow23Logged = false
+
+    /**
+     * 0x23 启动态入车况。
+     *
+     * @param ne  新能源启动（0=关 / 1=开 / 其它=未上报）
+     * @param oil 燃油启动（0=关 / 1..3=各种运行态 / 0xFF=未上报）
+     */
+    fun recordPower23(ne: Int, oil: Int, atMs: Long) {
+        try {
+            if (ne !in 0..1 && oil == 0xFF) return
+            val on = (ne == 1) || (oil in 1..3)
+            pow23At = atMs
+            pow23 = if (on) 1 else 0
+            pow23Why = "新能源启动=%s 燃油启动=%s".format(
+                if (ne == 0xFF) "—" else ne.toString(),
+                if (oil == 0xFF) "—" else oil.toString())
+            if (!pow23Logged) {
+                pow23Logged = true
+                AppLog.add("[实时订阅] 0x23 启动态已接入车况（不等云端）：现在=${if (on) "启动" else "熄火"}")
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.32（用户 2026-11-24「**启动用 0x36 和 0x32 判定 任意满足都可以**」）
+
+       三条帧里的电源挡位是同一套编码（低 3 位）：0=OFF / 1=ACC / 2=ON / 3=START。
+       实测 `_083319`：
+         · 上电：`36 0B 01 …`（p[1]&7=3）、`32 00 00 0E 0B …`（p[4]&7=3）
+         · 熄火：`36 01 01 …`（p[1]&7=1）、`32 00 0F 0E 01 …`（p[4]&7=1）
+       合并规则（用户「任意满足」）：
+         · 任一新源 >= 2             ⇒ **启动**（true，一票否决）
+         · 没有源说启动，有一源 <=1  ⇒ **熄火**（false）
+         · 全都没有 / 全过期          ⇒ **判不出**（null）
+       ══════════════════════════════════════════════════════════════════════ */
+    @Volatile private var powSrc23: Int = -1       // 0x23 p[1]（i1）
+    @Volatile private var powSrc23At: Long = 0L
+    @Volatile private var powSrc36: Int = -1       // 0x36 p[1] & 0x07
+    @Volatile private var powSrc36At: Long = 0L
+    @Volatile private var powSrc32: Int = -1       // 0x32 p[4] & 0x07
+    @Volatile private var powSrc32At: Long = 0L
+
+    /** 最近一次启动判定的依据（直接展示给人看）。 */
+    @Volatile var powerWhy: String = ""
+        private set
+
+    fun recordPowerSrc23(v: Int, atMs: Long) {
+        if (v in 0..7) { powSrc23 = v; powSrc23At = atMs }
+    }
+
+    fun recordPowerSrc36(v: Int, atMs: Long) {
+        if (v in 0..7) { powSrc36 = v; powSrc36At = atMs }
+    }
+
+    fun recordPowerSrc32(v: Int, atMs: Long) {
+        if (v in 0..7) { powSrc32 = v; powSrc32At = atMs }
+    }
+
+    /** 启动态（15 秒窗，三源任一满足）。null = 三源都读不到 / 全过期。 */
+    fun poweredFresh(maxAgeMs: Long = 15_000L): Boolean? {
+        val now = System.currentTimeMillis()
+        var on = false
+        var off = false
+        val why = StringBuilder()
+        /**
+         * @param calibrated true = 这个源是 0x23 i1，标定页量过就查表（★3.26.76）。
+         *   本车若把「熄火 / 上电」编成别的值，默认的 `>=2` 会判反 —— 标定优先。
+         */
+        fun add(name: String, v: Int, at: Long, calibrated: Boolean = false) {
+            if (at <= 0L || now - at > maxAgeMs) return
+            val m = if (calibrated) try { CabinCalib.mapPower(v) } catch (_: Throwable) { null } else null
+            if (m == true || (m == null && v >= 2)) {
+                on = true
+                if (why.isNotEmpty()) why.append(" + ")
+                why.append(name).append("=").append(v)
+            } else if (m == false || (m == null && v <= 1)) {
+                off = true
+                if (why.isEmpty()) why.append(name).append("=").append(v).append("(熄火)")
+            }
+        }
+        add("0x23", powSrc23, powSrc23At, calibrated = true)
+        add("0x36", powSrc36, powSrc36At)
+        add("0x32", powSrc32, powSrc32At)
+        /* 第四源：0x23 的 i2/i3（新能源启动 / 燃油启动）—— 老包只有它一直在动 */
+        if (pow23At > 0L && now - pow23At <= maxAgeMs) {
+            if (pow23 == 1) {
+                on = true
+                if (why.isNotEmpty()) why.append(" + ")
+                why.append("0x23 i2=1")
+            } else if (pow23 == 0) {
+                off = true
+            }
+        }
+        powerWhy = when {
+            on -> why.toString()
+            off -> if (why.isEmpty()) "0x23 i2=0(熄火)" else why.toString()
+            else -> "三源都没有 15 秒内的帧"
+        }
+        return when {
+            on -> true
+            off -> false
+            else -> null
+        }
+    }
+
+    /**
+     * ★★★ 3.26.49（用户 2026-11-25「为什么现在解锁锁车复核都用的云端」）：
+     * 锁车复核专用的 0x32 实时锁位 —— **只认 [sinceMs]（锁车帧时刻）之后收到的帧**。
+     *
+     * 为什么必须带 [sinceMs]：0x32 是 1~2Hz 连推，复核采样时 5 秒窗内几乎必然有帧，
+     * 但那帧可能是**锁车动作之前**推的（还是"已解锁"）—— 拿它当复核证据就是拿旧状态
+     * 否定刚发的指令。锁车后车机 1~2 秒内会推新锁位，`lockLiveAt >= sinceMs` 天然过滤。
+     *
+     * 为什么不走 [lockedFresh]：它排在第二位的 briefJson 会被 [markLocal] 写乐观值
+     * （锁车动作刚发出就把 locked=true 写进 brief），拿来复核等于「自己给自己作证」。
+     * [lockLive] 只由 [onLockFrame]（真实 0x32 帧）写入，干净。
+     *
+     * 老钥匙：订阅只有 0x23+0x28，没有 0x32 ⇒ 恒 null ⇒ 复核照旧落云端（3.24.75 定案不动）。
+     *
+     * @return true=已锁 / false=未锁 / null=没有晚于 [sinceMs] 的帧或已过期
+     */
+    fun lockLiveSince(sinceMs: Long, maxAgeMs: Long = 5_000L): Boolean? {
+        if (sinceMs <= 0L) return null
+        val v = lockLive ?: return null
+        if (lockLiveAt <= 0L || lockLiveAt < sinceMs) return null
+        if (System.currentTimeMillis() - lockLiveAt > maxAgeMs) return null
+        return v
+    }
+
+    /**
+     * ★★★ 3.26.49：锁车复核专用的熄火判据 —— 口径同 [poweredFresh]（四源任一），
+     * 但**每源只认 [sinceMs]（锁车帧时刻）之后收到的帧**，防旧帧冒充。
+     *
+     * @return true=已熄火 / false=未熄火（任一新鲜源说启动，一票否决） / null=判不出
+     */
+    fun powerOffSince(sinceMs: Long, maxAgeMs: Long = 8_000L): Boolean? {
+        if (sinceMs <= 0L) return null
+        val now = System.currentTimeMillis()
+        var on = false
+        var off = false
+        fun add(v: Int, at: Long) {
+            if (at <= 0L || at < sinceMs || now - at > maxAgeMs) return
+            if (v >= 2) on = true else if (v <= 1) off = true
+        }
+        add(powSrc23, powSrc23At)
+        add(powSrc36, powSrc36At)
+        add(powSrc32, powSrc32At)
+        if (pow23At > 0L && pow23At >= sinceMs && now - pow23At <= maxAgeMs) {
+            if (pow23 == 1) on = true else if (pow23 == 0) off = true
+        }
+        return when {
+            on -> false
+            off -> true
+            else -> null
+        }
+    }
+
+    /** 新鲜行驶推断：null = 15 秒内没有 0x23 / 判不出。 */
+    fun drive23Maybe(maxAgeMs: Long = FRESH_MS): Boolean? {
+        if (drive23At <= 0L) return null
+        if (System.currentTimeMillis() - drive23At > maxAgeMs) return null
+        return when (drive23) {
+            1 -> true
+            0 -> false
+            else -> null
+        }
+    }
+
+    /**
+     * 新鲜档位（默认 15 秒窗）。
+     *
+     * @return 1..9 = 档位；null = 15 秒内没有状态帧 / 帧里没带档位
+     */
+    fun autoPowerGearFresh(maxAgeMs: Long = FRESH_MS): Int? {
+        if (asAt <= 0L) return null
+        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        return if (asPowerGear in 1..9) asPowerGear else null
+    }
+
+    /** 新鲜微动按下值（默认 15 秒窗）。null = 判不出。 */
+    fun autoSmallSwitchFresh(maxAgeMs: Long = FRESH_MS): Int? {
+        if (asAt <= 0L) return null
+        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        return if (asSmallSwitch >= 0) asSmallSwitch else null
+    }
+
+    /**
+     * ★★★ 3.26.09：**「车没启动 ⇒ 必然静止」的实时判据**（0x28 / 0x23 状态帧自带，不碰云端）。
+     *
+     * 现场（diag 11-23 17:46）：车机 2Hz 连推 0x28，帧里 `新能源启动=0 燃油启动=0`，
+     * 而微动闸门却连续三次去拉云端、三次都因快照过期被丢弃，白白等了 6 秒。
+     * ⇒ 只要状态帧新鲜且两个启动态都是 0，就能直接判「熄火 + 车速 0」，云拉可以整段跳过。
+     *
+     * @param maxAgeMs 新鲜窗。默认 5 秒 —— 0x28 是 2Hz，5 秒没帧说明订阅已经断了，
+     *                 这时不能拿旧值当实时（判不出就回退旧逻辑）。
+     * @return true = 明确未启动；false = 明确已启动；null = 没有新鲜帧 / 字段缺失（判不出）
+     */
+    fun autoStoppedFresh(maxAgeMs: Long = 5_000L): Boolean? {
+        if (asCount == 0 || asAt <= 0L) return null
+        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        val ne = asStartNewEnergy
+        val oil = asStartOil
+        if (ne < 0 || oil < 0) return null
+        return ne == 0 && oil == 0
+    }
+
+    /** 诊断页/日志一行摘要。 */
+    fun autoStatesSummary(): String {
+        if (asCount == 0) return "状态帧=0（订阅未生效或车机不认明文订阅）"
+        val age = System.currentTimeMillis() - asAt
+        return "状态帧=${if (asLastType == 0x23) "0x23" else "0x28"}×$asCount" +
+            "（${age}ms 前）｜档位=${if (asPowerGear in 1..9) asPowerGear.toString() else "—"}" +
+            "｜启动[新能源=${if (asStartNewEnergy >= 0) asStartNewEnergy.toString() else "—"}" +
+            " 燃油=${if (asStartOil >= 0) asStartOil.toString() else "—"}]" +
+            "｜微动=${if (asSmallSwitch >= 0) asSmallSwitch.toString() else "—"}"
     }
 
     /** 后备箱是否**已知且仍在有效记忆窗口内**开启（null = 判不出 / 过期）。 */
@@ -449,12 +1463,123 @@ object CarStateGate {
 
     /**
      * ★ 2026-10-29「5 门验证」：四门里**已知且仍在记忆窗口内开着的门数**（null = 判不出 / 过期）。
-     *   记忆窗口与后备箱同一个（[TRUNK_MEMO_MS]，默认 15 分钟）。
+     *
+     * ★★★ 3.26.68：**两条记忆取「时刻更新」的那一份**，不再让蓝牙 6 秒后一律作废。
+     *   蓝牙那份断链后是快照（人下车最后那一刻的门态），云端那份是车机上报。
+     *   谁的时刻更晚谁就是真值 —— 否则就会出现「云端 13 秒前的旧值把断链前的新值盖掉」，
+     *   这也是 20261126010346 里白等 33 秒的直接原因。
      */
     private fun doorOpenFreshN(): Int? {
-        if (doorAt <= 0L) return null
-        if (System.currentTimeMillis() - doorAt > TRUNK_MEMO_MS) return null
-        return doorOpenN
+        val now = System.currentTimeMillis()
+        val bleOk = doorBleAt > 0L && now - doorBleAt <= DOOR_BLE_MEMO_MS
+        val cldOk = doorAt > 0L && now - doorAt <= TRUNK_MEMO_MS
+        return when {
+            bleOk && cldOk -> if (doorBleAt >= doorAt) doorBleN else doorOpenN
+            bleOk -> doorBleN
+            cldOk -> doorOpenN
+            else -> null
+        }
+    }
+
+    /** ★ 3.26.95：把「2 扇开着」落到具体哪几扇 —— 拦截文案要让用户一眼知道去关哪扇门。 */
+    private fun doorOpenNames(): String {
+        return try {
+            val o = JSONObject(briefJson)
+            val arr = o.optJSONArray("doors_open") ?: return ""
+            val names = listOf("左前门", "右前门", "左后门", "右后门")
+            names.filterIndexed { i, _ -> arr.optBoolean(i, false) }.joinToString("、")
+        } catch (_: Throwable) { "" }
+    }
+
+    /** ★ 3.26.68：蓝牙门位是否**还在推**（6 秒内有过有效帧）。false = 已断链，手里只剩快照。 */
+    fun doorBleLive(): Boolean {
+        val now = System.currentTimeMillis()
+        return doorBleAt > 0L && now - doorBleAt <= DOOR_BLE_FRESH_MS
+    }
+
+    /**
+     * ★★★ 3.26.64：记一条**蓝牙实时门位图**（0x23 的 i4 / 0x28 的 mCarDoorState）。
+     *
+     * @param doorByte 原始门位字节（bit=1 开）
+     * @param src      来源标记（"0x23" / "0x28"），只进日志
+     */
+    fun noteDoorsBle(doorByte: Int, src: String, atMs: Long = System.currentTimeMillis()) {
+        try {
+            val v = doorByte and 0xFF
+            /* 未就绪：0x3F 是车机刚醒时的全 1 默认值（历史包 145 帧，档位态同时是 FF），
+               0xFF 是 so 的「没上报」。这两种绝不能当成"四门全开"或"全关"。 */
+            if (v == 0x7F || v == 0x3F || v == 0xFF) return
+            /* ★ 3.26.72：四门位图掩码优先 —— 标定过的车按本车量出来的位统计，
+               没标定仍按低 4 位（bit0~3 = 四门）。 */
+            val calMask = try { CabinCalib.doorAllMask() } catch (_: Throwable) { 0 }
+            val bits = if (calMask != 0) v and calMask else v and 0x0F
+            val n = Integer.bitCount(bits).coerceIn(0, 4)
+            val prev = doorBleN
+            doorBleN = n
+            doorBleAt = atMs
+            doorBleSrc = src
+            if (prev != n) {
+                doorBoxChangeAt = atMs
+                AppLog.add(
+                    "[车况门控] 蓝牙门位 $src=0x%02X → %s（锁车门控即时生效）"
+                        .format(v, if (n == 0) "四门已关" else "开着 $n 扇")
+                )
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★ 3.26.73：把 0x23 / 0x32 / 0x36 的原始帧喂给后备箱判据。
+     *
+     * 后备箱位不在协议文档的固定字段里（0x3D 的 `doorRearDoor` 在 DK 车上又不来），
+     * 所以由标定页用「开门前后逐位差分」量出它在哪条帧、第几字节、哪一位，存进
+     * [CabinCalib]。这里每帧调用一次，映射不到就直接返回（未标定 = 零成本）。
+     *
+     * @param type 帧类型（payload[0]）
+     * @param pl   原始 payload（含帧头，与标定时的下标对齐）
+     */
+    fun noteTrunkBle(type: Int, pl: ByteArray, atMs: Long = System.currentTimeMillis()) {
+        try {
+            val open = CabinCalib.mapTrunkOpen(type, pl) ?: return
+            val prev = trunkOpen
+            trunkOpen = open
+            trunkAt = atMs
+            trunkBleAt = atMs
+            if (prev != open) {
+                doorBoxChangeAt = atMs
+                AppLog.add(
+                    "[后备箱] " + (if (open) "已打开" else "已关闭") +
+                        " ← 蓝牙实时帧 0x%02X".format(type and 0xFF)
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * 蓝牙实时帧给的后备箱状态（只认 [maxAgeMs] 内的帧）。
+     * null = 没有标定 / 这份读数不是蓝牙给的 / 已过期。
+     */
+    fun trunkBleFresh(maxAgeMs: Long = 8_000L): Boolean? {
+        if (trunkBleAt <= 0L) return null
+        if (System.currentTimeMillis() - trunkBleAt > maxAgeMs) return null
+        return trunkOpen
+    }
+
+    /** ★ 3.26.64：当前门态判定用的来源 + 年龄（布防日志用，别再一律写"0x3D"）。 */
+    fun doorFreshSourceText(): String {
+        val now = System.currentTimeMillis()
+        val bleOk = doorBleAt > 0L && now - doorBleAt <= DOOR_BLE_MEMO_MS
+        val cldOk = doorAt > 0L && now - doorAt <= TRUNK_MEMO_MS
+        val bleText = "$doorBleSrc " + (if (now - doorBleAt <= DOOR_BLE_FRESH_MS) "实时" else "快照") +
+            "(${(now - doorBleAt) / 1000}s)"
+        val cldText = "云端/0x3D(${(now - doorAt) / 1000}s)"
+        return when {
+            bleOk && cldOk -> (if (doorBleAt >= doorAt) bleText else cldText) + " · 取较新者"
+            bleOk -> bleText
+            cldOk -> cldText
+            else -> "无"
+        }
     }
 
     /**
@@ -468,6 +1593,29 @@ object CarStateGate {
      * @return true = 已知开启；false = 已知关闭；null = 从没上报过 / 记忆过期
      */
     fun trunkOpenKnown(): Boolean? = trunkOpenFresh()
+
+    /**
+     * ★ 3.26.91：后备箱这一维**到底有没有数据源**（区别于"这一拍判不出"）。
+     *
+     * 三种来源任一存在过 ⇒ true：
+     *   · 标定过（[CabinCalib.trunkAt] > 0，标定页量出它在哪条帧哪一位）
+     *   · 蓝牙实时帧喂进来过（[trunkAt] 被 [noteTrunkBle] 写过）
+     *   · 云端 / 0x3D 带过 `trunk_open`（也写 [trunkAt]）
+     *
+     * false = 这车根本不报后备箱，也没有人标定过它。这时**不能**让它把锁车永久挡住：
+     * 旧行为下一辆"门位报、后备箱不报"的车会 3 分钟全程 TIMEOUT，一次都不补锁
+     * （放行条件是 `doorOpen == false && trunkOpen == false`，而 trunkOpen 恒 null）。
+     */
+    fun trunkEverKnown(): Boolean =
+        trunkAt > 0L || try { CabinCalib.trunkAt() > 0L } catch (_: Throwable) { false }
+
+    /**
+     * ★ 3.26.91：门位这一维有没有数据源。与 [trunkEverKnown] 同理，用于布防放行条件。
+     *
+     * 实际上门位判不出的车在锁车前就被门控放行了（`openDoors != null && > 0` 才拦），
+     * 进不了布防；这里加上只是防止以后别的入口调 [awaitDoorsClosed] 时踩到同一个坑。
+     */
+    fun doorEverKnown(): Boolean = doorBleAt > 0L || doorAt > 0L
 
     /**
      * ★ 3.23.41（用户 2026-11-14）：**四门里已知开着的门数**（null = 判不出 / 记忆过期）。
@@ -511,8 +1659,8 @@ object CarStateGate {
      *
      * 每一轮（[stepMs]，默认 5 秒）：
      *   · [forceLock] 命中（信号丢失 ≥2 秒 = 人已走远）→ [DoorWait.FORCE_LOCK] 直接锁；
-     *   · 看门态：DK 读 0x3D（[useBle]=true，车机主动推的真值）；
-     *     老钥匙 0x3D 恒无 ⇒ [useBle]=false，每轮现拉一次云端（[refresh]）；
+     *   · 看门态：蓝牙门位（0x23 i4 / 0x28 mCarDoorState / 0x3D）优先，云端做兜底；
+     *     ★ 3.26.68：链路一断（[linkAlive]=false）就每轮现拉云端 —— 断链后手里只剩快照；
      *   · 四门 + 后备箱都**明确读到关闭** ⇒ 再等 [afterClosedMs]（10 秒）：
      *       - 仍在上锁线下方（[isBelowLockLine]）⇒ [DoorWait.CLOSED]（调用方补发锁车）；
      *       - 回到线上方 ⇒ [DoorWait.ABORTED]（人在车边，不补）；
@@ -527,12 +1675,12 @@ object CarStateGate {
         maxMs: Long = 180_000L,
         useBle: Boolean = true,
         /**
-         * ★ 3.24.75：`useBle=true`（DK 读 0x3D）时，**判不出门态就现拉一次云端**再判。
+         * ★ 3.24.75：`useBle=true`（DK 读订阅帧）时，**判不出门态就现拉一次云端**再判。
          *
-         *   为什么需要：DK 的 0x3D 只在蓝牙连着时才推。人走远、链路一断，0x3D 就停 ——
+         *   为什么需要：0x23/0x28/0x3D 只在蓝牙连着时才推。人走远、链路一断，它们就停 ——
          *   而「布防补锁」要解决的恰恰就是「人走了、别人把门关上」这件事。
          *   没有这条回落，DK 车上布防会 3 分钟全程「车门=判不出」，形同虚设。
-         *   0x3D 有真值就绝不去打扰云端（主通道仍是车机主动帧）。
+         *   有真值就绝不去打扰云端（主通道仍是车机主动帧）。
          */
         refreshIfUnknown: Boolean = false,
         afterClosedMs: Long = 10_000L,
@@ -540,37 +1688,87 @@ object CarStateGate {
         isBelowLockLine: () -> Boolean = { true },
         forceLock: () -> Boolean = { false },
         refresh: suspend () -> Unit = {},
+        /**
+         * ★★★ 3.26.68：**蓝牙链路是否还在推门位**（[doorBleLive]）。
+         *
+         *   false ⇒ 手里那份门位只是断链前的快照，车内的门随时可能被人关上而我们看不到，
+         *   每轮必须现拉云端，否则「门已经关了、布防还在等」会一直等到 3 分钟超时
+         *   （20261126010346 那 33 秒就是这么来的）。
+         *   链路还在推 ⇒ 不拉云端，省掉每轮 1.6 秒的网络等待。
+         */
+        linkAlive: () -> Boolean = { false },
     ): DoorWait {
         val step = stepMs.coerceAtLeast(500L)
         var elapsed = 0L
         var round = 0
         while (elapsed < maxMs) {
-            kotlinx.coroutines.delay(step)
-            elapsed += step
+            /* ★ 3.26.91：盲等一整轮 → 300ms 小步 + 门/箱一变就醒。
+               delay 是协程挂起，300ms 只是看一眼时间戳（[doorBoxChangeStamp]），
+               不占 CPU、不耗电、不新增任何指令或订阅 —— 只是让手里已有的真值早点被看到。
+               旧写法门在轮询中途关上时，最坏要等满一整轮（10 秒）才发现。 */
+            val seen = doorBoxChangeStamp()
+            var waited = 0L
+            while (waited < step && elapsed + waited < maxMs) {
+                val slice = minOf(300L, step - waited, maxMs - elapsed - waited)
+                if (slice <= 0L) break
+                kotlinx.coroutines.delay(slice)
+                waited += slice
+                if (doorBoxChangeStamp() != seen) break
+            }
+            elapsed += waited
             round++
             if (forceLock()) {
                 AppLog.add("[车门验证] ⚡ 第 ${round} 轮（${elapsed / 1000}s）：信号已丢失 ≥2 秒 → 不再等门状态，直接上锁")
                 return DoorWait.FORCE_LOCK
             }
-            /* DK 走 0x3D（车机主动推，已在 store 里）；老钥匙 0x3D 恒无 ⇒ 每轮现拉一次云端。 */
-            if (!useBle) { try { refresh() } catch (_: Throwable) {} }
             var doorOpen = anyDoorOpenKnown()          // true=开 / false=关 / null=判不出
             var trunkOpen = trunkOpenKnown()
-            if (useBle && refreshIfUnknown && (doorOpen == null || trunkOpen == null)) {
-                AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s）：0x3D 判不出门态" +
-                    "（链路可能已断）→ 现拉一次云端再判")
+            var doorUsable = doorEverKnown()
+            var trunkUsable = trunkEverKnown()
+            /* ★ 3.26.68：拉云端的条件从「判不出」放开到「链路已断 / 快照不新」。
+               人走远 = BLE 断开 = 订阅帧停推，这时手上只有断链前那一帧，
+               门被人关上我们根本看不到 —— 必须问一次云端。 */
+            val bleDead = !linkAlive()
+            /* ★ 3.26.91：这一维**根本没有数据源**（没标定、云端也不带）时，不算「判不出」，
+               不为它拉云端，也不让它挡住放行 —— 否则一辆不报后备箱的车会 3 分钟全程 TIMEOUT。 */
+            val staleOrUnknown = (doorUsable && doorOpen == null) ||
+                (trunkUsable && trunkOpen == null) || bleDead
+            /* 第一轮无条件问一次云端：只有问过才知道这车到底带不带后备箱字段（最多多花 1.6 秒一次）。 */
+            val probeFirst = round == 1 && refreshIfUnknown
+            /* ⚠ `!useBle` 必须**独立于** refreshIfUnknown：手动路径（[com.qinl.car.pub.CarActionRunner]）
+               传 useBle=false 但没传 refreshIfUnknown，按旧行为它每轮都要现拉云端。 */
+            if (!useBle || (refreshIfUnknown && (staleOrUnknown || probeFirst))) {
+                val why = when {
+                    !useBle -> "本次不走蓝牙门位"
+                    probeFirst && !staleOrUnknown -> "第一轮先确认这车报不报门/箱"
+                    bleDead -> "蓝牙门位已停推（人走远了），手上只有快照"
+                    else -> "门态判不出"
+                }
+                AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s）：$why → 现拉一次云端再判")
                 try { refresh() } catch (_: Throwable) {}
                 doorOpen = anyDoorOpenKnown()
                 trunkOpen = trunkOpenKnown()
+                doorUsable = doorEverKnown()
+                trunkUsable = trunkEverKnown()
             }
-            AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s，源=${if (useBle) "0x3D" else "云端"}）：" +
-                "车门=${when (doorOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}" +
-                " 后备箱=${when (trunkOpen) { true -> "开着"; false -> "已关"; else -> "判不出" }}")
-            if (doorOpen == false && trunkOpen == false) {
-                /* ★ 用户口径：关好之后再看 10 秒 —— 人可能只是把门带上又走回来。 */
+            AppLog.add("[车门验证] … 第 ${round} 轮（${elapsed / 1000}s，源=${doorFreshSourceText()}）：" +
+                "车门=${when (doorOpen) { true -> "开着"; false -> "已关"; else -> if (doorUsable) "判不出" else "这车不报" }}" +
+                " 后备箱=${when (trunkOpen) { true -> "开着"; false -> "已关"; else -> if (trunkUsable) "判不出" else "没标定/不报" }}")
+            /* ★ 3.26.91：判不出且**没有数据源**的维度不参与放行判定。
+               标定过的后备箱仍严格等它关好；没标定也不报的，不能永远挡住锁车。 */
+            if ((doorOpen == false || !doorUsable) && (trunkOpen == false || !trunkUsable)) {
+                /* ★ 用户口径（3.26.91 改成 3 秒）：关好之后再看一会儿 —— 人可能只是把门带上又走回来。
+                   这 3 秒同样小步走：门又被拉开就立刻放弃，别等满再锁。 */
                 if (afterClosedMs > 0L) {
-                    kotlinx.coroutines.delay(afterClosedMs)
-                    elapsed += afterClosedMs
+                    val seen2 = doorBoxChangeStamp()
+                    var w2 = 0L
+                    while (w2 < afterClosedMs) {
+                        val s2 = minOf(300L, afterClosedMs - w2)
+                        kotlinx.coroutines.delay(s2)
+                        w2 += s2
+                        if (doorBoxChangeStamp() != seen2) break
+                    }
+                    elapsed += w2
                 }
                 if (!requireBelowLockLine || isBelowLockLine()) {
                     AppLog.add("[车门验证] ✓ 门/箱已关 + ${afterClosedMs / 1000}s 后仍在上锁线下方 → 补发锁车")
@@ -598,11 +1796,91 @@ object CarStateGate {
      *   「已锁车 · 靠近」与「靠近」之间来回跳，比不显示更难看。
      */
     fun lockedFresh(maxAgeMs: Long = FRESH_MS): Boolean? {
+        /* ★ 3.26.29：0x32 实时帧优先 —— 它 1~2Hz 连推，比 brief（0x3D/云端）新。 */
+        lockedLiveFresh(5_000L)?.let { return it }
         if (briefJson.isBlank() || briefAt <= 0L) return null
         if (System.currentTimeMillis() - briefAt > maxAgeMs) return null
         return try {
             val o = JSONObject(briefJson)
             if (o.isNull("locked")) null else o.optBoolean("locked")
+        } catch (_: Throwable) { null }
+    }
+
+    /**
+     * ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了，全部改成蓝牙实时车况判据」）：
+     * 用**订阅帧实时值**构造一份「动作态 brief」（键名与 0x3D brief / 云端同构）。
+     *
+     * 0x3D 时代车机基本不再推它 ⇒ `BleDirectSession.latestBriefJson` 会停在很旧的时刻，
+     * 界面「蓝牙优先」路径（pushBleStatus）按新鲜窗判旧后整条失效，车况全落云端。
+     * 实时帧能给的动作态就两项 —— 锁位（0x32）与熄火（0x23/0x36/0x32 三源）——
+     * 够「30 秒内动作态以蓝牙为准」和首页卡片刷新用；电量/车速等云端专属键不在其内，
+     * 由 mergeBleBrief 以云端快照为底做字段级合并（键缺省不覆盖）。
+     *
+     * @return Pair(该帧时刻, JSON)；两个动作态都判不出时返回 null（不猜）。
+     */
+    fun liveActionBrief(): Pair<Long, String>? {
+        val lock = lockedLiveFresh(5_000L)
+        val off = poweredFresh(8_000L)
+        val nowB = System.currentTimeMillis()
+        /* ★ 3.26.64：0x23/0x28 的门位进动作态 brief。
+           ★★★ 3.26.68：**只有「蓝牙这份比云端记忆新」才写** —— mergeBleBrief 是字段级覆盖，
+           写旧快照会把云端刚刷到的新门态盖回去（人已经关门，卡片还显示开着）。 */
+        val doors = if (doorBleAt > 0L && nowB - doorBleAt <= DOOR_BLE_MEMO_MS &&
+            (doorAt <= 0L || doorBleAt >= doorAt)
+        ) doorBleN else null
+        /* ★ 3.26.71：车窗标定过 ⇒ 蓝牙也能给「有没有窗开着」，界面不必等云端。
+           单独用 windows_any_* 两个键：我们只能判有/无，给不出"几扇"，
+           不能冒充 windows_open_n 的计数口径（前端会显示"1 扇开启"这种假数字）。 */
+        val winOpen = try { autoWindowOpenFresh(8_000L) } catch (_: Throwable) { null }
+        /* ★ 3.26.73：档位 / 后备箱 —— 蓝牙实时帧能给的两项车况。
+           档位只认 0x32 p[10] / 0x36 p[2]（1P/2R/3N/4D）；后备箱只认标定页量出来的位。
+           两个都只在新鲜窗内写，过期不写（宁可不显示，也不拿旧值冒充现在）。 */
+        val gear = try { gearFresh(5_000L) } catch (_: Throwable) { null }
+        val trunk = try { trunkBleFresh(8_000L) } catch (_: Throwable) { null }
+        if (lock == null && off == null && doors == null && winOpen == null &&
+            gear == null && trunk == null
+        ) return null
+        return try {
+            val o = JSONObject()
+            if (lock != null) o.put("locked", lock)
+            if (off != null) o.put("engine_on", off)
+            /* ★ 3.26.64：0x23/0x28 的门位也进动作态 brief（界面/卡片即刻跟手）；
+               bit 位图有效 ⇒ 四门都算已知（door_open_known=4）。 */
+            if (doors != null) {
+                o.put("door_open_n", doors)
+                o.put("door_open_known", 4)
+            }
+            if (winOpen != null) {
+                o.put("windows_any_known", true)
+                o.put("windows_any_open", winOpen)
+            }
+            /* ★ 3.26.73：档位（1P/2R/3N/4D）与后备箱（标定位）。键名与云端同族：
+               gear 是真实挡位，trunk_open 是尾门开合 —— 都只写蓝牙真读到的值。 */
+            if (gear != null) o.put("gear", gear)
+            if (trunk != null) o.put("trunk_open", trunk)
+            /* ⚠ 不写 ble_at —— mergeBleBrief(bleJson, bleAt) 自带时刻参数；
+               写进去会让 JSON 每帧都变、pushBleStatus 的去重失效（1~2Hz 重绘白耗电）。
+               ★ 3.26.68：时间戳把门位那份也算进去 —— 只有 0x28 在推（DK 常见）时
+               liveFrameAtMs() 可能停在上一条锁态帧，前端会把新门态当旧数据丢掉。 */
+            Pair(maxOf(liveFrameAtMs(), doorBleAt, asWindowAt, gearAt, trunkBleAt), o.toString())
+        } catch (_: Throwable) { null }
+    }
+
+    /**
+     * ★★★ 3.25.05（用户 2026-11-22「在发送左转的时候 必须要拉一次」）：
+     * 微动链点亮前的车况复判要用到**车速**，但 [gate] 第一行对 `unlock` 直接 Pass，
+     * 微动链自己拿不到这个判据；而 [engineOffCloud] 是 `!engine_on` ——
+     * 纯电行驶时 `engine_on` 可能是 false（只有 `power_gear==3`），判不出在跑。
+     * ⇒ 单独暴露一个新鲜车速读数，口径与 [gate] 内部完全一致（同一个 briefJson / FRESH_MS）。
+     *
+     * @return 车速 km/h；没有读数 / 已过期 / 没有这个键 ⇒ null（判不出）
+     */
+    fun speedFresh(maxAgeMs: Long = FRESH_MS): Double? {
+        if (briefJson.isBlank() || briefAt <= 0L) return null
+        if (System.currentTimeMillis() - briefAt > maxAgeMs) return null
+        return try {
+            val o = JSONObject(briefJson)
+            if (o.isNull("speed")) null else o.optDouble("speed", 0.0)
         } catch (_: Throwable) { null }
     }
 
@@ -788,14 +2066,19 @@ object CarStateGate {
              *   为什么用长记忆而不是 20 秒新鲜窗：要拦的正是「开门下车、人已走远」那一刻，
              *   车况缓存必然早过期，用新鲜窗这条拦截对自动锁车等于不存在。
              *
-             *   同时参照后备箱 3.16.82 的**新鲜优先**规则：记忆说开着、但 20 秒内的车况
+             *   同时照抄后备箱 3.16.82 的**新鲜优先**规则：记忆说开着、但 20 秒内的车况
              *   明确说四门全关 ⇒ 以新鲜为准放行。否则用户「关好门站在车边锁车」会被旧值
              *   拦到 15 分钟，体感就是"门明明关了锁不上"。
              */
             val openDoors = doorOpenFreshN()
             if (openDoors != null && openDoors > 0) {
+                /* ★★★ 3.26.68：**只有比门位记忆更新的 brief 才有资格放行。**
+                   以前只判「brief 在 20 秒内」，于是蓝牙 1 秒前刚读到门开，
+                   会被 18 秒前的云端「全关」放行 —— 车机照样拒锁，用户看到的是"点了没反应"。
+                   现在要求 briefAt 晚于产生 openDoors 的那份记忆。 */
+                val doorMemAt = maxOf(doorBleAt, doorAt)
                 val freshSaysAllClosed = try {
-                    if (briefJson.isNotBlank() && briefAt > 0L && now - briefAt <= FRESH_MS) {
+                    if (briefJson.isNotBlank() && briefAt > doorMemAt && now - briefAt <= FRESH_MS) {
                         val o = JSONObject(briefJson)
                         val known = if (o.isNull("door_open_known")) -1 else o.optInt("door_open_known", -1)
                         val opened = if (o.isNull("door_open_n")) -1 else o.optInt("door_open_n", -1)
@@ -803,7 +2086,12 @@ object CarStateGate {
                     } else false
                 } catch (_: Throwable) { false }
                 if (!freshSaysAllClosed) {
-                    val why = "车门未关好（$openDoors 扇开着）→ 不执行锁车（请先关好车门）"
+                    /* ★ 3.26.95：能定位到具体门就点名 —— 用户看到的不能只是「2 扇开着」。 */
+                    val names = doorOpenNames()
+                    val why = if (names.isNotEmpty())
+                        "车门未关好（$names 开着）→ 不执行锁车（请先关好车门）"
+                    else
+                        "车门未关好（$openDoors 扇开着）→ 不执行锁车（请先关好车门）"
                     AppLog.add("[车况门控] ✗ 拒绝 $action：$why")
                     return Decision.Block(why)
                 }
@@ -814,50 +2102,21 @@ object CarStateGate {
         // 缓存过期 / 没有 / 时间戳无效 → 判不出 ⇒ 默认放行（= 用户要的「超时默认执行」）
         if (briefJson.isBlank() || briefAt <= 0L || now - briefAt > FRESH_MS) return Decision.Pass
 
-        val o = try {
-            JSONObject(briefJson)
-        } catch (_: Throwable) {
-            return Decision.Pass
-        }
+        /* ★★★ 3.26.79（用户 2026-11-26「把用车速判定的前置条件全部取消。云端车速判定很容易导致误判」）：
+           **「运行中 ⇒ 拒绝」整段删除。**
 
-        // ① 车辆运行中 → 拒绝（★ 3.21.17：**锁车不再看车速**）
-        //   ★ 3.15.42（用户 2026-10-10 指令）：**"运行中"唯一判据 = 有时速**。
-        //     「上电不能判定为运行中」—— power_gear==3 / engine_on==true 只代表"已上电"，
-        //     停车通电/车里开空调时这两个都会命中；旧版据此把用户上车通电当成"运行中"→
-        //     所有远程控制被全拒，是错的。现在只看车速。
-        //   ★ 3.21.09（用户 2026-11-04 指令）：阈值由 `> 0` 放宽到 `> 2` km/h ——
-        //     车速传感器/云端上报有 0.5~1.5 km/h 的静态抖动，停车怠速时常被读成 1 km/h，
-        //     结果「车明明停着」也把解锁拦掉。2 km/h 以内一律视为静止。
-        //   ★★★ 3.21.17（用户 2026-11-04 指令「取消锁车前的车速判定」）：
-        //     **锁车方向彻底不看车速** —— 自动离开锁车那一刻人已经走远，云端那份 speed
-        //     本来就常常是旧快照/取不到，用它拦锁车的实际效果是「车停着也锁不上」。
-        //     车速判据只对其它动作（解锁/空调/闪灯…）保留。
-        val speed = if (o.isNull("speed")) 0.0 else o.optDouble("speed", 0.0)
-        if (action != "lock" && speed > SPEED_BLOCK_KMH) {
-            val engineOn = if (o.isNull("engine_on")) null else o.optBoolean("engine_on")
-            val powerGear = if (o.isNull("power_gear")) -1 else o.optInt("power_gear", -1)
-            /* ★★★ 3.22.07（用户 2026-11-10 截图：13:53:02 刚锁车成功，13:53:21 解锁被
-               「有时速 38.0 km/h」拦住 —— 19 秒前才熄火锁车，车不可能在跑 38）：
-               车速这条判据本身是对的（行驶中一律不远程控制），问题在**数据自洽性**：
-               云端车况里 speed 会带着上一段行程的残值/错配值推上来，而它旁边那两个
-               「车到底动不动」的字段是可信的。所以加一道自洽闸 ——
-               **只有车速与动力态同时成立才算「真的在跑」**：
-                 · engine_on==true（燃油/混动在跑） 或
-                 · power_gear==3（EV READY / 行驶挡）
-               两者都不成立却报 38 km/h ⇒ 判为坏数据，放行并留日志（不静默）。
-               ⚠ 仍然遵守 3.15.42「运行中唯一判据 = 有时速」：真正在跑时两个动力字段必然
-                 对得上，这道闸不会放过任何一辆真在行驶的车。 */
-            val powerConsistent = (engineOn == true) || powerGear == 3
-            if (!powerConsistent) {
-                AppLog.add("[车况门控] ⚠ 放行 $action：车速 $speed km/h 与动力态矛盾" +
-                    "（engine_on=$engineOn power_gear=$powerGear）→ 判为陈旧/错配数据，不拦")
-            } else {
-                val why = "车辆运行中（有时速 $speed km/h）→ 一律不执行远程控制"
-                AppLog.add("[车况门控] ✗ 拒绝 $action：$why" +
-                    "（speed=$speed engine_on=$engineOn power_gear=$powerGear）")
-                return Decision.Block(why)
-            }
-        }
+           历史包袱：3.15.42 起「运行中」的唯一判据就是云端 `speed`（>0，3.21.09 放宽到 >2）。
+           为此还叠过一层「自洽闸」（3.22.07：speed 与 engine_on / power_gear 矛盾就判坏数据）。
+           为什么还是要去掉：
+             · 云端 speed 是**快照**，会带着上一段行程的残值推上来 —— 熄火锁车 19 秒后
+               报 38 km/h 有实证（3.22.07 那张截图），自洽闸也救不了
+               （停车通电时 power_gear 本来就是 3，矛盾判据直接失效）；
+             · 网络差 / 云端不推时 speed 缺失，闸门形同不存在，行为前后不一致；
+             · 它拦的都是「人已经在车边、想解锁/开空调」的时刻 —— 误拦一次体感就是"点了没反应"。
+           ⇒ 现在远程控制不再看车速。真正的安全边界仍在：
+             · 锁车看车门/后备箱是否关好（上方门控）；
+             · 微动通道看 0x28 未启动 / 电源挡位 / 熄火记忆（MicroRemoteGate.stateBlockReason）；
+             · 车机侧对行驶中的遥控本身也会拒绝（这是车自己的硬保护，App 拦不拦都改不了它）。 */
 
         // ② / ③ 「已达成跳过」**已按用户 2026-10-17 指令取消**：
         //   「蓝牙锁车取消网络验证」「取消自动手动 锁车 解锁前网络验证车辆锁车状态」。
@@ -865,9 +2124,9 @@ object CarStateGate {
         //   车明明没锁上、缓存却报已锁 ⇒ Done 跳过 ⇒ **真没锁上**（用户实锤的丢锁场景）。
         //   ⇒ 锁车/解锁一律照发：蓝牙指令车机侧幂等，云端重复下发有 lastReportedState
         //     冷却兜底（cloud_same），防重复不靠这里。
-        //   仍保留的两条 **安全护栏**（与"验证锁车状态"无关，继续生效）：
-        //     · 车辆行驶中一律拒绝任何远程控制（上方 ①）；
-        //     · 后备箱开启中拒绝锁车（上方入口处，3.15.50 防夹）。
+        //   仍保留的 **安全护栏**（与"验证锁车状态"无关，继续生效）：
+        //     · 后备箱 / 车门开启中拒绝锁车（上方入口处，3.15.50 + 5 门验证）。
+        //   ⚠ 「车辆行驶中一律拒绝」已按 3.26.79 指令删除（车速判据整体取消）。
         //
         //   —— 原实现（3.15.29，已废弃，留档）：
         //     "unlock" 且 locked==false → Done(「车辆已是解锁状态，无需重复解锁」)；

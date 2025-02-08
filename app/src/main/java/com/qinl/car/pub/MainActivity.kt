@@ -38,6 +38,16 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var web: WebView
     private var bridge: WebBridge? = null
+
+    /* ★★★ 3.26.82（用户 2026-11-27「App 进入界面太慢，像卡死」）：
+       原来 `启动③：界面 index.html 已加载` 是**假打点** —— 它紧跟在 loadUrl() 后面，
+       只证明"我发起加载了"，跟页面真正画出来没有任何关系，所以日志里看着"同一秒就打开"，
+       用户体感却是慢。这里改成量真实耗时：
+         · onPageFinished        = DOM 解析完（JS 可以跑了）
+         · onPageCommitVisible   = 第一帧真的上屏（用户看得见界面了）
+       两个数都写进 AppLog → 诊断包里能直接看到"冷启动到首帧用了多少毫秒"。
+       这只是量测，不改任何行为。 */
+    private var pageLoadStartAt = 0L
     // ★★★ 3.14.157（用户 2026-10-07：「有的用户他的手机一直卡在这个位置。导致特别卡。
     //   有些机型他可能不会反馈数据。咱们能不能设置成这个权限最多获取5次 不要一直获取了」）：
     //   「后台定位（始终允许）」**自动申请的硬上限 = 5 次**，用完彻底不再自动问。
@@ -55,6 +65,30 @@ class MainActivity : AppCompatActivity() {
         //   （ThemeManager.applyBeforeCreate 自己的注释也是这么写的）。
         ThemeManager.applyBeforeCreate(this)
         super.onCreate(savedInstanceState)
+
+        /* ★★★ 3.26.83（用户 2026-11-27「冷启动会先加载黑色主题然后切换到白色」）：
+           窗口底色必须在**建 WebView 之前**就跟界面主题对齐。
+           界面主题（🌙 按钮的 浅色/深色/跟随系统）存在 qinl_runtime/web_theme，
+           由 WebBridge.setBars() 每次应用主题时写入；这里读的是**上一次生效值**。
+           没有记录（首装 / 清数据）时跟随系统深浅 —— 与前端 applyTheme('system') 同口径。
+           以前这里只看 ThemeManager 的原生 5 色主题，两套主题经常不一致 ⇒ 深色底上刷白。 */
+        val webDark = webThemeIsDark()
+        try {
+            window.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(
+                    if (webDark) 0xFF080C14.toInt() else 0xFFF0F3F8.toInt()
+                )
+            )
+        } catch (_: Throwable) {}
+
+        /* ★★★ 3.26.79（群友 2026-11-26 方案1/3）：**边到边 + 透明系统栏**。
+           目的：状态栏/导航栏不再被原生刷成一块纯色，网页的渐变和卡片可以铺到刘海下面，
+           观感与「悬浮顶栏」一致。三件事必须一起做，少一件都会出问题：
+             ① setDecorFitsSystemWindows(false) —— 内容延伸到系统栏下方；
+             ② 系统栏颜色设透明 + 关掉 API29 的强制对比度 scrim —— 否则系统会自己刷半透明底；
+             ③ 网页底部/顶部的安全区由 CSS 负责（MainActivity 把真实 inset 传成 --sat/--sab）。
+           图标明暗跟界面主题走（3.26.83 起；setBars 每次换主题会再同步一次）。 */
+        setupEdgeToEdge()
 
         // ★ 3.14.43：授权批次结束后，若前台定位已给、后台定位还没给，
         //   **单独**再发起 ACCESS_BACKGROUND_LOCATION（Android 10+ 规定它不能与其他权限同批，
@@ -99,13 +133,26 @@ class MainActivity : AppCompatActivity() {
         //   旧代码只在这一处单独申请通知权限，现在统一收归那一个入口，顺序弹完。
 
         web = WebView(this).apply {
-            setBackgroundColor(0xFF0A0E14.toInt())
+            /* ★ 3.26.79：初始底色跟主题走 —— 深色 #080C14 / 晨曦白 #F0F3F8。
+               原来写死 0xFF0A0E14，浅色主题下打开瞬间会先闪一下深蓝，然后才被网页刷白。
+               ★ 3.26.83：改用**界面主题**（web_theme）判定，与网页第一帧同色；
+               原生 5 色主题只管原生设置页，不再拿来决定这里的底色。 */
+            setBackgroundColor(if (webDark) 0xFF080C14.toInt() else 0xFFF0F3F8.toInt())
             layoutParams = android.widget.FrameLayout.LayoutParams(-1, -1)
         }
         setContentView(web)
+        /* ★ 3.26.79：把真实系统栏高度喂给网页（CSS 变量 --sat / --sab）。
+           为什么不只靠 CSS env()：Android WebView 对 env(safe-area-inset-*) 基本只报 0，
+           硬编码 36px 在刘海机上又不够 —— 所以由原生量、网页用，env() 只当第一优先。 */
+        bindSafeAreaInsets()
         // ★ 启动打点（2026-09-26）：崩溃时 CrashHandler 会把 AppLog 尾部一起写进崩溃记录，
         //   于是「走到哪一步崩的」一目了然 —— 启动即闪退这种问题靠这个定位。
-        AppLog.add("启动①：MainActivity 已创建，WebView 已装载")
+        // ★ 3.26.83：补「进程起 +Xms」与生效的界面主题，冷启动慢时能直接定位到原生/网页哪一段。
+        AppLog.add(
+            "启动①：MainActivity 已创建，WebView 已装载" +
+                "（进程起 +${AppLog.bootElapsedMs()}ms｜界面主题=" + (if (webDark) "深色" else "浅色") +
+                "｜来源=" + (if (webThemePref().isEmpty()) "跟随系统" else "上次记录") + "）"
+        )
 
         web.settings.apply {
             javaScriptEnabled = true
@@ -176,6 +223,28 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
+            /* ★ 3.26.82：DOM 解析完（JS 开始跑）—— 量真实加载耗时，不是"我发起加载了"。 */
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (pageLoadStartAt > 0L) {
+                    AppLog.add(
+                        "启动③：页面 DOM 就绪，耗时 ${System.currentTimeMillis() - pageLoadStartAt}ms" +
+                            "（进程起 +${AppLog.bootElapsedMs()}ms）"
+                    )
+                }
+            }
+
+            /* ★ 3.26.82：第一帧真的上屏了（用户看得见界面）—— 这才是"进入界面"的真实终点。 */
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                if (pageLoadStartAt > 0L) {
+                    AppLog.add(
+                        "启动③：首帧已上屏，耗时 ${System.currentTimeMillis() - pageLoadStartAt}ms" +
+                            "（进程起 +${AppLog.bootElapsedMs()}ms）"
+                    )
+                }
+            }
+
             override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean {
                 val u = url ?: return false
                 if (u.startsWith("file://")) return false   // 包内页面之间跳转，交给 WebView 自己走
@@ -198,8 +267,9 @@ class MainActivity : AppCompatActivity() {
         web.addJavascriptInterface(b, "AndroidBridge")
         AppLog.add("启动②：原生桥已注入")
 
+        pageLoadStartAt = System.currentTimeMillis()
         web.loadUrl("file:///android_asset/ui/index.html")
-        AppLog.add("启动③：界面 index.html 已加载")
+        AppLog.add("启动③：已发起页面加载（真实耗时见随后的「DOM 就绪 / 首帧已上屏」）")
 
         // 启动即拉起蓝牙守护（走近解锁依赖它）。
         // ★★★ 3.14.152（修「打开几秒就闪退」）：**先看权限，再决定拉不拉**。
@@ -249,6 +319,142 @@ class MainActivity : AppCompatActivity() {
         try {
             android.widget.Toast.makeText(this, s, android.widget.Toast.LENGTH_SHORT).show()
         } catch (_: Throwable) {
+        }
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.79（群友方案1/3）：边到边与安全区
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 当前是不是浅色主题（晨曦白）。状态栏图标 / WebView 底色都按它分叉。 */
+    /**
+     * ★★★ 3.26.83：界面上次**实际生效**的明暗（"dark" / "light" / ""=还没记录）。
+     * 由 WebBridge.setBars() 在每次 applyTheme 时写入，跟 🌙 按钮的选择完全一致。
+     */
+    private fun webThemePref(): String = try {
+        getSharedPreferences(PREFS_RUNTIME, MODE_PRIVATE).getString("web_theme", "") ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /**
+     * ★★★ 3.26.83：窗口 / WebView 的启动底色该用深还是浅。
+     *
+     * 判据顺序与前端 applyTheme() 完全一致：
+     *   ① 上次记录（用户手动选过 / 上次按系统解析过）→ 直接用；
+     *   ② 没有记录（首装、清数据）→ 跟随系统 uiMode。
+     *
+     * ⚠ 原生还有一套 5 色主题（ThemeManager，只管原生设置页），与界面的 浅色/深色/跟随系统
+     *   是**两套独立设置**。拿原生主题定这里的底色就会"原生深、网页浅"，所以不掺和它。
+     */
+    private fun webThemeIsDark(): Boolean {
+        when (webThemePref()) {
+            "dark" -> return true
+            "light" -> return false
+        }
+        return try {
+            (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 窗口层：内容铺到系统栏下面 + 系统栏透明。
+     *
+     * ⚠ 三步缺一不可：
+     *   · `setDecorFitsSystemWindows(false)`：不加这句，窗口仍然会把内容顶到状态栏下面，
+     *     透明状态栏后面是一块空的黑底；
+     *   · 系统栏颜色 = 透明：不设的话仍是主题默认的纯色，网页渐变被一条横带切断；
+     *   · API 29+ 关掉 `isNavigationBarContrastEnforced`：系统默认会给透明导航栏叠一层
+     *     半透明 scrim（三键导航尤其明显），看起来像一条灰带。
+     */
+    private fun setupEdgeToEdge() {
+        try {
+            val w = window
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(w, false)
+            @Suppress("DEPRECATION")
+            w.statusBarColor = android.graphics.Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            w.navigationBarColor = android.graphics.Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= 29) {
+                w.isNavigationBarContrastEnforced = false
+            }
+            /* 刘海/挖孔：SHORT_EDGES ⇒ 允许内容铺进短边挖孔区（竖屏就是顶部）。
+               API 28 才有这个常量，27 及以下没有挖孔概念，不用管。 */
+            if (Build.VERSION.SDK_INT >= 28) {
+                val lp = w.attributes
+                lp.layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                w.attributes = lp
+            }
+            /* ★ 3.26.83：图标明暗跟**界面主题**走（不是原生 5 色主题）——
+               窗口一出现就该是最终观感，网页 setBars 之后只是同值重刷一次。 */
+            val light = !webThemeIsDark()
+            val c = androidx.core.view.WindowInsetsControllerCompat(w, w.decorView)
+            c.isAppearanceLightStatusBars = light
+            c.isAppearanceLightNavigationBars = light
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * 把真实系统栏高度写成网页的 CSS 变量 `--sat` / `--sab`（单位 px = dp）。
+     *
+     * 为什么需要：Android WebView 对 `env(safe-area-inset-*)` 基本恒报 0，
+     * 群里那份补丁用硬编码 36px 兜底 —— 刘海机（状态栏 40px+）会压到标题。
+     * 这里量真实值，网页用 `max(env(...), var(--sat, 36px))`，env 有效时优先 env，
+     * 无效时拿真实值，两个都拿不到才退回 36px。
+     */
+    private fun bindSafeAreaInsets() {
+        val density = try { resources.displayMetrics.density } catch (_: Throwable) { 1f }
+        var lastSat = -1
+        var lastSab = -1
+        fun push(topPx: Int, bottomPx: Int) {
+            val sat = (topPx / density).toInt()
+            val sab = (bottomPx / density).toInt()
+            if (sat == lastSat && sab == lastSab) return
+            lastSat = sat
+            lastSab = sab
+            try {
+                web.evaluateJavascript(
+                    "(function(){var s=document.documentElement.style;" +
+                        "s.setProperty('--sat','" + sat + "px');" +
+                        "s.setProperty('--sab','" + sab + "px');})()",
+                    null
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            web.setOnApplyWindowInsetsListener { v, insets ->
+                try {
+                    val i = androidx.core.view.WindowInsetsCompat.toWindowInsetsCompat(insets, v)
+                    push(
+                        i.getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars()).top,
+                        i.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom
+                    )
+                } catch (_: Throwable) {
+                }
+                insets
+            }
+        } catch (_: Throwable) {
+        }
+        /* 首帧：部分机型（尤其车机/模拟器）不会主动派发一次 inset，这里补一次。 */
+        web.post {
+            try {
+                val i = androidx.core.view.ViewCompat.getRootWindowInsets(web)
+                if (i != null) {
+                    push(
+                        i.getInsets(androidx.core.view.WindowInsetsCompat.Type.statusBars()).top,
+                        i.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom
+                    )
+                } else {
+                    web.requestApplyInsets()
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -333,24 +539,15 @@ class MainActivity : AppCompatActivity() {
      */
     private fun maybeRequestBgLocation(manual: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        /* ★★★ 3.21.64（用户 2026-11-07「Wifi 的定位权限恢复到 50 版本」）：
-           **恢复 3.21.50 的模型：12+ 也需要「始终允许」。**
-           为什么：位置权限三档里，只有「始终允许」允许 App 在**没有可见界面**时访问
-           位置敏感字段；而 WiFi 名（SSID）正是位置敏感字段。3.21.61 砍掉这条声明后，
-           12+ 连"始终允许"这个选项都不存在 ⇒ 划掉后台必读不到名字 ⇒ WiFi 停扫失效；
-           一打开 App 有可见界面就恢复 —— 与实测现象完全一致。
-           ⚠ 仍然只在**已配 WiFi 停扫场景**时才提，没配的人不打扰。 */
-        val wifiSceneNeeded = try {
-            com.qinl.car.pub.BgScene.wifi(this).any { it.usable }
-        } catch (_: Throwable) {
-            false
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !wifiSceneNeeded) {
-            if (manual) AppLog.add("后台定位权限：Android 12+ 只服务「WiFi 停扫」，当前没配场景 → 跳过")
-            return
-        }
+        /* ★★★ 3.24.97（用户 2026-11-22「新版本还是扫不到我的信标」）：
+           **12+ 不再按「有没有配 WiFi 场景」跳过。**
+           3.21.61 起这里写的是「12+ 只服务 WiFi 停扫，没配场景就跳过」—— 成立的前提是
+           Manifest 带 neverForLocation（BLE 扫描不算定位）。为了扫信标把那个 flag 拆了，
+           12+ 的后台扫描重新归定位管辖：只有「始终允许」才收得到熄屏/后台的扫描结果。
+           不申请 = 手机一锁屏就再也扫不到车，走近解锁变砖。
+           ⚠ 仍然受 [BG_LOCATION_MAX_ASK] 次数限制，不会无限追问。 */
         // ★★★ 3.16.71：11 及以下，车机已绑定（纯直连不扫描）时这条权限没有作用，不必问。
-        //   12+ 不能跳过 —— 它现在服务的是 WiFi 名，与 BLE 扫描无关。
+        //   ★ 3.24.97：12+ 也不再跳过 —— 它现在同时服务 WiFi 名和 BLE 扫描（信标）。
         val bound = try {
             CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim().isNotEmpty()
         } catch (_: Throwable) { false }
@@ -451,28 +648,24 @@ class MainActivity : AppCompatActivity() {
                     != PackageManager.PERMISSION_GRANTED
                 ) need.add(Manifest.permission.BLUETOOTH_CONNECT)
             }
-            /* ★★★ 3.21.63（用户 2026-11-07「确实没有抑制，再核实一下定位权限到底能不能取消」）：
-               **核实结论：不能取消**（依据见 AndroidManifest 里 ACCESS_FINE_LOCATION 那段注释）。
-               但可以做到「只在真用得上时才要」，这比旧版「启动就无条件要」和 3.21.61「彻底不要」
-               都更准确：
-                 · Android 11 及以下：BLE 扫描本身就要定位，无条件要；
-                 · Android 12+：**只有用户已经配了 WiFi 停扫场景**才要 ——
-                   没配场景的人永远见不到定位框（BLE 扫描 12+ 已与定位脱钩）。 */
+            /* ★★★ 3.24.97（用户 2026-11-22「新版本还是扫不到我的信标」）：
+               **Android 12+ 也必须无条件要定位。**
+               3.21.61~3.24.96 这里写的是「12+ 只在配了 WiFi 场景时才要」，前提是
+               Manifest 上带着 neverForLocation（BLE 扫描与定位脱钩）。
+               现在为了能扫到信标，neverForLocation 已拆 ⇒ 12+ 的扫描重新归定位管辖，
+               不授权不是"只丢信标"，是**连车机广播一个都收不到**，走近解锁整个失效。
+               所以恢复成所有版本无条件要。 */
             val wifiSceneNeeded = try {
                 com.qinl.car.pub.BgScene.wifi(this).any { it.usable }
             } catch (_: Throwable) {
                 false
             }
-            /* ★★★ 3.23.97：用户开了「不限 WiFi 名（只判断是否连着 WiFi）」，就别再要定位了。
-               这条分支能成立的前提是 Android 12+（BLE 扫描已与定位脱钩，见 Manifest 注释）；
-               11 及以下仍然走上面那个无条件分支 —— 那些机型不给定位直接扫不到车。 */
             val wifiAnyMode = try {
                 com.qinl.car.pub.wui.BleRuntime.bgWifiAny(this)
             } catch (_: Throwable) {
                 false
             }
-            if ((Build.VERSION.SDK_INT < Build.VERSION_CODES.S || (wifiSceneNeeded && !wifiAnyMode)) &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED
             ) need.add(Manifest.permission.ACCESS_FINE_LOCATION)
             /* ★★★ 3.21.63（更正 3.20.94 的错误认知）：
@@ -642,6 +835,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         // ★★★ 3.16.71：回到前台再试一次 CDM 关联的整块已删除（CDM 链路整体移除）。
+
+        // ★★★ 3.26.65（用户 2026-11-26「信标未扫出，一按开始扫描就有信号」）：
+        //   系统把 BLE 扫描静默掐掉时没有回调，界面还显示「扫描中」，只有“多久没收到帧”是真的。
+        //   回前台 = 用户就在手机边 ⇒ 8 秒无帧就立刻重建，不等 90 秒看门狗 / 5 分钟低频档。
+        try { com.qinl.car.pub.InCarProbe.onAppForeground("回到前台") } catch (_: Throwable) {}
 
         bridge?.attachBleLog()
         web.postDelayed({

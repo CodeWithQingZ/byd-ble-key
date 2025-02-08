@@ -114,7 +114,7 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
         }
 
         /**
-         * ★★★ 3.14.47：**三级阶梯重试** —— 借鉴迪控 `StartReceiver.scheduleRetries()`
+         * ★★★ 3.14.47：**三级阶梯重试** —— 采用成熟保活方案
          * （15s / 60s / 180s，`setAndAllowWhileIdle`）。
          *
          * 为什么需要：单次拉起可能失败（后台限制、ROM 管控、Ble 栈还没就绪），
@@ -201,7 +201,7 @@ class ServiceWatchdogReceiver : BroadcastReceiver() {
          * **指向 Service 的 PendingIntent**（`PendingIntent.getForegroundService`）——
          * 由系统在闹钟到点时替我们启动前台服务，不走「App 从后台启动 FGS」这条路。
          *
-         * 这正是林枢 `BleKeeperService.onTaskRemoved()` 的写法（getForegroundService +
+         * 成熟保活服务的通用写法（getForegroundService +
          * setAndAllowWhileIdle），它能在划掉后台后 5 秒把服务拉回来 —— 我们之前差的就是这一步。
          */
         private fun pendingIntent(ctx: Context, requestCode: Int, action: String): PendingIntent? {

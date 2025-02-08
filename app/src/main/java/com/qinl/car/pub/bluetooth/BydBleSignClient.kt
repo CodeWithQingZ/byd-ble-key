@@ -95,11 +95,11 @@ class BydBleSignClient private constructor(private val context: Context) {
          *
          * 原实现写死 `0x05/0x07/0x1a/0x18/0x0a` —— 那 5 个只是当时真机标定过的。
          * 用户要求「**主界面的所有功能优先蓝牙控制**」之后，闪灯 / 关窗 / 启动 / 熄火 / 空调
-         * 也都要走蓝牙，而这些码的值只能由**官方 so** 给出：
+         * 也都要走蓝牙，而这些码的值只能由 **native 码表**给出：
          * 协议导出文档里 0x03(开空调) / 0x08(熄火) 全是"【推断】未实车验证"，
          * 而 so 是比亚迪自己的实现，返回值就是车端认的码。
          *
-         * ⇒ 白名单改为「固定的 5 个标定码 **∪** 官方 so 返回的全部车控码」。
+         * ⇒ 白名单改为「固定的 5 个标定码 **∪** native 返回的全部车控码」。
          *
          * ⚠ **fail-safe**：so 未加载、或所有函数都返回 -1 时，集合自动退化成那 5 个标定码；
          *   其余动作在 WebBridge 层就取不到码 → 直接回落云端。**绝不会盲发未知码**
@@ -148,7 +148,7 @@ class BydBleSignClient private constructor(private val context: Context) {
 
         /**
          * ★★★ 3.15.67（2026-10-11，仰望 U8「扫不到车」）：
-         *   **新车机（U8 等）的第二套服务 UUID** —— 官方 autokey `BydBle` 里写死：
+         *   **新车机（U8 等）的第二套服务 UUID** —— 原厂参考实现里写死：
          *     `SERVICE_UUID    = "00003008-427D-EE7D-6974-7DC1FA381C07"`
          *     `SERVICE_UUID_16 = "00003008-0000-1000-8000-00805F9B34FB"`
          *   而它的广播/老协议 UUID（`ADV_SERVICE_UUID`）才是我们原先唯一认识的 `42594420-…`。
@@ -314,7 +314,7 @@ class BydBleSignClient private constructor(private val context: Context) {
 
     /** ★★★ 3.16.x（2026-10-15「授权账户扫码后握手没过」根因）：
      *   createAppRndFrame(byte) 的入参不是「受理标志」，而是 empowerBluetoothKeyNo（授权蓝牙钥匙号）。
-     *   官方参考实现 keyNoByte()：
+     *   参考实现 keyNoByte()：
      *     `coerceIn(empowerBluetoothKeyNo, 0, 255).toByte()` 再传给 createAppRndFrame。
      *   我们此前硬传 0 —— 车端登记的授权钥匙 keyNo≠0 时，AppRnd 帧 keyNo=0 会让车机按
      *   0 号钥匙上下文派生 carRnd，与后续用授权钥匙 dk 构造的认证帧对不上 ⇒ 2bd8 60 拒。
@@ -381,7 +381,7 @@ class BydBleSignClient private constructor(private val context: Context) {
         val sdkRecv = normUuid(runCatching { BtJniUtils.getReceiveCharacteristicUUID() }.getOrNull())
             .ifBlank { normUuid(BYD_RECV_CHAR_UUID.toString()) }
         val bydSvc = normUuid(BYD_CAR_SERVICE_UUID.toString())
-        // ★ 3.15.67：新车机（U8 等）的第二套服务 UUID（官方 autokey SERVICE_UUID）。
+        // ★ 3.15.67：新车机（U8 等）的第二套服务 UUID（原厂参考 SERVICE_UUID）。
         val bydSvcNew = normUuid(BYD_SERVICE_UUID_NEW.toString())
         val bydSvcNew16 = normUuid(BYD_SERVICE_UUID_NEW16.toString())
         writeDiag("── 通道匹配依据 ──")
@@ -710,13 +710,28 @@ class BydBleSignClient private constructor(private val context: Context) {
         //   现在等超过 500ms 就单独记一行，直接用来看「判定到发帧」的真实延迟分布。
         val waitT0 = System.currentTimeMillis()
         val liveOk = if (awaitAuth) {
-            /* ★ 3.24.42：**等认证成功再发** —— 判据是链路状态，不是秒表。 */
-            if (!BleDirectSession.isLive()) {
-                com.qinl.car.pub.AppLog.add(
-                    "$tag 手动指令：等认证完成再写帧（当前 ${BleDirectSession.statusText()}）"
-                )
+            /* ★★★ 3.26.84（用户 2026-11-27「蓝牙有没有认证、有没有数据，我们现在不是能明确知道嘛，
+               为什么还要试」）—— **按状态分流，不做无脑等待**：
+                 · 已认证（LIVE）      ⇒ 0 等待，立刻写帧；
+                 · 正在握手            ⇒ 给"这一轮跑完"的短窗口 1.5s（不是 45s，也不是 4s 盲等）；
+                 · 其余（IDLE/退避/让路/车不在）⇒ **立刻返回失败，调用方转云端**，一秒都不耗。 */
+            when {
+                BleDirectSession.isLive() -> true
+                BleDirectSession.isHandshaking() -> {
+                    com.qinl.car.pub.AppLog.add(
+                        "$tag 手动指令：链路正在握手（${BleDirectSession.statusText()}）→ " +
+                            "只等这一轮跑完（最多 1.5s）"
+                    )
+                    BleDirectSession.awaitLiveForSend(1_500L)
+                }
+                else -> {
+                    com.qinl.car.pub.AppLog.add(
+                        "$tag 手动指令：链路未认证且不在握手（${BleDirectSession.statusText()}）→ " +
+                            "不等待，直接走云端"
+                    )
+                    false
+                }
             }
-            BleDirectSession.awaitLiveForSend()
         } else {
             awaitDirectLive(tag, DIRECT_READY_WAIT_MS)
         }
@@ -744,7 +759,9 @@ class BydBleSignClient private constructor(private val context: Context) {
         com.qinl.car.pub.AppLog.add("$tag 写帧失败（$err1）→ 等长连接重连后补发一次（仍为同一条连接）")
         if (awaitAuth) {
             // 手动链路：重连补发同样按状态等（不是拍 4 秒），认证判死才放弃
-            if (BleDirectSession.awaitLiveForSend(15_000L)) {
+            // ★ 3.26.84：补发窗口 15s → 3s —— 帧都写不出去说明这条链刚断，
+            //   15 秒的等待只会让按钮继续装死；3 秒内重连不上就交给云端。
+            if (BleDirectSession.awaitLiveForSend(3_000L)) {
                 val second = BleDirectSession.sendCommandNoWait(cmdCode)
                 if (second.isSuccess) return Result.success("已发出（不等回执·重连后补发）")
                 val err2 = second.exceptionOrNull()?.message ?: "未知"

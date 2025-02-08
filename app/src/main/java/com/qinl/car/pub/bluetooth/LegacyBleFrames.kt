@@ -38,7 +38,7 @@ object LegacyBleFrames {
     //  （官方密文帧解密后 = 这套明文帧，逐字节一致）。
     //  ⇒ 用户 2026-10-16「你复制一条完整的老用户扫码路有这么难吗？」后原样补回。
 
-    /** CRC-8/ATM：poly=0x07，init=0x00（与官方 so 一致；`crc8({5A,A1,D6},2)==0xD6` 自检过）。 */
+    /** CRC-8/ATM：poly=0x07，init=0x00（与 native 一致；`crc8({5A,A1,D6},2)==0xD6` 自检过）。 */
     fun crc8(data: ByteArray, n: Int = data.size): Int {
         val len = if (n > data.size) data.size else n
         var c = 0
@@ -66,7 +66,7 @@ object LegacyBleFrames {
 
     /**
      * ★ 老钥匙 UserId 帧（官方 `BydKeyFrame.userIdFrame`）：`5B B5 E1 ‖ uid11(11B) ‖ FF FF FF ‖ crc8 ‖ F5 FA`
-     *   与官方 so 的 `createUserIdFrame(String)` 字节级一致（官方自检向量已比对）。
+     *   与 native 的 `createUserIdFrame(String)` 字节级一致（自检向量已比对）。
      */
     fun userIdFrame(uid11: String): ByteArray {
         val u = uid11.toByteArray(Charsets.UTF_8)

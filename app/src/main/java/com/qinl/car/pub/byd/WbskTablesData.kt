@@ -4,7 +4,7 @@ package com.qinl.car.pub.byd
  * WBSK 白盒表 + 常量密钥 —— **自动生成，请勿手改**。
  *
  * 生成器：qinl-app/byd_kotlin/gen_wbsk_kotlin.py
- * 来源  ：pybyd_china/data/wbsk_tables.json + _crypto/wbsk.py 的 WBSK_KEYS
+ * 来源  ：服务端参考实现的 WBSK 白盒表数据
  *
  * 为什么编成常量而不是读 assets：unit test 跑 JVM，org.json / android.util.Base64
  * 都不可用，而 minSdk 25 又用不了 java.util.Base64 ⇒ 常量 + 自实现 Base64 最稳，

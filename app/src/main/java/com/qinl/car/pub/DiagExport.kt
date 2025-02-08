@@ -214,14 +214,22 @@ object DiagExport {
         sb.appendLine("车架号   ：${AppLog.maskId(runCatching { CredentialManager.get(CredentialManager.BYD_VIN) }.getOrDefault(""))}")
         sb.appendLine("车机 MAC ：${carMac()}")
         sb.appendLine()
-        sb.appendLine("── 蓝牙车控码（官方 so 运行时真值）────────────────────────")
+        /* ★★★ 3.26.58（用户 2026-11-25「诊断日志做的稍微详细一点。现在太乱了。诊断太费劲了」）：
+           新增「当前现场快照」——导出那一刻的活对象状态一次性摊平，放正文最前面。
+           流水日志是「过去发生了什么」，诊断最常问的是「现在是什么状态」；
+           这些活状态在流水里只有碎片还会被刷掉，必须导出时向各单例现问现答。 */
+        sb.appendLine("── 〇 当前现场快照（导出那一刻的活状态，诊断先看这里）──────")
+        sb.append(snapshotText(ctx))
+        sb.appendLine()
+        sb.appendLine("── 蓝牙车控码（native 运行时真值）────────────────────────")
         sb.appendLine(bleCodeTableText())
         sb.appendLine()
         sb.appendLine("── 保活诊断（冻结 / 深睡 / 被杀）──────────────────────────")
         sb.appendLine(runCatching { FreezeWatch.reportText() }.getOrElse { " （读取失败）" })
         sb.appendLine()
         sb.appendLine("── 这个包里有什么 ─────────────────────────────────────────")
-        sb.appendLine(" 1) 本文件                 ：环境 + 你的设置（含每项说明）+ 运行日志")
+        sb.appendLine(" 1) 本文件：环境 + 当前现场快照（导出那一刻的活状态，先看这里）+")
+        sb.appendLine("    你的设置（含每项说明）+ 运行日志（先错误索引/主题分段，后完整流水）")
         if (pngName.isNotEmpty()) {
             sb.appendLine(" 2) $pngName ：导出那一刻示波器的真实画面")
             sb.appendLine("    对图用：横轴 = 时间（见下方「示波器画面参数」），纵轴 = 信号强度 dBm。")
@@ -268,19 +276,25 @@ object DiagExport {
         sb.append(runCatching { AdvancedConfig.exportText() }.getOrDefault("（参数表读取失败）\n"))
         sb.appendLine()
 
-        // ── 日志 ──
-        sb.appendLine("════════════════════════════════════════════════════════════")
-        sb.appendLine(" 四、运行日志（按时间正序，越靠后越新）")
-        sb.appendLine("════════════════════════════════════════════════════════════")
-        // ★★★ 3.21.76（用户 2026-11-09）：日志**只存内存**，不再落盘 ⇒
-        //   这里直接读 AppLog 的环形数组，不再 flush + sleep 等文件。
-        //   （旧的 `flushAsync(); Thread.sleep(180)` 现在是纯浪费 —— 那 180ms 白等。）
+        // ── 日志（3.26.58 起拆两段：先「精华」——错误索引 + 按主题分段；再「完整流水」）──
         val maxLines = runCatching { AdvancedConfig.int("log.maxLines") }.getOrDefault(2000)
         val logText = runCatching {
             AppLog.recent(maxLines.coerceIn(100, 20_000))
         }.getOrDefault("")
+        sb.appendLine("════════════════════════════════════════════════════════════")
+        sb.appendLine(" 四、运行日志 · 精华（错误索引 + 按主题分段；完整流水见第五节）")
+        sb.appendLine("════════════════════════════════════════════════════════════")
         if (logText.isBlank()) {
             sb.appendLine("（内存里暂无日志 —— 可能刚清空过，或服务还没跑起来）")
+        } else {
+            sb.append(logSectionsText(logText))
+        }
+        sb.appendLine()
+        sb.appendLine("════════════════════════════════════════════════════════════")
+        sb.appendLine(" 五、运行日志 · 完整流水（按时间正序，越靠后越新）")
+        sb.appendLine("════════════════════════════════════════════════════════════")
+        if (logText.isBlank()) {
+            sb.appendLine("（空）")
         } else {
             sb.appendLine("（共 ${logText.lines().size} 行；日志只存在内存，退出 App 即清空）")
             sb.appendLine()
@@ -291,11 +305,167 @@ object DiagExport {
         return sb.toString()
     }
 
+    // ═══════════════════ ⓪ 当前现场快照（3.26.58） ═══════════════════
+
+    /**
+     * ★★★ 3.26.58（用户 2026-11-25「现在太乱了。诊断太费劲了」）：
+     * 导出那一刻的**活对象状态**一次性摊平。
+     *
+     * 全部走现成只读出口 —— 与车内车外测试页（InCarTestActivity.buildSnapshot）同一套
+     * 读法，零新逻辑：InCarProbe（车内外判定/信标逐台/磁力）、CarStateGate（0x23）、
+     * MicroRemoteGate（微动闸门）、CloudRoute（云端通道）、MediaBtProbe（媒体抑制）、
+     * BleDirectSession.phase（直连状态）。每项独立 runCatching：坏一个不拖全包。
+     */
+    private fun snapshotText(ctx: Context): String {
+        val sb = StringBuilder()
+        fun item(head: String, body: String) {
+            sb.appendLine("  · $head")
+            for (l in body.lines()) sb.appendLine("      $l")
+        }
+        runCatching {
+            item("蓝牙直连状态", com.qinl.car.pub.bluetooth.BleDirectSession.phase.name)
+        }
+        runCatching {
+            val cur = InCarProbe.inCarStateCode()
+            val curTxt = when (cur) { "in" -> "车内"; "out" -> "车外"; else -> "判不出" }
+            val b = try { InCarProbe.beaconVerdict() } catch (_: Throwable) { "" }
+            val bTxt = when (b) { "in" -> "车内"; "out" -> "车外"; else -> "判不出/无信标" }
+            item("App 车内外判定（信标+0x23 合并）", "$curTxt ｜ 信标源=$bTxt")
+        }
+        runCatching {
+            val c23 = CarStateGate.cabinVerdict()
+            val why = CarStateGate.cabinWhy
+            val cTxt = when (c23) { 1 -> "车内"; 2 -> "车外"; else -> "未知" }
+            item("0x23 车况帧判定（刹车 / 主驾门刚关就上电=车内；P/N+主驾门开=车外；已锁+熄火+门全关=车外清场）",
+                "$cTxt" + (if (why.isNotBlank()) "（$why）" else ""))
+        }
+        runCatching {
+            val ls = InCarProbe.beaconEvidenceLines()
+            item("信标逐台证据", if (ls.isEmpty()) "（无信标在采样）" else ls.joinToString("\n"))
+        }
+        runCatching { item("磁力证据", InCarProbe.magEvidenceLine()) }
+        runCatching { item("微动闸门", MicroRemoteGate.stateLine()) }
+        runCatching {
+            item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
+                "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
+        }
+        /* ★★★ 3.26.62（工单 QL-20261125-009）：把「车辆启动时拦截自动锁车」摊进包。
+           上一单（QL-20261125-007）卡在证据缺口：这颗开关不在任何导出里，
+           无法从包证明用户到底勾没勾，只能靠「改前勾了也不会拦」推定。
+           现在开关 / 此刻判定 / 判据来源一次写全，下一份包直接定责：
+           没勾 → 开关=关；勾了但车况读不到 → 判不出 + 无新鲜帧；勾了且读到启动 → 启动。 */
+        runCatching {
+            val on = com.qinl.car.pub.wui.BleRuntime.engineGuardLock(ctx)
+            val live = try { CarStateGate.poweredFresh() } catch (_: Throwable) { null }
+            val run = com.qinl.car.pub.wui.BleRuntime.engineRunningNow()
+            val curTxt = when (run) {
+                true -> "启动（拦自动锁车）"
+                false -> "熄火（不拦）"
+                else -> "判不出（不拦）"
+            }
+            val srcTxt = when {
+                live != null -> CarStateGate.powerWhy.ifBlank { "四源说启动/熄火" }
+                run != null -> "0x3D 快照"
+                else -> "0x23/0x36/0x32 均无 15 秒内的帧，0x3D 快照也过期"
+            }
+            item("车辆启动时拦截自动锁车", "开关=${onOff(on)} ｜ 此刻车=$curTxt ｜ 判据=$srcTxt")
+        }
+        runCatching {
+            var line = "暂无（采集没在跑或还没落过诊断行）"
+            for (l in AppLog.recent(240).split("\n").reversed()) {
+                if (l.contains("靠近诊断 方案=")) { line = l.substringAfter("] ", l); break }
+            }
+            item("靠近诊断（最新一条，每 5s 落一条）", line)
+        }
+        runCatching {
+            val marks = InCarProbe.truthMarks()
+            if (marks.isNotEmpty()) item("人工标定记录（最新在前，最多 12 条）", marks.joinToString("\n"))
+        }
+        return sb.toString()
+    }
+
+    // ═══════════════════ 日志分段（3.26.58） ═══════════════════
+
+    /**
+     * ★★★ 3.26.58（用户「现在太乱了。诊断太费劲了」）：
+     * 流水日志几千行混流是诊断费劲的根源 —— 每个模块的行按时间穿插，
+     * 找一条蓝牙断连要在一堆车况刷新里翻。导出时自动分两道菜：
+     *
+     * ① **关键行索引**：含 失败/异常/超时/断开/未回执 的行单独拎出来（最近 80 条）
+     *    —— 大多数问题到这里就能定位；
+     * ② **按主题分段**：一行按关键词归入第一个命中的主题（控车动作/微动/车内外判定/
+     *    蓝牙直连/云端账号/保活守护），段内保持时间序，每段最多 500 行（超出截断注明）。
+     *    完整混流流水原样保留在第五节，分错不丢信息。
+     */
+    private val LOG_SECTIONS: List<Pair<String, List<String>>> = listOf(
+        "控车动作（锁车/解锁/熄火/上电/空调/关窗…）" to
+            listOf("锁车", "解锁", "熄火", "上电", "关窗", "后备箱", "空调", "寻车", "鸣笛", "闪灯"),
+        "微动" to listOf("微动"),
+        "车内外判定（信标/磁力/靠近/远离/标定）" to
+            listOf("信标", "靠近", "远离", "磁力", "车内", "车外", "标定", "口袋", "增强", "示波器", "判定"),
+        "蓝牙直连（连接/断开/认证/写帧）" to
+            listOf("直连", "GATT", "连接", "断开", "认证", "发现服务", "MTU", "写帧", "读探针", "status"),
+        "云端·账号·车况（扫码/登录/车况查询）" to
+            listOf("云端", "扫码", "账号", "手表", "token", "登录", "车况", "code="),
+        "保活与守护（冻结/自启/临停/唤醒）" to
+            listOf("保活", "冻结", "守护", "自启", "临停", "唤醒", "前台服务"),
+    )
+    private val ERR_WORDS = listOf("失败", "异常", "超时", "错误", "断开", "未回", "重试")
+    private const val SECTION_CAP = 500
+    private const val ERR_CAP = 80
+
+    private fun logSectionsText(logText: String): String {
+        val ls = logText.split("\n")
+        val sb = StringBuilder()
+
+        // ① 错误索引（时间正序，只显示最近 ERR_CAP 条）
+        val errs = ls.filter { l -> ERR_WORDS.any { l.contains(it) } }
+        sb.appendLine("── ① 关键行索引（含 失败/异常/超时/断开/未回/重试）──")
+        if (errs.isEmpty()) {
+            sb.appendLine("  （没有 —— 全部日志里没筛到失败类关键词）")
+        } else {
+            sb.appendLine("  共 ${errs.size} 条，下面是最近 ${errs.takeLast(ERR_CAP).size} 条：")
+            sb.appendLine()
+            for (l in errs.takeLast(ERR_CAP)) sb.appendLine("  $l")
+        }
+        sb.appendLine()
+
+        // ② 主题分段（一行只归第一个命中主题；段内时间正序；每段最多 SECTION_CAP 行）
+        sb.appendLine("── ② 按主题分段（一行只归第一个命中的主题；完整流水见第五节）──")
+        val used = HashSet<Int>()
+        for ((name, kws) in LOG_SECTIONS) {
+            val idx = ArrayList<Int>()
+            for ((i, l) in ls.withIndex()) {
+                if (i in used) continue
+                if (kws.any { l.contains(it) }) { idx.add(i) }
+            }
+            if (idx.isEmpty()) continue
+            idx.forEach { used.add(it) }
+            val cap = idx.takeLast(SECTION_CAP)
+            sb.appendLine()
+            sb.appendLine("  【$name】共 ${idx.size} 条" +
+                (if (idx.size > SECTION_CAP) "（只显示最近 $SECTION_CAP 条）" else "") + "：")
+            sb.appendLine()
+            for (i in cap) sb.appendLine("  ${ls[i]}")
+        }
+        // 其余未归类
+        val rest = ls.withIndex().filter { it.index !in used }
+        if (rest.isNotEmpty()) {
+            sb.appendLine()
+            val cap = rest.takeLast(SECTION_CAP)
+            sb.appendLine("  【其他】共 ${rest.size} 条" +
+                (if (rest.size > SECTION_CAP) "（只显示最近 $SECTION_CAP 条）" else "") + "：")
+            sb.appendLine()
+            for ((_, l) in cap) sb.appendLine("  $l")
+        }
+        return sb.toString()
+    }
+
     /**
      * ★★★ 3.16.75（用户 2026-10-21 定案）：车控码表写进**环境段**，不进日志流。
      *
      * ── 为什么必须挪出来 ─────────────────────────────────────────────────
-     *   3.16.74 把码表打在 AppLog 里（`[码表] 官方 so：LOCK=0x.. …`），指望"导包就能看到"。
+     *   3.16.74 把码表打在 AppLog 里（`[码表] native：LOCK=0x.. …`），指望"导包就能看到"。
      *   但诊断正文的日志段只取最近 `log.maxLines`（默认 500）行 —— 而直连每 10 秒一条
      *   车况查询＋收发帧日志，**一两分钟就能把窗口刷掉**。用户点完锁车、过几分钟再导包，
      *   就只剩"锁车失败"、看不到"该用几号" ⇒ 校验手段等于失效。
@@ -309,7 +479,7 @@ object DiagExport {
     private fun bleCodeTableText(): String = try {
         val m = com.qinl.car.pub.bluetooth.BydNativeBtBridge.getCommandCodes()
         if (m.isEmpty()) {
-            " （官方 so 未加载或取不到码 —— 此时所有动作都会回落到硬编码值，可靠性未知）"
+            " （native 层未加载或取不到码 —— 此时所有动作都会回落到硬编码值，可靠性未知）"
         } else {
             val body = m.entries.chunked(3).joinToString("\n") { row ->
                 " " + row.joinToString("   ") { (k, v) ->
@@ -364,42 +534,28 @@ object DiagExport {
         }
         val autoNear = runCatching { com.qinl.car.pub.wui.BleRuntime.autoNear(ctx) }.getOrDefault(true)
         val autoFar = runCatching { com.qinl.car.pub.wui.BleRuntime.autoFar(ctx) }.getOrDefault(true)
-        // ★ 3.23.9：这颗已并入「媒体抑制·上锁」，诊断包必须读同一份真值，
-        //   否则包里写「临时下车=关」而实际拦着锁，排查时必然被误导。
-        val tempPark = runCatching { com.qinl.car.pub.MediaBtProbe.suppressLock() }.getOrDefault(false)
-
         row("靠近自动解锁", onOff(autoNear),
             "开 = 判定“人走近了”就自动发解锁。关掉后波形照画、只显示不控车（排查时建议关掉，避免它真的动车）。")
         row("离开自动锁车", onOff(autoFar),
             "开 = 判定“人走远了”就自动熄火/关窗/锁车（按下面的联动步骤）。关掉后不会自动锁。")
-        row("媒体抑制·上锁", onOff(tempPark),
-            "选中 = 连着车机音频时**不自动锁车**（原「临时下车」并入此键，3.23.9 起卡片那颗按钮也切这里）。★ 只拦锁车方向，走近照样解锁。")
         // ★★★ 3.16.70：不再有「常连模式」开关（已固定纯直连），导出里如实写连接方式，
         //   免得排查时看到"常连=开/关"还以为能切。
         row("连接方式", "纯直连（固定）",
             "App 直接连车机蓝牙并完成认证，用连接态信号强度判走近 / 离开；控车与车况都走这一条连接。" +
                 "广播扫描只在**未绑定车机地址**时用于认车，绑定后整条停掉。")
-        run {
-            val u = runCatching { MediaBtProbe.suppressUnlock() }.getOrDefault(false)
-            val l = runCatching { MediaBtProbe.suppressLock() }.getOrDefault(false)
-            val sel = buildList {
-                if (u) add("解锁")
-                if (l) add("上锁")
-            }.joinToString("+").ifEmpty { "关" }
-            row("媒体抑制", sel,
-                "两颗选择按钮（可多选）：解锁 = 车机蓝牙连着时不自动解锁；上锁 = 连着时不自动锁车；" +
-                    "两颗全选时额外「停止采样」。判据只有**连接状态**（绑定的那台车机连没连），" +
-                    "不分媒体音频/通话音频、不看信号；没绑定车机蓝牙则空转。" +
-                    "★ 3.22.16 起「通话」那颗已删除。")
-        }
 
         // ★ 3.21.81：「启动/熄火突然不试蓝牙了」必须能在这张表里一眼看到原因
         run {
             val seen3d = runCatching { com.qinl.car.pub.wui.BleRuntime.cond3dSeen(ctx) }.getOrDefault(false)
+            val dkLive = runCatching { com.qinl.car.pub.CarStateGate.dkLiveSeen() }.getOrDefault(false)
             val su = runCatching { com.qinl.car.pub.wui.BleRuntime.bleStartUnsupported(ctx) }.getOrDefault(false)
             val of = runCatching { com.qinl.car.pub.wui.BleRuntime.bleOffUnsupported(ctx) }.getOrDefault(false)
-            row("启动/熄火自学", "见过0x3D=${if (seen3d) 1 else 0}｜不支持蓝牙启动=${if (su) 1 else 0}｜不支持蓝牙熄火=${if (of) 1 else 0}",
-                "见过 0x3D = 新车机认码 ⇒ 永不参与学习（学习分支第一行就退出）。" +
+            row("启动/熄火自学",
+                "新车机=${if (seen3d || dkLive) 1 else 0}（见过0x3D=${if (seen3d) 1 else 0}" +
+                    " 见过DK订阅帧=${if (dkLive) 1 else 0}）｜不支持蓝牙启动=${if (su) 1 else 0}" +
+                    "｜不支持蓝牙熄火=${if (of) 1 else 0}",
+                "新车机 = 见过 0x3D 或见过 DK 专属订阅帧（0x32/0x36）⇒ 永不参与学习（学习分支第一行就退出）。" +
+                    "★ 3.26.51：订阅时代 DK 基本不再推 0x3D，见过标记补订阅帧口径（否则 DK 丢帧会被误学「不支持」）。" +
                     "「不支持」= 连续 3 次「写出去了但车机无回执、且动作前车况未达成」，之后该动作直接走云端、不再试蓝牙；" +
                     "蓝牙成功一次会自动清零并撤销。换车/换钥匙会重新学（resetPowerLearn）。")
         }
@@ -469,6 +625,45 @@ object DiagExport {
                     (if (on) "正在停扫" else "照常扫描"),
                 "连上 WiFi 且信号不弱于门槛才停后台扫描（省电）——两套门槛各管各的：「任意名字」用全局门槛（蓝牙页开关下面那个输入框），「名单」用每条场景自己的门槛；迟滞都是 5dB。名单模式需定位权限，任意模式不需要。WiFi 边缘（还连着但信号已弱）不停 —— 那通常是人正往车那边走，停了会让自动解锁整段失效。")
             if (st.wifiVerdict.isNotEmpty()) sb.appendLine("  · 判定 = ${st.wifiVerdict}")
+            /* ★★★ 3.26.88（用户 2026-11-27「各种停止采集 详细检查」）：
+               **导出补上总开关 / 充电停采 / 当前停采原因。**
+
+               旧版这一整块只有 WiFi 一条 —— 用户报「充电不停止采集」时，
+               导出包里根本没有「充电停采开关」的值，也没写「此刻是不是插着电」，
+               只能靠猜是开关没开、判据失效，还是服务被别的入口拉起来了。
+               三行补上，「停没停、因为什么停、为什么没停」一眼可判。 */
+            row(
+                "后台采集总开关",
+                if (st.userPauseOn(ctx)) "已关闭（后台全部停止）" else "已开启",
+                "桌面卡/设置页那颗「开采集 / 关采集」。关掉 = 服务真停、长连接断开、看门狗拉起也立刻退出（3.26.88 起 onCreate 早退还会顺手清残留直连与传感器）。"
+            )
+            row(
+                "充电时停止采集",
+                if (st.chargePauseOn(ctx)) "已开启" else "已关闭（充电也照常采集）",
+                "开启后：插着充电器就停采，拔掉立即恢复。判的是「线插着没有」（EXTRA_PLUGGED），不是「电池此刻在不在进电」—— 快充涓流阶段后者会短暂变 false。"
+            )
+            row(
+                "此刻电源 / 是否因此停采",
+                "插着=${if (st.isPlugged(ctx)) "是" else "否"}" +
+                    " ｜ 充电停采=${if (st.chargePauseActive(ctx)) "生效中" else "未生效"}",
+                "两个值都拆开写：开关开着但「插着=否」说明系统没读到电源状态；两边都是「是/生效中」却还在采集，就是停采链路（AutoPause/服务）没跑。"
+            )
+            val stopCode = runCatching { com.qinl.car.pub.AutoPause.stopReasonCode(ctx) }.getOrDefault("")
+            row(
+                "当前停采原因",
+                if (stopCode.isEmpty()) "没在停（正在采集）" else stopCode,
+                "manual=总开关关 ｜ charge=充电中 ｜ wifi=WiFi 信号够 ｜ sched=定时时段。空 = 三条都不成立。"
+            )
+        }
+        /* ★★★ 3.26.92：**被动帧台账** —— 车机主动推了哪些类型、各多少帧、最后一帧长什么样。
+           旧版对不认识的类型只打一行「（忽略）」就丢，于是「这台车报不报后备箱 / 门位在哪条帧」
+           只能靠改代码去试。台账只收已到的帧、不订阅任何东西，标定页的数据源就是按它列的。 */
+        runCatching {
+            val lines = com.qinl.car.pub.PassiveFrameBook.detailLines()
+            if (lines.isNotEmpty()) {
+                sb.appendLine()
+                lines.forEach { sb.appendLine(it) }
+            }
         }
         sb.appendLine()
         sb.appendLine("【锁车联动步骤】（锁车指令必发，下面这些是附加动作）")

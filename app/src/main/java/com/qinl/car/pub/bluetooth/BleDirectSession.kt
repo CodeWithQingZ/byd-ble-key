@@ -16,9 +16,11 @@ import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
 import com.byd.ble.channel.CarConditionStatus
 import com.qinl.car.pub.AdvancedConfig
 import com.qinl.car.pub.AppLog
+import com.qinl.car.pub.CabinCalib
 import com.qinl.car.pub.CarStateGate
 import com.qinl.car.pub.CredentialManager
 import com.qinl.car.pub.SimHooks
+import com.qinl.car.pub.SubTestBus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -647,6 +649,23 @@ object BleDirectSession {
     @Volatile private var discoverRetry = 0
 
     /**
+     * ★★★ 3.26.94（工单 QL-20261127-002）：**本次连接是否已经处理过一张成功的服务表**。
+     *
+     * 3.26.41 的 nudge 会在「连上 1.2s 没回调」时补发一次 `discoverServices()`。
+     * 车机随后会把**两个请求各回一次** —— 同一条连接上 [onServicesDiscovered] 来两次。
+     * 第一次正常选服务并写 CCCD；第二次进来时 `mDeviceBusy` 还被那笔 descriptor write
+     * 占着，`writeDescriptor` 必然返回 false ⇒ 被误判成「ATT 层不可用」⇒ 立刻 closeGatt，
+     * 而那次 CCCD 写还在途 ⇒ 服务表提交被打断 ⇒ 下一条连接 status=0 但**服务表为空**。
+     *
+     * 现场（08:21:51 / 08:22:03 各一次）：两次之后必然跟一条
+     * `✗ 服务表里没有车控服务（status=0）｜服务发现已连续 2 轮失败`。
+     *
+     * 复位点：STATE_CONNECTED（新连接）与 [resetLinkState]（销毁客户端）。
+     * status≠0 的失败重发路径**不走**这个判据 —— 它需要每次回调都被处理。
+     */
+    @Volatile private var discoveryHandled = false
+
+    /**
      * ★★★ 3.20.84：**跨连接的「服务发现连续失败轮数」**（本连接内的重发次数是 [discoverRetry]）。
      *
      * 清零点只有三类：成功拉到服务表（[onServicesDiscovered] 里 pickService 非空之后）、
@@ -670,6 +689,9 @@ object BleDirectSession {
     /** ★★★ 3.20.85（③）：连上后未进 LIVE 的强制重建看门狗任务（同一时刻至多一个）。 */
     private var liveWatchdogTask: Runnable? = null
 
+    /** ★★★ 3.26.41：服务发现 nudge 任务（连上后 1.2s 无 onServicesDiscovered 回调 → 免费重发一次）。 */
+    private var discoveryNudgeTask: Runnable? = null
+
     /**
      * ★★★ 3.20.85：**开关 —— ③ 看门狗是否启用**（AdvancedConfig `ble.liveWatchdog`，默认开）。
      * 先落开关再谈行为：现场要回退旧行为时把它置 0 即可，不用换包。
@@ -687,6 +709,17 @@ object BleDirectSession {
 
     @Volatile var phase: Phase = Phase.IDLE
         private set
+
+    /**
+     * ★★★ 3.26.81（工单 QL-20261126-002 / diag-20261126-132627、QL-20261126-194057）：
+     * **当前 phase 的起始时刻** —— 绝对超时兜底用。
+     *
+     * 为什么必须单独记：三道看门狗（CONNECT_HANG 32s / LIVE 5s / AUTH 2.5s）全是
+     * `Handler.postDelayed`。息屏 + 进程被冻时 Handler 不执行；醒来后链路仍停在
+     * CONNECTING，三道看门狗没有一个会补跑 ⇒ 现场「保持 1902s / 2124s 未认证」。
+     * 这里只记时刻（毫秒级），由服务心跳（AlarmManager，冻醒后必到）来问「卡了多久」。
+     */
+    @Volatile private var phaseSinceAt: Long = 0L
 
     /**
      * ★★★ 3.16.77：**让路截止时刻** —— 这段时间内不重连、也不承认自己 LIVE。
@@ -759,6 +792,27 @@ object BleDirectSession {
 
     /** 本兜底累计补发帧数（每连接清零，只用于日志）。 */
     @Volatile private var idleKaCount: Int = 0
+
+    // ── ★★★ 3.26.02：区分「查询的否定应答」与「车机主动拒会话」──────────────
+    //
+    // 病根（diag-20261123-084125，PLATE_0033）：
+    //   `op=0x01 车况查询` 的应答是 `A5 5A 2B D8 60` —— **0x2B 就是通用应答的命令字**，
+    //   而 [CODE_AUTH_RESULT] 的兜底值也恰好是 0x2B（`getBtResponseCodeNewBtKeyAuth()`）。
+    //   于是这条"我不支持这条查询"的应答被 [onAuthResultLive] 当成"车机会话作废"，
+    //   每 7.5 秒的空闲保活都触发一次重认证 ⇒ **10 秒自杀循环**：
+    //     08:37:23 / :34 / :44 / :54 … 连续 24 次「✓✓ 认证通过」，横跨 4 分钟。
+    //   后果：链路每 10 秒重建 2~3 秒 ⇒ 断断续续；连接态 RSSI 永远测在刚重连的
+    //   协商期 ⇒ 恒 -75~-84；认证期 3 秒无帧恰好压在 FRAME_GAP_MAX_MS(3000) 上
+    //   ⇒ 每帧都被判"空窗后首帧" ⇒ 净化链作废 24 次、栅格永远闭合不了。
+    //
+    // 口径：**只有"我方刚发过车况查询"这个窗口内的 0x2B，才当查询应答**；
+    //   窗口外收到的 0x2B 仍是 3.20.33 那条真铁证（LIVE 期车机主动推 `2B D8 60`），照旧判拒绝。
+
+    /** 我方最近一次发出 `op=0x01 车况查询` 的时刻（0 = 本条连接还没发过）。 */
+    @Volatile private var ccrSentAt: Long = 0L
+
+    /** 查询应答的认定窗口。3s 覆盖一次 ATT 往返（实测 <200ms，留足车机慢回）。 */
+    private val CCR_REPLY_QUIET_MS = 3_000L
 
     // ── ★★★ 3.20.24：探针心跳（用户 2026-10-26「探针打印不能影响用户」）──────
     //
@@ -1314,6 +1368,20 @@ object BleDirectSession {
     fun ctrlAckSince(t0: Long): Boolean = lastCtrlAckAt > t0
 
     /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.38：掐链丢失的微动指令补发登记。
+
+       现场（DK 包 20261124-160215 · 16:00:51）：微动 0x07 写入 11ms 后车机掐链
+       status=19 → 回执超时判「未执行」→ 原逻辑「链路不在 LIVE → 不补发，等下一次动作」
+       ⇒ 锁车永久丢失（16:00:56 的 0x32 实证锁态=已解锁）。
+
+       机制：解锁(0x05)/锁车(0x07) 是幂等动作 ⇒ [onPostConfirmMiss] 在链路不在 LIVE 时
+       登记 [pendingResendCmd]（120 秒时效），认证恢复 LIVE 后 [flushPendingResend]
+       立即补发。其它 cmd（熄火/空调/关窗）不登记 —— 联动链有自己的复核补发。
+       ══════════════════════════════════════════════════════════════════════ */
+    @Volatile private var pendingResendCmd: Int = -1
+    @Volatile private var pendingResendAt: Long = 0L
+
+    /* ══════════════════════════════════════════════════════════════════════
        ★★★ 3.23.93（用户 2026-11-16 诊断包 diag-20261115-143346）
 
        ## 现场：联动链里锁车帧 3 次重试全被栈拒收
@@ -1572,11 +1640,16 @@ object BleDirectSession {
     }
 
     /**
-     * ★★★ 3.24.42（用户 2026-11-19「蓝牙长连接未就绪（连接中…）· 6.1s」）：
-     *   手动指令等认证的**安全绳**：正常靠 [awaitLiveForSend] 里的状态退出，
-     *   这个上限只防"状态一直不落地"的极端情况（静默保持本身 6 轮 ≈ 30s）。
+     * 手动指令在「链路正在握手」时，等这一轮跑完的短窗口。
+     *
+     * ★★★ 3.26.84（用户 2026-11-27「蓝牙有没有认证、有没有数据，我们现在不是能明确知道嘛，
+     *   为什么还要试」）：
+     *   调用方 [com.qinl.car.pub.bluetooth.BydBleSignClient.executeSignedCommand] 已经按
+     *   [isLive] / [isHandshaking] 分好流 —— 只有**正在握手**才会走到这里等，
+     *   IDLE / 退避 / 让路一律直接转云端，0 等待。
+     *   1.5s 是"这一轮握手跑完"的量级；跑不完就说明这条链一时半会好不了，云端更快。
      */
-    private const val MANUAL_AUTH_WAIT_MAX_MS = 45_000L
+    private const val MANUAL_AUTH_WAIT_MAX_MS = 1_500L
 
     /**
      * 已认证、可以直发控车帧（= 官方 `channelNote()` 里的「蓝牙控车就绪（已认证）」）。
@@ -1590,6 +1663,72 @@ object BleDirectSession {
 
     /** 链路活着（连上即可，不要求已认证）—— 用于「人车是否在同一范围」判定。 */
     fun isConnected(): Boolean = enabled && phase != Phase.IDLE && phase != Phase.WAIT_RETRY && phase != Phase.CONNECTING && System.currentTimeMillis() >= pausedUntil
+
+    /**
+     * ★★★ 3.26.84（用户 2026-11-27「蓝牙有没有认证、有没有数据，我们现在不是能明确知道嘛，
+     *   为什么还要试」）：
+     *   **这一轮正在握手/认证**（还没 LIVE，但链路在往前跑）。
+     *
+     *   用途只有一处：手动控车分流 ——
+     *     · [isLive]            ⇒ 已认证，直接写帧（0 等待）
+     *     · [isHandshaking]     ⇒ 正在握手，给「这一轮跑完」的短窗口
+     *     · 两者都不是（IDLE / 退避 / 让路 / 车不在）⇒ **立刻走云端，不再陪它耗**
+     *   这就是"看状态决定"，不是"先试一次再说"。
+     */
+    fun isHandshaking(): Boolean {
+        if (!enabled || btOff) return false
+        if (System.currentTimeMillis() < pausedUntil) return false
+        return phase == Phase.CONNECTING || phase == Phase.DISCOVERING || phase == Phase.AUTHING
+    }
+
+    /**
+     * ★★★ 3.26.81（QL-20261126-002 / diag-20261126-132627：`保持 2124s｜未认证掉线`）：
+     * **这条链路在当前「连接/发现/认证」阶段卡了多久**（毫秒）。0 = 没卡 / 不该管。
+     *
+     * 只对 CONNECTING / DISCOVERING / AUTHING 计时：
+     *   · WAIT_RETRY 是正常退避（盲连最长一档 120s），不能算卡死；
+     *   · LIVE / IDLE 不管；
+     *   · [isYielding] 让路期不管 —— 那是主动不连。
+     *
+     * 存在的理由：三道 Handler 看门狗（32s / 5s / 2.5s）在息屏冻结期间一个都跑不到，
+     * 醒来后链路仍停在 CONNECTING，没有任何绝对时间判据再检查它。
+     */
+    fun stuckPhaseMs(): Long {
+        if (!enabled) return 0L
+        if (isYielding()) return 0L
+        when (phase) {
+            Phase.CONNECTING, Phase.DISCOVERING, Phase.AUTHING -> {}
+            else -> return 0L
+        }
+        val at = phaseSinceAt
+        if (at <= 0L) return 0L
+        return (System.currentTimeMillis() - at).coerceAtLeast(0L)
+    }
+
+    /**
+     * ★★★ 3.26.81：绝对超时兜底 —— 卡够 [minMs] 就销毁重建。
+     *
+     * 只动 GATT（与 [armLiveWatchdog] 到点走同一出口），不碰锁位/车况/微动任何判定。
+     * 返回一句人话；空串 = 没动手。调用方负责补「车就在附近」这个前提 ——
+     * 车不在附近时 CONNECTING 是正常盲连，不能因为等不到就反复重建。
+     */
+    fun forceRebuildIfStuck(minMs: Long): String {
+        val stuck = stuckPhaseMs()
+        if (stuck <= 0L || stuck < minMs) return ""
+        val p = phase
+        AppLog.add(
+            "[直连] ⏱ 绝对超时兜底：phase=$p 已持续 ${stuck / 1000}s ≥ ${minMs / 1000}s" +
+                "（息屏/冻结期间三道 Handler 看门狗没跑到）→ 强制销毁重建干净客户端"
+        )
+        closeGatt()
+        /* 显式落到 WAIT_RETRY：closeGatt 不动 phase，若停在 CONNECTING，
+           [inFlight] 会让 scheduleReconnect 跳过这次置位 ⇒ phaseSinceAt 不刷新，
+           下一次心跳又判「还是 4 分钟前那一刻」→ 每 3 分钟重复重建。
+           置成 WAIT_RETRY 后再重连，计时从新一轮建连重新起算。 */
+        if (phase != Phase.LIVE) setPhase(Phase.WAIT_RETRY)
+        scheduleReconnect()
+        return "phase=$p 持续 ${stuck / 1000}s"
+    }
 
     /**
      * ★★★ 3.20.82：**会话是否被 start() 拉起** —— 界面三态判定的前提。
@@ -2125,7 +2264,7 @@ object BleDirectSession {
         if (!enabled) return
         val wasLive = phase == Phase.LIVE
         pausedUntil = System.currentTimeMillis() + pauseMs
-        stopPoll(); stopAlive(); stopCcrPoll()
+        stopPoll(); stopAlive(); stopCcrPoll(); stopStateSub()
         handler.removeCallbacks(reconnectFire)
         setPhase(Phase.IDLE)
         closeGatt()
@@ -2172,6 +2311,27 @@ object BleDirectSession {
         if (enabled) return
         val c = ctx.applicationContext
         appCtx = c
+        /* ★★★ 3.26.88（用户 2026-11-27「各种停止采集……要么不停止」）：
+           **停采硬闸，唯一收口。**
+
+           旧版只有 [BleScanService.enterIdleMode] / onDestroy 会调 [stop]，而「把直连拉起来」
+           的入口有六七个（服务心跳、自愈看门狗、拉门上电、写帧补发、界面……）。
+           停采期间任何一个入口跑一次 [ensureStarted] 就能把 GATT 重新建起来 ——
+           服务明明在休眠，车况帧却还在流，用户看到的就是「停了还在采」。
+
+           闸放在这里而不是每个调用点：所有入口最终都走 start()，一处收口不会漏。
+           ⚠ 恢复路径不受影响：[AutoPause.sync] 先落盘 want=false 再 exitIdle → 此刻
+             [AutoPause.active] 已经是 false。 */
+        try {
+            if (com.qinl.car.pub.AutoPause.active(c)) {
+                AppLog.add(
+                    "[直连] 停采中（${com.qinl.car.pub.AutoPause.stopReasonCode(c)}）→ " +
+                        "拒绝建立连接（停采期间任何入口都不许拉起直连）"
+                )
+                return
+            }
+        } catch (_: Throwable) {
+        }
         val m = runCatching {
             CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim()
         }.getOrDefault("")
@@ -2225,7 +2385,7 @@ object BleDirectSession {
         if (!enabled) return
         enabled = false
         setPhase(Phase.IDLE)
-        stopPoll(); stopAlive(); stopCcrPoll()
+        stopPoll(); stopAlive(); stopCcrPoll(); stopStateSub()
         handler.removeCallbacksAndMessages(null)
         pendingOpen = null          // ★ 3.21.52：延迟建连队列一并作废（removeCallbacksAndMessages 已撤，这里清标记）
         zeroStreak = 0
@@ -2385,7 +2545,12 @@ object BleDirectSession {
                     )
             )
             // ★ 3.20.75 补丁：控车帧走可重试路径（写通道空闲门 + write=false 重试）
-            writeFrame(fr, "控车帧", retryable = true)
+            val wroteSync = writeFrame(fr, "控车帧", retryable = true)
+            /* ★★★ 3.26.39：同 [sendCommandNoWait] —— 等回执版锁车帧**写成功**也翻解锁方向
+               （sendCommand 用于手动按钮等需要回执的场景）。 */
+            if (wroteSync && (cmdCode and 0xFF) == 0x07) {
+                try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockSent() } catch (_: Throwable) {}
+            }
             // ★★★ 3.16.84（用户：「只要把蓝牙锁车控制到3秒内就行」）：
             //   回执等待上限改为调用方传入（联动链按 3 秒总预算分配），默认仍是 8 秒。
             val waitMs = timeoutMs.coerceIn(300L, CMD_TIMEOUT_MS)
@@ -2458,13 +2623,61 @@ object BleDirectSession {
      * @param gapMs 帧间隔。NO_RESPONSE 没有链路层确认，背靠背连写实测会丢帧，
      *              所以这里必须留出车机处理时间（默认 [SEND_GAP_MS]）。
      */
+    /**
+     * ★★★ 3.26.56（用户 2026-11-25「发空帧这个方案作废了」）：
+     * **自造明文 12B 测试帧**（只服务测试页「发空帧」按钮）—— 裸写 12 字节
+     * `e5 10 <counter_BE16> ff×8`，**不过 5b b5 密封**。
+     *
+     * 出处：鸿蒙侧自拼普通车控帧（对照实测）。与密封车控帧（[sendCommandNoWait] 走的
+     * `buildCtrlFrame` → `e5 10 counter ff×8` + CMAC + AES + 5b b5 外壳）的差异：
+     *   · 明文 12B 直接上特征值 —— 无 CMAC、无加密、无外壳；
+     *   · 参数位是 ff 垃圾 —— 车机解不出合法方向动作，**物理上不可能动车**，
+     *     也不触发熄火报警。
+     *
+     * ★ 双端实测结论（diag-082846 空帧 14 发 0 回执 0 反应 + 鸿蒙对照同样静默丢弃）：
+     *   **车机根本不收明文裸帧，这帧点不亮通道** —— 3.26.54~55 曾把它当方案二点亮帧，
+     *   3.26.56 回退：方案二恢复密封 0x10，本函数降级为纯测试原语，不再参与微动链路。
+     *
+     * counter 用独立序列（不复用 [nextCtrlCounter]，避免打乱密封帧的计数节奏）。
+     * cmdBusy 与密封控车帧互斥（同一条特征值，防交错写）。
+     */
+    private val rawLightCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    suspend fun sendSelfBuiltLightFrame(): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isLive()) {
+            return@withContext Result.failure(IllegalStateException("直连未就绪（$phase）"))
+        }
+        if (!cmdBusy.compareAndSet(false, true)) {
+            return@withContext Result.failure(IllegalStateException("上一条控车指令还在写帧，稍后再发"))
+        }
+        try {
+            val n = rawLightCounter.incrementAndGet() and 0xFFFF
+            val fr = ByteArray(12)
+            fr[0] = 0xE5.toByte()
+            fr[1] = 0x10
+            fr[2] = ((n ushr 8) and 0xFF).toByte()
+            fr[3] = (n and 0xFF).toByte()
+            for (i in 4 until 12) fr[i] = 0xFF.toByte()
+            AppLog.add(
+                "[直连] → 自造点亮帧(明文未密封) counter=%d 12B=%s".format(
+                    n, fr.joinToString("") { "%02x".format(it) })
+            )
+            val ok = writeFrame(fr, "自造点亮帧(明文12B)", retryable = true)
+            if (ok) Result.success(Unit)
+            else Result.failure(Exception("自造点亮帧没写出去（重试 $WRITE_RETRY_MAX 次仍失败）"))
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            cmdBusy.set(false)
+        }
+    }
+
     suspend fun sendCommandNoWait(
         cmdCode: Int,
         gapMs: Long = SEND_GAP_MS,
         confirm: Boolean = true,
         payload8: ByteArray? = null,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        /* ★★★ sim 虚拟写帧（模拟器巡检专用，见 [SimHooks]）：0=真实；1=假成功；2=假失败。
+    ): Result<Unit> = withContext(Dispatchers.IO) {        /* ★★★ sim 虚拟写帧（模拟器巡检专用，见 [SimHooks]）：0=真实；1=假成功；2=假失败。
            放在 isLive 之前 —— 模拟器上长连接永远起不来，不 here 直接拦死的话
            解锁/锁车/上电整条执行链（含 onUnlockSent 的 isCtrlBusy 等待）都到不了。
            cmdBusy 照常 compareAndSet → finally 释放 ⇒ busy 碰撞/等待照常发生。 */
@@ -2515,6 +2728,12 @@ object BleDirectSession {
                     Exception("控制帧没写出去（重试 ${WRITE_RETRY_MAX} 次仍失败·链路/通道已失效）")
                 )
             }
+            /* ★★★ 3.26.39（用户老钥匙方向状态机）：**App 任一途径发出过锁车指令**
+               ⇒ 下次微动 = 解锁方向。挂在这里（写帧成功即算发出）= 所有蓝牙锁车
+               （微动直锁 / 联动链 / 手动按钮 / 卡片）都覆盖，与发送来源无关。 */
+            if ((cmdCode and 0xFF) == 0x07) {
+                try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockSent() } catch (_: Throwable) {}
+            }
             // ★★★ 3.21.48：写成功之后挂一个**后台**观察窗（不阻塞、不改返回、不动首发时序）。
             //   正常路径：这里只是起一个协程，`delay(gapMs)` 照旧 ⇒ 调用方耗时零变化。
             //   失败路径：1.2s 无回执 → onPostConfirmMiss → 自学习 + 补发。
@@ -2562,10 +2781,27 @@ object BleDirectSession {
             // 第一级：等 0x24 控车回执（老钥匙 + DK 都有，百毫秒级到达）
             var r = withTimeoutOrNull(POST_CONFIRM_MS) { d.await() }
             var via = "回执"
-            // 第二级：回执没来 ⇒ 等车机主动推的 0x3D（DK 有效；老钥匙必然空转）
+            // 第二级：回执没来 ⇒ 轮询**实时锁位**（0x32 1~2Hz 连推，锁位翻转 = 真的执行了）。
+            //   ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了」）：原来第二级是死等 0x3D 佐证
+            //   complete deferred —— 订阅时代 0x3D 基本不推，这 1.8s 纯空转，
+            //   「锁车/解锁到底执行没执行」全靠重认证+补发兜底。现在直接问 0x32：
+            //   锁位吻合预期（cmd=0x07 要已锁 / 0x05 要未锁）⇒ 立刻判执行成功。
+            //   since 用 [confirmAt]（布防时刻）—— 锁位帧必须晚于发帧，防旧帧冒充。
+            //   0x3D 佐证（onCarCondition 内 complete deferred）保留，与轮询并行竞争。
             if (r == null && confirmDeferred === d) {
-                r = withTimeoutOrNull(CONFIRM_3D_EXTRA_MS) { d.await() }
-                via = "车况帧"
+                val wantLocked = (confirmCmd == 0x07)
+                val t2 = System.currentTimeMillis()
+                while (System.currentTimeMillis() - t2 < CONFIRM_3D_EXTRA_MS) {
+                    val lk = try { CarStateGate.lockLiveSince(confirmAt, 6_000L) } catch (_: Throwable) { null }
+                    if (lk != null && lk == wantLocked) {
+                        r = 1
+                        via = "实时锁位"
+                        break
+                    }
+                    if (confirmDeferred !== d) break           // 被新控车顶掉
+                    if (d.isCompleted) { r = d.await(); via = "车况帧"; break }   // 0x3D 佐证先到
+                    delay(150)
+                }
             }
             // 期间又发了新控车 ⇒ 本次观察作废（新控车会自己重新挂窗，不能两个都去补救）
             if (confirmDeferred !== d) {
@@ -2629,7 +2865,16 @@ object BleDirectSession {
                 .format(System.currentTimeMillis() - t0, cmd)
         )
         if (!enabled || phase != Phase.LIVE) {
-            AppLog.add("[直连]   链路不在 LIVE（$phase）→ 不补发，等重连后的下一次动作")
+            /* ★★★ 3.26.38：解锁/锁车登记补发 —— 16:00:51 那次 0x07 就是死在这一行。
+               原来这里直接 return（「等重连后的下一次动作」），车机掐链吞掉的锁车再也没人管。
+               现在 0x05/0x07（幂等）登记 [pendingResendCmd]，认证恢复 LIVE 后立即补发。 */
+            if (enabled && (cmd == 0x05 || cmd == 0x07)) {
+                pendingResendCmd = cmd
+                pendingResendAt = System.currentTimeMillis()
+                AppLog.add("[直连] ⚡ 掐链丢失的 0x%02x 已登记 → 认证恢复后立即补发（120s 时效）".format(cmd))
+            } else {
+                AppLog.add("[直连]   链路不在 LIVE（$phase）→ 不补发，等重连后的下一次动作")
+            }
             return
         }
         /* ★ 3.22.01：主动拉车况这件事收敛到 CarActionRunner.scheduleVerify 一处做，
@@ -2688,6 +2933,37 @@ object BleDirectSession {
     }
 
     /**
+     * ★★★ 3.26.38：认证恢复 LIVE 后立即补发掐链丢失的微动指令。
+     *
+     * 调用点：[setPhase] 进 LIVE（认证回调线程）→ postScope.launch 落 IO。
+     * `confirm = false` 不挂事后确认窗 —— 补发若再被掐链，不能走
+     * 「miss → 登记 → LIVE → 补发」的循环（那是无底洞）；补发后交给上层台账/复核兜底。
+     */
+    private fun flushPendingResend() {
+        val cmd = pendingResendCmd
+        if (cmd <= 0) return
+        if (System.currentTimeMillis() - pendingResendAt > 120_000L) {
+            pendingResendCmd = -1
+            AppLog.add("[直连] ⟲ 登记的 0x%02x 已过 120s 时效 → 丢弃不补".format(cmd))
+            return
+        }
+        pendingResendCmd = -1
+        AppLog.add("[直连] ⚡⟲ 补发掐链丢失的 cmd=0x%02x（认证已恢复 LIVE）".format(cmd))
+        postScope.launch {
+            try {
+                val r = sendCommandNoWait(cmd, 0L, confirm = false)
+                if (r.isFailure) {
+                    AppLog.add("[直连] ⟲ 补发失败：${r.exceptionOrNull()?.message}")
+                } else {
+                    AppLog.add("[直连] ⟲ 补发 0x%02x 已写出（幂等动作，不挂观察窗）".format(cmd))
+                }
+            } catch (t: Throwable) {
+                AppLog.add("[直连] ⟲ 补发异常：${t.javaClass.simpleName} ${t.message}")
+            }
+        }
+    }
+
+    /**
      * ★★★ 3.21.81（用户 2026-11-09）：启动/熄火自学习的失败信号补给。
      *
      * ## 为什么需要
@@ -2708,12 +2984,13 @@ object BleDirectSession {
      */
     private fun notePowerLearnIfUnachieved(cmd: Int, beforeOverride: Boolean? = null) {
         val c = appCtx ?: return
-        // ① 新车机（见过 0x3D）→ 永不参与
+        // ① 新车机（见过 0x3D，或见过 DK 专属订阅帧 0x32/0x36 —— 3.26.51）→ 永不参与
         //   ★ 3.23.5 复核（用户 2026-11-13）：这道闸门**是对的，不动**。
-        //   会推 0x3D 的车机本来就支持蓝牙 0x02/0x09，不存在「不认码」；
-        //   自学习只服务于**部分老钥匙车**（不推 0x3D、车机不认启动/熄火码）。
-        //   拿会推 0x3D 的车去学，只会把偶发丢帧误判成「本车不支持」。
-        if (com.qinl.car.pub.wui.BleRuntime.cond3dSeen(c)) return
+        //   会推车况的车机本来就支持蓝牙 0x02/0x09，不存在「不认码」；
+        //   自学习只服务于**部分老钥匙车**（车机不认启动/熄火码）。
+        //   ★ 3.26.51：订阅时代 DK 基本不再推 0x3D，原 cond3dSeen 判不出来 ——
+        //   只看它的话 DK 偶发丢帧会被误学「不支持蓝牙启动」。补 DK 专属订阅帧判据。
+        if (com.qinl.car.pub.wui.BleRuntime.condNewCarSeen(c)) return
 
         val action = try {
             val m = BydNativeBtBridge.getCommandCodes()
@@ -2758,9 +3035,10 @@ object BleDirectSession {
      */
     private fun notePowerLearnRejected(cmd: Int, resultCode: Int) {
         val c = appCtx ?: return
-        // 抑制门同 [notePowerLearnIfUnachieved]：会推 0x3D 的车机本来就支持 0x02/0x09，
+        // 抑制门同 [notePowerLearnIfUnachieved]：会推车况的车机本来就支持 0x02/0x09，
         // 它这里的「拒绝」多半是档位/状态不满足（比如没在 P 档），不能拿去学「本车不支持」。
-        if (com.qinl.car.pub.wui.BleRuntime.cond3dSeen(c)) return
+        // ★ 3.26.51：判据补 DK 专属订阅帧（订阅时代 DK 不再推 0x3D，见 condNewCarSeen 注释）。
+        if (com.qinl.car.pub.wui.BleRuntime.condNewCarSeen(c)) return
         val action = try {
             val m = BydNativeBtBridge.getCommandCodes()
             when (cmd) {
@@ -2780,6 +3058,25 @@ object BleDirectSession {
         } catch (_: Throwable) {}
     }
 
+    /**
+     * ★★★ 3.25.05（用户 2026-11-22「**为什么要用 0x3D？我都说了老钥匙它不支持 0x3D。
+     * 他那个车辆通讯中是有车况的呀**」）：
+     *
+     * 用户指的是 [queryCarConditionNow] 这条**主动查询**通道 ——
+     * 老钥匙车机不主动推 0x3D，但它是**会答查询的**（查询帧由原厂 so 造：
+     * `createVehicleStatusInquiryFrame`，回的就是 `CarConditionStatus`）。
+     *
+     * 为什么以前没走这条路（两个坑，必须写清，别再踩）：
+     *   ① 3.16.75 把轮询默认关了（`ble.ccrPollMs = 0`），理由是「30+ 次查询全回 0x2b」；
+     *      但那次是**定时空查**，不是「进通道之后问」；
+     *   ② 3.20.33 把认证后首查删了，理由是 DK（手表域）会话里混用 so 会话上下文
+     *      ⇒ 车机重发 AppRnd 作废本会话（PLATE_0004 实证）。
+     *      **那条伤害只发生在 DK / 手表域**，老钥匙（authProto=0）本来就走 so 语义。
+     *
+     * ⇒ 本方法就是给「点亮后问一次车况」用的门槛：**只放行老钥匙**。
+     */
+    fun isLegacyKeyNow(): Boolean = !authUsesNewKey
+
     /** 立刻发一次车况查询（仅 LIVE 态有效）。 */
     fun queryCarConditionNow(why: String = "定时") {
         if (!isLive()) return
@@ -2791,6 +3088,9 @@ object BleDirectSession {
                 return
             }
             AppLog.add("[直连] → 车况查询（$why）op=0x%02x %dB".format(op.toInt() and 0xFF, fr.size))
+            /* ★★★ 3.26.02：记下发出时刻 —— [onAuthResultLive] 靠它把"这条查询的否定应答"
+               和"车机主动拒会话"分开（两者都是 `2B D8 60`，见 [ccrSentAt] 的说明）。 */
+            ccrSentAt = System.currentTimeMillis()
             writeFrame(fr, "车况查询帧")
         } catch (t: Throwable) {
             AppLog.add("[直连] ⚠ 车况查询异常（$why）：${t.javaClass.simpleName}: ${t.message}")
@@ -2798,9 +3098,288 @@ object BleDirectSession {
     }
 
     // ══════════════════════════════════════════════════════════════════════
-    // 连接管理
+    // ★★★ 3.26.21 订阅测试页原语（[com.qinl.car.pub.SubTestActivity] 专用）
+    //
+    // **与正式订阅状态机完全隔离** —— 这是本节的唯一设计目标：
+    //   · 不写 [stateSubFrameSentAt] / [stateSubLastType] ⇒ 车机回 `2B D8 60` 时
+    //     [onAuthResultLive] 不会把它归因到测试帧上，正式订阅不会被 `stateSubBlocked` 掐死；
+    //   · 不碰 [stateSubBlocked] / [stateSubExtraVeto] ⇒ 测试页乱点也不会污染方案②/③；
+    //   · 不写 [ccrSentAt] ⇒ 测试页问车况不会让正式链路的查询应答归因错位。
+    //   · 不发云端：本节只碰 gatt / so 构造，一个 WatchApi / CloudCmdQueue 都不引用。
     // ══════════════════════════════════════════════════════════════════════
 
+    /**
+     * 测试页链路状态（一行字，直接贴界面）。
+     *
+     * 为什么要有这个：界面上必须能一眼看出「到底是没连上，还是连上了车机不认帧」——
+     * 否则所有失败长得一模一样（都是 0 帧）。
+     */
+    fun subTestStatus(): String {
+        val ph = when (phase) {
+            Phase.IDLE -> "未连接"
+            Phase.CONNECTING -> "连接中"
+            Phase.DISCOVERING -> "找服务"
+            Phase.AUTHING -> "认证中"
+            Phase.LIVE -> "LIVE"
+            Phase.WAIT_RETRY -> "等重试"
+        }
+        val dk = sessionDkHex()
+        val car = authSession?.carRnd8
+        val app8 = authSession?.appRnd8
+        return "链路：$ph｜isLive=${isLive()}｜" +
+            (if (authUsesNewKey) "新钥匙(DK·自密封)" else "老钥匙(so 语义)") +
+            "｜carRnd=${if (car == null) "缺" else "${car.size}B"}" +
+            "｜appRnd=${if (app8 == null) "缺" else "${app8.size}B"}" +
+            "｜dk=${if (dk.isEmpty()) "缺" else "${dk.length}字符"}"
+    }
+
+    /**
+     * 订阅 / 退订一条类型（测试用，`on=true` 订阅、`false` 退订）。
+     *
+     * DATA12 = `d2 <on?01:00> <interval> <type> 00 ff ff ff ff ff ff ff`
+     * —— 原厂订阅帧的逐字节同构形态
+     * （订阅/退订只在帧头一个字节的 01/00，格式完全一致）。
+     *
+     * ⚠ **不能走 native**：`newKey`（DK / 手表域）会话里
+     * `createNTAutoTCPStateUploadFrame` 直接返回 null（实测确认），
+     * 只能用本会话 dk+carRnd+appRnd 自己密封。
+     */
+    fun subTestSend(type: Int, interval: Int, on: Boolean): Boolean {
+        val t0 = System.currentTimeMillis()
+        return try {
+            /* ★★★ 3.26.36：老钥匙（PWD）会话 → so 老钥匙族密封（so 有会话，fallback 同款）。
+               0x23=createAutoStateUploadFrame、0x28=createAutoTCPStateUploadFrame；
+               0x32/0x36 无 so 老钥匙版帧函数，暂不支持。 */
+            if (!authUsesNewKey) {
+                val fr = when (type) {
+                    0x23 -> BtJniUtils.createAutoStateUploadFrame(on, interval)
+                    0x28 -> BtJniUtils.createAutoTCPStateUploadFrame(on, interval)
+                    else -> null
+                }
+                if (fr == null || fr.isEmpty()) {
+                    SubTestBus.note(
+                        "✗ 0x%02X 发不出去：so 老钥匙帧返回空（0x32/0x36 没有 so 老钥匙版，暂不支持）".format(type)
+                    )
+                    return false
+                }
+                val ok = writeFrame(fr, "【测试·老钥匙so】%s 0x%02X interval=%d".format(if (on) "订阅" else "退订", type, interval))
+                SubTestBus.note(
+                    "%s 0x%02X %s interval=%d｜so密封帧=%dB：%s｜耗时 %dms".format(
+                        if (ok) "→ 已发" else "✗ 写帧失败", type,
+                        if (on) "订阅" else "退订", interval, fr.size, hex(fr),
+                        System.currentTimeMillis() - t0
+                    )
+                )
+                return ok
+            }
+            val car8 = authSession?.carRnd8
+            val app8 = authSession?.appRnd8
+            val dk = sessionDkHex()
+            if (car8 == null || app8 == null || dk.isEmpty()) {
+                SubTestBus.note("✗ 0x%02X 发不出去：认证会话缺 dk/carRnd/appRnd（先等链路 LIVE）".format(type))
+                return false
+            }
+            val data = ByteArray(12) { 0xFF.toByte() }
+            data[0] = 0xD2.toByte()
+            data[1] = if (on) 0x01 else 0x00
+            data[2] = (interval and 0xFF).toByte()
+            data[3] = (type and 0xFF).toByte()
+            data[4] = 0x00
+            val fr = WatchBleCrypto.buildDataFrame(dk, car8, app8, data)
+            val ok = writeFrame(fr, "【测试】%s 0x%02X interval=%d".format(if (on) "订阅" else "退订", type, interval))
+            SubTestBus.note(
+                "%s 0x%02X %s interval=%d｜明文=%s｜帧=%dB｜耗时 %dms".format(
+                    if (ok) "→ 已发" else "✗ 写帧失败", type,
+                    if (on) "订阅" else "退订", interval, hex(data), fr.size,
+                    System.currentTimeMillis() - t0
+                )
+            )
+            ok
+        } catch (t: Throwable) {
+            SubTestBus.note("✗ 0x%02X 密封异常：%s: %s".format(type, t.javaClass.simpleName, t.message))
+            false
+        }
+    }
+
+    /**
+     * 蓝牙问一次车况（测试用）。
+     *
+     * 与 [queryCarConditionNow] **同一条 so 通道**（`createVehicleStatusInquiryFrame`），
+     * 但**不写 [ccrSentAt]**：那个字段是正式链路「这条 `2B D8 60` 是查询被拒还是会话被拒」
+     * 的归因锚点，测试页不能污染它。
+     */
+    fun subTestInquiry(): Boolean {
+        return try {
+            val op = BtJniUtils.getOperationTypeCarConditionInquiry()
+            val fr = BtJniUtils.createVehicleStatusInquiryFrame(op)
+            if (fr == null || fr.isEmpty()) {
+                SubTestBus.note("✗ 车况查询帧为空（车机/so 这一侧不支持？）")
+                return false
+            }
+            val ok = writeFrame(fr, "【测试】车况查询帧")
+            SubTestBus.note(
+                "%s 车况查询 op=0x%02X｜帧=%dB｜%s｜接下来 3 秒放行 0x3D 应答（只显示原文）".format(
+                    if (ok) "→ 已发" else "✗ 写帧失败", op.toInt() and 0xFF, fr.size, hex(fr)
+                )
+            )
+            ok
+        } catch (t: Throwable) {
+            SubTestBus.note("✗ 车况查询异常：${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * 原样直写一串 hex（调试用，空格/逗号/换行都容忍）。
+     *
+     * 用途：车机认不认某条帧，最快的验证方式就是把这串字节丢出去看回什么。
+     * ⚠ 这是**唯一**会写非密封帧的入口 —— 只在测试页出现，正式链路绝不调。
+     */
+    fun subTestWriteRaw(hexStr: String): Boolean {
+        return try {
+            val clean = hexStr.replace(Regex("[^0-9a-fA-F]"), "")
+            if (clean.isEmpty() || clean.length % 2 != 0) {
+                SubTestBus.note("✗ 原始帧格式不对：需要偶数个 hex 字符（当前 ${clean.length} 个）")
+                return false
+            }
+            val fr = ByteArray(clean.length / 2) { clean.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+            val ok = writeFrame(fr, "【测试】原始帧 ${fr.size}B")
+            SubTestBus.note("%s 原始帧 %dB：%s".format(if (ok) "→ 已写" else "✗ 写帧失败", fr.size, hex(fr)))
+            ok
+        } catch (t: Throwable) {
+            SubTestBus.note("✗ 原始帧异常：${t.javaClass.simpleName}: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * ★★★ 3.26.24（用户 2026-11-24「打左方向好像不需要进入 0x40。但是这个前置条件一定是要熄火」）：
+     * **单独发左转 0x10 —— 不过 0x40，但硬性要求熄火。**
+     *
+     * 为什么加熄火门禁：0x10 是遥控行驶码。车没熄火时发它，等于对着一台活车按方向键
+     * （实测熄火态会响喇叭；非熄火态后果不可控）。所以这里**判不到熄火就一律不发**。
+     *
+     * 熄火判据（0x23 主状态，`_fz0047` 实证）：
+     *   `i2` 新能源启动 == 0 **且** `i3` 燃油启动 == 0 ⇒ 熄火。
+     *   要求 0x23 必须是 **15 秒内的新鲜帧** —— 拿几分钟前的状态判熄火等于没判。
+     *
+     * @param withEnter true = 先发 0x40 再发 0x10（老路径）；false = 只发 0x10
+     * @return 结果文本（同时写进测试页日志）
+     */
+    fun subTestTurnLeft(): String {
+        val sb = StringBuilder()
+        try {
+            /* ★ 3.26.32：判据改成三源合并（0x23 / 0x36 / 0x32 任一说启动就拒）。 */
+            val powered = try { com.qinl.car.pub.CarStateGate.poweredFresh(15_000L) } catch (_: Throwable) { null }
+            if (powered == null) {
+                val s = "✗ 启动状态读不到（0x23/0x36/0x32 都没有 15 秒内的帧）→ 不发 0x10"
+                SubTestBus.note(s)
+                return s
+            }
+            if (powered) {
+                val s = "✗ 车辆启动中（" + com.qinl.car.pub.CarStateGate.powerWhy + "）→ 拒绝发 0x10"
+                SubTestBus.note(s)
+                return s
+            }
+            SubTestBus.note("✓ 熄火确认（" + com.qinl.car.pub.CarStateGate.powerWhy + "）→ 开始发")
+            kotlinx.coroutines.runBlocking {
+                val dir = try { BtJniUtils.getCtrlCodeAutoTurnLeft() } catch (_: Throwable) { 0 }
+                if (dir <= 0) {
+                    sb.append("0x10 无码（so 返回 0）")
+                } else {
+                    val r = sendCommandNoWait(dir, 160L, confirm = false)
+                    sb.append("0x10=%02X %s".format(dir and 0xFF, if (r.isSuccess) "已写" else "失败"))
+                }
+            }
+        } catch (t: Throwable) {
+            sb.append("异常 ${t.javaClass.simpleName}: ${t.message}")
+        }
+        val s = sb.toString()
+        SubTestBus.note("【左转】$s")
+        return s
+    }
+
+    /**
+     * ★★★ 3.26.55（用户「在测试界面 加上0x40和发空帧」）：**单发 0x40 通道帧**。
+     *
+     * 3.26.32 把 0x40 整条删了（`_083319` 实证它不激活微动上报）；这里以**单发按钮**
+     * 形式恢复到测试页 —— 用户要手动做 0x40 / 空帧 的对照实验。
+     * 帧与老路径（原 subTestRpaEnter）同源：`getCtrlCodeStartTcpEnter` 出码 →
+     * 密封控车帧 `e5 40 <counter> ff×8`（cmd=0x40，cmdCode 语义）。0x40 只拉通道，
+     * 车不响、不动作 ⇒ 不设熄火门禁（0x10 才需要）。
+     *
+     * @return 结果文本（同时写进测试页日志）
+     */
+    fun subTestSend40(): String {
+        val sb = StringBuilder()
+        try {
+            kotlinx.coroutines.runBlocking {
+                val enter = try { BtJniUtils.getCtrlCodeStartTcpEnter() } catch (_: Throwable) { 0 }
+                if (enter <= 0) {
+                    sb.append("0x40 无码（so 返回 0）")
+                } else {
+                    val r = sendCommandNoWait(enter, 160L, confirm = false)
+                    sb.append("0x40=%02X %s".format(enter and 0xFF, if (r.isSuccess) "已写" else "失败"))
+                }
+            }
+        } catch (t: Throwable) {
+            sb.append("异常 ${t.javaClass.simpleName}: ${t.message}")
+        }
+        val s = sb.toString()
+        SubTestBus.note("【0x40】$s")
+        return s
+    }
+
+    /**
+     * ★★★ 3.26.55（用户「在测试界面 加上0x40和发空帧」）：**单发自造明文空帧**。
+     *
+     * 与 [sendSelfBuiltLightFrame] 同一帧：裸明文 12B
+     * `e5 10 <counter> ff×8`，不过 5b b5 密封、无 CMAC、无方向语义 ——
+     * 车机解不出合法动作，物理上不可能动车。用户在测试页手动做 0x40 / 空帧
+     * 的点亮对照实验用。
+     * ★ 3.26.56：3.26.54~55 曾把这一帧当方案二点亮帧，双端实测车机静默丢弃
+     * （空帧点不亮通道），已作废回退 —— 方案二恢复密封 0x10，本按钮仅剩实验价值。
+     *
+     * @return 结果文本（同时写进测试页日志）
+     */
+    fun subTestSendEmptyFrame(): String {
+        val sb = StringBuilder()
+        try {
+            kotlinx.coroutines.runBlocking {
+                val r = sendSelfBuiltLightFrame()
+                sb.append("空帧(明文12B e5 10…) ${if (r.isSuccess) "已写" else "写失败"}")
+            }
+        } catch (t: Throwable) {
+            sb.append("异常 ${t.javaClass.simpleName}: ${t.message}")
+        }
+        val s = sb.toString()
+        SubTestBus.note("【空帧】$s")
+        return s
+    }
+
+    /**
+     * 测试页用：当前「能不能发 0x10」的一行状态。
+     * 判据与 [subTestTurnLeft] 完全同源，避免"界面说能发、实际被拒"。
+     */
+    fun subTestFireState(): String {
+        /* ★ 3.26.32：三源合并（0x23 / 0x36 / 0x32，任意满足）。 */
+        val powered = try {
+            com.qinl.car.pub.CarStateGate.poweredFresh(15_000L)
+        } catch (_: Throwable) {
+            null
+        }
+        val why = try { com.qinl.car.pub.CarStateGate.powerWhy } catch (_: Throwable) { "" }
+        return when (powered) {
+            null -> "启动：未知（三源都没有 15 秒内的帧）→ 禁发 0x10"
+            true -> "启动：是（$why）→ 禁发 0x10"
+            false -> "启动：否（$why）→ 允许 0x10"
+        }
+    }
+
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 连接管理
+    // ══════════════════════════════════════════════════════════════════════
     @SuppressLint("MissingPermission")
     private fun openGatt() {
         val c = appCtx ?: return
@@ -3005,6 +3584,7 @@ object BleDirectSession {
      */
     private fun resetLinkState() {
         sendChar = null; recvChar = null; nameChar = null
+        discoveryHandled = false
         if (rssi != INVALID_RSSI) lastRssiBeforeDrop = rssi
         rssi = INVALID_RSSI
         attPendingAt = 0L
@@ -3065,6 +3645,9 @@ object BleDirectSession {
      * 任何一轮成功拉到服务表，计数立刻归零、回到正常节奏。
      */
     private fun onDiscoveryDeadEnd(why: String) {
+        // ★ 3.26.41：发现流程终止 ⇒ nudge 拆除
+        discoveryNudgeTask?.let { handler.removeCallbacks(it) }
+        discoveryNudgeTask = null
         discoFailStreak++
         if (discoFailStreak < DISCO_FAIL_REBUILD_AFTER) {
             AppLog.add("[直连] ⚠ $why｜连续失败第 $discoFailStreak 轮（阈值 $DISCO_FAIL_REBUILD_AFTER）→ 按偶发处理：只断不断，交给托管自愈")
@@ -3131,6 +3714,9 @@ object BleDirectSession {
     private fun closeGatt() {
         val g = gatt
         gatt = null
+        // ★ 3.26.41：客户端销毁 ⇒ 服务发现 nudge 一并撤掉（别让它拿着空 gatt 醒来）
+        discoveryNudgeTask?.let { handler.removeCallbacks(it) }
+        discoveryNudgeTask = null
         // ★★★ 3.20.23：**先记"这是我们自己关的"**，再去 disconnect/close。
         //   `close()` 之后系统照样会回调一次 `onConnectionStateChange(status=0/62)`，
         //   以前这一下被当成"车机断开"记账（9 条里有 7 条是这么来的）。
@@ -3173,21 +3759,28 @@ object BleDirectSession {
         val old = phase
         if (old == p) return
         phase = p
+        // ★ 3.26.81：绝对超时兜底的计时起点（见 [stuckPhaseMs]）。
+        phaseSinceAt = System.currentTimeMillis()
         if (p == Phase.LIVE) {
             handler.removeCallbacks(reconnectFire)
             // ★ 3.20.85（③）：走通了 ⇒ 看门狗拆除、跨连接「连上未认证」计数归零
             //（这条连接用事实证明链路是好的，重建循环到此为止，退避回正常节奏）。
             cancelLiveWatchdog()
             preLiveStreak = 0
-            // ★★★ 3.20.44：认证已过 ⇒ 立刻把连接优先级降回 BALANCED。
-            //   认证期提 HIGH 只是为了抢那 10 秒窗口（服务发现 + 认证往返）；
-            //   进 LIVE 之后连接要长期挂着，HIGH 会让 ATT 流量变密、readRemoteRssi 更容易被拒
-            //   —— 这正是 3.20.14→3.20.16 整版回滚的病因，不能在新版本里重演。
-            dropPriorityToBalanced()
+            // ★★★ 3.26.38：认证通过后**不再立刻降回 BALANCED** —— HIGH 保持 30 秒再降。
+            //   依据（DK 包 20261124-160215 · 16:00:51）：微动 0x07 写入 11ms 后车机掐链，
+            //   11ms 窗口在 BALANCED（连接事件 26~40ms）下**必丢**；HIGH（11.25~15ms）
+            //   有概率当场送达。人车同处的头 30 秒正是微动/控车高发窗口，
+            //   每次重连认证又提 HIGH + 重新计时 ⇒ 整个操作期都在 HIGH。
+            //   3.20.16 回滚病因（长期 HIGH → readRemoteRssi 被拒）用 30s 窗口限住，
+            //   到点自动降回，长挂高流量的代价不再存在。
+            dropPriorityToBalancedDelayed(30_000L)
             // 认证通过本身就是 ATT 通着的最强证据 ⇒ 存活计时从现在起算，不继承上一轮的旧值
             lastAttAt = System.currentTimeMillis()
             attPendingAt = 0L
             startLiveness()
+            // ★★★ 3.26.38：掐链丢失的 0x05/0x07 在这里立即补发（见 flushPendingResend）。
+            flushPendingResend()
             // ★★★ 3.21.32：**恢复耗时埋点** —— 用来量化"改完到底有没有变快"。
             //
             //   打的是「从这次断开（或本次首连）到重新 LIVE」的完整耗时，单位秒、保留一位小数。
@@ -3216,6 +3809,9 @@ object BleDirectSession {
             }
         } else {
             stopLiveness()
+            // ★ 3.26.38：离开 LIVE（断开/重建）⇒ 撤掉 HIGH→BALANCED 定时器，
+            //   新连接认证期会重新提 HIGH + 重新计时，旧定时器不许打到新连接头上。
+            cancelPriorityDrop()
         }
         /* ★★★ 3.23.59：磁力采样的闸门一半靠「蓝牙已认证」
          *   ⇒ LIVE 进 / 出都要立刻重算，否则要等下一个无关事件才能反应。
@@ -3240,6 +3836,24 @@ object BleDirectSession {
             g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
             AppLog.add("[直连] ↓ 已认证 → 连接优先级降回 BALANCED")
         } catch (_: Throwable) {}
+    }
+
+    /** ★★★ 3.26.38：HIGH→BALANCED 的延迟降级定时器（[dropPriorityToBalancedDelayed] 专用）。 */
+    private val priorityDropTask = Runnable { dropPriorityToBalanced() }
+
+    /**
+     * ★★★ 3.26.38：认证通过后 HIGH 保持 [delayMs] 再降回 BALANCED（原为立即降）。
+     * 任何 phase 离开 LIVE / 新连接建立都要 [cancelPriorityDrop] —— 旧连接的定时器不许
+     * 打到新连接头上（新连接认证期会重新提 HIGH）。
+     */
+    private fun dropPriorityToBalancedDelayed(delayMs: Long) {
+        handler.removeCallbacks(priorityDropTask)
+        handler.postDelayed(priorityDropTask, delayMs)
+        AppLog.add("[直连] ⚡ HIGH 保持 ${delayMs / 1000}s（微动窗口内帧可当场送达）→ 到点降回 BALANCED")
+    }
+
+    private fun cancelPriorityDrop() {
+        handler.removeCallbacks(priorityDropTask)
     }
 
     private var livenessTask: Runnable? = null
@@ -3308,7 +3922,13 @@ object BleDirectSession {
     private fun inFlight(): Boolean =
         phase == Phase.CONNECTING || phase == Phase.DISCOVERING || phase == Phase.AUTHING
 
-    private fun scheduleReconnect() {
+    /**
+     * @param immediate ★★★ 3.26.38：true = 跳过一切退避**立刻**发起重连。
+     *   用途：刚写过控车帧的断链（status=19 掐链竞速输了）—— 微动指令还在 pendingResend
+     *   里等着补发，每一毫秒都是用户站在车边的延迟。让路期（pausedUntil）优先级仍高于它：
+     *   不能为了补发去抢外部签名链路的连接。
+     */
+    private fun scheduleReconnect(immediate: Boolean = false) {
         if (!enabled) return
         // ★★★ 3.20.23：LIVE 状态**不存在重连**这件事。
         //   原来这里 `if (!inFlight()) phase = Phase.WAIT_RETRY` 会把 LIVE 直接踩成 WAIT_RETRY
@@ -3320,6 +3940,11 @@ object BleDirectSession {
         if (wait > 0L) {
             if (!inFlight()) setPhase(Phase.WAIT_RETRY)
             handler.postDelayed(reconnectFire, wait)
+            return
+        }
+        if (immediate) {
+            if (!inFlight()) setPhase(Phase.WAIT_RETRY)
+            handler.post(reconnectFire)
             return
         }
         // ★★★ 3.16.83：认证连续失败要**退避**（详见 [authFailStreak] 的说明）。
@@ -3501,6 +4126,7 @@ object BleDirectSession {
                     armLiveWatchdog()
                     authStarted.set(false)
                     discoverRetry = 0
+                    discoveryHandled = false
                     frameAssembler = BleFrameAssembler()
                     AppLog.add("[直连] ✓ 已连接（status=$status）→ 直接拉服务表（不协商 MTU）")
                     // ★★★ 3.20.44：**认证期把连接优先级提到 HIGH**。
@@ -3512,6 +4138,8 @@ object BleDirectSession {
                     //     结果 ATT 流更密 ⇒ readRemoteRssi 更易被拒，3.20.16 整版回滚。本版只在认证期开。
                     //   ⚠ 官方 App 并不调这个（grep CONNECTION_PRIORITY 零匹配，靠 autoConnect=false 就够快），
                     //     所以 request=false 是可能的（系统/车机拒绝），此时如实记录、行为退回 3.20.43。
+                    // ★ 3.26.38：先清掉上一条连接遗留的 HIGH→BALANCED 定时器，再重新提 HIGH。
+                    cancelPriorityDrop()
                     try {
                         connPriorityHigh = g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                     } catch (t: Throwable) {
@@ -3519,8 +4147,8 @@ object BleDirectSession {
                     }
                     AppLog.add("[直连] ⚡ 认证期提连接优先级 HIGH｜request=$connPriorityHigh")
                     // ★★★ 3.20.43：**不再 requestMtu(247)**。
-                    //   官方比亚迪 App 全程不请求 MTU（参考实现实证：btkey-src 全量 grep -i mtu 零匹配，
-                    //   连接回调 wp 在 STATE_CONNECTED 之后直接 discoverServices）。
+                    //   原厂 App 全程不请求 MTU（实测确认：握手全流程零 MTU 协商，
+                    //   连接回调在 STATE_CONNECTED 之后直接 discoverServices）。
                     //   我们的帧最长 20B（认证各帧 len=7/20，控车帧 20B），MTU 23 的 ATT payload 上限
                     //   正好 20 ⇒ 不协商也一帧都不用分片。
                     //   历史死因：车机 15 次里才回 1 次 onMtuChanged（diag d1028_0712：284 连 / 18 回；
@@ -3531,6 +4159,25 @@ object BleDirectSession {
                     } catch (t: Throwable) {
                         AppLog.add("[直连] discoverServices 异常：${t.message}")
                     }
+                    // ★★★ 3.26.41（用户「能不能让老钥匙和 DK 都做到2秒以内」）：
+                    //   **服务发现 nudge** —— Android 的 discoverServices 偶发「发出去、回调不来」，
+                    //   3.20.44 只处理了 status≠0 的失败回调（同连接重发），无回调场景原来
+                    //   干等到 5s LIVE 看门狗强建（重建 = 3~8 秒，最贵的一条路）。
+                    //   现在连上 1.2s 仍 DISCOVERING → 免费重发一次 discoverServices
+                    //   （3.20.44 实测结论：同一条连接上重发只多一个 ATT 请求，成本低得多）。
+                    //   拆除点：onServicesDiscovered 入口 / onDiscoveryDeadEnd / closeGatt / 断开。
+                    discoveryNudgeTask?.let { handler.removeCallbacks(it) }
+                    val nudge = Runnable {
+                        discoveryNudgeTask = null
+                        if (!enabled) return@Runnable
+                        val gg = gatt ?: return@Runnable
+                        if (phase == Phase.DISCOVERING) {
+                            AppLog.add("[直连] ⏱ 连上 1.2s 服务发现无回调 → nudge 重发 discoverServices（免费）")
+                            try { gg.discoverServices() } catch (_: Throwable) {}
+                        }
+                    }
+                    discoveryNudgeTask = nudge
+                    handler.postDelayed(nudge, 1_200L)
                     startPoll(g)
                     startAlive(g)
                 }
@@ -3543,9 +4190,24 @@ object BleDirectSession {
                     //   历史上这一下被记成 `✗ 断开`（diag-20261026-065241 的「9 次」里有 7 次是这么来的，
                     //   全部紧跟在「旧连接对象已失效 → 清理后重建」或「建连 12000ms 判挂死」之后）。
                     //   1.5 秒窗口足够覆盖"同一轮 close 的回调"，又不会把之后的真断误吞。
-                    val selfClosed = localCloseAt > 0L && now0 - localCloseAt <= 1_500L
-                    stopPoll(); stopAlive(); stopCcrPoll(); stopLiveness()
+                    /* ★★★ 3.24.95（用户 2026-11-22「老钥匙 是不是有撞墙窗口期？
+                       我们是不是会主动断？」）：**自己断的不能被当成车机掉链。**
+
+                       旧判据只有一个 1.5 秒的时间窗。主线程一卡顿（GC / 系统弹窗 /
+                       Doze 醒来那一下）close() 的回调晚到 2 秒，就会被当成「车机掐链」
+                       —— 而微动的新判据正是「通道亮着 + 止链 + 信号够强」⇒ 直接误解锁。
+
+                       加一条**硬判据**：回调里的 gatt 已经不是当前 gatt 对象。
+                       closeGatt() 是先 `gatt = null` 再 close（见上方），所以旧对象的回调
+                       一定走这条 —— 不受任何耗时影响。
+                       时间窗同时从 1.5s 放宽到 3s（只影响 detachKeepAlive 那条「只断不销毁」）。 */
+                    val selfClosed = (g !== gatt) ||
+                        (localCloseAt > 0L && now0 - localCloseAt <= 3_000L)
+                    stopPoll(); stopAlive(); stopCcrPoll(); stopStateSub(); stopStateSub(); stopLiveness()
                     cancelLiveWatchdog()   // ★ 3.20.85（③）：连接已经断了，看门狗使命结束，交给重连调度
+                    // ★ 3.26.41：断开 ⇒ 服务发现 nudge 一并撤掉
+                    discoveryNudgeTask?.let { handler.removeCallbacks(it) }
+                    discoveryNudgeTask = null
                     // ★ 3.22.12：链路真断了（车机踢/物理断），静默保持的轮数作废 —— 下次重连重新计
                     authHoldRounds = 0
                     authSameLinkStreak = 0
@@ -3557,6 +4219,19 @@ object BleDirectSession {
                     val wasLive = phase == Phase.LIVE
                     authOkInConn = false
                     setPhase(Phase.WAIT_RETRY)
+                    /* ★★★ 3.24.90：把这次断开交给微动/遥控通道判定。
+                       ⚠ 必须在 setPhase 之后调 —— `wasLive` 已经取好（上一行），
+                         而 onDrop 内部会读 `armed` 决定要不要补点亮。
+                       ⚠ 必须在 lastRssiBeforeDrop 更新之后（上面第 3555 行同分支）——
+                         微动的信号门槛读的就是它。 */
+                    try {
+                        com.qinl.car.pub.MicroRemoteGate.onDrop(
+                            status = status,
+                            wasLive = wasLive,
+                            rssiBeforeDrop = lastRssiBeforeDrop,
+                            selfClosed = selfClosed,
+                        )
+                    } catch (_: Throwable) {}
                     // ★★★ 3.20.46（用户 2026-10-29「按你的思路改，不能影响主连接通道」）——
                     //   **断开后不再销毁 GATT 对象，改为保留给 autoConnect 托管自愈。**
                     //
@@ -3605,7 +4280,15 @@ object BleDirectSession {
                     cmdDeferred?.let { d ->
                         if (!d.isCompleted) d.complete(Result.failure(Exception("链路断开（status=$status）")))
                     }
-                    scheduleReconnect()
+                    /* ★★★ 3.26.38（用户 DK 包 20261124-160215 · 16:00:51：微动 0x07 写入 11ms 后
+                       车机掐链 status=19，帧没送达；老钥匙微动解锁实测 5 秒，其中 1.2s 是重连起跳）：
+                       **1.5s 内刚写过控车帧的断链 = 掐链竞速失败 → 跳过起跳延迟立即重连。**
+                       指令由 [pendingResendCmd] 登记，认证恢复后立即补发（见 [onPostConfirmMiss]）。 */
+                    val justSent = lastWriteAt > 0L && now0 - lastWriteAt <= 1_500L
+                    if (justSent && !selfClosed) {
+                        AppLog.add("[直连] ⚡ 1.5s 内刚写过控车帧 → 本次断链是掐链竞速失败 → 立即重连（跳过起跳延迟）")
+                    }
+                    scheduleReconnect(immediate = justSent && !selfClosed)
                 }
             }
         }
@@ -3616,6 +4299,9 @@ object BleDirectSession {
         //   （历史上它是"MTU 回调 → 才拉服务表"的唯一入口 ⇒ 车机不回即永久卡死。）
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            // ★ 3.26.41：回调到了 ⇒ 服务发现 nudge 立刻拆除（无论成败）
+            discoveryNudgeTask?.let { handler.removeCallbacks(it) }
+            discoveryNudgeTask = null
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 // ★★★ 3.20.44：**同连接重发，不干等、也不立刻重建。**
                 //   3.20.43 的写法是打一行日志然后 return —— 什么都不做，等车机 10 秒到点踢人。
@@ -3636,6 +4322,14 @@ object BleDirectSession {
                 }
                 return
             }
+            /* ★★★ 3.26.94（工单 QL-20261127-002）：**同连接第二次服务发现必须丢掉。**
+               详见 [discoveryHandled] 的注释。放在 status≠0 分支之后 —— 失败重发
+               需要每次回调都进处理，不能被这道幂等闸挡住。 */
+            if (discoveryHandled) {
+                AppLog.add("[直连] 服务发现重复回调（nudge/重发）→ 本次连接已处理过服务表，忽略，不重复写 CCCD")
+                return
+            }
+            discoveryHandled = true
             val svc = pickService(g)
             if (svc == null) {
                 onDiscoveryDeadEnd("服务表里没有车控服务（status=$status）")
@@ -3698,8 +4392,8 @@ object BleDirectSession {
                 //   为什么不必要：BLE 的 ATT 是**串行**处理的。writeDescriptor 返回 true 表示请求
                 //   已交给 ATT 层，之后发的 writeCharacteristic 一定排在它之后处理，顺序有协议保证。
                 //
-                //   官方同款（参考实现实证）：`wp` 写完只判返回值并打日志，
-                //   `onDescriptorWrite`（`wp`）全文只打一行日志，**不触发任何后续动作**。
+                //   原厂同款（实测确认）：写完只判返回值并打日志，
+                //   `onDescriptorWrite` 回调只打一行日志，**不触发任何后续动作**。
                 //
                 //   ⚠ 失败仍要管，只是判定点后移：onDescriptorWrite 里 status≠0 时照样打断重连
                 //     （见下方，3.20.23 的 133 铁证保留）。所以这不是"放弃校验"，是"不等成功回执"。
@@ -3711,8 +4405,21 @@ object BleDirectSession {
                     scheduleReconnect()
                     return
                 }
-                AppLog.add("[直连] → 写 CCCD 2902（已入队，不等回调，直接认证）")
-                startAuth()
+                /* ★★★ 3.26.26（用户「检查我们为什么慢」）：**不再"入队就立刻认证"，
+                   改成「等 CCCD 写确认，60ms 兜底」。**
+
+                   现场证据（`_fz0047` 00:45:10）：每次认证都必打一行
+                     `⚠ 认证帧写入被上一笔操作占着 → 排队补发`
+                   —— 因为 CCCD 的 descriptor write 还没回来，`mDeviceBusy` 仍为 true，
+                   第一帧认证帧 100% 被拒，等 40ms 补发才出去。不是致命，但每轮白扔 40ms，
+                   而且把「唤醒帧」这个最关键的唤醒动作推后了。
+
+                   为什么不能纯等回调：3.20.44 的铁证是「等 onDescriptorWrite 等到 6 秒没有，
+                   10 秒窗口被车机踢掉，认证帧一帧没发」。所以保留 60ms 兜底 —— 回调先到就
+                   立刻认证（通常 15~30ms），回调不来就 60ms 后照旧硬上，比原来的 0ms 只慢 60ms，
+                   但正常路径反而更快且不补发。 */
+                AppLog.add("[直连] → 写 CCCD 2902（已入队，等写确认启动认证，60ms 兜底）")
+                handler.postDelayed({ startAuth() }, 60L)
             } catch (t: Throwable) {
                 AppLog.add("[直连] ⚠ writeDescriptor 异常：${t.message} → 直接认证")
                 startAuth()
@@ -3734,10 +4441,11 @@ object BleDirectSession {
                 scheduleReconnect()
                 return
             }
-            AppLog.add("[直连] ← CCCD 写入确认 status=$status（认证已于写入时启动）")
-            // ★ 3.20.44：认证在 writeDescriptor 之后就已启动（不等本回调），这里再调一次是
-            //   **幂等保险** —— startAuth 内部 authStarted.compareAndSet 会挡掉重复启动。
-            //   留它的意义：万一 writeDescriptor 抛异常走了 catch 分支之外的路，这边仍能兜住。
+            AppLog.add("[直连] ← CCCD 写入确认 status=$status（链路已空，立刻启动认证）")
+            /* ★ 3.26.26：**这里是正常路径的认证起点** —— 写确认一到，链路才真的空，
+               此时发唤醒帧不会被 mDeviceBusy 拒（以前是入队即发，必被拒 + 40ms 补发）。
+               60ms 兜底仍挂在 writeDescriptor 那一侧，回调不来也照样能起。
+               startAuth 内部 authStarted.compareAndSet 保证只会启动一次。 */
             startAuth()
         }
 
@@ -4068,6 +4776,10 @@ object BleDirectSession {
                     //   密钥，车机解不开就判会话异常。而它一分钱数据都换不来（车机从不答查询，只主动推 0x3d）。
                     //   ⇒ 纯副作用，删。定时轮询的退路仍在 [startCcrPoll]（`ble.ccrPollMs > 0` 才开）。
                     startCcrPoll()
+                    /* ★★★ 3.26.07：**状态帧订阅** —— 认证通过就订，不等任何动作。
+                       与 startCcrPoll 并列（那个默认是关的「纯被动收」），互不替代。
+                       结果见日志 `[状态订阅] ← 0x23/0x28`；一帧都收不到 ⇒ 这台车拒绝明文订阅。 */
+                    startStateSub()
                 } else {
                     if (authFailStreak < 12) authFailStreak++
                     AppLog.add("[直连] ✗ 认证失败（$detail）")
@@ -4166,7 +4878,7 @@ object BleDirectSession {
         //
         //   官方 App 就是**一条连接走到底**：
         //     唤醒①② → 版本帧 → KA（G_dh）→ 用户ID帧(uid11) → 口令帧(pwd14) → CRC32 控制帧。
-        //   这里参照：uid11 + pwd14 在认证入口一并传入，认证通过后直接用同一条连接发控制帧。
+        //   这里对齐原厂做法：uid11 + pwd14 在认证入口一并传入，认证通过后直接用同一条连接发控制帧。
         val isNewKey = proto == 1 && protoState == 1 && dk.isNotEmpty()
         authUsesNewKey = isNewKey
         var legacyUid = ""
@@ -4286,9 +4998,86 @@ object BleDirectSession {
             return
         }
 
-        // ② LIVE 阶段：按官方 so 判响应类型
+        // ② LIVE 阶段：按 native 判响应类型
+        // ★★★ 3.24.90：先扫微动事件帧 0x23 —— **在原始字节上找 `A5 5A 23`**。
+        //   为什么不靠 `parseRespTypeCodeResult`：测试台（3.24.50-mon）在真车上用的
+        //   就是 RAW 里的 `A55A23` 帧头，这是唯一被验证过的口径；so 对该帧未必有映射，
+        //   认错了整条「遥控通道微动」会静默失效，而且看不出来。
+        //   这里只记时刻，不动作 —— 「0x23 + 1 秒内被掐链」才算微动，判定在 MicroRemoteGate。
+        if (hasMicroEventHead(data)) {
+            com.qinl.car.pub.MicroRemoteGate.noteFrame23()
+        }
         for (pl in payloads) {
             val type = try { BtJniUtils.parseRespTypeCodeResult(pl).toInt() and 0xFF } catch (_: Throwable) { -1 }
+            /* ★★★ 3.25.06（用户「连接遥控通道……车辆通讯中是有车况的」）：
+               **RPA TCP 泊车状态帧的核对点。**
+               0x40（`getCtrlCodeStartTcpEnter`）拉起通道后，车机在这条链路上推的就是
+               `0x27 / 0x28 / 0x36 / 0x37`（`AutoTcpStates`，见
+               `_work/qinl-car-obd/docs/蓝牙与云端指令对照.md` 第 130 行）。
+               so 里**没有**对应 parse 函数，所以先只标记原始 hex、不做解析 ——
+               这是「到底有没有车况回传」唯一的判据，诊断包里能直接看到。
+               等真车确认字段含义后再接判据，绝不编。 */
+            val rawType = if (pl.isNotEmpty()) pl[0].toInt() and 0xFF else -1
+            /* ★★★ 3.26.92：**被动帧台账** —— 车机主动推的每一帧都留一份（含不认识的类型）。
+               不订阅、不解析、不判定，只是别再「看一眼就丢」：某台车的后备箱/门位/档位
+               到底在哪条帧哪一位，标定页要能从实际收到的类型里挑，而不是只有写死的三条。
+               满了 32 类就不再收新类型，内存上限约 3KB。 */
+            if (rawType > 0) {
+                try {
+                    com.qinl.car.pub.PassiveFrameBook.note(rawType, pl)
+                } catch (_: Throwable) {
+                }
+            }
+            /* ★★★ 3.26.21：**订阅测试页的只读旁路。**
+               测试页要看到「车机到底回不回、回什么字节」，但它不能影响任何正式判据
+               —— 所以这里只做一次转发，`sink` 为空（页面没开）时成本就是一次判空。
+               ⚠ 0x3D 一律**不转发**（用户「不要检测 0x3D」）——
+                 ★ 3.26.69 起连「蓝牙查询车况」的 3 秒窗口也删了，0x3D 没有任何入口。 */
+            try {
+                if (rawType != 0x3D) {
+                    com.qinl.car.pub.SubTestBus.frame(rawType, pl, System.currentTimeMillis())
+                }
+            } catch (_: Throwable) {
+            }
+            /* ★★★ 3.26.07：**0x23 主状态 / 0x28 辅助状态A 的解析点。**
+               认证后 [startStateSub] 会主动订阅这两条，车机按 interval（2s）连推，
+               这就是「车况实时反馈」——档位 / 启动熄火 / 微动 全在帧里，
+               不用再问 0x3D（问 4 次 0 回应）也不用拉云端（快照会冻结 428s）。
+               这一版只解析 + 记账，**不参与任何判据**（微动 / 解锁 / 通道闸门一律不动）。 */
+            /* ★ 3.26.20：0x36（V3）/ 0x27（车身状态）与 0x23/0x28 走同一个解析入口 ——
+               它们是微动位在本车剩下的两条候选路。
+               ★ 3.26.22：0x32（锁态/车窗）也进来 —— 之前它落进 `else -> 忽略`。 */
+            if (rawType == 0x23 || rawType == 0x28 || rawType == 0x36 || rawType == 0x27 || rawType == 0x32) {
+                try { onAutoStateFrame(rawType, pl) } catch (_: Throwable) {}
+            }
+            if (rawType == 0x27 || rawType == 0x28 || rawType == 0x36 || rawType == 0x37 || rawType == 0x32) {
+                /* ★★★ 3.25.08：官方 9.18.1 报告 §1.5B —— 非域控 `0x28` 是「一字段一字节」，
+                   **p[14] = smallSwitchState**（人是否按下 DM 微动开关，语义同
+                   `getSmallSwitchPressed()`）。这是车机侧「按了没」的唯一权威落点。
+                   这里只把 p[14] 抄进日志 + 喂给 MicroRemoteGate 计数，**不据此动作** ——
+                   先验证「到底有没有帧、值长什么样」，下一版再谈判据。 */
+                if (rawType == 0x28 && pl.size > 14) {
+                    AppLog.add(
+                        "[抓包] ★★ 0x28 p[14]=%d(smallSwitch) 整帧=%s"
+                            .format(pl[14].toInt() and 0xFF, hex(pl))
+                    )
+                } else if (rawType == 0x37) {
+                    /* ★ 3.26.20：0x36 / 0x27 的逐帧细节改由 onAutoStateFrame「变化才打」，
+                       否则三条帧各 2Hz，日志会被刷掉关键行。 */
+                    AppLog.add(
+                        "[抓包] ★★ RPA TCP 状态帧 type=0x%02X (%dB) %s".format(rawType, pl.size, hex(pl))
+                    )
+                }
+                try {
+                    com.qinl.car.pub.MicroRemoteGate.noteRpaStateFrame(rawType, pl)
+                } catch (_: Throwable) {
+                }
+            }
+            /* 0x23/0x28 已由上面的 onAutoStateFrame 处理完，不再进下面的 when ——
+               否则会落进 else 打「下行帧（忽略）」刷屏，或者撞上某个运行时类型码误触发控车逻辑。
+               ⚠ 用 rawType（原始 payload[0]）判，不用 parseRespTypeCodeResult：
+                 后者对这两条帧的映射未验证过，认错了会静默失效（同 3.24.90 的 0x23 坑）。 */
+            if (rawType == 0x23 || rawType == 0x28 || rawType == 0x36 || rawType == 0x27 || rawType == 0x32) continue
             when (type) {
                 CODE_CTRL -> onCtrlReply(pl)
                 CODE_CAR_CONDITION -> onCarCondition(pl, fromNotify = true)
@@ -4306,6 +5095,23 @@ object BleDirectSession {
                 }
             }
         }
+    }
+
+    /**
+     * ★ 3.24.90：这一包原始字节里有没有微动事件帧头 `A5 5A 23`。
+     *
+     * 逐字节滑窗，不假设帧在包内的偏移 —— 车机有时会在前面塞填充/半包残留。
+     * 20 字节的包扫一遍成本可忽略（每包一次，约 4~5 包/秒）。
+     */
+    private fun hasMicroEventHead(b: ByteArray): Boolean {
+        var i = 0
+        while (i + 2 < b.size) {
+            if (b[i] == 0xA5.toByte() && b[i + 1] == 0x5A.toByte() && b[i + 2] == 0x23.toByte()) {
+                return true
+            }
+            i++
+        }
+        return false
     }
 
     private fun onCtrlReply(pl: ByteArray) {
@@ -4397,6 +5203,98 @@ object BleDirectSession {
         if (r == 1) {
             AppLog.add("[直连] ← 认证结果帧=1（LIVE 期重复出现，忽略）${hex(pl)}")
             return
+        }
+        /* ★★★ 3.26.02 / 3.26.17：**先分清这帧是谁的应答**。
+           候选三种：`op=0x01 车况查询` / 状态订阅帧 / 12B 微动应答帧。
+
+           ★★★ 3.26.17（20:56 诊断包 `_fz2056` 现场，必须改）：
+           旧写法是**固定优先级**（先 ccr、再 sub、最后 micro）。20:55:38 刚发过
+           0x23/0x28 订阅，20:55:39 又发了 12B 微动应答，车机对**后者**回 `2B D8 60`；
+           结果 sinceSub=1.3s 先命中 ⇒ 把状态订阅**永久停订并落盘**
+           （`ble.stateSubVeto=3.26.16`）⇒ 之后 0x23 一帧都不来，微动彻底瞎掉。
+           根因：0x60 是"最近发的那一帧"的应答，固定优先级会把归属判错。
+
+           现在：**按发送时刻取最近的一条**（同一毫秒并列时依次偏向 micro → ccr → sub，
+           即宁可少停一样东西，也不误杀订阅）。 */
+        val nowAck = System.currentTimeMillis()
+        val sinceCcr = if (ccrSentAt > 0L) nowAck - ccrSentAt else Long.MAX_VALUE
+        val sinceSub = if (stateSubFrameSentAt > 0L) nowAck - stateSubFrameSentAt else Long.MAX_VALUE
+        val sinceMicro = if (microRespSentAt > 0L) nowAck - microRespSentAt else Long.MAX_VALUE
+        var ackOwner = ""
+        var ackSince = Long.MAX_VALUE
+        if (sinceMicro in 0L..STATE_SUB_REPLY_QUIET_MS && sinceMicro <= ackSince) {
+            ackOwner = "micro"; ackSince = sinceMicro
+        }
+        if (sinceCcr in 0L..CCR_REPLY_QUIET_MS && sinceCcr < ackSince) {
+            ackOwner = "ccr"; ackSince = sinceCcr
+        }
+        if (sinceSub in 0L..STATE_SUB_REPLY_QUIET_MS && sinceSub < ackSince) {
+            ackOwner = "sub"; ackSince = sinceSub
+        }
+        when (ackOwner) {
+            "ccr" -> {
+                AppLog.add(
+                    "[直连] ← 车况查询应答=%d（0x%02x，%dms 前发出）→ 本车机不支持 op=0x01；只当链路证据，不判会话作废"
+                        .format(r, r and 0xFF, ackSince)
+                )
+                return
+            }
+            "micro" -> {
+                /* ★ 3.26.17：**拒绝一次就不再发** —— 这台车机不认这帧，反复发只会反复收 0x60。
+                   解锁本身仍走蓝牙 0x05（与这帧无关），不受影响。 */
+                microRespVetoed = true
+                AppLog.add(
+                    "[微动应答] ← 车机不接受应答帧（应答=%d 0x%02x，%dms 前发出）→ 本次连接不再发这帧；" +
+                        "只当证据，不判会话作废、不停订阅。解锁仍走蓝牙 0x05"
+                        .format(r, r and 0xFF, ackSince)
+                )
+                return
+            }
+            "sub" -> {
+                /* ★ 3.26.20：先看被否的是哪一条。
+                   0x36/0x27 是「补订核对帧」，车机不认很正常 —— **只停这两条**，
+                   绝不能把 0x23/0x28（方案② 的命根子）一起停掉。 */
+                val t = stateSubLastType
+                /* ★ 3.26.64：0x28 只为门位补订，被否**只停 0x28** ——
+                   绝不能让它把 0x23（老钥匙微动/车内外命根子）一起带走。 */
+                if (t == 0x28) {
+                    stateSub28Veto = "0x28 车机不接受（应答 0x%02x）".format(r and 0xFF)
+                    AppLog.add(
+                        "[状态订阅] 0x28 补订被车机拒绝（应答=%d 0x%02x，%dms 前发出）→ 本次连接不再发 0x28；" +
+                            "0x23/0x32/0x36 不受影响".format(r, r and 0xFF, ackSince)
+                    )
+                    return
+                }
+                if (t == 0x36 || t == 0x27) {
+                    stateSubExtraVeto = "0x%02X 车机不接受（应答 0x%02x）".format(t, r and 0xFF)
+                    AppLog.add(
+                        "[状态订阅] 0x%02X 补订被车机拒绝（应答=%d 0x%02x，%dms 前发出）→ 本次连接不再发这一条；" +
+                            "0x23/0x28 不受影响".format(t, r, r and 0xFF, ackSince)
+                    )
+                    return
+                }
+                /* ★ 3.26.69：0x32 单独归因 —— 老钥匙 / 部分固件不认这条，
+                   绝不能让它把 0x23/0x28/0x36 一起带走。 */
+                if (t == 0x32) {
+                    stateSub32Veto = "0x32 车机不接受（应答 0x%02x）".format(r and 0xFF)
+                    AppLog.add(
+                        "[状态订阅] 0x32 被车机拒绝（应答=%d 0x%02x，%dms 前发出）→ 本次连接不再发 0x32；" +
+                            "0x23/0x28/0x36 不受影响".format(r, r and 0xFF, ackSince)
+                    )
+                    return
+                }
+                stateSubBlocked = true
+                stateSubVetoReason = "车机不接受状态帧订阅（0x%02x）".format(r and 0xFF)
+                stateSubOffReason = stateSubVetoReason
+                runCatching { CredentialManager.put("ble.stateSubVeto", currentVerName()) }
+                stopStateSub()
+                AppLog.add(
+                    "[状态订阅] ✗ 车机不接受订阅帧（应答=%d 0x%02x，%dms 前发出）→ 本机永久停订；" +
+                        "链路保持 LIVE，不重认证（车况走 0x3D 被动推 / 云端）"
+                        .format(r, r and 0xFF, ackSince)
+                )
+                return
+            }
         }
         AppLog.add("[直连] ✗✗ 车机拒绝本会话：认证结果帧=%d（0x%02x）%s".format(r, r and 0xFF, hex(pl)))
         onSessionRevoked("车机拒绝会话（认证结果=$r）")
@@ -4599,17 +5497,18 @@ object BleDirectSession {
            查询应答报的也是真实门位，对「主驾门关→开→关」的翻转判定和「静止 6 小时」的
            计时同样有效；只喂 Notify 会让"车静置时一帧事件都不推"的会话永远没有事件计时。 */
         try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (_: Throwable) {}
-        // ★★★ 3.20.92：只有 **Notify 事件包** 才参与微动判定；查询应答直接跳过（文档坑 5.3）。
-        if (fromNotify) {
-            /* ★ 3.23.40：把原始 payload 第 13 字节（车辆状态）一并交给微动判定。
-               上电/启动时车机也会连推两帧 0x3D，锁/门/窗全没动，只有这个字节在变。 */
-            val vehRaw = if (pl.size > 13) pl[13].toInt() and 0xFF else -1
-            try { com.qinl.car.pub.MicroSwitchGate.onNotify3d(st, now, vehRaw) } catch (_: Throwable) {}
-        } else {
-            // ★ 3.21.09：查询应答是车机对"现在什么状态"的直接回答 ⇒ 拿去校准「按压前是否已锁」。
-            //   没有它，冷启动后还没推过任何事件帧时的第一次按压会因判不出"已上锁"而失败。
-            try { com.qinl.car.pub.MicroSwitchGate.seed(st, now) } catch (_: Throwable) {}
-        }
+        // ★★★ 3.20.92 起这里做微动判定；★★★ 3.24.91 起**微动判定已删除**
+        //   （用户「微动 0x3d 删 没用了」）—— 现在只更新锁位记忆，两条来源一视同仁。
+        val vehRaw = if (pl.size > 13) pl[13].toInt() and 0xFF else -1
+        try { com.qinl.car.pub.MicroSwitchGate.noteCondition(st, now, vehRaw) } catch (_: Throwable) {}
+        /* ★★★ 3.25.05（用户 2026-11-22「进入遥控通道后 是返回车辆的启动状态了呀。
+           这个直接能作为判决的呀」）：
+           逐帧复核后的准确口径：**0x3D 不是遥控通道的回执，也不保证会来。**
+             · 14:45:24 首次点亮后车机推了一批（但帧内容锁位/窗位/空调全在变 ⇒ 是状态变化触发）；
+             · 14:51:08 同样的 0x10 补点亮 ⇒ 之后 44 分钟一条都没有；
+             · PLATE_0028 全程 0 帧。
+           ⇒ 这里只做「有则用」：推来了就能提前退通道，不推就靠现拉云端 + 断链退避兜底。 */
+        try { com.qinl.car.pub.MicroRemoteGate.onCarCondition(st, now) } catch (_: Throwable) {}
         // ★★★ 3.20.91（用户 2026-11-03「在车边按一下微动，车机就发一帧 0x3D，车本身不动」）：
         //   弄清「微动/后备箱按钮」到底有没有专属位，只能看**原始 payload 的帧间差异**：
         //     · 与上帧**逐字节完全一致** ⇒ 车机只是被触发重发，帧里没有按钮身份 ⇒ 只能靠
@@ -4744,7 +5643,7 @@ object BleDirectSession {
      * 把 [CarConditionStatus] 映射成与云端 brief 同键名的 JSON。
      *
      * ## 只写「确实知道」的键 —— 一个都不猜
-     *   · `locked`     ← 官方 so 语义函数 `isDoorLockLocked()`
+     *   · `locked`     ← native 语义函数 `isDoorLockLocked()`
      *   · `engine_on`  ← `!isCarStalled()`
      *   · `power_gear` ← 原值（3 = ON，云端口径一致）
      *   · `windows[]` / `windows_open_n` / `windows_known` ← 四窗百分比（>0 视为开）
@@ -4754,10 +5653,10 @@ object BleDirectSession {
      *
      *     ★★★ 3.16.82（用户 2026-10-22「A：蓝牙也要能取后备箱」）：
      *       `doorRearDoor` 就是尾门。三条证据链：
-     *         ① 官方 `CarConditionStatus.toChineseSummary()` 把本字段打成 `尾=`（同组还有 `盖=` = 前机盖）；
+     *         ① 车况摘要把本字段打成 `尾=`（同组还有 `盖=` = 前机盖）；
      *         ② 同帧四门 LF/RF/LR/RR 在整车关门态实测**全为 1**，尾门同时为 1
      *            （diag-20261018-154042：「门[LF=1 RF=1 LR=1 RR=1 尾=1 盖=1]」）；
-     *         ③ 车窗同族字段官方口径 `1=关 / 2=开`，门与窗同编码。
+     *         ③ 车窗同族字段口径 `1=关 / 2=开`，门与窗同编码。
      *       ⇒ **1 = 关，2 = 开**。
      *       ⚠ 保守策略：**只有 1 和 2 才给这个键**，其它值（未上报 / 车型不同）一律不写 ——
      *         宁可退回云端记忆窗，也绝不把「判不出」硬判成「关着」，那会让后备箱开着照样锁车。
@@ -4775,9 +5674,9 @@ object BleDirectSession {
 
             // ★★★ 3.20.85 空调三态 + 键名补齐（diag-122412「空调问题」）：
             //   ① 编码：0x3D `airConditionerStatus` **1=开 / 2=关**。三条独立证据同向：
-            //      静态分析 payload[13]=0x20 ⇒ 空调关（byd-qinl-protocol/SKILL.md）、
+            //      静态分析 payload[13]=0x20 ⇒ 空调关（byd-qinl-protocol/SKILL.md:91）、
             //      同帧交叉标定（PLATE_0024 蓝牙空调=1 与云端 air_on=true 同拍）、
-            //      云端面板 `status` 2=关/1=开（SKILL.md）。原 native `isACStateOn` 不区分
+            //      云端面板 `status` 2=关/1=开（SKILL.md:888）。原 native `isACStateOn` 不区分
             //      残缺值，改为按原值直判。
             //   ② 上电后头几分钟 0x3D 是**残缺帧**，实测空调字段=0（PLATE_0003 18:36 三拍）
             //      —— 0/其它值不是「已关闭」，不写键（= 读不出），交回云端口径，绝不硬猜。
@@ -4798,15 +5697,15 @@ object BleDirectSession {
             val gear = s.powerGear.toInt() and 0xFF
             if (gear in 1..9) o.put("power_gear", gear)
 
-            // ★★★ 3.16.82（A）：尾门（后备箱）—— 官方 so 的 `doorRearDoor`，1=关 / 2=开。
+            // ★★★ 3.16.82（A）：尾门（后备箱）—— 车况帧的 `doorRearDoor`，1=关 / 2=开。
             //   只认 1/2，其它值不写这个键（判不出就交给云端记忆窗，绝不硬猜）。
             val rearDoor = s.doorRearDoor.toInt() and 0xFF
             if (rearDoor == 1 || rearDoor == 2) o.put("trunk_open", rearDoor == 2)
 
             /* ═══════════════════════════════════════════════════════════════════
                ★★★ 3.24.24：把 0x3D 里**一直没用**的 6 个字段补上。
-               依据：静态分析官方 `parseCarConditionStatus @0x56b04`（1736B）逐字段位提取，
-               与 `CarConditionStatus.toChineseSummary()` 的字段顺序/中文名完全对齐；
+               依据：逐字段位提取的解析位图（1736B 逐字节标定），
+               与车况摘要的字段顺序/中文名完全对齐；
                `payload[13] 高 4 位 = 空调档` 那条老结论（0x20⇒关）在新位图里同样成立，
                说明这张表是对的（详见 3.24.24 分析报告）。
                ═══════════════════════════════════════════════════════════════════ */
@@ -4944,7 +5843,7 @@ object BleDirectSession {
     /** getCtrlCodeUnlockFourDoors —— 解锁四门 */
     const val CTRL_UNLOCK_FOUR_DOORS = 0x05
 
-    /** 锁四门（官方 so：LOCK=0x07）。 */
+    /** 锁四门（native 码表：LOCK=0x07）。 */
     const val CTRL_LOCK_DOORS = 0x07
 
     private fun hex(b: ByteArray): String =
@@ -5256,5 +6155,1116 @@ object BleDirectSession {
     private fun stopCcrPoll() {
         ccrPollTask?.let { handler.removeCallbacks(it) }
         ccrPollTask = null
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.07（用户 2026-11-23「车况不管新老钥匙都是可以实时获取的」）：
+       **状态帧订阅 —— 车况实时反馈的根，取代「问 0x3D / 拉云端」。**
+
+       ## 为什么这条路才是对的（三份现场证据）
+         · 问 0x3D：本包 14:13:48 / 14:14:43 / 14:16:49 / 14:22:47 发了 **4 次** op=0x01，
+           **一次 0x3D 都没回**。协议层也标注了「此窗口内禁止主动车况查询」。
+         · 拉云端：快照冻在 14:17:52，偏差从 337s 线性涨到 428s，`CarStateGate` 整份丢弃 ⇒ 三条判据全空。
+         · 等车机推：14:12:40 熄火推一批，下一次是 **14:25:10**（间隔 749066ms = 12.5 分钟）。
+       ⇒ 0x3D 是「状态变化触发」，做不了判据。真正的实时源是下面这条**订阅帧**。
+
+       ## ★★★ 3.26.08：**3.26.07 用 native 构造 = 全错，车机回 `2B D8 60` 把会话打回重认证**
+       现场（diag 11-23 17:20~17:29，本车 DK 新钥匙，36 次认证全 hasDk=true）：
+         · 发 `createNTAutoTCPStateUploadFrame` 31 次 → **0x28 收到 0 次**；`2B D8 60` **60 次**。
+         · 时序逐对相邻、无一例外：认证通过 → 800ms 后发 0x28 → 车机 `2B D8 60` →
+           [onAuthResultLive] 判「会话作废」→ 同连接重认证 → 再发 0x28 → 再被拒 …… 30 轮。
+         · 后果正是用户报的「出现信号值第一时间不认证」：链路永远在重认证里打转。
+
+       ## 根因（dex 原文，不是猜）
+       原厂 native 构造帧**只会为「so 自己握手出来的那条会话」造帧** —— 它用的是 so 内部的
+       会话上下文。而本 App 的连接是**手表域自己握的**（`5a a5 d6` AppRnd → `a5 5a 2a d6` CarRnd），
+       so 根本没有这条会话 ⇒ 造出来的 `5bb5…` 外壳像、里面解不开 ⇒ 车机判「不支持/解密失败」→ 0x60。
+       官方自己就是这条口径（`mp.O()` / `yo`）：
+       ```java
+       byte[] bArrD = d(new byte[]{-46, 1, (byte) iB, 40, 0});       // ① 先用本会话密钥密封
+       if (bArrD == null) bArrD = this.J ? null : BtJniUtils…;        // ② 密封失败：DK 就干脆不发
+       ```
+       还有一条旁证（`yo`）：官方订阅失败时的提示就是
+       「当前链路限制（老钥匙(PWD)链路 / DK随机数未就绪 / 密封返回空），只支持部分状态帧」。
+
+       ## ⇒ 正确做法：我们自己密封
+       `mp.d()` 内部是 `tj1.i0(dk, carRnd8, appRnd8, data12)`，与
+       [WatchBleCrypto.build5bb5]（本工程 3.14.5 起实机验证过车控帧的那套）**逐字节同算法**：
+         SK‖CK = SHA256(dk ‖ carRnd8 ‖ appRnd8)；明文 = DATA12 ‖ CMAC(CK,DATA12)[0:4]；
+         密文 = AES-128-CBC 单块（IV = carRnd8‖appRnd8）；帧 = `5b b5` ‖ 密文 ‖ `f5 fa`。
+       DATA12（12B，不足补 ff）：
+         `d2 <on:1|off:0> <interval> <frameType> 00 ff ff ff ff ff ff ff`
+         · frameType 0x28=40（辅助状态A，14 字段）、0x32=50（锁态）、0x36=54（V3）
+         · 0x23 **不发**：官方退订它都只用 native（`Q(35)`），且它的帧头与微动指纹冲突（见下）
+       ⇒ 只要 carRnd8/appRnd8 是**本连接**换来的，车机就一定解得开 —— 这与 0x40/0x10 车控帧
+         同一条密钥通道，已被实机反复验证（17:27:12 两条车控帧均 result=1）。
+
+       ## 老钥匙：发不了，别发
+       老钥匙（PWD）链路没有 dk ⇒ 密封不了；native 又不能为手表域会话造帧 ⇒ **整条跳过**。
+       官方那条路能走是因为他们的老钥匙握手本身就是 so 干的（so 有会话），我们不占这个前提。
+
+       ## 0x23 默认不订（这条与 3.26.07 一致，理由未变）
+       `A5 5A 23` 同时是「微动事件帧」指纹 —— [MicroRemoteGate.onDrop] 判「0x23 + status=19 = 微动」
+       靠的就是它。订了 0x23 ⇒ 帧头恒在 ⇒ 任何 status=19 的断链都会被判成微动 → 半夜云端解锁。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 订阅节拍（毫秒，从认证 LIVE 起算）。照官方 W() 的 800 / 12s / 45s / 150s，再加一轮 5 分钟长效。 */
+    private val STATE_SUB_AT = longArrayOf(800L, 12_000L, 45_000L, 150_000L, 300_000L)
+
+    /**
+     * ★★★ 3.26.08：**订阅帧归因闸** —— 这段时间内到达的 `2B D8 60` 判「车机不接受这条订阅」，
+     * 不判「会话作废」。
+     *
+     * 为什么必须有：两者字节完全一样，[onAuthResultLive] 分不出来就会 `onSessionRevoked` →
+     * 同连接重认证 → 3.26.07 那 30 轮风暴。口径与 [ccrSentAt] 的「查询应答」完全相同。
+     */
+    private val STATE_SUB_REPLY_QUIET_MS = 1500L
+
+    /** 最近一次发出订阅帧的时刻（0 = 本会话还没发过）。 */
+    @Volatile private var stateSubFrameSentAt: Long = 0L
+
+    /**
+     * 本机被车机明确否过一次 ⇒ 以后不再尝试（落盘 `ble.stateSubVeto`，跨进程/跨会话有效）。
+     *
+     * 为什么是永久而不是本节流：0x60 是「这台车不认这条帧」的确定性答复，重试只会再换来一次
+     * 重认证风暴。真要靠它，得等我们把帧做对（见上面注释），不是多试几次能撞对的。
+     */
+    @Volatile private var stateSubBlocked: Boolean = false
+    @Volatile var stateSubVetoReason: String = ""
+        private set
+
+    private var stateSubTask: Runnable? = null
+
+    /** 本连接的订阅轮次（日志/诊断用）。 */
+    @Volatile private var stateSubRound = 0
+
+    /** 本连接发出过多少帧订阅（0x23 + 0x28 各算一帧）。 */
+    @Volatile private var stateSubSent = 0
+
+    /** 收到过多少条 0x23 / 0x28（只统计，诊断页读）。 */
+    @Volatile var stateRx23 = 0
+        private set
+    @Volatile var stateRx28 = 0
+        private set
+
+    /* ★★★ 3.26.20：（微动可用性的进一步排查）
+       **补订 0x36 / 0x27。**
+       原厂链路把「微动位」同时挂在三条路上：
+         · 0x28 `NTAutoTcpStates`      → bArr[14]（= 我们已订的，本车恒 0）
+         · 0x36 `NTAutoTcpStatesV3`    → bArr[14]（**我们从来没订过**）
+         · 0x27 `autoBodyTcp/车身状态` → bArr[14]（**也从来没订过**）
+       它默认只订 0x28，但从没在这台车上验过；我们三个诊断包 236 帧 0x28 的 p[14] 恒 0，
+       而 so 的 `parseNTAutoTCPStateUploadResult` 解析出来的 mSmallSwitchState 也是 0
+       ⇒ 0x28 这条路在本车确实是死的。剩下的就是 0x36 / 0x27。 */
+    @Volatile var stateRx36 = 0
+        private set
+    @Volatile var stateRx27 = 0
+        private set
+    /* ★★★ 3.26.22：0x32 车况帧B（锁态 / 车窗）。3.26.21 之前它一直落进 `else -> 忽略`。 */
+    @Volatile var stateRx32 = 0
+        private set
+    @Volatile var last32Text: String = ""
+        private set
+
+    /* ★★★ 3.26.24：0x23 的「熄火三件套」—— 只给「单独发左转 0x10」做门禁用。 */
+    @Volatile private var last23StartNe: Int = -1
+    @Volatile private var last23StartOil: Int = -1
+    @Volatile private var last23At: Long = 0L
+
+    /** 0x36/0x27 被车机否掉时的原因（**只停这两条，不影响 0x23/0x28**）。 */
+    @Volatile private var stateSubExtraVeto: String = ""
+
+    /** ★ 3.26.64：DK 补订 0x28（只为门位）被否时的原因 —— 与 0x36 的否决互不牵连。 */
+    @Volatile private var stateSub28Veto: String = ""
+
+    /** ★ 3.26.68：本连接是否已经补订过 0x28（5 轮订阅不必重复发同一条）。 */
+    @Volatile private var stateSub28Sent: Boolean = false
+
+    /** ★ 3.26.69：0x32 被车机否掉时的原因 —— **只停 0x32**，不牵连其它三条。 */
+    @Volatile private var stateSub32Veto: String = ""
+
+    /** 最近一次发出的订阅帧类型 —— 用于把 `2B D8 60` 归因到「0x36/0x27 被否」还是「主订阅被否」。 */
+    @Volatile private var stateSubLastType: Int = 0
+
+    /** 0x36 上一帧的十六进制（变化才打日志）与 0x27 上一帧原始字节。 */
+    @Volatile private var last36Hex: String = ""
+    @Volatile private var last27Frame: ByteArray? = null
+    /** 0x36 最近一帧的位域解码文本 / 0x32 上一帧 hex（变化才打日志）。 */
+    @Volatile var last36Text: String = ""
+        private set
+    @Volatile private var last32Hex: String = ""
+
+    /** ★ 3.26.51：上次推给卡片的锁位（只推「翻转」，1~2Hz 同值不重复推）。 */
+    @Volatile private var last32LockPushed: Boolean? = null
+    /** ★ 3.26.51：上次推给卡片的启动态（true=启动 / false=熄火，只推翻转）。 */
+    @Volatile private var last23PowerPushed: Boolean? = null
+
+    /** 最近一帧 0x23 / 0x28 的解析结果（诊断页直接读，不落盘）。 */
+    @Volatile var last23Text: String = ""
+        private set
+    @Volatile var last28Text: String = ""
+        private set
+
+    /** 订阅是否被开关关掉了（诊断页要能说清「为什么没订」）。 */
+    @Volatile var stateSubOffReason: String = ""
+        private set
+
+    private fun stateSubEnabled(): Boolean = try {
+        AdvancedConfig.bool("ble.stateSubEnable")
+    } catch (_: Throwable) {
+        true
+    }
+
+    /** 认证进 LIVE 后调用（与 [startCcrPoll] 并列，不替代它）。 */
+    private fun startStateSub() {
+        stopStateSub()
+        stateSubOffReason = ""
+        stateSubRound = 0
+        stateSubSent = 0
+        stateSubFrameSentAt = 0L
+        /* ★ 3.26.20：新连接 ⇒ 补订帧的否决记录与核对缓存都要清（一次连接一次机会）。 */
+        stateSubExtraVeto = ""
+        stateSub28Veto = ""
+        stateSub28Sent = false
+        stateSubLastType = 0
+        stateRx36 = 0
+        stateRx27 = 0
+        stateRx32 = 0
+        last36Hex = ""
+        last27Frame = null
+        last36Text = ""
+        last32Hex = ""
+        last32Text = ""
+        last23StartNe = -1
+        last23StartOil = -1
+        last23At = 0L
+        if (!stateSubEnabled()) {
+            stateSubOffReason = "开关关（ble.stateSubEnable=false）"
+            AppLog.add("[状态订阅] 已关闭（$stateSubOffReason）→ 车况只剩 0x3D 被动推 / 云端")
+            return
+        }
+        /* ★★★ 3.26.08：被车机明确否过 ⇒ 不再试（否则每次认证都再换一次 0x60 + 重认证风暴）。
+           ★ 否决记录**按版本号**存：换新版本自动重新给一次机会（帧做对了就能用上），
+             同版本内不再反复试 —— 同一帧再试一百次也还是 0x60。 */
+        if (!stateSubBlocked) {
+            val v = runCatching { CredentialManager.get("ble.stateSubVeto", "").trim() }.getOrDefault("")
+            val cur = currentVerName()
+            stateSubBlocked = v.isNotEmpty() && (cur.isEmpty() || v == cur)
+            if (stateSubBlocked) stateSubVetoReason = "本版本（$v）已被车机否决过一次"
+        }
+        if (stateSubBlocked) {
+            stateSubOffReason = stateSubVetoReason.ifEmpty { "已被车机否决（ble.stateSubVeto=1）" }
+            AppLog.add("[状态订阅] 已停用（$stateSubOffReason）→ 不再下发，车况走 0x3D 被动推 / 云端")
+            return
+        }
+        /* ★★★ 3.26.36：老钥匙不再整条跳过 —— 改走 so 密封（见 [sendSubOne] 老钥匙分支）。
+           3.26.08 的跳过理由「native 帧会换重认证风暴」只对手表域(DK)会话成立；
+           老钥匙会话是全 so 链（so 有会话上下文），官方 mp.O() 的 fallback 就是这条路。
+           订阅面收敛为 0x23 + 0x28（0x32/0x36 无 so 老钥匙版帧函数，天然不发）。 */
+        if (!authUsesNewKey) {
+            AppLog.add(
+                "[状态订阅] 启动：老钥匙链路 → 四通道 0x23 + 0x28 + 0x32 + 0x36（so 密封；" +
+                    "so 造不出的那条只记「无此帧」，不写空帧），节拍 " + STATE_SUB_AT.joinToString("/") + "ms"
+            )
+            scheduleStateSub(0)
+            return
+        }
+        val dkOk = runCatching { sessionDkHex().isNotEmpty() }.getOrDefault(false)
+        if (!dkOk || authSession?.carRnd8 == null || authSession?.appRnd8 == null) {
+            stateSubOffReason = "本会话缺 dk / 随机数，密封不了"
+            AppLog.add("[状态订阅] 跳过：$stateSubOffReason")
+            return
+        }
+        AppLog.add(
+            "[状态订阅] 启动：0x23 主状态 + 0x32 车况帧B + 0x36 辅助状态V3（本会话 dk+carRnd+appRnd **自己密封**），" +
+                "节拍 " + STATE_SUB_AT.joinToString("/") + "ms"
+        )
+        scheduleStateSub(0)
+    }
+
+    /** 会话 dk（新钥匙）；取不到返回空串。与 [buildCtrlFrame] 同源，避免两处取值口径漂移。 */
+    private fun sessionDkHex(): String = runCatching {
+        CredentialManager.get(CredentialManager.BLE_DK_KEY, "").trim()
+            .ifEmpty { CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim() }
+    }.getOrDefault("")
+
+    /** 当前 App 版本名（只给「订阅否决」做版本域用；取不到返回空串 = 按全局否决处理）。 */
+    private fun currentVerName(): String = runCatching {
+        val c = appCtx ?: return@runCatching ""
+        c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: ""
+    }.getOrDefault("")
+
+    private fun scheduleStateSub(idx: Int) {
+        if (idx >= STATE_SUB_AT.size) return
+        val r = object : Runnable {
+            override fun run() {
+                if (!enabled || phase != Phase.LIVE) {
+                    AppLog.add("[状态订阅] 链路已不在 LIVE（phase=$phase）→ 停止后续 ${STATE_SUB_AT.size - idx} 轮")
+                    return
+                }
+                if (stateSubTask !== this) return
+                if (stateSubBlocked) return
+                stateSubRound = idx + 1
+                sendStateSubFrames()
+                scheduleStateSub(idx + 1)
+            }
+        }
+        stateSubTask = r
+        handler.postDelayed(r, STATE_SUB_AT[idx])
+    }
+
+    /**
+     * 下发一轮订阅 —— **只用本会话密钥密封，绝不用 native 构造**（3.26.07 的教训，见上方注释）。
+     *
+     * DATA12 = `d2 01 <interval> <frameType> 00 ff ff ff ff ff ff ff`（官方 `mp.O()` 同款）。
+     * interval 原厂在 4/5 之间交替，这里对齐，避免固定周期撞车机侧节拍。
+     *
+     * ## 为什么 0x23 默认不发
+     * `A5 5A 23` 这个帧头**同时**是「微动事件帧」的指纹 —— `MicroRemoteGate.onDrop()` 判
+     * 「0x23 + status=19 = 微动」靠的就是它（[hasMicroEventHead]）。
+     * 一旦我们订了 0x23 主状态帧，车机每 2 秒推一条 ⇒ `has23` 恒 true ⇒ **任何** status=19
+     * 的断链（模块重启 / 被别的钥匙抢占）都会被判成微动 → 半夜云端解锁。
+     *
+     * ⇒ 本版只订 **0x28**（帧头 `A5 5A 28`，与微动指纹不冲突），把最危险的那条先摘出去。
+     *   0x23 留开关 `ble.stateSub23`（默认关），等确认这台车不把 0x23 当微动指纹、
+     *   或者把 `onDrop` 的判据改成「帧内容里 mSmallSwitchState 变了」之后再开。
+     */
+    private fun sendStateSubFrames() {
+        val car8 = authSession?.carRnd8
+        val app8 = authSession?.appRnd8
+        val dk = sessionDkHex()
+        /* interval：官方 mp.B() 在 4/5 之间交替 */
+        val interval = if (stateSubRound % 2 == 1) 4 else 5
+        /* ★★★ 3.26.18（用户「第一个方案我确定我切了。如果说没有日志的话，就说明你的代码有问题」）：
+           **每次连接都把当前方案写进日志。** 以前只有"进入遥控通道"那行，
+           方案①/③ 不点通道 ⇒ 整段日志里看不到任何方案痕迹，无法判断设置有没有生效。 */
+        if (stateSubRound <= 1) {
+            val m = try { com.qinl.car.pub.MicroRemoteGate.microMode() } catch (_: Throwable) { 1 }
+            val name = when (m) {
+                2 -> "② 订阅+转向（点亮 0x40+0x10，按压会掐链）"
+                3 -> "③ 官方（不点通道，另回 12B 应答）"
+                else -> "① 只订阅（不点通道、不发方向码）"
+            }
+            AppLog.add("[微动·遥控] 当前方案=$m $name｜本次连接 0x23 订阅=发（微动位来源）")
+            AppLog.add("[微动·遥控] 订阅面=四通道 0x23 + 0x28 + 0x32 + 0x36｜0x27 已退订")
+            logTypeCodes()
+        }
+        /* ★★★ 3.26.22（用户 2026-11-24「删除其他的订阅」+ 官方 9.18.1 报告 §1.5）：
+           **订阅面收敛到三条：0x23 / 0x32 / 0x36。**
+             · 0x23 主状态  —— 档位 / 启动 / 车门 / 刹车位 / 微动，唯一带刹车位的一条；
+             · 0x32 车况帧B —— 锁态 / 车窗，别处都没有；
+             · 0x36 V3 位域 —— tcp 通道全状态 / gearState / keyLocation / 方向位域 / 车门。
+           **退掉的两条及其理由：**
+             · 0x28 辅助状态A —— 与 0x36 是同一份 14 字段的两种编码；本车实测 0x28 大面积
+               `0xFF`（tcpState=07 失联、tcpMode/infoNotice/pauseReason/keyLocation 全 FF），
+               而 0x36 同字段干净（tcpState=00 待机）⇒ 本车是域控车，0x36 才是权威帧，
+               0x28 只是车机对老 App 的双发兼容帧。**解析代码保留**（车机仍可能主动推），
+               但不再主动订阅。★ 3.26.64：DK 单独补订 0x28，只为 `mCarDoorState` 门位图
+               （0x36 的「车门」是锁态，不重复）。
+             · 0x27 车身状态 —— 3.26.20 补订过，真车 0 帧、车机 0x60 拒绝 0 次，
+               三次抓包一次没出现 ⇒ 固件不支持这条。 */
+        var sent = 0
+        var lastErr = ""
+
+        fun sendOne(type: Int): Boolean {
+            val r = sendSubOne(type, interval)
+            if (!r.first) lastErr = r.second
+            return r.first
+        }
+
+        /* ★ 3.26.36：材料检查只对 DK 会话（老钥匙走 so 密封，不需要 dk/carRnd/appRnd）。 */
+        if (authUsesNewKey && (car8 == null || app8 == null || dk.isEmpty())) {
+            stateSubOffReason = "本会话缺 dk / 随机数，密封不了"
+            AppLog.add("[状态订阅] 停止续订：$stateSubOffReason")
+            return
+        }
+        val ok23 = sendOne(0x23)
+        /* ★★★ 3.26.69：**0x32 也进老钥匙**（用户「四个全订」）。老钥匙 so 若有 PWD 版帧函数
+           就发；返回空说明这条链路没有该帧（官方同样跳过），只记日志不重试。
+           被否只停 0x32 本身（[stateSub32Veto]），不牵连 0x23/0x28/0x36。 */
+        val ok32 = if (stateSub32Veto.isEmpty()) sendOne(0x32) else false
+        val ok28 = if (!authUsesNewKey) sendOne(0x28) else false
+        if (ok23) sent++
+        if (ok32) sent++
+        if (ok28) sent++
+        stateSubSent += sent
+        AppLog.add(
+            "[状态订阅] 第 $stateSubRound/${STATE_SUB_AT.size} 轮（四通道）：" +
+                "0x23=" + (if (ok23) "已发" else "失败（$lastErr）") + " " +
+                "0x32=" + (if (ok32) "已发" else "失败（$lastErr）") + " " +
+                (if (!authUsesNewKey) "0x28=" + (if (ok28) "已发" else "失败（$lastErr）") + " " else "") +
+                "｜累计发帧 $stateSubSent" +
+                "｜收到 0x23×$stateRx23 / 0x28×$stateRx28 / 0x32×$stateRx32 / 0x36×$stateRx36"
+        )
+        /* ★ 3.26.20：0x36 / 0x27 **单独延后 600ms 发**（理由见 [scheduleExtraSub]）。 */
+        scheduleExtraSub()
+    }
+
+    /**
+     * 密封一帧订阅并写出。`d2 01 <interval> <type> 00 ff ff ff ff ff ff ff`（原厂订阅帧同款）。
+     *
+     * @return first = 是否写成；second = 失败原因（空串 = 成功）
+     */
+    private fun sendSubOne(type: Int, interval: Int, tag: String = ""): Pair<Boolean, String> {
+        return try {
+            /* ★★★ 3.26.36（老钥匙订阅）：**老钥匙改走 so 密封。**
+               根因：老钥匙（PWD）认证全程在 so 里（唤醒/版本/KA/UserId/Pwd 全是
+               JniBtLib 构造 + setSocG2 喂材料）⇒ 会话上下文在 so 内部 ⇒ 订阅帧调
+               `createAutoStateUploadFrame` / `createAutoTCPStateUploadFrame`（老钥匙族），
+               so 用自己内部的会话密钥密封，车机解得开。协议文档也写着
+               「老钥匙(PWD)链路……只支持部分状态帧」——老钥匙订阅是原厂明确支持的功能。
+               我们的老钥匙认证同样是全 so 链（BleAuthSession 两条链注释原文），so 同样有会话
+               ⇒ 3.26.08「老钥匙整条跳过」的定案是把「native 不能为手表域(DK)会话造帧」
+               错误外推到了老钥匙会话 —— 老钥匙会话下调 so 帧从未试过，本版起接通。
+               ⚠ 3.26.36 时 jni_syms 里没有老钥匙版 0x32/0x36 帧函数，只订了 0x23/0x28。
+                  ★ 3.26.69：用户要求「四个全订」—— 0x32/0x36 改调 NT 族
+                  `createNTAutoStateUploadFrame` / `createNTAutoTCPStateUploadFrameV3`
+                  （官方 mp.l() 里 50→前者、54→后者，jni_syms 双架构均导出）。
+                  so 若在 PWD 会话下造不出来就返回空 ⇒ 只记一行「无此帧」，不写、不重试，
+                  绝不把空帧或错会话密封的帧写上车。 */
+            if (!authUsesNewKey) {
+                val fr = when (type) {
+                    0x23 -> BtJniUtils.createAutoStateUploadFrame(true, interval)
+                    0x28 -> BtJniUtils.createAutoTCPStateUploadFrame(true, interval)
+                    0x32 -> runCatching { BtJniUtils.createNTAutoStateUploadFrame(true, interval) }.getOrNull()
+                    0x36 -> runCatching {
+                        BtJniUtils.createNTAutoTCPStateUploadFrameV3(true, interval)
+                    }.getOrNull()
+                    else -> null
+                }
+                if (fr == null || fr.isEmpty()) {
+                    val e = "so 老钥匙帧返回空/无此帧函数（0x%02X）".format(type)
+                    AppLog.add("[状态订阅] ⚠ 0x%02X 老钥匙：%s".format(type, e))
+                    return false to e
+                }
+                stateSubLastType = type
+                stateSubFrameSentAt = System.currentTimeMillis()
+                val ok = writeFrame(fr, "状态订阅·老钥匙so 0x%02X(第%d轮)%s".format(type, stateSubRound, tag))
+                AppLog.add(
+                    "[状态订阅] so密封帧(老钥匙) 0x%02X interval=%d 帧=%s → %s"
+                        .format(type, interval, hex(fr), if (ok) "已写" else "失败")
+                )
+                return ok to (if (ok) "" else "写帧失败")
+            }
+            val car8 = authSession?.carRnd8 ?: return false to "缺 carRnd"
+            val app8 = authSession?.appRnd8 ?: return false to "缺 appRnd"
+            val dk = sessionDkHex()
+            if (dk.isEmpty()) return false to "缺 dk"
+            val data = ByteArray(12) { 0xFF.toByte() }
+            data[0] = 0xD2.toByte()          // 订阅/退订命令字（官方 mp.d 的首字节 -46）
+            data[1] = 0x01                   // 1 = 订阅
+            data[2] = interval.toByte()
+            data[3] = type.toByte()
+            data[4] = 0x00
+            val fr = WatchBleCrypto.buildDataFrame(dk, car8, app8, data)
+            /* 归因闸：先记类型/时刻再写帧 —— onAuthResultLive 靠它把「订阅被否」和「会话被拒」分开 */
+            stateSubLastType = type
+            stateSubFrameSentAt = System.currentTimeMillis()
+            val ok = writeFrame(fr, "状态订阅 0x%02X(第%d轮)%s".format(type, stateSubRound, tag))
+            AppLog.add(
+                "[状态订阅] 密封帧 0x%02X interval=%d DATA=%s 帧=%s → %s"
+                    .format(type, interval, hex(data), hex(fr), if (ok) "已写" else "失败")
+            )
+            ok to (if (ok) "" else "写帧失败")
+        } catch (t: Throwable) {
+            val e = "${t.javaClass.simpleName}: ${t.message}"
+            AppLog.add("[状态订阅] ⚠ 0x%02X 密封异常：%s".format(type, e))
+            false to e
+        }
+    }
+
+    /**
+     * ★★★ 3.26.20（微动链路排查）：
+     * **补订 0x36（辅助状态 V3）+ 0x27（车身状态），两者都只做核对。**
+     *
+     * 为什么延后 600ms 单独发：
+     *   `2B D8 60` 是「车机不接受这条帧」的唯一信号，而 [onAuthResultLive] 把它按
+     *   **最近 1.5s 内发出的那一帧**归因。如果 0x36 紧跟着 0x23/0x28 发，
+     *   一旦车机不认 0x36，就会被误判成「主订阅被否」→ `stateSubBlocked=true`
+     *   → **连 0x28 一起永久停掉**，方案②跟着废。延后单独发就能干净地分开。
+     */
+    private fun scheduleExtraSub() {
+        val once = object : Runnable {
+            override fun run() {
+                if (!enabled || phase != Phase.LIVE || stateSubBlocked) return
+                /* ★★★ 3.26.22：**只补 0x36，0x27 已退订。**
+                   延后 600ms 单独发的理由不变：`2B D8 60` 按「最近 1.5s 内发出的那一帧」
+                   归因，紧跟着 0x23/0x32 发会把拒绝栽到主订阅上 → `stateSubBlocked=true`。
+                   ★ 3.26.36：老钥匙 so 没有 0x36 帧函数（jni_syms 全量核验），直接跳过不刷日志。 */
+                /* ★ 3.26.69：老钥匙也试一次 0x36（用户「四个全订」）。只在第 1 轮试，
+                   so 造不出来就返回空 → 记一行「无此帧」，不写、不重试。 */
+                if (!authUsesNewKey) {
+                    if (stateSubRound <= 1 && stateSubExtraVeto.isEmpty()) {
+                        val r36 = sendSubOne(0x36, 4, "(PWD试订)")
+                        AppLog.add(
+                            "[状态订阅] 试订 0x36(PWD 老钥匙)=%s｜%s".format(
+                                if (r36.first) "已发" else "跳过（${r36.second}）",
+                                "被否只停 0x36，不影响 0x23/0x28/0x32"
+                            )
+                        )
+                    }
+                    return
+                }
+                if (stateSubExtraVeto.isEmpty()) {
+                    val r36 = sendSubOne(0x36, 4, "(V3)")
+                    AppLog.add(
+                        "[状态订阅] 补订 0x36=%s｜%s".format(
+                            if (r36.first) "已发" else "失败（${r36.second}）",
+                            "被否只停 0x36，不影响 0x23/0x32"
+                        )
+                    )
+                }
+                /* ★★★ 3.26.64（用户 2026-11-26「老钥匙不是能蓝牙获取到门况了吗」）：
+                   **DK 补订 0x28，只为门位图。**
+                   3.26.22 退 0x28 的理由是「字段与 0x36 重复且大面积 0xFF」——但
+                   `mCarDoorState` 不重复：0x36 的「车门」是锁态（1=锁/2=未锁），
+                   0x28 的 `mCarDoorState` 才是车门开合位图（历史包 门=00/01/3F）。
+                   本车 11-23 22:03 实证 DK 自密封 0x28 能收到 49 帧。
+                   被否只写 [stateSub28Veto]，不动 0x23/0x32/0x36。
+                   ★★★ 3.26.68 **三处收紧**：
+                    ① 2600ms 才发（原 950ms）。0x36 在 600ms，两者只隔 350ms，而
+                       `2B D8 60` 按「最近 1.5s 内发出的那一帧」归因 —— 车机回得稍晚一点，
+                       0x36 的拒绝就会栽到 0x28 头上 ⇒ 本次连接永久停发 0x28
+                       ⇒ DK 车永远拿不到门位（正好把门控修复废掉）。
+                    ② 只在第 1 轮补订（[stateSub28Sent]）。5 轮订阅各发一遍是多余的，
+                       重复订阅反而更容易招来 `2B D8 60`。
+                    ③ 老钥匙本来就在 [sendStateSubFrames] 里走 so 订 0x28，这里不再重复。 */
+                if (stateSubRound <= 1 && !stateSub28Sent) {
+                    handler.postDelayed({
+                        if (!enabled || phase != Phase.LIVE || stateSubBlocked) return@postDelayed
+                        if (!authUsesNewKey || stateSub28Veto.isNotEmpty() || stateSub28Sent) return@postDelayed
+                        val r28 = sendSubOne(0x28, 4, "(门位)")
+                        if (r28.first) stateSub28Sent = true
+                        AppLog.add(
+                            "[状态订阅] 补订 0x28(门位)=%s｜%s".format(
+                                if (r28.first) "已发" else "失败（${r28.second}）",
+                                "被否只停 0x28，不影响 0x23/0x32/0x36"
+                            )
+                        )
+                    }, 2600L)
+                }
+            }
+        }
+        handler.postDelayed(once, 600L)
+    }
+
+    /**
+     * 一次连接打一遍 so 的**类型码表** —— 用来确认「本车机到底认哪几个帧号」，
+     * 不再靠猜常量（原厂链路打的是同一组）。
+     */
+    private fun logTypeCodes() {
+        fun c(f: () -> Byte): String = try {
+            "0x%02X".format(f().toInt() and 0xFF)
+        } catch (_: Throwable) {
+            "—"
+        }
+        try {
+            AppLog.add(
+                "[微动·类型码] autoStates=" + c { BtJniUtils.getBtResponseCodeAutoStates() } +
+                    " ntTcp=" + c { BtJniUtils.getBtResponseCodeNTAutoTcpStates() } +
+                    " ntTcpV3=" + c { BtJniUtils.getBtResponseCodeNTAutoTcpStatesV3() } +
+                    " autoBodyTcp=" + c { BtJniUtils.getBtResponseCodeAutoBodyTcpStates() } +
+                    " microSwitch=" + c { BtJniUtils.getBtResponseTypeMicroSwitch() } +
+                    "｜按下值=" + c { BtJniUtils.getSmallSwitchPressed() }
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun stopStateSub() {
+        stateSubTask?.let { handler.removeCallbacks(it) }
+        stateSubTask = null
+    }
+
+    /** 诊断页/日志用：订阅侧一行摘要。 */
+    fun stateSubSummary(): String {
+        if (stateSubBlocked) {
+            return "订阅=停用（${stateSubVetoReason.ifEmpty { "已被车机否决" }}）" +
+                "｜收到 0x23×$stateRx23 / 0x32×$stateRx32 / 0x36×$stateRx36"
+        }
+        if (stateSubOffReason.isNotEmpty()) return "订阅=关（$stateSubOffReason）"
+        if (stateSubSent == 0) return "订阅=未下发｜收到 0x23×$stateRx23 / 0x32×$stateRx32 / 0x36×$stateRx36"
+        return "订阅=已发 $stateSubSent 帧（第 $stateSubRound 轮）" +
+            "｜收到 0x23×$stateRx23 / 0x28×$stateRx28 / 0x32×$stateRx32 / 0x36×$stateRx36" +
+            "（另 0x27×$stateRx27 为车机自发，未订阅）" +
+            "｜补订=${if (stateSubExtraVeto.isEmpty()) "0x36 开" else stateSubExtraVeto}" +
+            "｜0x32=" + (if (stateSub32Veto.isEmpty()) "开" else stateSub32Veto) +
+            "｜0x28(门位)=" + when {
+                stateSub28Veto.isNotEmpty() -> stateSub28Veto
+                stateSub28Sent -> "已订"
+                !authUsesNewKey -> "随 0x23 一起订（so）"
+                else -> "未发"
+            } +
+            (if (last32Text.isNotEmpty()) "｜最近0x32：$last32Text" else "") +
+            (if (last36Text.isNotEmpty()) "｜最近0x36：$last36Text" else "")
+    }
+
+    /**
+     * ★★★ 3.26.07：0x23 / 0x32 / 0x36 状态帧的解析入口（由 [onNotify] 在原始字节上按类型分发）。
+     *
+     * 只做三件事：解析 → 写日志 → 喂 [CarStateGate] 的独立字段。
+     * **不碰任何判据** —— 微动、自动解锁、通道闸门这一版一个都不改。
+     *
+     * ★ 3.26.22：0x28 / 0x27 已退订，但**解析代码保留**（车机仍可能自发推）；
+     *   分发是按 `rawType` 判的，不依赖我们订没订。
+     *
+     * @param type 0x23 / 0x28 / 0x32 / 0x36 / 0x27（原始 payload[0]）
+     */
+    /**
+     * ★★★ 3.26.22：**0x36 的位域解码（协议 9.18.1 报告 §1.5A 逐位标定）。**
+     *
+     * 为什么必须自己解：0x36 是**位域打包**，0x28 是**一字节一字段**。之前把 0x36 丢给
+     * `parseNTAutoTCPStateUploadResult`（0x28 的布局），`b1=0B` 会被读成"档位 11"这种非法值，
+     * 于是误判成"0x36 是脏帧"。实际上 `0x0B = 0b0000_1011`：
+     * `powerGear = b1 & 0x07 = 3`、`startState = (b1>>3) & 0x03 = 1 (OFF)` —— 完全合法。
+     *
+     * ⚠ 这里只**解**、不参与任何车控判据；字段名照报告，不自创含义。
+     */
+    private fun decode36(pl: ByteArray): String {
+        if (pl.size < 13) return "短帧 ${pl.size}B（位域表至少要 13 字节）"
+        fun b(i: Int) = pl[i].toInt() and 0xFF
+        val p1 = b(1); val p2 = b(2); val p4 = b(4)
+        val powerGear = p1 and 0x07
+        val startState = (p1 shr 3) and 0x03
+        val gearState = p2 and 0x0F
+        val keyLoc = (p2 shr 4) and 0x0F
+        val notice = b(3) and 0x3F
+        val tcpMode = (p4 shr 2) and 0x03
+        val pauseReason = (p4 shr 4) and 0x0F
+        val tcpState = b(5) and 0x07
+        val termReason = b(6) and 0x3F
+        val remain = ((b(9) and 0x03) shl 8) or b(8)
+        val tcpType = (b(9) shr 2) and 0x0F
+        val outDir = ((b(10) shr 6) and 0x03) or ((b(11) and 0x03) shl 2)
+        val notAvail = (b(11) shr 2) and 0x1F
+        val inOut = ((b(11) shr 7) and 0x01) or ((b(12) and 0x03) shl 1)
+        val door = (b(12) shr 2) and 0x03
+        val startName = when (startState) {
+            0 -> "初始化"; 1 -> "OFF"; 2 -> "ON"; 3 -> "DISABLE"; else -> "充电中"
+        }
+        /* ★★★ 3.26.27（用户 2026-11-24「档位用 0x32 和 0x36 判断」）：
+           协议文档 §1.5A 只给了「档位态」这个名字，没给全枚举；协议标定补全了：
+           **1=P / 2=R / 3=N / 4=D**。本车实测吻合：
+             · `_fz0047` 熄火挂 P，0x32 p[10]=01、0x36 p[2]&0x0F=01；
+             · `_074028` 行驶 38km/h，两帧都是 **04(D)**。
+           以前把 4 打成「4」、1 打成「1前进」，等于档位永远读不懂。 */
+        val gearName = when (gearState) {
+            1 -> "1P"; 2 -> "2R"; 3 -> "3N"; 4 -> "4D"; else -> "$gearState"
+        }
+        val tcpName = when (tcpState) {
+            0 -> "0待机"; 1 -> "1搜索"; 2 -> "2激活"; 3 -> "3暂停"
+            4 -> "4终止"; 5 -> "5完成"; 6 -> "6不可用"; else -> "7失联"
+        }
+        return "电源=$powerGear 启动=$startName 档位态=$gearName 钥匙位=$keyLoc " +
+            "提示码=$notice tcpMode=$tcpMode 暂停=$pauseReason tcp=$tcpName " +
+            "终止=$termReason 剩余=${remain}cm 类型=$tcpType 泊出=$outDir " +
+            "不可用=$notAvail 进出=$inOut 车门=$door"
+    }
+
+    private fun onAutoStateFrame(type: Int, pl: ByteArray) {
+        val now = System.currentTimeMillis()
+        when (type) {
+            0x23 -> {
+                val st = com.byd.aeri.projectCore.bluetooth.bean.AutoStates()
+                val ok = try {
+                    BtJniUtils.parseAutoStateUploadResult(st, pl)
+                } catch (t: Throwable) {
+                    AppLog.add("[状态订阅] ⚠ 0x23 解析异常：${t.javaClass.simpleName}: ${t.message}")
+                    false
+                }
+                if (!ok) {
+                    AppLog.add("[状态订阅] ← 0x23 解析失败（so 返回 false，len=${pl.size}）${hex(pl)}")
+                    return
+                }
+                stateRx23++
+                last23Text = st.toChineseSummary()
+                if (stateRx23 == 1) {
+                    AppLog.add("[状态订阅] ✓✓ 订阅生效：车机开始推 0x23 主状态帧（第 1 条）→ 车况实时源已通")
+                }
+                AppLog.add("[状态订阅] ← 0x23 主状态：$last23Text｜${hex(pl)}")
+                try { CarStateGate.recordAutoStates(type, st, null, now) } catch (_: Throwable) {}
+                try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (_: Throwable) {}
+                /* ★★★ 3.26.23（用户 2026-11-24「熄火状态打开主驾驶车门，没有判车外」）：
+                   **车内外判据进正式链路** —— 之前只写在测试页里，测试页不开就等于没有。
+                   取原始字节（so 的 mCarDoorState 语义没验证过，不敢用）：
+                     i1 = pl[1] 档位、i4 = pl[4] 车门位图、i6 = pl[6] 不允许原因。 */
+                if (pl.size >= 8) {
+                    try {
+                        CarStateGate.recordCabin23(
+                            pl[1].toInt() and 0xFF,
+                            pl[4].toInt() and 0xFF,
+                            pl[6].toInt() and 0xFF,
+                            now
+                        )
+                    } catch (_: Throwable) {}
+                    /* ★ 3.26.64：**门位图进锁车门控** —— 以前 i4 只喂车内外/拉门上电，
+                       锁车布防读不到，蓝牙门态再新鲜也只能干等云端。 */
+                    try {
+                        CarStateGate.noteDoorsBle(pl[4].toInt() and 0xFF, "0x23", now)
+                    } catch (_: Throwable) {}
+                    /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）—— 0x23 也照喂。 */
+                    try { CarStateGate.noteTrunkBle(0x23, pl, now) } catch (_: Throwable) {}
+                    /* ★ 3.26.27（用户「D 和 R 挡不能再激活遥控通道」）：
+                       行驶推断只吃 i1（电源挡位）+ i5（允许遥控行驶）两个原始字节 ——
+                       协议标定口径，本车两个诊断包都吻合（见 CarStateGate）。 */
+                    try {
+                        CarStateGate.recordDrive23(
+                            pl[1].toInt() and 0xFF,
+                            if (pl.size > 5) pl[5].toInt() and 0xFF else 0xFF,
+                            now
+                        )
+                    } catch (_: Throwable) {}
+                    /* ★ 3.26.29：启动态也进车况记忆（0x23 1~2Hz 连推，不等云端/0x3D）。 */
+                    try {
+                        CarStateGate.recordPower23(
+                            pl[2].toInt() and 0xFF,
+                            pl[3].toInt() and 0xFF,
+                            now
+                        )
+                        /* ★★★ 3.26.51：启动/熄火**翻转**时推卡片（0x3D 时代只靠 0x3D 到达触发，
+                           订阅时代熄火/上电后卡片要等前端轮询。i2/i3 都 0 = 熄火、任一非 0
+                           = 启动；0xFF=未就绪不判，防唤醒垃圾帧造假翻转。低频事件，代价可忽略）。 */
+                        val ne = pl[2].toInt() and 0xFF
+                        val oil = pl[3].toInt() and 0xFF
+                        if (ne != 0xFF && oil != 0xFF) {
+                            val on = (ne == 1) || (oil in 1..3)
+                            if (on != last23PowerPushed) {
+                                last23PowerPushed = on
+                                try {
+                                    com.qinl.car.pub.BleBriefSink.onBleCondition(
+                                        "{\"engine_on\":$on}", now)
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                    /* ★ 3.26.32：电源挡位（i1）作为启动判据第一源。 */
+                    try { CarStateGate.recordPowerSrc23(pl[1].toInt() and 0xFF, now) } catch (_: Throwable) {}
+                    /* ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了，全部改成蓝牙实时车况判据」）：
+                       **拉门上电的蓝牙门沿改吃 0x23** —— 原判据挂在 0x3D（onCondition），
+                       订阅时代 DK 基本不推 0x3D ⇒ 蓝牙判据整条死掉，布防永远是白等。
+                       0x23 1~2Hz 连推且 i4 bit0 就是主驾门开合，与 0x3D 的
+                       doorLeftFront（1=关/2=开）同信息，照发。 */
+                    try {
+                        com.qinl.car.pub.DoorStartWatcher.onCabinFrame23(
+                            appCtx,
+                            pl[4].toInt() and 0xFF,
+                            pl[1].toInt() and 0xFF,
+                            now
+                        )
+                    } catch (_: Throwable) {}
+                    /* ★ 3.26.24：熄火判据的原料（只给 subTestTurnLeft 用）。 */
+                    if (pl.size >= 4) {
+                        last23StartNe = pl[2].toInt() and 0xFF
+                        last23StartOil = pl[3].toInt() and 0xFF
+                        last23At = now
+                    }
+                }
+                /* ★★★ 3.26.22：0x28 已退订 ⇒ **方案①（只订阅）的「车被碰醒」判据改挂 0x23。**
+                   两边字段同名同义（`mNewEnergyAutoStartState` / `mOilAutoStartState`，0xFF = 未就绪）。
+                   ⚠ 实测本车 0x23 的启动态常驻 `01`（从没出现过 FF）⇒ 方案① 在这台车上
+                     仍然不会触发。这是数据本身的性质，不是判据写错。 */
+                try {
+                    val notReady23 = (st.mNewEnergyAutoStartState.toInt() and 0xFF) == 0xFF ||
+                        (st.mOilAutoStartState.toInt() and 0xFF) == 0xFF
+                    com.qinl.car.pub.MicroRemoteGate.onFrame28(notReady23, now)
+                } catch (_: Throwable) {}
+            }
+            0x28 -> {
+                /* ★ 3.26.22：**已退订**（与 0x36 字段全重复，且本车实测大面积 0xFF）。
+                   解析保留 —— 车机仍会自发推，白拿的数据不做丢弃处理。 */
+                val st = com.byd.aeri.projectCore.bluetooth.bean.NTAutoTcpStates()
+                val ok = try {
+                    BtJniUtils.parseNTAutoTCPStateUploadResult(st, pl)
+                } catch (t: Throwable) {
+                    AppLog.add("[状态订阅] ⚠ 0x28 解析异常：${t.javaClass.simpleName}: ${t.message}")
+                    false
+                }
+                if (!ok) {
+                    AppLog.add("[状态订阅] ← 0x28 解析失败（so 返回 false，len=${pl.size}）${hex(pl)}")
+                    return
+                }
+                stateRx28++
+                last28Text = st.toChineseSummary()
+                if (stateRx28 == 1) {
+                    AppLog.add("[状态订阅] ✓✓ 订阅生效：车机开始推 0x28 辅助状态A（第 1 条）→ 车况实时源已通")
+                }
+                AppLog.add("[状态订阅] ← 0x28 辅助状态A：$last28Text")
+                try { CarStateGate.recordAutoStates(type, null, st, now) } catch (_: Throwable) {}
+                /* ★ 3.26.64：0x28 的 mCarDoorState 就是车门位图（历史包 门=00 全关 /
+                   门=01 主驾开 / 门=3F 未就绪）—— 以前只打日志，没进车况。 */
+                try { CarStateGate.noteDoorsBle(st.mCarDoorState.toInt() and 0xFF, "0x28", now) } catch (_: Throwable) {}
+                /* ★★★ 3.26.15 方案 1：0x28 从「未就绪」跳到真实值 = 车被碰醒。
+                   实测沉睡态：新能源启动=255 档位态=FF；苏醒态：0 / 01。 */
+                try {
+                    val notReady = (st.mNewEnergyAutoStartState.toInt() and 0xFF) == 0xFF ||
+                        (st.mGearState.toInt() and 0xFF) == 0xFF
+                    com.qinl.car.pub.MicroRemoteGate.onFrame28(notReady, now)
+                } catch (_: Throwable) {}
+                try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (_: Throwable) {}
+            }
+            0x36 -> {
+                /* ★★★ 3.26.22（官方 9.18.1 报告 §1.5A）：**0x36 是位域打包，不是一字节一字段。**
+                   以前用 `parseNTAutoTCPStateUploadResult`（那是 0x28 的布局）解它，得到的是
+                   错位值 —— `b1=0B` 被当成"非法档位 11"，实际是 `powerGear(bit0-2)=3` +
+                   `startState(bit3-4)=1(OFF)`。所以这里**自己按官方位域表解**，
+                   so 的解析结果只留作对照（parse= 那一项）。 */
+                val st = com.byd.aeri.projectCore.bluetooth.bean.NTAutoTcpStates()
+                val ok = try {
+                    BtJniUtils.parseNTAutoTCPStateUploadResult(st, pl)
+                } catch (t: Throwable) {
+                    AppLog.add("[状态订阅] ⚠ 0x36 so 解析异常：${t.javaClass.simpleName}: ${t.message}")
+                    false
+                }
+                stateRx36++
+                val mine = decode36(pl)
+                val micro = if (ok) st.mSmallSwitchState.toInt() and 0xFF
+                else if (pl.size > 14) pl[14].toInt() and 0xFF else -1
+                last36Text = mine
+                if (stateRx36 == 1) {
+                    AppLog.add(
+                        "[状态订阅] ✓✓ 车机开始推 0x36 辅助状态V3（第 1 条）len=%d %s｜位域解=%s"
+                            .format(pl.size, hex(pl), mine)
+                    )
+                }
+                /* 只在「帧内容变了」时打 —— 2Hz 全打会把日志刷没。 */
+                val key = hex(pl)
+                if (key != last36Hex) {
+                    last36Hex = key
+                    AppLog.add("[状态订阅] ← 0x36 变化：%s｜微动字节(so)=%s（垃圾不判）".format(
+                        mine, if (micro < 0) "—" else "$micro(0x%02X)".format(micro)
+                    ))
+                }
+                if (ok) {
+                    try { CarStateGate.recordAutoStates(type, null, st, now) } catch (_: Throwable) {}
+                    /* ★★★ 3.26.37（用户 2026-11-24 诊断包「微动误触发·锁车之后自动解锁」）：
+                       **0x36 的微动字节彻底退出微动判定 —— 它是垃圾，不是微动位。**
+                       实证（本包 14:34:32~40）：0x36 的 mSmallSwitchState（so 的 NT 解析在
+                       0x36 位域布局上错位）每帧都在 0~255 随机跳：
+                       30/42/151/67/37/217/125/87/190/148/106/47/255/115/99/83……
+                       ⇒ 撞上按下值 0x01 只是时间问题 —— 本包 14:35:26 正好撞上：
+                         14:35:00 微动直锁 0x07 成功 → 14:35:10 点亮 0x10 →
+                         14:35:26 `抓到微动（0x36 微动位）→ 发解锁 0x05` → 车机回执成功 = 真解锁。
+                       ⇒ 修复：0x36 不再喂 maybeMicroResponse。微动按下唯一证据 =
+                         0x23 i7（真事件帧布局）== 按下值；0x28 的 NT 布局 mSmallSwitchState
+                         可靠但 3.26.22 起不订阅（车机主动推也照判，保留 0x28 分支）。 */
+                }
+                /* ★ 3.26.27：档位以 0x36 p[2] bit0-3 为准（协议位域 + 标定枚举 1P/2R/3N/4D）。 */
+                if (pl.size > 2) {
+                    try { CarStateGate.recordGear(pl[2].toInt() and 0x0F, "0x36 p[2]", now) } catch (_: Throwable) {}
+                }
+                /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）。 */
+                try { CarStateGate.noteTrunkBle(0x36, pl, now) } catch (_: Throwable) {}
+                /* ★ 3.26.32：电源挡位 p[1] 低 3 位（0=OFF 1=ACC 2=ON 3=START）→ 启动判据第二源。 */
+                if (pl.size > 1) {
+                    try { CarStateGate.recordPowerSrc36(pl[1].toInt() and 0x07, now) } catch (_: Throwable) {}
+                }
+            }
+            0x32 -> {
+                /* ★★★ 3.26.22：**0x32 车况帧B —— 锁态 / 车窗。**
+                   协议标定的读法（`bArr3` 含 type，与实测帧头对齐）：
+                     `bArr3[2]` 锁态：0x00 = 已上锁，0x0F = 已解锁，其它 = 未知（不播报）
+                     `bArr3[3]` 车窗（原厂只在"变化"时播报，没有枚举表 ⇒ 我们只记录原值）
+                   其余字节语义未知（`00 0F 0E 0B 02 40 00 00 F0 01 00 | C6 8C 53 A2`），
+                   绝不给它们编名字。 */
+                stateRx32++
+                val lock = if (pl.size > 2) pl[2].toInt() and 0xFF else -1
+                val win = if (pl.size > 3) pl[3].toInt() and 0xFF else -1
+                /* ★ 3.26.71：映射先问标定 —— 用户量过就按本车的「锁/解」值走。 */
+                val lockedNow = try { CabinCalib.mapLock(lock) } catch (_: Throwable) { null }
+                val lockName = when (lockedNow) {
+                    true -> "已上锁"
+                    false -> "已解锁"
+                    null -> "未知(0x%02X)".format(lock)
+                }
+                val winTxt = try {
+                    when (CabinCalib.mapWindowOpen(win)) {
+                        true -> "0x%02X(有开)".format(win)
+                        false -> "0x%02X(全关)".format(win)
+                        null -> "0x%02X".format(win)
+                    }
+                } catch (_: Throwable) { "0x%02X".format(win) }
+                last32Text = "锁态=$lockName 车窗=$winTxt"
+                /* ★ 3.26.27：0x32 p[10] 也是档位（同一套 1P/2R/3N/4D 编码，实测两包吻合）。
+                   0x36 才是权威位域，这里只做补位 + 交叉校验（见 CarStateGate.recordGear）。 */
+                if (pl.size > 10) {
+                    try { CarStateGate.recordGear(pl[10].toInt() and 0xFF, "0x32 p[10]", now) } catch (_: Throwable) {}
+                }
+                /* ★ 3.26.32：电源挡位 p[4] 低 3 位 → 启动判据第三源。
+                   实测 `_083319`：上电 p[4]=0x0B(3)、熄火 p[4]=0x01(1)。 */
+                if (pl.size > 4) {
+                    try { CarStateGate.recordPowerSrc32(pl[4].toInt() and 0x07, now) } catch (_: Throwable) {}
+                }
+                if (stateRx32 == 1) {
+                    AppLog.add("[状态订阅] ✓✓ 车机开始推 0x32 车况帧B（第 1 条）len=${pl.size} ${hex(pl)}")
+                }
+                val key32 = hex(pl)
+                if (key32 != last32Hex) {
+                    last32Hex = key32
+                    AppLog.add("[状态订阅] ← 0x32 变化：$last32Text｜$key32")
+                }
+                try { CarStateGate.recordLockWindow(lock, win, now) } catch (_: Throwable) {}
+                /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）。 */
+                try { CarStateGate.noteTrunkBle(0x32, pl, now) } catch (_: Throwable) {}
+                /* ★ 3.26.29：锁态直接进车况记忆（0x32 是 1~2Hz 实时帧，比 0x3D/云端快）。 */
+                if (lockedNow != null) {
+                    try { CarStateGate.onLockFrame(lockedNow, now) } catch (_: Throwable) {}
+                    /* ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了」）：锁位**翻转**时推卡片 ——
+                       原来 BleBriefSink.onBleCondition 只在 0x3D 到达那一刻触发，
+                       订阅时代 0x3D 不推 ⇒ 锁车/解锁后卡片要等前端轮询（息屏时更慢）。
+                       锁位翻转是低频事件（每次锁/解各一次），推一次代价可忽略；
+                       merge 以磁盘为底只覆盖 locked，电量等云端键不动。 */
+                    if (lockedNow != last32LockPushed) {
+                        last32LockPushed = lockedNow
+                        try {
+                            com.qinl.car.pub.BleBriefSink.onBleCondition(
+                                "{\"locked\":$lockedNow}", now)
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+            0x27 -> {
+                /* ★★★ 3.26.20：**车身状态（0x27）** —— 原厂链路也把微动挂在它的 bArr[14]。
+                   so 没有对应的 parse，所以这里只做「逐字节核对」：
+                   首帧打全帧，之后只在字节变化时打（带变化位置）。 */
+                stateRx27++
+                val key = hex(pl)
+                if (stateRx27 == 1) {
+                    AppLog.add("[状态订阅] ✓✓ 车机开始推 0x27 车身状态（第 1 条）len=${pl.size} $key")
+                }
+                val prev = last27Frame
+                if (prev == null || prev.size != pl.size) {
+                    last27Frame = pl.copyOf()
+                    if (stateRx27 > 1) AppLog.add("[状态订阅] ← 0x27 长度变化 len=${pl.size} $key")
+                } else {
+                    val diff = StringBuilder()
+                    for (i in pl.indices) {
+                        if (prev[i] != pl[i]) {
+                            if (diff.isNotEmpty()) diff.append(' ')
+                            diff.append("i%d:%02X→%02X".format(i, prev[i].toInt() and 0xFF, pl[i].toInt() and 0xFF))
+                        }
+                    }
+                    if (diff.isNotEmpty()) {
+                        last27Frame = pl.copyOf()
+                        AppLog.add("[状态订阅] ← 0x27 变化 $diff｜$key")
+                        if (pl.size > 14) {
+                            AppLog.add(
+                                "[状态订阅]    0x27 p[14]=%d(0x%02X) ← 原厂把这一字节当微动"
+                                    .format(pl[14].toInt() and 0xFF, pl[14].toInt() and 0xFF)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.07：**微动的另一条路 —— 回授权应答帧，让车端自己开门。**
+
+       ## 为什么这条路值得单独做
+        我们现在唯一能用的微动路是「掐链指纹」：0x23 + status=19 → 云端解锁。
+        它要求先点亮遥控通道（0x40/0x10），而点亮前要过三道车况判据 ——
+        正是「罚站」卡死的地方。40 分钟两份真车诊断里 0x23 + 掐链 **0 次**。
+
+        协议链路里这条路完全不碰判据（实现口径）：
+        ```java
+        if (x(str)) {                       // 来源可信
+            if (this.M0) {                  // 恒 true（可信来源分支）
+                of2.n(createMicroSwitchResponseFrame(pressed, 1), new lp(...));
+            }
+        }
+        ```
+        回一帧 12B，**车端收到自己开门**。不需要点亮、不需要档位、不需要车速、不需要云端。
+
+       ## 协议的四道保险（本实现逐条落地，一条不少）
+         ① 首帧只建基线（`if (i4 == i3) return`）—— 否则常态值一次就会误触发；
+         ② 只认「等于 getSmallSwitchPressed() 的标准按下值」（非标准值只记录不动作）；
+         ③ 变化才判（值没变直接返回）；
+         ④ 去抖 2500ms（协议标定值）。
+
+       ## 本版口径（保守）
+         · 回帧之后**不主动发解锁** —— 车端开没开，看下一秒的状态帧/0x3D 就知道。
+           多补一脚解锁会把「车端已经开了」这件事掩盖掉，验证阶段不能这么干。
+         · 开关 `micro.responseEnable` 默认<b>开</b>，关掉即恢复纯记录。
+         · 只认「变成按下值」这一个方向，松开不触发（松开也会回帧，那会重复开门）。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /** 微动应答去抖：协议标定 2500ms。 */
+    private val MICRO_RESP_DEBOUNCE_MS = 2500L
+
+    /** 0x23 / 0x28 / 0x36 / 0x27 的微动基线（-2 = 还没建基线；-1 = 从未上报）。 */
+    @Volatile private var microBase23 = -2
+    @Volatile private var microBase28 = -2
+    /* ★ 3.26.20：0x36（V3）/ 0x27（车身）各自独立基线 —— 三条帧的取值口径不同，共用会互相污染。 */
+    @Volatile private var microBase36 = -2
+    @Volatile private var microBase27 = -2
+
+    private fun microBaseGet(t: Int): Int = when (t) {
+        0x23 -> microBase23
+        0x36 -> microBase36
+        0x27 -> microBase27
+        else -> microBase28
+    }
+
+    private fun microBaseSet(t: Int, v: Int) {
+        when (t) {
+            0x23 -> microBase23 = v
+            0x36 -> microBase36 = v
+            0x27 -> microBase27 = v
+            else -> microBase28 = v
+        }
+    }
+
+    @Volatile private var microLastRespAt = 0L
+
+    /** ★ 3.26.08：微动应答帧的发出时刻 —— 供 [onAuthResultLive] 归因，避免车机回一次拒绝就把会话判死。 */
+    @Volatile private var microRespSentAt = 0L
+
+    /** ★ 3.26.17：车机明确拒绝过 12B 应答帧（回 `2B D8 60`）⇒ 本次连接不再发（只在 reset 时清）。 */
+    @Volatile private var microRespVetoed = false
+
+    /** 本连接回出多少帧微动应答（诊断用）。 */
+    @Volatile var microRespCount = 0
+        private set
+
+    /** 最近一次微动应答的说明（诊断用）。 */
+    @Volatile var microRespNote: String = ""
+        private set
+
+    private fun microRespEnabled(): Boolean = try {
+        AdvancedConfig.bool("micro.responseEnable")
+    } catch (_: Throwable) {
+        true
+    }
+
+    /**
+     * @param type   0x23 / 0x28
+     * @param valRaw 该帧里的 mSmallSwitchState（已 and 0xFF）
+     */
+    private fun maybeMicroResponse(type: Int, valRaw: Int) {
+        /* ★★★ 3.26.37 双保险：0x36 的微动字节是垃圾（位域错位，0~255 随机跳，
+           本包实证撞上 0x01 造成锁车 26 秒后自动解锁）—— 任何路径都不许喂进来判。 */
+        if (type == 0x36) return
+        val pressed = try { BtJniUtils.getSmallSwitchPressed().toInt() and 0xFF } catch (_: Throwable) { -1 }
+        /* ★★★ 3.26.69：**微动标定优先** —— 测试页「微动标定」量出来的按下值，
+           比官方 getSmallSwitchPressed 更贴本车（有些固件这两个值不一致，
+           现象就是"按了把手，微动位明明变了，但永远不等于按下值 ⇒ 不解锁"）。
+           未标定（-1）仍走官方值，行为不变。 */
+        val calPressed = try { CabinCalib.microValue() } catch (_: Throwable) { -1 }
+        val pressedUse = if (calPressed >= 0) calPressed else pressed
+        if (calPressed >= 0 && calPressed != pressed) {
+            AppLog.add(
+                "[微动应答] 用标定按下值 0x%02X（官方=0x%02X，来源=%s）"
+                    .format(calPressed, pressed, try { CabinCalib.microSrc() } catch (_: Throwable) { "" })
+            )
+        }
+        if (pressedUse < 0) {
+            AppLog.add("[微动应答] ⚠ getSmallSwitchPressed 取不到（so 异常），本次不判")
+            return
+        }
+        /* ★★★ 3.26.10（用户 2026-11-23「微动解锁为什么还是走的云端」）：
+           **0x23 是事件帧，首帧就必须当事件判 —— 不能只建基线。**
+
+           3.26.09 沿用了原厂 `F()` 的「首帧只建基线」，现场直接失效（diag 18:36:11）：
+             18:36:11 车机推 `A5 5A 23 … 微动=01`（把手按下）
+             18:36:11 `[微动应答] 建基线 0x23 微动=1` ← 就这一行把事件吃掉了
+             18:36:11 `[微动·遥控] ✓ 微动确认 → 云端解锁（0x23+断链…）` ← 638ms 之后才开
+           为什么 0x28 需要基线、0x23 不需要：
+             · 0x28 是**周期帧**（2Hz），开机第一帧的值是「当前状态」，拿它当事件会误触发；
+             · 0x23 是**事件帧**（本车只在把手按下时推，两份诊断共 3 次，全是 微动=01），
+               第一帧本身就是「刚刚按下」，没有"先看看常态是多少"这回事。
+           ⇒ 0x23 首帧：值 == 按下值 就触发；否则才当基线。 */
+        val first23 = type == 0x23 && microBaseGet(type) == -2
+        val base = microBaseGet(type)
+        if (base == -2 && !first23) {
+            microBaseSet(type, valRaw)
+            AppLog.add(
+                "[微动应答] 建基线 0x%02X 微动=%d（0x%02X）→ 之后只在「变化成按下值」时才回帧"
+                    .format(type, valRaw, valRaw)
+            )
+            return
+        }
+        if (!first23 && valRaw == base) return
+        /* ③ 变化了（或 0x23 首帧）—— 先更新基线，再看是不是按下值 */
+        microBaseSet(type, valRaw)
+
+        if (first23) {
+            AppLog.add(
+                "[微动应答] 0x23 首帧就带微动=%d（0x%02X，按下值=0x%02X）→ 按事件判，不等基线"
+                    .format(valRaw, valRaw, pressedUse)
+            )
+        }
+        /* ② 只认标准按下值。官方对其它取值走「5 秒内 3 种即永久忽略」的降噪，
+           我们这里更简单：不是按下值就不动作，只打一行日志。 */
+        if (valRaw != pressedUse) {
+            AppLog.add(
+                "[微动应答] 0x%02X 微动 %d → %d（非按下值 0x%02X，只记录）"
+                    .format(type, base, valRaw, pressedUse)
+            )
+            return
+        }
+        /* ★★★ 3.26.16（用户 2026-11-23）：「三个方案都是如此。只要抓到了微动状态变化
+           直接发解锁指令，发蓝牙的，不走云端通道。」
+           ⇒ **三个方案统一**：微动位一变按下值，立刻蓝牙 0x05。
+           方案 3 额外再回一帧官方 12B 应答（车端可能自己开门；本车实测拒绝，回也无害）。 */
+        val microMode = try { com.qinl.car.pub.MicroRemoteGate.microMode() } catch (_: Throwable) { 1 }
+        val src = "0x%02X 微动位".format(type)
+        val fired = try {
+            com.qinl.car.pub.MicroRemoteGate.onMicroPressed(src)
+        } catch (_: Throwable) {
+            false
+        }
+        if (fired) microRespNote = "$src → 蓝牙 0x05 解锁（不走云端）"
+        if (microMode != 3) return
+        /* ★★★ 3.26.17（20:56 包 `_fz2056`）：这台车机对 12B 应答帧回 `2B D8 60` = 不认。
+           已被否过就不再发 —— 每发一次都换来一个 0x60，只会给「应答归属」添乱。
+           解锁本身走蓝牙 0x05，与这帧无关，不受影响。 */
+        if (microRespVetoed) {
+            microRespNote = "$src → 蓝牙 0x05 解锁（12B 应答本车机不接受，已停发）"
+            return
+        }
+        /* ④ 去抖 2500ms */
+        val now = System.currentTimeMillis()
+        val gap = now - microLastRespAt
+        if (microLastRespAt > 0L && gap < MICRO_RESP_DEBOUNCE_MS) {
+            AppLog.add("[微动应答] ${gap}ms 内已回过帧 → 忽略这次重复（去抖 ${MICRO_RESP_DEBOUNCE_MS}ms）")
+            return
+        }
+        /* ★ 3.26.15：能走到这里的只有方案 3 —— 它就是官方那条路，直接回帧。
+           `micro.responseEnable` 不再拦（选了方案 3 就是明确要用它）。 */
+        microLastRespAt = now
+        microRespSentAt = now
+        handler.post {
+            try {
+                val fr = BtJniUtils.createMicroSwitchResponseFrame(pressedUse.toByte(), 1)
+                if (fr == null || fr.isEmpty()) {
+                    microRespNote = "应答帧为空（so 返回 null）"
+                    AppLog.add("[微动应答] ⚠ 应答帧为空（so 返回 null）→ 车端不会开门")
+                    return@post
+                }
+                val ok = writeFrame(fr, "微动授权应答帧", retryable = true)
+                if (ok) microRespCount++
+                microRespNote = if (ok) {
+                    "已回帧 ${fr.size}B（第 $microRespCount 次）→ 车端应自行开门"
+                } else {
+                    "写帧失败（车端不会开门）"
+                }
+                AppLog.add(
+                    "[微动应答] ★★★ 命中按下值 0x%02X（0x%02X 帧，基线 %d→%d）→ %s｜%s"
+                        .format(pressedUse, type, base, valRaw, microRespNote, hex(fr))
+                )
+            } catch (t: Throwable) {
+                microRespNote = "异常 ${t.javaClass.simpleName}: ${t.message}"
+                AppLog.add("[微动应答] ⚠ 回帧异常：${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
+    /** 诊断页用：微动应答侧一行摘要。 */
+    fun microRespSummary(): String {
+        val b23 = if (microBase23 == -2) "—" else microBase23.toString()
+        val b28 = if (microBase28 == -2) "—" else microBase28.toString()
+        return "已回帧=$microRespCount｜基线[0x23=$b23 0x28=$b28]" +
+            (if (microRespNote.isNotEmpty()) "｜$microRespNote" else "")
     }
 }

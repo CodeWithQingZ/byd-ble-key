@@ -63,21 +63,6 @@ class QinlApp : Application() {
            漏一拍就等于丢一次证据（被杀的那次尤其只能靠这条补记）。 */
         try { FreezeWatch.init(this) } catch (_: Throwable) {}
 
-        /* ★★★ 3.21.35：媒体蓝牙状态变化 → 当场重判停采。
-         *
-         *   「临时下车 + 媒体蓝牙连着」会让采集睡眠（AutoPause）。睡眠期间**没有任何轮询在跑** ——
-         *   能把它叫醒的只有两条路：① 这里的广播回调（即时）；② 10 分钟保底复核（慢）。
-         *   车主实测：**车一熄火媒体蓝牙立马断开** —— 所以这个回调就是「车熄火了，该恢复正常判定了」的信号。
-         *   ⚠ 连上的方向也要重判（本来在开采，这时勾着临时下车就该睡眠），所以两个方向都调。 */
-        try {
-            MediaBtProbe.onLinkLost = {
-                try {
-                    AutoPause.sync(this, "媒体蓝牙状态变化")
-                } catch (_: Throwable) {
-                }
-            }
-        } catch (_: Throwable) {
-        }
         // 版本号供日志使用（AppLog 里不能直接用 BuildConfig：AGP 8 默认关闭 buildConfig）
         /* ★★★ 3.21.37（用户 2026-11-06）：
          *   「更新日志不内置固定死，每次打开 APP 拉一下」「Q&A 也放服务器」
@@ -128,6 +113,12 @@ class QinlApp : Application() {
             AdvancedConfig.init(this)
         } catch (_: Throwable) {
         }
+        // ★★★ 3.26.69：车况/微动标定（本机学习）。越早 init 越好 —— CarStateGate 在
+        //   BLE 回调里随时可能读标定值，未 init 时返回"未标定"，自动走原硬编码口径。
+        try {
+            CabinCalib.init(this)
+        } catch (_: Throwable) {
+        }
         // ★★★ 3.22.04：一键备车 —— 进程每次起来都按当前计划重排一次闹钟。
         //   AlarmManager 的闹钟在**重启 / 强杀**后会丢，这里与 BootReceiver 两处兜底；
         //   没有计划时 schedule() 自己会记一行「不排闹钟」并返回，代价可以忽略。
@@ -137,8 +128,15 @@ class QinlApp : Application() {
         // ★★★ 3.20.65：桌面入口自愈。图标切换靠 activity-alias 的启用状态，
         //   一旦三个别名全被禁用，这个包在桌面上就**彻底没有入口**（用户连 App 都找不到）。
         //   只在真正异常（0 个 / 多个启用）时才动手，正常状态下是纯读，一次 PackageManager 查询。
+        //   ★★★ 3.26.83（用户 2026-11-27「冷启动太慢」）：挪到后台线程 ——
+        //   它要查 6 个 alias 的启用态（每次都是 PackageManager 的 Binder 调用）+ 读自定义图标文件，
+        //   全是**跟首帧无关**的活；放主线程就是白白拖慢 Activity 创建。
+        //   自愈晚 100ms 执行没有任何后果（桌面图标不受影响）。
         try {
-            com.qinl.car.pub.IconSwitcher.selfHeal(this)
+            val app = this
+            Thread({
+                try { com.qinl.car.pub.IconSwitcher.selfHeal(app) } catch (_: Throwable) {}
+            }, "icon-selfheal").start()
         } catch (_: Throwable) {
         }
         // ★★★ 3.20.66（用户 2026-10-30）：「每次 APP 清除数据或者卸载重装，都先从这个里面
@@ -185,48 +183,6 @@ class QinlApp : Application() {
             LogUploader.start(this)
         } catch (_: Throwable) {
         }
-        // ★★★ 3.14.66（用户：「我巴法云关空调关不掉，不知道是后台设置没启动还是怎么的」）：
-        //   小爱语音的 MQTT 原来**只在 BleScanService.onCreate 里起** —— 蓝牙守护没跑起来
-        //   （用户关了蓝牙 / 保活没拉到服务）时，MQTT 压根没连，小爱喊了也没人听。
-        //   这里在 Application 里也起一次（start() 幂等，已在跑就直接返回），
-        //   让"小爱控车"不依赖蓝牙守护是否在岗。
-        try {
-            com.qinl.car.pub.cloud.BemfaMqtt.start(this)
-        } catch (_: Throwable) {
-        }
-        // ★★★ 客户需求（2026-10-29）「巴法云同步」：
-        //   用户：「用户卸载重装之后，每次都要重新配置、重新训练小爱」。
-        //   本机配置（勾了哪几张卡 / 自定义卡表）**只存在本机**，卸载即丢；
-        //   云端那 12 张卡不丢（小爱训练绑的是设备名），丢的是"App 该订阅谁、每张自定义卡干嘛"。
-        //   ⇒ 这里在启动后补推一次存档（幂等、失败静默）：
-        //     升级上来的老用户本机早有配置、云端还没存档，不补这一次，他将来重装就白丢。
-        //   ⚠ 延迟 40 秒：避开启动瞬间的登录 / 车况拉取，别抢网络。
-        //   ★ 3.20.50：首推之后再挂一条 15 分钟心跳。因为**界面设置**（主题 / 防误触 /
-        //     每个按钮的音效 id 与音量 / 车牌隐藏）只活在前端 localStorage，
-        //     原生不知道它什么时候变了 —— 前端每 30 秒把快照丢进本地 prefs，
-        //     这里定时把它一起推到云端；不挂心跳，用户改完界面设置当天就重装 = 白改。
-        try {
-            Thread({
-                try {
-                    Thread.sleep(40_000)
-                } catch (_: InterruptedException) {
-                    return@Thread
-                }
-                while (true) {
-                    try {
-                        val uid = com.qinl.car.pub.cloud.BemfaCards.uid()
-                        if (uid.isNotEmpty()) com.qinl.car.pub.cloud.BemfaSync.push(this, uid)
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        Thread.sleep(15 * 60_000L)
-                    } catch (_: InterruptedException) {
-                        return@Thread
-                    }
-                }
-            }, "bemfa-archive-boot").start()
-        } catch (_: Throwable) {
-        }
         // ★ 3.20.51（用户）：「连接特定 WiFi 停止后台扫描」+「定时启停后台扫描」。
         //   判定在 BleRuntime（bgPaused 追加 WiFi/时段条件），这里是**状态翻转的执行者**：
         //   ① 进程起来先校准一次（兜底：进程死了期间条件变化的，回来时扳正）；
@@ -241,20 +197,22 @@ class QinlApp : Application() {
                     .build()
                 cm.registerNetworkCallback(req, object : android.net.ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: android.net.Network) {
+                        /* ★★★ 3.26.73（用户「WiFi 抑制停启不灵敏」）：
+                           原来只等 3 秒判一次。刚连上 WiFi 时 SSID / RSSI 经常还没就绪，
+                           那一次判完是"没连上"就再没有第二次机会（要等能力变化或 2 分钟轮询）。
+                           现在 1.2 秒 + 5 秒各判一次，第二次覆盖系统慢半拍的情况。 */
                         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                            // ★ 3.21.61：网络真的变了 ⇒ 作废 WiFi 读取缓存（否则要等 10 秒 TTL）
                             try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
                             try { AutoPause.sync(applicationContext, "WiFi 连上") } catch (_: Throwable) {}
-                            /* ★★★ 3.24.82（用户 2026-11-21）：「WiFi 补锁」。
-                               连上「WiFi 停扫」里配的那个 WiFi 后，查一次云端车况：
-                               没锁 + 已熄火 ⇒ 补发一次锁车（人已经到家/到公司，蓝牙早断了）。
-                               放在停扫校准**之后**：先让链路状态落定，再动车。
-                               ⚠ 开关关着时 onWifiAvailable 第一行就返回，零成本。 */
                             try {
                                 WifiRelock.onWifiAvailable(applicationContext)
                             } catch (_: Throwable) {
                             }
-                        }, 3000L)
+                        }, 1200L)
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
+                            try { AutoPause.sync(applicationContext, "WiFi 连上·复核") } catch (_: Throwable) {}
+                        }, 5_000L)
                     }
 
                     override fun onLost(network: android.net.Network) {
@@ -268,9 +226,9 @@ class QinlApp : Application() {
                      * 人从客厅走到楼道，WiFi 还连着、SSID 没变，只有 RSSI 从 -55 掉到 -78；
                      * 没有这条回调，就得等下一次网络事件才会重判 ⇒ 走出来这一路后台一直是停的。
                      * 所以这里在能力变化（含 RSSI 更新）时也校准一次。
-                     * ⚠ 节流 20 秒：`bgPaused` 会被服务/看门狗/卡片点击反复调，sync 虽然幂等，
-                     *   但每个 RSSI 跳变都去读 prefs + 系统服务没有意义；20 秒足够跟上一个
-                     *   人走路的速度（走出覆盖区要几十秒）。
+                     * ⚠ 节流（★ 3.26.73：20 秒 → **5 秒**）。20 秒太长：人已经走出 WiFi 覆盖、
+                     *   信号从 -60 掉到 -85，判定最多要等 20 秒才重算，体感就是"抑制不灵敏"。
+                     *   5 秒只读一次 prefs + 系统能力，开销可忽略；网络事件本身仍是即时的。
                      */
                     private val lastCapSyncAt = java.util.concurrent.atomic.AtomicLong(0L)
 
@@ -280,7 +238,7 @@ class QinlApp : Application() {
                     ) {
                         val now = android.os.SystemClock.elapsedRealtime()
                         val prev = lastCapSyncAt.get()
-                        if (now - prev < 20_000L) return
+                        if (now - prev < 5_000L) return
                         if (!lastCapSyncAt.compareAndSet(prev, now)) return
                         // ★ 3.21.61：RSSI 变了 ⇒ 缓存必须作废，否则 10 秒 TTL 内判的是旧信号
                         try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
@@ -472,6 +430,11 @@ class QinlApp : Application() {
             widgetBriefListener = l
         } catch (_: Throwable) {
         }
+        /* ★ 3.26.83（用户「冷启动太慢」）：Application 初始化实际耗时（从进程诞生算）。
+           单独一行，不动「Application 就绪 v…」那行 —— 那是既有分析脚本的版本判据。
+           配合「启动① / DOM 就绪 / 首帧」三行里的「进程起 +Xms」，
+           下一份诊断包就能拆出：进程→Application 完成 / Application→Activity / Activity→首帧。 */
+        AppLog.add("启动⓪：Application 初始化完成，进程起 +" + AppLog.bootElapsedMs() + "ms")
     }
 
     companion object {

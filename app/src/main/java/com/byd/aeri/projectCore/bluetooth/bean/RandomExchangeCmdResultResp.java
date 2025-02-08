@@ -3,15 +3,15 @@ package com.byd.aeri.projectCore.bluetooth.bean;
 /**
  * 随机数交换应答结果对象（原厂 libJniBtLib.so parseVehicleRndFrame 的第 1 参状态对象）。
  *
- * ★★★ 3.16.x（2026-10-15「调用 so 与官方实现对齐」）：
+ * ★★★ 3.16.x（2026-10-15「调用 so 与原生实现对齐」）：
  *   此前我们用 com.byd.ble.channel.param.BtcBlueToothKeyStatInfo 当第 1 参 —— 那是我们
  *   当年分析 so 时按 GetFieldID 的**字段名**猜的类名，但 JNI 方法签名里写死的是
  *   **类全名**（含包名），字段名对、类名不对 ⇒ JNI 签名不匹配 ⇒ UnsatisfiedLinkError
  *   ⇒ 我们 try-catch 把异常吞了，so 实际上**从没执行过**，车机随机数从未喂进 so。
  *
- *   官方实现同款调用：
+ *   调用口径：
  *     BtJniUtils.parseVehicleRndFrame((RandomExchangeCmdResultResp)obj, payload)
- *   其 BtJniUtils 声明为：
+ *   BtJniUtils 声明为：
  *     public static native boolean parseVehicleRndFrame(RandomExchangeCmdResultResp, byte[]);
  *
  *   so 内部 GetFieldID 访问以下字段（按**字段名 + 类型签名**查找，与访问修饰符无关）：

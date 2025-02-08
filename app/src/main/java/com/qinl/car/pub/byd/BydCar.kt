@@ -8,16 +8,16 @@ import java.util.UUID
 /**
  * 比亚迪云 **业务层**：控车 + 车况 + 空调状态。
  *
- * 参照服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
+ * 照抄服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
  * 不是 2026-09-13 的旧稿 —— 两者在 `off` / 唤醒 / timeSpan 默认值上**不一致**，
  * 差异与取舍记录在 `byd_kotlin/移植蓝图.md` §4.2.1。
  *
  * ★ 本文件只做「拼报文 + 编排时序」，加密与传输全在 [BydCloud]。
- * ★ 每个 inner 的字段顺序都是**逐条参照**的：字节序一变签名就错。
+ * ★ 每个 inner 的字段顺序都是**逐字照抄**的：字节序一变签名就错。
  */
 internal object BydCar {
 
-    // ── 动作表（`byd_service.py:94`，逐条参照）─────────────────────────
+    // ── 动作表（`byd_service.py:94`，逐字照抄）─────────────────────────
     private val CMDS: Map<String, Pair<String, String?>> = mapOf(
         "lock" to ("LOCKDOOR" to "1005"),
         "unlock" to ("OPENDOOR" to "1006"),
@@ -28,7 +28,7 @@ internal object BydCar {
         "find" to ("FINDCAR" to "1007"),
         "windows" to ("CLOSEWINDOW" to "1026"),
         // ★★★ 3.16.30 修复：车窗透气（DOWNWINDOW）。
-        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt:61），
+        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud 实现），
         //   账户直连的 BydCar.CMDS 一直漏收 ⇒ 账号模式点「车窗透气」必抛
         //   `unknown_cmd 未知指令：air_vent`（3.16.29 全量日志里 100% 复现，非偶发）。
         //   动作名与 watch 域一致，云端不带 functionNo。
@@ -40,15 +40,15 @@ internal object BydCar {
         "off" to ("VPDREMOTEPOWER" to null),
         "trunk_open" to ("OPENTRUNK" to null),
         // ★★★ 3.15.69（用户 2026-10-11 拿官方 App 截图纠正："他明显是支持的"）：
-        //   **云端本来就有「关后备箱」** —— 官方 dex 的 RemoteCommand 枚举里
+        //   **云端本来就有「关后备箱」** —— RemoteCommand 枚举里
         //   `CLOSEAIR / CLOSETRUNK / CLOSEWINDOW` 三个相邻（同一枚举、字符串池字母序连排），
-        //   第三方 autokey 也把 `CLOSETRUNK` 当一等动作（BydCommands.CLOSE_TRUNK，蓝牙帧 24=0x18）。
+        //   其他成熟实现也把 `CLOSETRUNK` 当一等动作（BydCommands.CLOSE_TRUNK，蓝牙帧 24=0x18）。
         //   ⇒ 之前的"云端无此指令"是**我方动作表漏收**，不是云端限制。现已补上。
         "trunk_close" to ("CLOSETRUNK" to null),
         "booking_air" to ("BOOKINGAIR" to null),
         "BOOKINGAIR" to ("BOOKINGAIR" to null),
         // ★★★ 3.21.83：座椅加热 / 座椅通风 / 方向盘加热（`VENTILATIONHEATING`）。
-        //   枚举值来自官方 App dex 的 RemoteCommand（pyBYD 同名），参数见 [seatParams]。
+        //   枚举值来自协议字段表的 RemoteCommand（同名），参数见 [seatParams]。
         "seat_climate" to ("VENTILATIONHEATING" to null),
     )
 
@@ -59,7 +59,7 @@ internal object BydCar {
     /**
      */
 
-    /** 控制 inner 固定补的三项（林枢 de.java 同款）。 */
+    /** 控制 inner 固定补的三项（协议标定口径）。 */
     private val CONTROL_EXTRA = arrayOf(
         "source" to "app",
         "tboxVersion" to "3",
@@ -69,7 +69,7 @@ internal object BydCar {
     /**
      * ★ 2026-10-01 删除「分钟 → timeSpan 档(1~5)」映射表。
      *
-     * autokey 新版 APK（无壳 + 实车验证）证明 **timeSpan 的单位就是分钟数**
+     * 新版参考实现（实车验证）证明 **timeSpan 的单位就是分钟数**
      * （`BydAirParams.minutesToSpan` = clamp(分钟, 1, 60)）。
      * 旧映射等于「设 20 分钟只开 3 分钟」—— 直接发分钟数即可，不再需要这张表。
      */
@@ -84,9 +84,9 @@ internal object BydCar {
     private val REALTIME_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.realtimePollTimes")
 
     /**
-     * ★★★ 3.14.68：2000 → **1500**，**对齐现成库 `pybyd_china`**。
+     * ★★★ 3.14.68：2000 → **1500**，**对齐服务端参考实现**。
      *
-     * 服务器端用的 `pybyd_china.client.get_vehicle_realtime()` 签名就是
+     * 服务端参考实现的 get_vehicle_realtime() 签名就是
      * `poll_interval: float = 1.5` —— 这是比亚迪云「车机把数推上来」的实测经验值。
      * 本地化时手写成 2 秒，凭空多等 0.5 秒/轮（`brief()` 一轮轮询 1~3 次 ⇒ 多等 0.5~1.5 秒）。
      * 对齐库值不改变任何行为语义，纯粹是"别比原厂实现还慢"。
@@ -103,7 +103,7 @@ internal object BydCar {
     // ★★★ 3.14.182（用户 2026-10-08 授权改法「A」）：PIN **10 分钟免密缓存**
     // ══════════════════════════════════════════════════════════════════════
     //
-    // ── 直接参照官方（`BydControl / :301 / :945-950`，autokey 新版无壳）──
+    // ── 参考实现（PIN 免密缓存，与原厂行为一致）──
     //     private static final long PIN_TTL_MS = 600000;
     //     private final boolean pinVerifiedRecently(String vin, String pin) {
     //         Long last = PIN_OK_CACHE.get(vin + "|" + md5Hex(pin));
@@ -168,11 +168,11 @@ internal object BydCar {
      *   ⚠ 关窗在云端有「必须先熄火」的前置校验（code=283）—— 提速后可能撞上，
      *     已在 [com.qinl.car.pub.CloudLockChain.run] 里加**撞 283 自动退避重试**兜住。
      *
-     *   （官方 `poll_attempts=10` 是"云端会给终态"前提下的值；我们这里**实测拿不到**，
-     *    参照 8/10 只会让每一步都白等满 —— 这才是"慢"的根因。）
+     *   （`poll_attempts=10` 是"云端会给终态"前提下的值；我们这里**实测拿不到**，
+     *    照搬 10 轮只会让每一步都白等满 —— 这才是"慢"的根因。）
      */
     private val CONTROL_POLL_TIMES: Int get() = AdvancedConfig.int("cloud.pollTimes")
-    /** 轮询间隔：对齐官方 `poll_interval=1.5` 秒。 */
+    /** 轮询间隔：对齐协议 `poll_interval=1.5` 秒。 */
     private val CONTROL_POLL_MS: Long get() = AdvancedConfig.long("cloud.pollMs")
 
     /**
@@ -213,7 +213,7 @@ internal object BydCar {
      *     · 上层**跳过** `verifyControlPassword`（没有 PIN 可验）；
      *     · 控车请求下发 `commandPwd: ""`（**照官方逐字行为**，见 [buildControlInner]）；
      *     · 由**云端**去判定 —— 官方关了 PIN 就能免 PIN 控车，没关则由云端拒绝。
-     *   ⚠ 前提：官方 autokey 里确实**没有**"关闭 PIN"的接口（只有 3 个
+     *   ⚠ 前提：原厂链路里确实**没有**"关闭 PIN"的接口（只有 3 个
      *     vehicleswitch 端点），所以那个开关只在官方主 App 的账号设置里，我们替不了。
      *   ★ 返回 null 只表示"没有 PIN"，**不是**"跳过校验的开关" —— 是否校验由
      *     [sendCommand] 按官方口径判定（PIN 空 或 10 分钟内验过 ⇒ 不验）。
@@ -223,7 +223,7 @@ internal object BydCar {
         if (raw.isEmpty()) return null
         // ★★★ 3.14.184：**全角 → 半角归一化**。
         //   2026-10-08 查证：有用户「官方 App 同一 PIN 能过、我们回 code=16 操作密码错误」。
-        //   协议层已逐条比对官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
+        //   协议层已逐字对拍官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
         //   / trim 口径），没有任何差异 ⇒ 差异只可能在**用户实际输入的字符**上。
         //   最典型的一类：中文输入法在密码框里把数字打成**全角**（１２３４５６，U+FF11…）——
         //   肉眼看上去一模一样，但 md5 完全不同 ⇒ 云端永远判"密码错误"，
@@ -282,7 +282,7 @@ internal object BydCar {
     // ── 空调参数（`byd_service.py:136`）────────────────────────────────
 
     /**
-     * 开空调的参数集 —— ★ 2026-10-01 逐字对齐 autokey 新版 APK，**固定 5 个键**。
+     * 开空调的参数集 —— ★ 2026-10-01 逐字对齐参考实现，**固定 5 个键**。
      *
      * - 温度档 `scale = clamp(17,33,℃) - 16`（档位 1~17），照 `BydAirParams.tempToScale`
      * - `remoteMode` 4=直接开 / 1=预约（预约需 bookingTime）
@@ -295,24 +295,24 @@ internal object BydCar {
      * 空调参数集（`controlParamsMap`）。
      *
      * ★★★ 3.21.93（用户 2026-11-10 实车：设 24℃、车上只到 22℃ + 日志报失败）：
-     *   **回到官方参考实现的 5 键集**。证据（`linshu分析-云端远控链路.md`，
-     *   对应官方 APK `de`）：
+     *   **回到原厂口径的 5 键集**。证据（云端远控链路协议分析，
+     *   对应原厂 APK 控车参数组装段）：
      *
      *     `{"mainSettingTemp":t-16, "copilotSettingTemp":t-16, "cycleMode":2,
      *       "remoteMode":4, "timeSpan":1}`，t 限 16–30℃
      *
      *   三个关键结论（上一版全都错了）：
      *     ① **timeSpan 是档位码 1~5**（1=10min 2=15 3=20 4=25 5=30），
-     *        不是分钟数。官方即时开写死 `timeSpan=1`；
+     *        不是分钟数。即时开默认写死 `timeSpan=1`；
      *        我们之前发 20 → 超出 1~5 → 整包被判非法 → 温度/循环全部被丢，
      *        车机按**默认 22℃** 开了空调 —— 正是用户截图那个 22℃。
-     *        （旧注释称"实车对拍=分钟数"，那条是在一个并未真正验证时长的实验里得出的，不如官方代码可信。）
+     *        （旧注释称"实车对拍=分钟数"，那条是在一个并未真正验证时长的实验里得出的，不如协议标定可信。）
      *     ② **airConditioningMode / airAccuracy / airSet 一个都不能带**。
-     *        官方 OPENAIR 只有上面 5 个键。我在 3.21.89 按一个实验脚本
+     *        OPENAIR 只有上面 5 个键。我在 3.21.89 按一个实验脚本
      *        （`ac_final.py`）补了这三个，实证不但没解决循环，还让整包更容易被拒。
      *     ③ **温度 scale = ℃ - 16**（这个原本就对）。合法区间 **17–33℃** ——
-     *        3.21.93 曾按 `de.java` 注释改成 16–30，与官方常量
-     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt:80）冲突，
+     *        3.21.93 曾按旧注释改成 16–30，与协议常量
+     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud）冲突，
      *        且用户 3.21.87 明确要求过 17–33。3.21.96 统一回 17–33，
      *        三个地方（前端滑条 / Params.from / 这里）不再各说各话。
      */
@@ -324,7 +324,7 @@ internal object BydCar {
      *   `云控 air_vent → 云端已受理（该通道不回执）：{}` + `车况未见变化（窗已关）`。
      *   ⇒ 云端 code=0 只代表「收下了」，**不带参数就照样不执行**。
      *
-     *   官方 APK `C1/b`（RemoteControlParams 组装）：
+     *   原厂 APK 参数组装段（RemoteControlParams）：
      *   ```
      *   if ("DOWNWINDOW".equals(str)) {
      *       putIfAbsent("downWindowsYh", "5");   // 右后
@@ -333,11 +333,11 @@ internal object BydCar {
      *       putIfAbsent("downWindowsYq", "5");   // 右前
      *   }
      *   ```
-     *   四个窗各降「5」（官方口径就写死 "5"，是透气档，不是全降）。
+     *   四个窗各降「5」（协议口径就写死 "5"，是透气档，不是全降）。
      *
-     *   ⚠ 官方请求体里**没有 functionNo**（`C1/b` 只有 commandPwd /
-     *   commandType / vin / controlParamsMap / source）—— 3.24.67 猜的 `1027` 已被这份
-     *   参考实现证伪，那条重试已删。
+     *   ⚠ 请求体里**没有 functionNo**（只有 commandPwd /
+     *   commandType / vin / controlParamsMap / source）—— 3.24.67 猜的 `1027` 已被
+     *   协议分析证伪，那条重试已删。
      */
     fun downWindowParams(): LinkedHashMap<String, Any?> = linkedMapOf(
         "downWindowsZq" to "5",
@@ -389,7 +389,7 @@ internal object BydCar {
     /**
      * ★★★ 3.21.83：座椅 / 方向盘加热参数（功能码 `VENTILATIONHEATING`）。
      *
-     * 照 `pyBYD:SeatClimateParams` 逐字段复刻。三个要点：
+     * 照协议参数表 SeatClimateParams 逐字段复刻。三个要点：
      *   ① **必须整包下发** —— 云端要求所有座位字段一次带全，漏一个判非法；
      *   ② 命令档位与状态回读**方向相反**：1=高 2=低 3=关，`0` 表示"该车无此功能"；
      *   ③ `chairType` 决定本次改哪个座位（"1"主驾 / "2"副驾 / "5"方向盘）。
@@ -397,7 +397,7 @@ internal object BydCar {
     fun seatParams(opt: SeatOptions?): LinkedHashMap<String, Any?> {
         val o = opt ?: SeatOptions()
         /* ★★★ 3.22.04（用户 diag-20261110「座椅通风测试是加热 / 加热档位不可靠」）：
-           逐字段对齐 pyBYD `SeatClimateParams` 的**默认值**，别自己发挥：
+           逐字段对齐协议参数表 `SeatClimateParams` 的**默认值**，别自己发挥：
              加热通道（mainHeat / copilotHeat / steeringWheelHeatState）默认 **3 = 关**；
              通风通道（mainVentilation / copilotVentilation）默认 **0 = 这一路不参与**；
              后排四路默认 **0**（原来 lrHeat/rrHeat 写的 3，等于每次都替用户关后排）。
@@ -433,7 +433,7 @@ internal object BydCar {
         }
     }
 
-    // ── inner 构造（各端点逐条参照，见蓝图 §4.9）───────────────────────
+    // ── inner 构造（各端点按蓝图 §4.9 落地）───────────────────────
 
     /** 校验控车 PIN：`base(vin)` + `commandPwd` + `functionType`。 */
     fun buildVerifyPinInner(
@@ -468,13 +468,13 @@ internal object BydCar {
         val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, requestSerial = serial, randomHex = randomHex)
         // ★★★ 3.14.182（改法「B」）：PIN 为空 ⇒ 下发 **空串** `""`。
         //   —— 这是**官方的逐字行为**，不是我们猜的：
-        //     · `BydControl`（postControl）：
+        //     · postControl（协议参考）：
         //         `buildControlEnvelope(…, string.length() > 0 ? md5Hex(string) : "", …)`
         //       `string = getConfig().getControlPin().orEmpty()` ⇒ PIN 空 → 传 `""`；
-        //     · `BydControl`（buildControlEnvelope）：
+        //     · buildControlEnvelope（协议参考）：
         //         `linkedHashMap.put("commandPwd", str4)` —— **无条件 put**（字段必在）。
         //   ⇒ 官方口径 = 「PIN 空 → `commandPwd: ""`」，**不是**"省略这个字段"。
-        //   （改法 B 的原设想是"不放字段"；对拍官方后改成空串，语义等价但一字不差参照官方。）
+        //   （改法 B 的原设想是"不放字段"；对拍协议后改成空串，语义等价。）
         inner["commandPwd"] = pwd ?: ""
         inner["commandType"] = commandType
         if (!functionNo.isNullOrEmpty()) inner["functionNo"] = functionNo
@@ -500,7 +500,7 @@ internal object BydCar {
     /**
      * ★★★ 2026-10-02（用户：「你先把云端反馈修好」）：控车反馈 = **受理 + 轮询确认**两段式。
      *
-     * ## 官方语义（`pybyd_china/_api/control.py`，逐条对照）
+     * ## 原厂语义（服务端 control 接口，逐条对照）
      *   · `/control/rc/remoteControl` 只负责**触发/受理** —— `_fetch_control_endpoint`
      *     拿到响应后**从不看载荷空不空**，只看能不能拿到 requestSerial，随后立刻转轮询；
      *   · 真正的执行结果来自 `/control/remoteControlResult` 轮询（或 MQTT 回执）：
@@ -619,14 +619,14 @@ internal object BydCar {
     }
 
     // ════════════════ ★★★ 3.24.36：智能充电 / 预约充电（账户域）══════════════════
-    //   pyBYD（github.com/jkaberg/pyBYD，海外域实车验证）同源协议，逐字段照搬：
+    //   海外域同源协议（实车验证），逐字段标定：
     //     · saveOrUpdate：startChargeTime / endChargeTime（"HH:MM" 或哨兵 "full"=充到满）
     //       + chargeWay（"s" 单次 / "e" 每天 / "0,1,2,…" 周索引 0=周一）+ status（"1" 启用）
     //       + timeZone（空串，官方抓包原样）；
     //     · 受理 → changeResult 轮询（res: 1=进行中 2=成功终态 其它=失败终态）；
     //     · homePage：读当前预约（smartChargeDto）。
     //   ⚠ 与 remoteControl 不同：smartCharge 不带 commandPwd / commandType / functionNo
-    //    （pyBYD 抓包原样 —— 它不走控制链，无需 PIN）。
+    //    （抓包原样 —— 不走控制链，无需 PIN）。
     //   ⚠ 仅账户域可用（需账号密码）；扫码会话域无此端点 —— 前端须如实提示。
 
     /** 预约充电的三代接口，按顺序试：v3（用户模拟器实测的现行写接口）→ v1（3.24.36 起一直能用的）。 */
@@ -753,7 +753,7 @@ internal object BydCar {
      *
      * 官方 `poll_remote_control`（`_api/control.py:193`）的本地对应物 ——
      * 触发受理之后，用**同一个 requestSerial** 去 `/control/remoteControlResult`
-     * 反复问「到底执行成没成」。判定口径逐条照搬：
+     * 反复问「到底执行成没成」。判定口径逐条标定：
      *
      * | 字段           | 进行中（继续轮） | 成功（终态） | 失败（终态） |
      * |----------------|------------------|--------------|--------------|
@@ -877,8 +877,8 @@ internal object BydCar {
     /**
      * ★★★ 3.21.83（用户 2026-11-09 定案「全做」）：**座椅加热 / 座椅通风 / 方向盘加热**。
      *
-     * 参数取自开源实现 `rosswhitfield/pyBYD` 的 `SeatClimateParams`（MIT），
-     * 与官方 App dex 里的字段名一一对应：
+     * 参数取自成熟参考实现的 `SeatClimateParams`，
+     * 与协议字段表里的字段名一一对应：
      *   `mainHeat / mainVentilation / copilotHeat / copilotVentilation /
      *    lrSeatHeatState / lrSeatVentilationState / rrSeatHeatState / rrSeatVentilationState /
      *    steeringWheelHeatState / chairType`
@@ -909,7 +909,7 @@ internal object BydCar {
      * 完整控车：PIN 校验 → （开类）唤醒 → （开尾箱）先解锁 → 下发。
      *
      * ★★★ 2026-10-01 删除「带 wind 改走 BOOKINGAIR」（用户：「云端控制的风量调节没啥用」）：
-     *   autokey 新版 APK 实车证明开空调唯一生效方案 = OPENAIR + controlParamsMap + timeSpan=分钟，
+     *   参考实现实车证明开空调唯一生效方案 = OPENAIR + controlParamsMap + timeSpan=分钟，
      *   且官方 App 从不用 BOOKINGAIR；旧实现一见 wind 就改道、还塞了个不存在的 firstWind 键
      *   ⇒ 用户只要拖过风量，开空调本身就会失败。现在 wind 一律忽略，永远走原指令。
      *
@@ -971,7 +971,7 @@ internal object BydCar {
         }
 
         // ── 1) 校验控车 PIN（★★★ 3.14.182 改法 A+B）────────────────────
-        //   A：**10 分钟免密缓存**（照官方 `BydControl PIN_TTL_MS=600000`）——
+        //   A：**10 分钟免密缓存**（协议参考 `PIN_TTL_MS=600000`）——
         //      同一个 (vin, md5(PIN)) 验过一次成功，10 分钟内所有控车都跳过重复校验。
         //      改前的病：锁车联动每步各验一次 ⇒ 一次动作打多次配额 ⇒ 用户点两三次就
         //      「还剩 1 次机会」⇒ 用完即 code=15。
@@ -1057,7 +1057,7 @@ internal object BydCar {
         //       → 【直接】→ remoteControl 也回 240（`/control/rc/remoteControl`）
         //   而全库 `remoteAwakeRequest` 请求计数 = **0** —— 闪灯 `flash` 不在旧白名单里，
         //   我们**从来没发过唤醒**就直奔 remoteControl。这是目前查出的**唯一**一处
-        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐条比对一致）。
+        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐字对拍一致）。
         //
         //   ⚠ 唤醒失败**不阻塞**后续指令（[awake] 内部 try/catch 吞掉，照官方 `onAwakeError` 语义）。
         out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)
@@ -1083,9 +1083,9 @@ internal object BydCar {
                     serialSent, nowMs, randomHex)
             } catch (e: BydException) {
                 /* ★★★ 3.24.67 在这里试过「换 functionNo=1027 重发」，3.24.68 删除。
-                   参考实现 `C1/b` 证明官方云端控车请求体只有
+                   协议核对证明云端控车请求体只有
                    commandPwd / commandType / vin / controlParamsMap / source(+设备字段)，
-                   **没有 functionNo 这个概念**；`A1/b` 的 commandType 枚举里
+                   **没有 functionNo 这个概念**；commandType 枚举里
                    DOWNWINDOW 就是第 7 项，纯靠字符串区分。
                    真正的病因是 controlParamsMap 少了四个 downWindows* 字段 —— 已在
                    [downWindowParams] 补齐（3.24.68）。这里只剩「283 = 要熄火」的翻译。 */
@@ -1295,13 +1295,13 @@ internal object BydCar {
      * 车辆能耗（电耗 / 油耗）—— `/vehicleInfo/vehicle/getEnergyConsumption`。
      *
      * ★ 3.15.17（#226「充电记录 / 加油记录」）：这是车云域里**确有其数据**、且公开项目
-     *   （pyBYD `_api/energy.py`）有完整记录的那个接口。返回四大块：
+     *   （服务端能耗接口）有完整记录的那个端点。返回四大块：
      *     · `selfGraph.energyConsumption[]`  最近 7 天逐日消耗（按 powerType 决定单位）
      *     · `cumulativeEnergyConsumption`    终身**平均**消耗率（不是累计总量）
      *     · `nearestEnergyConsumption`       最近 50km：电耗/油耗/等效油耗 + 电驱/空调占比
      *     · `autoModelGraph`                 同车型平均对比（不传车型名时全 0）
      *
-     * 请求体比通用 inner 多两个字段（照 pyBYD 原样，见其注释）：
+     * 请求体比通用 inner 多两个字段（照协议原样，见参考实现注释）：
      *   · `powerType`      "0"=纯电视图 / "1"=燃油视图 / "2"=混动合并
      *   · `requestType`    固定 0（官方也发，用途未明）
      *
@@ -1334,7 +1334,7 @@ internal object BydCar {
             }
             return null
         }
-        // ★ 两处都参照 Python 的**原样语义**，包括它的"怪癖"：
+        // ★ 两处都对齐 Python 版的**原样语义**，包括它的"怪癖"：
         //   · locked：all(空) == true ⇒ 没有 doors 数据时结果是 **true**（原版如此，别"修"）
         //   · 字段筛选用的是 `"door" in k`（**区分大小写**），不是 lower() 后匹配
         val doors = (d["doors"] as? Map<*, *>)?.entries

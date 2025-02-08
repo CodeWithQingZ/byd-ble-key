@@ -150,6 +150,24 @@ object WatchBleCrypto {
         return build5bb5(dkHex, carRandom8, appRandom8, data)
     }
 
+    /**
+     * ★★★ 3.26.08：**通用密封帧** —— 任意 12 字节 DATA 用本会话密钥封成 20B `5b b5 … f5 fa`。
+     *
+     * 官方 `tj1.i0(dk, carRnd8, appRnd8, data12)` 与本对象 [build5bb5] **逐字节同算法**：
+     *   SK‖CK = SHA256(dk ‖ carRnd8 ‖ appRnd8)；明文 = DATA12 ‖ CMAC(CK,DATA12)[0:4]；
+     *   密文 = AES-128-CBC(单块, IV = carRnd8‖appRnd8)；帧 = 5b b5 ‖ 密文 ‖ f5 fa。
+     * 服务端（车机）用同一组密钥解 — 所以只要会话随机数是**本连接**换来的，车机就解得开。
+     *
+     * 用途：官方 `mp.d(byte[])` 就是拿它封**状态帧订阅/退订** ——
+     *   DATA = `d2 <on:1|off:0> <interval> <frameType> 00` + ff×7（见 `mp.O()` / `mp.P()` / `yo`）。
+     *
+     * @param data12 必须正好 12 字节（不足请自行以 ff 补齐，与官方 `d()` 的补法一致）
+     */
+    fun buildDataFrame(dkHex: String, carRandom8: ByteArray, appRandom8: ByteArray, data12: ByteArray): ByteArray {
+        require(data12.size == 12) { "DATA 必须 12 字节，实际=${data12.size}" }
+        return build5bb5(dkHex, carRandom8, appRandom8, data12)
+    }
+
     /** 车控帧：DATA = e5 ‖ cmd ‖ counter(BE16) ‖ payload8（默认 ff×8）。 */
     fun buildCtrlFrame(
         dkHex: String, carRandom8: ByteArray, appRandom8: ByteArray,
@@ -180,6 +198,9 @@ object WatchBleCrypto {
             ) return "认证帧格式异常"
             val b = buildCtrlFrame(dk, car, app, 0x05, 1)
             if (b.size != 20) return "车控帧长度异常"
+            // ★ 3.26.08：密封通道自检（DATA 12B 任意内容）
+            val d = buildDataFrame(dk, car, app, ByteArray(12) { 0xFF.toByte() })
+            if (d.size != 20 || d[0] != 0x5B.toByte() || d[19] != 0xFA.toByte()) return "密封帧格式异常"
             // 同会话重算必须逐字节一致（确定性）
             val a2 = buildAuthFrame(dk, car, app)
             if (!a.contentEquals(a2)) return "认证帧不确定"

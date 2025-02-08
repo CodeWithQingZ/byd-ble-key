@@ -137,7 +137,7 @@ object BleLinkage {
         val anyAck: Boolean
     )
 
-    /** 官方 so 是车控码唯一真值来源；取不到返回 null。 */
+    /** native 码表是车控码唯一真值来源；取不到返回 null。 */
     private fun codeOf(nativeName: String): Int? =
         try {
             BydNativeBtBridge.getCommandCodes()[nativeName]?.takeIf { it in 1..0xFE }
@@ -223,8 +223,8 @@ object BleLinkage {
         // ★★★ 3.20.39（用户 2026-10-27）：「锁车和熄火的顺序做成可调的，让用户可以选择先做哪个，
         //   但最后一步一定是关车窗。用户改完之后云端和蓝牙都要做出相对应的变化。」
         //   ⇒ 顺序**不再在这里写死**，统一由 [CredentialManager.lockChainOrder] 给出，
-        //   云端 [com.qinl.car.pub.CloudLockChain.chain] / 小爱 BemfaMqtt 读的是同一个函数，
-        //   三通道不可能各跑各的。
+        //   云端 [com.qinl.car.pub.CloudLockChain.chain] 读的是同一个函数，
+        //   两条通道不可能各跑各的。
         //   · "lock"（默认）：锁车 → 熄火 → 关车窗（= 3.16.87 起的老行为）
         //   · "off"         ：熄火 → 锁车 → 关车窗
         val order = CredentialManager.lockChainOrder()
@@ -283,7 +283,7 @@ object BleLinkage {
         manual: Boolean = false
     ): Outcome {
         // ★ 3.16.52：手动 ⇒ 单条锁车（0x07 恒在，等价于「都不勾」的链）。
-        //   ★ 3.16.74：码值改取官方 so（见 lockChain 里同款说明）。
+        //   ★ 3.16.74：码值改取 native 码表（见 lockChain 里同款说明）。
         val lockCode = codeOf("LOCK") ?: 0x07
         val chain = if (manual) listOf(Step("lock", "锁车", lockCode)) else lockChain()
         // ★★★ 3.20.26（用户 2026-10-26）：步骤间隔（用户可填 0~3000，见 [lockStepGapMs]）。
@@ -417,7 +417,10 @@ object BleLinkage {
                 //   等不到就如实失败，由云端复核/补发接手 —— 绝不另开第二条把车机那条连接踢掉。
                 //   单步预算仍然套着：它保证整链不会因为"等重连"被拖长。
                 withTimeoutOrNull(stepBudgetMs) {
-                    client.executeSignedCommand(mac, step.code)
+                    /* ★ 3.26.84：手动锁车与主界面其他按钮同一口径 —— awaitAuth=true
+                       ⇒ 已认证 0 等待 / 正在握手最多 1.5s / 其余立刻失败转云端。
+                       自动路径（离开锁车）仍传默认 false，保持"等链路就绪"的既有语义。 */
+                    client.executeSignedCommand(mac, step.code, awaitAuth = manual)
                 } ?: Result.failure(Exception("预算内未完成（本步上限 ${stepBudgetMs}ms）"))
             } catch (t: Throwable) {
                 Result.failure(t)

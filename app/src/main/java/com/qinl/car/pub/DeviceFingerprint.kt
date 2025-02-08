@@ -11,7 +11,7 @@ import java.security.MessageDigest
  * 设备指纹 —— 比亚迪按「设备」识别账号，指纹必须**跨重启稳定**。
  *
  * ## 为什么必须有这个（2026-09-26 实锤）
- * 服务器 `/dev/shm/qinl_device.json` 丢失后，`pybyd_china` 的 `DeviceProfile`
+ * 服务器 `/dev/shm/qinl_device.json` 丢失后，服务端参考实现的 `DeviceProfile`
  * 回退到硬编码假值：`imei="BANGCLE01234"`、`imei_md5="00…0"`（全 0）。
  * 而每一条登录/控车请求都带 `imeiMD5`，于是比亚迪判定「异常设备」，
  * 登录直接回 `code=2 网络繁忙` —— 表现为「怎么填都登不上、换账号也没用」。

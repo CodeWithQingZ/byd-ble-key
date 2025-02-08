@@ -1,12 +1,12 @@
 package com.qinl.car.pub.byd
 
 /**
- * WBSK 白盒 AES-256 信封 —— 从服务器 `pybyd_china/_crypto/wbsk.py` **1:1 移植**。
+ * WBSK 白盒 AES-256 信封 —— 与服务端加密模块 **1:1 对齐**。
  *
  * 这是中国区链路**唯一**用到的信封（`client.py:136` 明确：`WbskCodec if is_china_region else BangcleCodec`）。
  * 也就是说 Bangcle 那 445 行 + 827KB 表**完全不用搬**。
  *
- * 算法本身没有标准实现，全是查表 + XOR，所以**必须逐字节参照**，不能"看着差不多"。
+ * 算法本身没有标准实现，全是查表 + XOR，所以**必须逐字节照抄**，不能"看着差不多"。
  * 正确性由 `BydCryptoSelftest` 对着 PC 上原版 Python 生成的 `vectors.json` 验证。
  *
  * 信封结构（两层）：

@@ -18,7 +18,7 @@ import com.qinl.car.pub.CarStateGate
 import com.qinl.car.pub.CloudCmdQueue
 import com.qinl.car.pub.CredentialManager
 import com.qinl.car.pub.MainActivity
-import com.qinl.car.pub.MediaBtProbe
+
 import com.qinl.car.pub.R
 import com.qinl.car.pub.byd.BydException
 import com.qinl.car.pub.byd.BydLocal
@@ -119,11 +119,13 @@ open class CarWidgetProvider : AppWidgetProvider() {
         /** 控车中标记超时兜底：超过它就当收尾丢了，按钮恢复可用 */
         private const val BUSY_STALE_MS = 35_000L
 
-        /** 蓝牙路由（解锁/锁车/开尾箱）的收尾等待：执行器内部串行跑完约 3~16s，取中值 */
-        private const val BLE_SETTLE_MS = 6_000L
-
-        /** 云端路由的收尾等待（云端 2~3s 回执，留余量） */
-        private const val CLOUD_SETTLE_MS = 4_000L
+        /** ★★★ 3.26.85（用户 2026-11-27「桌面组件也是同样的问题」）：
+            「按下反馈」的最小可见时长 —— 只保证按钮亮一下（让人看到点到了），之后立刻恢复。
+            原来这里是 BLE_SETTLE_MS=6s / CLOUD_SETTLE_MS=4s 的**固定空等**：
+            `CarActionRunner.run` 内部是 `scope.launch{...}` 发完立刻返回、`CloudCmdQueue.submit`
+            也是入队即返回，指令 100~300ms 就交出去了，按钮却还要转 6 秒 / 4 秒，
+            看起来就是「按下去卡十几秒」。 */
+        private const val PRESS_FLASH_MS = 450L
 
         /** ★ 2026-10-17（用户）：「每操作完一次卡片按钮，3 秒后自动刷新一次，一共刷新 2 次」 */
         private const val REFRESH_AFTER_CMD_MS = 3_000L
@@ -161,8 +163,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
         private const val ACT_MAG_U = "mag_unlock_toggle"
         private const val ACT_MAG_L = "mag_lock_toggle"
         private const val ACT_CHARGE_PAUSE = "charge_pause_toggle"
-        private const val ACT_SUP_U = "sup_unlock_toggle"
-        private const val ACT_SUP_L = "sup_lock_toggle"
+        /* ★ 3.26.70：ACT_SUP_U / ACT_SUP_L（媒体抑制·解锁 / 上锁）随媒体链路删除。 */
         private const val ACT_SUPMAG_U = "supmag_unlock_toggle"
         private const val ACT_SUPMAG_L = "supmag_lock_toggle"
 
@@ -191,7 +192,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
                ⚠ 这七个**不走 CarActionRunner**（执行器里没有它们的分支，
                  硬塞进去会被当成未知动作），由 [localToggle] 直接落到各自模块。 */
             ACT_MAG_U, ACT_MAG_L, ACT_CHARGE_PAUSE,
-            ACT_SUP_U, ACT_SUP_L, ACT_SUPMAG_U, ACT_SUPMAG_L,
+            ACT_SUPMAG_U, ACT_SUPMAG_L,
             // ★ 3.24.02：临时下车（10 分钟窗口，纯本机状态，同样不发控车命令）
             ACT_TEMP_AWAY,
         )
@@ -1324,13 +1325,11 @@ open class CarWidgetProvider : AppWidgetProvider() {
 
                 /* ★ 3.23.72：新补的 7 个本机开关回显 —— 桌面图标淡/亮必须和 App 里那颗一致，
                    否则"App 显示开着、卡片显示关着"的投诉会立刻来。 */
-                ACT_MAG_U -> com.qinl.car.pub.MediaBtProbe.magTriggerUnlock()
-                ACT_MAG_L -> com.qinl.car.pub.MediaBtProbe.magTriggerLock()
+                ACT_MAG_U -> com.qinl.car.pub.MagGesture.magTriggerUnlock()
+                ACT_MAG_L -> com.qinl.car.pub.MagGesture.magTriggerLock()
                 ACT_CHARGE_PAUSE -> BleRuntime.chargePauseOn(ctx)
-                ACT_SUP_U -> com.qinl.car.pub.MediaBtProbe.suppressUnlock()
-                ACT_SUP_L -> com.qinl.car.pub.MediaBtProbe.suppressLock()
-                ACT_SUPMAG_U -> com.qinl.car.pub.MediaBtProbe.magSuppressUnlock()
-                ACT_SUPMAG_L -> com.qinl.car.pub.MediaBtProbe.magSuppressLock()
+                ACT_SUPMAG_U -> com.qinl.car.pub.MagGesture.magSuppressUnlock()
+                ACT_SUPMAG_L -> com.qinl.car.pub.MagGesture.magSuppressLock()
 
                 /* ★ 3.24.02：临时下车读的是**运行时窗口**（InCarProbe 内存态），不是 prefs ——
                    磁力碰出来的窗口与手动开的窗口同一个判据，所以磁力触发时卡片也显示「关闭」。
@@ -1351,6 +1350,16 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     (if (num("battery") > 0.0 && num("battery") <= 100.0) "${num("battery").toInt()}%" else "--")
                 "ev_range" -> "纯电续航" to (if (num("ev_range") > 0.0) "${num("ev_range").toInt()}" else "--")
                 "fuel_range" -> "燃油续航" to (if (num("fuel_range") > 0.0) "${num("fuel_range").toInt()}" else "--")
+                /* ★★★ 3.24.92：「桌面卡片自定义显示加入油量」。
+                   ★ 判据同冷却液：必须**真有这个键**才取值 —— `optDouble` 缺键给 -1，
+                     直接比 `>= 0` 会让没这字段的车显示「-1%」。0% 是合法值（油箱见底），要显示。 */
+                "fuel" -> "油量" to run {
+                    val v = try {
+                        if (b != null && b.has("fuel") && !b.isNull("fuel"))
+                            b.optDouble("fuel", Double.NaN) else Double.NaN
+                    } catch (_: Throwable) { Double.NaN }
+                    if (!v.isNaN() && v >= 0.0 && v <= 100.0) "${v.toInt()}%" else "--"
+                }
                 "mileage" -> "总里程" to (if (num("mileage") > 0.0) "${num("mileage").toInt()}" else "--")
                 "consumption" -> "能耗" to fmtConsumption(
                     try { b?.optString("consumption", "").orEmpty() } catch (_: Throwable) { "" })
@@ -2270,9 +2279,6 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         } catch (_: Throwable) {}
                         // 与 App 刷新同寿：登记给控车前门控用（CarStateGate）
                         try { CarStateGate.record(json, at) } catch (_: Throwable) {}
-                        // ★ 3.20.83：卡片刷新线取到车况 → 显式同步总线直推巴法云
-                        //   （250ms 合并 + 1.2s 限流；map 为非空壳真数据，stale 过滤在 push 内还有一道）
-                        try { com.qinl.car.pub.cloud.BemfaState.notifyBriefChanged(ctx, map) } catch (_: Throwable) {}
                         clearErr(ctx)
                         try { AppLog.add("桌面小组件：刷新成功（电量 ${brief.optDouble("battery", -1.0).toInt()}% / 里程 ${brief.optDouble("mileage", -1.0).toInt()}km）") } catch (_: Throwable) {}
                     } else {
@@ -2304,12 +2310,28 @@ open class CarWidgetProvider : AppWidgetProvider() {
          * 保证「点一次控车按钮 → 刷 2 次」真的落到 2 次：若上一轮还在跑，
          * 直接调 [refreshBrief] 会被防重入吃掉，那就只刷了 1 次。
          */
+        /**
+         * ★★★ 3.26.85：一次操作之后的「两轮补刷」（3s / 6s），独立协程跑，
+         * 不与按钮的 busy 生命周期绑在一起 —— 按钮秒回，数据自己慢慢更新。
+         */
+        private fun scheduleBriefRefresh(app: Context) {
+            scope.launch {
+                repeat(REFRESH_AFTER_CMD_ROUNDS) {
+                    try { delay(REFRESH_AFTER_CMD_MS) } catch (_: Throwable) {}
+                    refreshBriefAwait(app)
+                }
+            }
+        }
+
         private suspend fun refreshBriefAwait(ctx: Context) {
             var waited = 0L
-            while (refreshing.get() && waited < 90_000L) { delay(500); waited += 500 }
+            /* ★ 3.26.85：等「上一轮刷新」的窗口 90s → 15s。
+               一次云端取数正常 5~10s；等 90 秒只会在极端情况下把两轮刷新串成 3 分钟，
+               期间卡片数据一直停在旧值（用户会以为没执行）。 */
+            while (refreshing.get() && waited < 15_000L) { delay(500); waited += 500 }
             refreshBrief(ctx)
             waited = 0L
-            while (refreshing.get() && waited < 90_000L) { delay(500); waited += 500 }
+            while (refreshing.get() && waited < 15_000L) { delay(500); waited += 500 }
         }
 
         // ── 控车（门控 → 蓝牙/云端 → 反馈 → 刷车况）──────────────────────
@@ -2402,12 +2424,14 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 busyCmdAt = System.currentTimeMillis()
                 updateAll(ctx.applicationContext)
                 com.qinl.car.pub.CarPrep.sendNowManual(ctx)
+                val app0 = ctx.applicationContext
                 scope.launch {
-                    try { delay(CLOUD_SETTLE_MS + 2_000L) } catch (_: Throwable) {}
+                    /* ★ 3.26.85：原来是 4s+2s=6s 固定空等后才恢复按钮 —— sendNowManual 是入队即返回，
+                       那 6 秒纯属让按钮装死。现在只留按下反馈，刷新挪到后台自己跑。 */
+                    try { delay(PRESS_FLASH_MS) } catch (_: Throwable) {}
                     if (busyCmd == action) busyCmd = null
-                    updateAll(ctx.applicationContext)
-                    try { delay(REFRESH_AFTER_CMD_MS) } catch (_: Throwable) {}
-                    refreshBriefAwait(ctx.applicationContext)
+                    updateAll(app0)
+                    scheduleBriefRefresh(app0)
                 }
                 return
             }
@@ -2422,8 +2446,10 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     if (action in BLE_ROUTE) {
                         // 解锁 / 锁车 / 开后备箱：交给与锁屏卡**完全同源**的执行器
                         // （车况门控 → 蓝牙直控（带链路门控）→ 云端兜底，台账 + 通知/音效一并落地）。
+                        // ★ 3.26.85：run 内部是 scope.launch 发完就返回 —— 这里只留「按下反馈」，
+                        //   不再空等 6 秒；真正的结果由 ActionFeedback 通知/音效 + 台账落地。
                         try { CarActionRunner.run(app, action, TRIGGER) } catch (_: Throwable) {}
-                        delay(BLE_SETTLE_MS)
+                        delay(PRESS_FLASH_MS)
                     } else {
                         // 其余 7 条**不能**走执行器（它的蓝牙段会把非三白名单动作发成「开后备箱」，
                         // 见 BLE_ROUTE 注释）—— 这里走与参考实现同款的云端队列，门控照旧。
@@ -2474,19 +2500,19 @@ open class CarWidgetProvider : AppWidgetProvider() {
                                 )
                             }
                         }, guarded = false)   // 小组件 = 用户主动点击 ⇒ 不受「靠近自动」那套风控保护
-                        delay(CLOUD_SETTLE_MS)
+                        /* ★ 3.26.85：submit 是**入队即返回**，原来又空等 4 秒。
+                           只留按下反馈；结果由 onDone 的 ActionFeedback + 台账回。 */
+                        delay(PRESS_FLASH_MS)
                     }
                 } finally {
                     if (busyCmd == action) busyCmd = null
                     updateAll(app)
                     // ★★★ 2026-10-17（用户）：「用户每操作完一次卡片上面的按钮，3 秒后自动刷新一次，
-                    //   一共刷新 2 次。避免云端执行延迟」——
-                    //   车端状态要几秒才推上云，只刷一次经常还是旧值；两轮之间再隔 3 秒兜第二次。
-                    //   用 [refreshBriefAwait] 顺序等待（不是并发连发），确保真刷到 2 次。
-                    repeat(REFRESH_AFTER_CMD_ROUNDS) {
-                        try { delay(REFRESH_AFTER_CMD_MS) } catch (_: Throwable) {}
-                        refreshBriefAwait(app)
-                    }
+                    //   一共刷新 2 次。避免云端执行延迟」
+                    // ★ 3.26.85：这两轮刷新改成**独立协程**（scheduleBriefRefresh）——
+                    //   原来它们写在 finally 里，会把这个 launch 一直挂住；虽然按钮已经恢复，
+                    //   但一旦某轮刷新卡住（refreshBriefAwait 等锁），整条链要拖几分钟才结束。
+                    scheduleBriefRefresh(app)
                 }
             }
         }
@@ -2499,7 +2525,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
          * （翻 BleRuntime 开关 → 写 App 日志 → 记台账 → 弹反馈 → return，不进协程、不碰蓝牙/云端），
          * 返回时状态已经落盘。所以这里只管调一次 + 立刻重渲染，图标淡/亮态当场就变。
          *
-         * 不等 [BLE_SETTLE_MS] 也不刷车况：开关不改变车况，刷一次纯属白发一条云端请求。
+         * 不等任何收尾延时、也不刷车况：开关不改变车况，刷一次纯属白发一条云端请求。
          */
         private fun doToggle(ctx: Context, action: String) {
             val app = ctx.applicationContext
@@ -2526,15 +2552,15 @@ open class CarWidgetProvider : AppWidgetProvider() {
         private fun localToggle(ctx: Context, action: String): Boolean = try {
             when (action) {
                 ACT_MAG_U -> {
-                    com.qinl.car.pub.MediaBtProbe.setMagTriggerUnlock(
-                        !com.qinl.car.pub.MediaBtProbe.magTriggerUnlock(),
+                    com.qinl.car.pub.MagGesture.setMagTriggerUnlock(
+                        !com.qinl.car.pub.MagGesture.magTriggerUnlock(),
                     )
                     try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
                     true
                 }
                 ACT_MAG_L -> {
-                    com.qinl.car.pub.MediaBtProbe.setMagTriggerLock(
-                        !com.qinl.car.pub.MediaBtProbe.magTriggerLock(),
+                    com.qinl.car.pub.MagGesture.setMagTriggerLock(
+                        !com.qinl.car.pub.MagGesture.magTriggerLock(),
                     )
                     try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
                     true
@@ -2545,29 +2571,14 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     AppLog.add("充电暂停（卡片）→ " + if (on) "开" else "关")
                     true
                 }
-                ACT_SUP_U -> {
-                    // 抑制「解锁」没有独立 setter（WebBridge 里也是直接写 prefs），参照那两行
-                    val on = !com.qinl.car.pub.MediaBtProbe.suppressUnlock()
-                    com.qinl.car.pub.CredentialManager.putInt(
-                        com.qinl.car.pub.CredentialManager.CAR_BT_SUPPRESS, if (on) 1 else 0,
-                    )
-                    com.qinl.car.pub.MediaBtProbe.onSuppressSelectionChanged()
-                    AppLog.add("媒体抑制·解锁（卡片）→ " + if (on) "选中" else "取消")
-                    true
-                }
-                ACT_SUP_L -> {
-                    val on = !com.qinl.car.pub.MediaBtProbe.suppressLock()
-                    com.qinl.car.pub.MediaBtProbe.setSuppressLock(on)
-                    true
-                }
                 ACT_SUPMAG_U -> {
-                    val on = !com.qinl.car.pub.MediaBtProbe.magSuppressUnlock()
-                    com.qinl.car.pub.MediaBtProbe.setMagSuppressUnlock(on)
+                    val on = !com.qinl.car.pub.MagGesture.magSuppressUnlock()
+                    com.qinl.car.pub.MagGesture.setMagSuppressUnlock(on)
                     true
                 }
                 ACT_SUPMAG_L -> {
-                    val on = !com.qinl.car.pub.MediaBtProbe.magSuppressLock()
-                    com.qinl.car.pub.MediaBtProbe.setMagSuppressLock(on)
+                    val on = !com.qinl.car.pub.MagGesture.magSuppressLock()
+                    com.qinl.car.pub.MagGesture.setMagSuppressLock(on)
                     true
                 }
 

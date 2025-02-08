@@ -18,6 +18,16 @@
     <style name="Theme.QinL.Base" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="materialCardViewStyle">@style/QinLCard</item>
         <item name="android:windowContentTransitions">false</item>
+        <!-- ★★★ 3.26.83（用户 2026-11-27「冷启动先加载黑色主题再切换到白色」）：
+             Android 12+ 冷启动会先画一张系统启动画面，底色默认取 windowBackground（深色），
+             而界面默认是「跟随系统」——白天就是浅色 ⇒ 用户先看到一块深色、再被网页刷白。
+             这里把它显式指到 @color/app_splash_bg（values=浅 / values-night=深），
+             与网页第一帧严格同色；API 31 以下忽略本属性，行为不变。 -->
+        <item name="android:windowSplashScreenBackground">@color/app_splash_bg</item>
+        <!-- ★ 3.26.79（群友方案1）：边到边时系统会给透明的状态栏/导航栏补一层半透明 scrim，
+             观感是一条灰带。关掉对比度强制（API 29+ 生效，低版本自动忽略）后才是真透明。 -->
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
     </style>
 
     <!-- ══════════════════ 1. 午夜蓝（默认 · 深色车机风）══════════════════ -->
@@ -270,6 +280,8 @@
         <item name="colorPrimary">#5FE8D2</item>
         <item name="android:colorBackground">#08111A</item>
         <item name="android:windowBackground">#08111A</item>
+        <!-- ★ 3.26.83：这套皮肤本身就是深色（桌面卡片设置页），启动画面别跟着系统变浅。 -->
+        <item name="android:windowSplashScreenBackground">#08111A</item>
     </style>
 
     <style name="Theme.QinL" parent="Theme.QinL.Midnight" />

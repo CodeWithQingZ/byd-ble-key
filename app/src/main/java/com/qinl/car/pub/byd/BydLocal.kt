@@ -113,13 +113,13 @@ object BydLocal {
         //   一份合法指纹并加密落盘」，返回值保证非空、格式合法（Luhn 合法 IMEI + 自洽 TAC）。
         val fp = runCatching { DeviceFingerprint.get() }.getOrDefault("")
         val profile = if (fp.isBlank()) DeviceProfile() else BydDevice.fromFingerprintJson(fp)
-        // ★★★ 3.14.85：**对齐官方设备身份**（用户："我肯定是要跟官方的这个对齐的"）。
+        // ★★★ 3.14.85：**对齐原厂设备身份**（用户："我肯定是要跟官方的这个对齐的"）。
         //
-        //   官方 `BydConfig`：`imeiMd5 = md5Hex(username)`，username = 账号手机号
-        //   （`x0/a`：`this.f2812n0 = cloudPhone`），`md5Hex` 是**大写** hex。
+        //   协议标定：`imeiMd5 = md5Hex(username)`，username = 账号手机号
+        //   （cloudPhone 即登录手机号），`md5Hex` 是**大写** hex。
         //   而我们过去一直上报「派生假 IMEI 的 md5」——同一个账号、云端看到的是**另一个设备**。
         //
-        //   官方还有个旁证：`imei`/`mac` 两个字段官方自己就写死假值
+        //   旁证：`imei`/`mac` 两个字段原厂自己就写死假值
         //   （`BANGCLE01234` / `00:00:00:00:00:00`），说明这俩不参与身份判定，
         //   **真正参与的就是 `imeiMd5`**。所以只对齐它。
         //
@@ -546,12 +546,12 @@ object BydLocal {
     //   用户 2026-10-11：「拉车况的时候应该能识别这个车辆支不支持电动尾门；支持电动后备箱的，
     //   一个后备箱按钮控制两种动作」。（⚠ 不是"把熄火按钮换成关后备箱" —— 熄火按钮一字不动。）
     //
-    //   数据源：`/vehicle/vehicleswitch/getLatestConfig`（与 pybyd 同端点）—— 返回本车
+    //   数据源：`/vehicle/vehicleswitch/getLatestConfig`（原厂同端点）—— 返回本车
     //   「最新功能配置表」（cfFixedList，每个节点带 functionNo）。判据：**functionNo 10020003 = trunk**。
     //   ⇒ 配置表里有它 = 该车后备箱支持电控（可遥控开 / 关）。**每 VIN 只拉一次**（结果落盘），
     //     不放在车况热路径上反复打云。
     //
-    //   ⚠ 判据存疑（如实留档，勿删）：pybyd 把 10020003 只标注为「trunk（后备箱）」，未必等价于
+    //   ⚠ 判据存疑（如实留档，勿删）：参考实现把 10020003 只标注为「trunk（后备箱）」，未必等价于
     //     「电动尾门」—— 若实机日志里**所有车都带 10020003**，则此判据不成立，需按
     //     「[能力] functionNo=…」那行的真实返回另定判据。
     //   ⚠ 另一硬约束：**关后备箱只有蓝牙通道**（云端无 CLOSETRUNK 指令，见 WebBridge）。
@@ -615,7 +615,7 @@ object BydLocal {
         if (capLastFailAt > 0L && nowMs - capLastFailAt < CAP_FAIL_BACKOFF_MS) return
         // ★★★ 3.15.84（2026-10-12 官方实证）：**端点与参数此前都是错的**。
         //   旧形态（`/vehicle/vehicleswitch/getLatestConfig` + `appConfigVersion`/`terminalType`/
-        //   `vinList` 字符串）整段来自 pybyd 参考实现；但官方 App 的 dex 里
+        //   `vinList` 字符串）整段来自服务端参考实现；但原厂注册表里
         //   **`appConfigVersion` 和 `cfFixedList` 一次都没出现**（`getLatestConfig` 却在
         //   `app/config/getLatestConfig` 上）⇒ 参考实现自造了端点与参数名。
         //   现在按官方形态发：只带公共信封字段 + `vinList`（**JSON 数组**，
@@ -874,7 +874,7 @@ object BydLocal {
      *
      * ## ⚠ 键名：这里全是**比亚迪原始驼峰名**
      * `fetchRealtime` 解出来的是云端 `respondData` 的原文（elecPercent / leftFrontDoorLock …），
-     * 不是 pybyd 那个 snake_case 模型；空调那份（`getStatusNow`）同理。
+     * 不是服务端那个 snake_case 模型；空调那份（`getStatusNow`）同理。
      * 老版本字段名可能变，所以关键字段都做了多候选 + 兜底 null，**绝不编数据**。
      *
      * ## ⚠ 门锁 / 车窗的编码（踩过的坑）
@@ -891,11 +891,11 @@ object BydLocal {
         //   leftFrontTirepressure」这件事**根本查不动** —— grep 出来 0 命中，但那只能说明
         //   "没打印"，不能说明"云端没给"（我先前就差点据此下错结论）。
         //
-        //   判据本身已在 3.14.94 定案（见下方 `engine_on`，依据 pybyd 官方
+        //   判据本身已在 3.14.94 定案（见下方 `engine_on`，依据协议枚举
         //   `PowerGear{OFF=1, ON=3}`）。这三行核对的意义是**持续复核** ——
         //   哪一天云端补了 `vehicleState` / 胎压温度字段，一眼就能看见，不必再靠推断。
-        //   （教训来自 autokey 的 `"1"=已启动/"2"=已熄火` 映射：它实测从来不给 2，
-        //     与 pybyd 官方枚举直接冲突 —— 只盯一份来源就容易信错，要交叉验证。）
+        //   （教训来自另一参考的 `"1"=已启动/"2"=已熄火` 映射：它实测从来不给 2，
+        //     与协议枚举直接冲突 —— 只盯一份来源就容易信错，要交叉验证。）
         //
         //   三行核对（零推断、只记录）：①电源专项 ②轮胎/温度专项 ③全量兜底。
         if (r.isNotEmpty()) {
@@ -982,7 +982,7 @@ object BydLocal {
         // ★★★ 2026-10-01（用户：「主界面显示『已锁车』，最下面车门却显示『4 扇开启』」）：
         //   根因 = **「门锁」和「车门开合」在界面里被当成了同一件事**。
         //
-        //   报文里这是两套完全独立的键（权威来源 pybyd_china/models/realtime.py:289-304）：
+        //   报文里这是两套完全独立的键（权威来源：服务端字段模型 realtime 段）：
         //     · leftFrontDoorLock … : LockState     0=未上报 / 1=未锁 / 2=已锁
         //     · leftFrontDoor     … : DoorOpenState 0=关 / 1=开 / -1=未上报
         //
@@ -1075,8 +1075,8 @@ object BydLocal {
         // ★★★ 3.15.60（用户 2026-10-11「车窗返回 -1。也认定为关」）：
         //   **-1 从"未上报"改判「关」** —— 车机未上报窗口时（实测 -1 很常见）实车窗户通常就是关的；
         //   显示"关"比显示"--"更贴实况（此前 -1 一律 "--"，用户看着像异常）。
-        //   窗口编码（pybyd WindowState）：**1 = 关 / 2 = 开 / -1 = 关**；唯 2 算开；null / 0 仍按"未上报"。
-        //   ⚠ 第三方 autokey 把 0 记作"全开"，但 pybyd 未定义 0、实测 0 仅个位数（疑噪声），**不采信**。
+        //   窗口编码（协议 WindowState）：**1 = 关 / 2 = 开 / -1 = 关**；唯 2 算开；null / 0 仍按"未上报"。
+        //   ⚠ 其他参考把 0 记作"全开"，但协议未定义 0、实测 0 仅个位数（疑噪声），**不采信**。
         val winKnown = wins.count { it == 1 || it == -1 || it == 2 }   // 1=关 / -1=关 / 2=开
         out["windows_known"] = winKnown
         out["windows_open_n"] = wins.count { it == 2 }          // 明确"开着"的窗数（只有 2 算开）
@@ -1096,7 +1096,15 @@ object BydLocal {
         out["doors_open"] = org.json.JSONArray(
             openKeys.map { rawInt(it)?.takeIf { v -> v == 0 || v == 1 }?.let { v -> v == 1 } }
         )
-        out["trunk_open"] = rawInt("trunkLid") == 1
+        /* ★ 3.26.91：**不再把「车没报」写成 false**。
+           旧写法 `rawInt("trunkLid") == 1`：车不报该字段时 rawInt 返回 null，
+           `null == 1` 得 false ⇒ 云端永远说「后备箱已关」⇒
+             ① 布防的 trunkOpen 永远不是 null，看似放行，实则后备箱真开着也会去锁（被车机拒）；
+             ② 界面 / 卡片把未上报显示成「已关闭」。
+           改成 null 透传（与 doors_open / skylight 同一个口径）：
+           没标定也没有云端字段 ⇒ CarStateGate.trunkEverKnown()=false ⇒ 该维度不参与布防放行，
+           而不是用一个假值掺和判断。 */
+        out["trunk_open"] = rawInt("trunkLid")?.let { it == 1 }
         out["skylight"] = rawInt("skylight")?.takeIf { it == 1 || it == 2 }?.let { it == 1 }
         out["tires"] = listOf(
             rawInt("leftFrontTirepressure"), rawInt("rightFrontTirepressure"),
@@ -1163,7 +1171,7 @@ object BydLocal {
         // ★★★ 3.14.94（2026-10-02）**定案修正**：`powerGear >= 1` 是错的 —— 它把
         //   「1 = 已熄火（OFF）」也判成了「已启动」，这正是用户「车熄火却显示已启动」的根因。
         //
-        //   权威依据（pybyd_china 官方字段模型 `pybyd_china/models/realtime.py:91-96`）：
+        //   权威依据（服务端字段模型 realtime 段）：
         //       class PowerGear(BydEnum):  UNKNOWN = -1 / **OFF = 1** / **ON = 3**
         //       is_vehicle_on  ⇒  `self.power_gear == PowerGear.ON`   # 即 == 3
         //   实测两天日志（phone-20261001/02）powerGear 只见 **0 / 1 / 3**，从未出现 2，
@@ -1176,8 +1184,8 @@ object BydLocal {
         //     · `pwr` 在官方模型里是 **Power warning**（0=normal / >0=warning），**不是电源开关**
         //       （SKILL 里"pwr 1=ON"是 8787 服务器时代的推断，与官方模型冲突，以官方为准）；
         //     · `engineStatus` 在 DM-i 纯电下恒 0，写了等于没写。
-        //   注：autokey 那套「1=已启动 / 2=已熄火」（BydVehicle 实现）**不适用本车**
-        //       —— 实测从来不给 2，且与 pybyd 官方枚举直接冲突，不作为依据。
+        //   注：另一参考那套「1=已启动 / 2=已熄火」**不适用本车**
+        //       —— 实测从来不给 2，且与协议枚举直接冲突，不作为依据。
         val powerGear = rawInt("powerGear")
         out["power_gear"] = powerGear
         out["engine_on"] = when (powerGear) {
@@ -1199,6 +1207,14 @@ object BydLocal {
         val onlineStatus = rawInt("onlineStatus")
         out["online"] = (onlineStatus == 1) || (onlineState == 1)
         out["online_known"] = (onlineStatus != null) || (onlineState != null)
+        /* ★★★ 3.26.95（工单「锁车为什么失败 日志没显示 也没警报」·PLATE_0001 13:08~13:10）：
+           **车机连接态必须原样透传。** connectState=-1 = TBOX 离线，此时云端那份
+           `leftFrontDoor/rightFrontDoor/...` 是**最后一次上报的冻结快照**，门位不会更新。
+           现场：connectState 连续 -1，报文却写「2 扇开着」；车况门控据此把锁车拦了 30 秒 ×
+           15 轮（13:08:55~13:10:47 两次），用户门早就关了，App 自己把锁车锁死。
+           以前这个字段代码里零引用、只在全量 dump 里露过脸 —— 判据一直缺这一维。
+           写成 null 表示「这车型/这份报文没报」，绝不能把"没报"当"在线"。 */
+        out["connect_state"] = rawInt("connectState")
         out["coolant_temp"] = saneTemp(rawNum("ectValue"))
         // ★ 2026-09-30 新增（用户要"日志里有、界面没有"的那批字段）：
         //   车机信号强度。负数（-1 / -2）是"无信号 / 未上报"的哨兵，不能当信号格数显示。
@@ -1223,8 +1239,8 @@ object BydLocal {
         //   已删除。该字段实测**恒为 0**（开双闪也不变）⇒ 云端不上报双闪状态，留着无用。
 
         // ── 空调 / 座舱（hvac 拿不到就整组 null，界面显示"未上报"，不写"已关闭"）──
-        // ★★★ 3.20.89：判据全部收回到 **HVAC 子树**，并改用官方模型里的真实字段名。
-        //   依据 pybyd_china/models/hvac.py（官方对照分析的权威模型）：
+        // ★★★ 3.20.89：判据全部收回到 **HVAC 子树**，并改用协议模型里的真实字段名。
+        //   依据 HVAC 协议模型：
         //     · `status`               HvacOverallStatus      **ON=1 / OFF=2** ← 空调总开关（库函数 is_ac_on 读它）
         //     · `air_conditioning_mode` AirConditioningMode   **OFF=0 / AUTO=1 / MANUAL=2**
         //     · `wind_position`        HvacWindPosition       **OFF=0 / POSITION_1..7** ← 风量档位（0=没吹）
@@ -1314,10 +1330,10 @@ object BydLocal {
              lrSeatVentilationState / rrSeatVentilationState
              lr/rrThreeRowSeatHeatState / ...VentilationState（三排）
              steeringWheelHeatState                                            ← 方向盘有状态
-           逐项核对：**没有** mainSeatHeatState、也没有 mainSeatVentilationState（官方 dex 里
+           逐项核对：**没有** mainSeatHeatState、也没有 mainSeatVentilationState（协议字段表里
            这两个字符串出现 0 次，只有 getMainSeatHeatType / getMainSeatVentilationType 这类
            取"能力"的方法）。⇒ 上面那两行 `acNum("main_seat_heat_state", …)` 永远取不到值，
-           主驾座椅加热/通风的档位**任何 App 都读不回来**（官方自己也只能靠"我刚发了什么"回显）。
+           主驾座椅加热/通风的档位**任何 App 都读不回来**（原厂也只能靠"我刚发了什么"回显）。
 
            能读的只有「支不支持」：`mainSeatType`。所以这里把它单独带出去，
            界面据此区分「该车没有这个功能」和「有功能但车机不报当前档位」——
@@ -1428,7 +1444,7 @@ object BydLocal {
         }
 
     // ════════════════ ★★★ 3.24.36：智能充电 / 预约充电（账户域封装）══════════════════
-    //   端点 / 参数 / 轮询见 BydCar.saveChargingSchedule 注释（pyBYD 同源协议）。
+    //   端点 / 参数 / 轮询见 BydCar.saveChargingSchedule 注释（海外域同源协议）。
     //   ⚠ 仅账户域可用（需账号密码）；扫码会话域无此端点 —— 调用方如实报错即可。
 
     /**

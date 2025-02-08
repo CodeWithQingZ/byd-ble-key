@@ -6,7 +6,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * 比亚迪云通信的加密原语 —— 从服务器 `pybyd_china/_crypto` **1:1 移植**。
+ * 比亚迪云通信的加密原语 —— 与服务端加密模块 **1:1 对齐**。
  *
  * ★ 这层不是我们发明的，是比亚迪云**强制的准入格式**（全本地化后 App 必须自己实现）：
  *   · 请求 body 永远是 `{"request":"<WBSK 密文>"}`，响应也是密文 —— 不套这层，云端直接拒；

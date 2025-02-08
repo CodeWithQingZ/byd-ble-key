@@ -48,7 +48,7 @@ object WatchQrService {
 
     private const val TAG = "WatchQrService"
 
-    /** 二维码内容前缀（对照分析自 no，已实证）。 */
+    /** 二维码内容前缀（协议实测标定）。 */
     const val QR_PREFIX = "watchQRCode://yangwang=SEC_PRE"
 
     /** 扫码会话落盘键（存 EncryptedSharedPreferences，加密）。 */
@@ -393,7 +393,7 @@ object WatchQrService {
         val PWD_KEYS = arrayOf("blueToothPassword", "bluetoothPassword", "btPassword", "shared_bt_password")
         val PROTO_KEYS = arrayOf("authBluetoothProtocol", "bluetoothAuthProtocol", "bluetooth_protocol")
         // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是判新钥匙的关键第三条件
-        //   （官方参考实现 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
+        //   （判新钥匙的参考口径 isNewBtKeyAuthMode：protocol==1 && state==1 && dk非空）。
         //   此前从没挖过这个字段 ⇒ PLATE_0010 这类「proto=1 但 state≠1」的老钥匙车被误判成 DK 车。
         val STATE_KEYS = arrayOf("authBluetoothProtocolState", "bluetoothAuthProtocolState")
         val MAC_KEYS = arrayOf("bluetoothMacAddress", "btMacAddress")

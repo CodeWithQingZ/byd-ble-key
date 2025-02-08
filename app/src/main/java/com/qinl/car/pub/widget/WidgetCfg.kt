@@ -254,8 +254,6 @@ object WidgetCfg {
             R.drawable.ic_w_mag_l_off),
         BtnDef("charge_pause", "充电停采", R.drawable.ic_w_charge_pause, Kind.TOGGLE, "charge_pause_toggle",
             R.drawable.ic_w_charge_pause_off),
-        BtnDef("sup_unlock", "不自动解锁", R.drawable.ic_w_bt_sup_u, Kind.TOGGLE, "sup_unlock_toggle",
-            R.drawable.ic_w_bt_sup_u_off),
         /* ★★★ 3.24.80（用户 2026-11-21「不自动锁车你链接错了，应该说的是离开自动锁车这个按钮」）：
            这颗原来绑 `sup_lock_toggle`（= 「连着车机音频时不自动锁车」，App「抑制」页那颗）。
            用户点它以为"车不会自动锁了"，实际人走远、蓝牙一断照样锁 —— 现场（PLATE_0031，
@@ -400,8 +398,6 @@ object WidgetCfg {
            按 3.23.74 铁律 —— 按钮画的是「点下去会变成什么」：
              · 抑制关着（正常自动）→ 画「不自动锁车」，点了就抑制；
              · 抑制开着（不会再自动锁）→ 画「恢复锁车」，点了就恢复。 */
-        "sup_unlock_toggle" -> if (swOn) "恢复解锁" else "不自动解锁"
-        "sup_lock_toggle" -> if (swOn) "恢复锁车" else "不自动锁车"
         /* ★ 3.24.80：「离开自动锁车」总闸（卡片 sup_lock 改绑这一条）。
            swOn = autoFar 开着（会自动锁）→ 点下去是关掉它，画「不自动锁车」；
            关着（不会自动锁）→ 点下去恢复，画「恢复锁车」。 */
@@ -539,6 +535,10 @@ object WidgetCfg {
     val DATA_CATALOG: List<DataDef> = listOf(
         DataDef("battery", "电量"),
         DataDef("ev_range", "纯电续航"),
+        /* ★★★ 3.24.92（用户 2026-11-22）：「桌面卡片自定义显示加入油量」。
+           字段 = `last_brief.fuel`（%，来自云端 `oilPercent`，见 BydLocal 组包）。
+           纯电车没有油箱 ⇒ 无值显示 `--`，不编数。与「燃油续航」是两个字段，别混。 */
+        DataDef("fuel", "油量"),
         DataDef("fuel_range", "燃油续航"),
         DataDef("mileage", "总里程"),
         DataDef("consumption", "能耗"),

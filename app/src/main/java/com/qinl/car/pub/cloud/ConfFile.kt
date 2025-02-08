@@ -14,10 +14,8 @@ import java.io.File
  *   「你把备份后的配置记录文件放到 **sdcard/download** 目录下呀。每次 APP 清除数据或者卸载重装。
  *     都先从这个里面扫一下配置。**我没有配置 就默认没有**。」
  *
- * ══ 为什么要有它（云端存档已经做了，为什么再加一份本地）══
- *   · 巴法云存档要**先填 UID、再点同步** —— 清完数据打开 App 是一片空白，用户得先想起 UID。
+ * ══ 为什么要有它 ══
  *   · 本地文件不依赖任何账号、任何网络：清数据/重装后第一次打开，App 自己就去 Download 里找。
- *   ⇒ 两份互为备份：本地文件先兜（免配置），巴法云存档兜"换手机 / 文件被删"。
  *
  * ══ 为什么能跨"卸载重装"活下来 ══
  *   `/sdcard/Download` 是**公共目录**，不属于 App 私有空间，卸载不会删。
@@ -26,10 +24,9 @@ import java.io.File
  *   那会过应用商店审核且吓用户）；Android 9 及以下退回直接写文件（要 WRITE_EXTERNAL_STORAGE）。
  *
  * ══ ⚠ 里面装什么 ══
- *   与巴法云存档**完全同一份 JSON**（[BemfaSync] 的 build 结果）：
- *   卡片勾选 / 自定义卡 / 高级参数 / 运行时开关 / 界面设置快照。
- *   凭据（比亚迪账号密码、蓝牙钥匙密钥）**一律不进** —— 那是 [BemfaSync.SECURE_KEYS] 白名单在把关，
- *   本地文件复用同一个 build，所以口径天然一致（死命令三：凭据不落盘）。
+ *   高级参数 / 运行时开关 / 桌面小组件配置 / 界面设置快照（[ConfSnapshot] 的 build 结果）。
+ *   凭据（比亚迪账号密码、蓝牙钥匙密钥）**一律不进** —— 那是 [ConfSnapshot] 的白名单在把关
+ *   （死命令三：凭据不落盘）。
  *
  * ══ ⚠ 什么情况下**不**恢复（用户：「我没有配置 就默认没有」）══
  *   文件不存在 / 空 / 解析不出来 / 版本不认识 ⇒ 直接当作"没有备份"，一个字都不改本机配置，
@@ -50,7 +47,7 @@ object ConfFile {
      *
      * 原来是一条真竞态（而且必然发生）：
      *   `QinlApp.onCreate` 里「启动恢复」扔在后台线程，而「自动备份」由 WebView 起来后
-     *   前端的第一次 `bemfaTouch` 触发；后者比前者快的时候，会先用**当前（默认）配置**
+     *   前端的第一次 `putLsSnapshot` 触发；后者比前者快的时候，会先用**当前（默认）配置**
      *   把 `Download/qinl-car-conf.json` 就地覆盖，接着恢复线程才去读 —— 读到的就是
      *   刚写进去的那份默认值，于是"恢复成功但配置是空的"，用户看起来就是"没恢复"。
      *
@@ -175,7 +172,7 @@ object ConfFile {
             val d = mediaDir(ctx) ?: return false
             val f = File(d, NAME)
             if (f.exists() && f.length() > 0L) return false
-            val j = BemfaSync.snapshotJson(ctx)
+            val j = ConfSnapshot.snapshotJson(ctx)
             if (j.isEmpty() || j.length < 8) return false
             /* ⚠ 只在**真的配置过**的时候才落盘：全新安装的机器也会打出一份"默认配置"，
                写下去之后重装会读回来并提示"已恢复"，其实一个值都没变 —— 那是骗人。
@@ -506,7 +503,7 @@ object ConfFile {
             }
             sp.edit().putInt(KEY_TRIES, tries + 1).apply()
             AppLog.add("配置备份：上次没恢复成功 → 第 ${tries + 1}/5 次重试")
-            /* ★ 恢复期间必须重新关掉写盘闸门，否则前端的 bemfaArchive 会拿"还没恢复的
+            /* ★ 恢复期间必须重新关掉写盘闸门，否则前端的 confArchive 会拿"还没恢复的
                当前配置"把备份覆盖掉 —— 那正是 3.21.24 修掉的那条竞态。 */
             bootRestorePending = true
             try {
@@ -588,7 +585,7 @@ object ConfFile {
             return false
         }
 
-        val r = try { BemfaSync.restoreFromFile(ctx, raw) } catch (t: Throwable) {
+        val r = try { ConfSnapshot.restoreFromFile(ctx, raw) } catch (t: Throwable) {
             AppLog.add("配置备份：恢复过程异常 ${t.javaClass.simpleName} ${t.message ?: ""}")
             null
         }
@@ -650,8 +647,18 @@ object ConfFile {
             val report = sp.getString(KEY_REPORT, "") ?: ""
             val ls = sp.getString(KEY_LS_PENDING, "") ?: ""
             val ok = sp.getBoolean(KEY_REPORT_OK, false)
+            /* ★★★ 3.26.80（用户 2026-11-27「自定义配置：会反复自己恢复」）：
+               ⚠ 这里原来连 KEY_REPORT_OK 一起删了 —— 那是**唯一**能证明
+               「这台手机已经成功恢复过」的持久事实。删掉之后：
+                 · [restoreNow] 的 already 判据（done>0 && ok）永远不成立
+                   ⇒ 已经恢复过的机器再触发一次恢复，就会拿备份里的旧值
+                     把用户**当前**配置整份盖回去（注释写着"恢复成功过就不再动"，
+                     实现却做不到）；
+                 · 设置页 confBakState 的 ok 变 0 ⇒ 明明恢复成功过，界面却显示
+                   「没找到备份文件」，按钮也重新变可点。
+               只清一次性的提示（report / ls），ok 留着。 */
             if (report.isNotEmpty() || ls.isNotEmpty()) {
-                sp.edit().remove(KEY_REPORT).remove(KEY_LS_PENDING).remove(KEY_REPORT_OK).apply()
+                sp.edit().remove(KEY_REPORT).remove(KEY_LS_PENDING).apply()
             }
             org.json.JSONObject()
                 .put("report", report)
@@ -689,5 +696,5 @@ object ConfFile {
 
     /* ★ 3.20.67：「立即备份」按钮已删（用户：「修改完自动保存备份」）。
        原 backupNow(ctx) 是那个按钮的唯一调用方，一并删除；写文件的能力仍在 [save]，
-       由 WebBridge.bemfaArchive 在每次配置改动后自动调用。 */
+       由 WebBridge.confArchive 在每次配置改动后自动调用。 */
 }

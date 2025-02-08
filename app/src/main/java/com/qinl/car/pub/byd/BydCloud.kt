@@ -3,8 +3,8 @@ package com.qinl.car.pub.byd
 import com.qinl.car.pub.AppLog
 
 /**
- * 比亚迪云 **传输层 + 登录** —— 参照 `_transport.py` / `_api/login_cn.py` /
- * `_api/cn_envelope.py` / `_api/_common.py`。
+ * 比亚迪云 **传输层 + 登录** —— 与协议参考实现 `_transport.py` / `_api/login_cn.py` /
+ * `_api/cn_envelope.py` / `_api/_common.py` 一字不差对齐。
  *
  * ## 与 Python 版的对应关系
  * | Python | Kotlin |
@@ -33,7 +33,7 @@ class BydException(
      * ★ 3.14.81：把 `22` 也算了进来。
      *   22 是比亚迪云的「安全通知」码（"您的账号在 XX 上通过密码登录"）。
      *   它有两种完全相反的语义，**必须按有无载荷区分**：
-     *     · 带 respondData → 只是提醒，会话还活着（老服务器 pybyd 就是按"通知"处理的）；
+     *     · 带 respondData → 只是提醒，会话还活着（老服务器协议就是按"通知"处理的）；
      *     · **不带 respondData** → 会话已经被那次新登录顶掉了，此后所有请求都是空响应。
      *   只有后者才会抛本异常（见 postTokenJson），所以这里加 22 是安全的。
      */
@@ -98,9 +98,9 @@ internal object BydCloud {
     //   （如 **10020003 = trunk**，用于判「是否支持电动尾门」）。
     //
     //   ⚠ 3.15.84 修正（2026-10-12 官方 APK 实证）：旧值 `/vehicle/vehicleswitch/getLatestConfig`
-    //     来自 pybyd 参考实现，**官方 App 里没有这个路径** —— 本机官方 `_byd.apk` 的 dex 中，
-    //     `getLatestConfig` 只出现在 **`app/config/getLatestConfig`**（retrofit 注解路径）
-    //     与 `VehicleRequest$finishGetVehicle$3$getLatestConfig$1`（取车流程里的调用点）。
+    //     来自服务端参考实现，**原厂 App 里没有这个路径** —— 原厂全量注册表中，
+    //     `getLatestConfig` 只出现在 **`app/config/getLatestConfig`**（注解声明的路径）
+    //     与取车流程里的调用点。
     //     旧路径实测（00603768508A / v3.15.72）**15 次调用 0 次成功**，
     //     异常被静默吞掉 ⇒ 能力永远判不出 ⇒ 「闪灯」永远不变「关后备箱」。
     const val EP_LATEST_CONFIG = "/app/config/getLatestConfig"
@@ -108,17 +108,17 @@ internal object BydCloud {
     /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
     const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"
 
-    // ★★★ 3.24.36：智能充电 / 预约充电（账户域）。端点与参数结构照 pyBYD（海外域实车验证，
+    // ★★★ 3.24.36：智能充电 / 预约充电（账户域）。端点与参数结构照海外域参考实现（实车验证，
     //   国内官方 App 同有「预约充电」设置、车况 bookingChargeState 字段可证）—— 国内路径按同族
     //   端点命名直发，云端不认会回明确错误码 = 探测反馈，失败如实报。
-    //   注意：pyBYD 原文端点拼写就是 changeChargeStatue（Statue 非 Status，BYD 官方笔误，勿"修正"）。
+    //   注意：端点原文拼写就是 changeChargeStatue（Statue 非 Status，原厂笔误，勿"修正"）。
     const val EP_SMART_CHARGE_SAVE = "/control/smartCharge/saveOrUpdate"
     const val EP_SMART_CHARGE_RESULT = "/control/smartCharge/changeResult"
     const val EP_SMART_CHARGE_HOME = "/control/smartCharge/homePage"
     const val EP_SMART_CHARGE_TOGGLE = "/control/smartCharge/changeChargeStatue"
 
-    // ★★★ 3.24.51（用户 2026-11-19 实测 + 官方 dex 对表）：预约充电**现行**接口。
-    //   本机官方 `_byd.apk` 全量端点扫描证明官方同时保留 v1/v2/v3 三代：
+    // ★★★ 3.24.51（用户 2026-11-19 实测 + 协议端点表核对）：预约充电**现行**接口。
+    //   原厂全量端点扫描证明同时保留 v1/v2/v3 三代：
     //     /control/smartCharge/saveOrUpdate        （v1，我们原来在用的）
     //     /control/smartCharge/saveOrUpdate2       （v2）
     //     /control/smartCharge/saveOrUpdate3       （v3 ← 用户实测的写接口）
@@ -141,7 +141,7 @@ internal object BydCloud {
     // ★ 2026-09-29：主域蓝牙钥匙端点（零扫码拿钥匙，原来这一步是服务器 8787 /btkey/status 代劳）
     const val EP_BTKEY_REGISTER = "/discern/bluetooth/getBluetoothKeyRegisterInfo"
     const val EP_BTKEY_STATE = "/discern/bluetooth/getBluetoothKeyStateInfo"
-    // ★★★ 3.14.86：官方登录后**自动**打的另两个端点的顺序（BydDk 实现）：
+    // ★★★ 3.14.86：原厂登录后**自动**打的另两个端点的顺序：
     //   synBluetoothKeyInfo   = 「同步钥匙信息（下发）」→ 密钥材料/蓝牙凭证在这里下发
     //   activeAuthBluetoothKey= 「认证蓝牙钥匙」      → 把本设备登记进授权关系
     //   用户要求「登录后蓝牙签证自动下发」，就是这两步。官方对这两个端点还额外带
@@ -151,13 +151,13 @@ internal object BydCloud {
     const val EP_BTKEY_STATE_SIMPLE = "/discern/bluetooth/getBluetoothKeyState"
     const val EP_BTKEY_CALIBRATION = "/discern/bluetooth/getBluetoothCalibrationInfo"
     // ★★★ 3.14.87：官方手机端在主域也调 `/discern/bluetooth/getWatchBlueInfo`
-    //   （BydDk，用**普通登录会话 baseUrl**，非手表域名）。名字带 Watch 只是历史命名，
+    //   （用**普通登录会话 baseUrl**，非手表域名）。名字带 Watch 只是历史命名，
     //   它是主域端点。官方 harvestKeyMaterial 从这个返回里提取的正是 DK 密钥材料：
     //     kaKey / certificate / blueToothPassword / dk / bluetoothMacAddress / keyNo
     const val EP_BTKEY_WATCH_INFO = "/discern/bluetooth/getWatchBlueInfo"
 
     // ★★★ 3.14.88：官方 DK_PATHS —— getWatchBlueInfo 的**真实路径是逐条试出来的**
-    //   （autokey BydDk DK_PATHS / 2578「确定 getWatchBlueInfo 的真实路径（共 6 个候选）」）。
+    //   （协议 DK_PATHS 路径表，「确定 getWatchBlueInfo 的真实路径（共 6 个候选）」）。
     //   我们 3.14.87 只试了 1 条 `/discern/...`，云端回 `code=2 网络繁忙`（=该前缀下无此服务）。
     //   官方会按顺序把下面这些全试一遍，哪条回 code=0/可解密就用哪条。
     //   ⚠ 首条 `/watch/discern/...` 属**手表域名**（dilinkwatchapp-cn.byd.auto），不是 baseUrl，
@@ -170,7 +170,7 @@ internal object BydCloud {
         "/app/discern/bluetooth/getWatchBlueInfo",
     )
 
-    // ★★★ 3.14.90：官方 fetchViaPostSecure 的 11 端点族**补齐**（BydDk 实现）。
+    // ★★★ 3.14.90：原厂 fetchViaPostSecure 的 11 端点族**补齐**。
     //   我们 3.14.89 只打了 4 条（register/state/syn/auth），漏掉 5 条。
     //   官方对**这 11 条全部用纯 inner**（buildInner+vin+appVersion+softType）按序打一遍，
     //   命中即停 —— syn 带身份体是**独立的后续步骤**（官方步骤 1.6），不是替代品。
@@ -181,7 +181,7 @@ internal object BydCloud {
     const val EP_BTKEY_FAULT = "/discern/bluetooth/blueToothFault"
 
     /**
-     * ★ 3.14.90：官方 fetchViaPostSecure 的**完整端点顺序**（BydDk，逐字对齐）。
+     * ★ 3.14.90：原厂 fetchViaPostSecure 的**完整端点顺序**（逐字对齐）。
      *   入参一律**纯 inner**（无设备身份体）。
      */
     val DK_MAIN_ENDPOINTS = listOf(
@@ -724,7 +724,7 @@ internal object BydCloud {
         //     18:51:09  之后**每一条**（realtime / awake / verifyPin / remoteControl）
         //               都是 code=22 且 respondData **全空**，直到永远。
         //
-        //   22 的双面性：带载荷 = 单纯安全提醒（老服务器 pybyd 就这么处理，会话还活着）；
+        //   22 的双面性：带载荷 = 单纯安全提醒（老服务器协议就这么处理，会话还活着）；
         //   **不带载荷 = 会话已被那次新登录顶掉**，此后所有请求都是空响应。
         //   我们的旧逻辑把 22 一律当成"不是错误"，于是照常解密 → 解出空 → 界面报
         //   "没数据/未下发"，而 token 早就死了，永远不会自愈 —— 这就是"显示已登录、

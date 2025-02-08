@@ -18,6 +18,79 @@ object BleRuntime {
     const val AUTO_FAR = "ble_auto_far"
 
     // ══════════════════════════════════════════════════════════════════
+    // ★★★ 3.24.88（用户 2026-11-21）：
+    //   「媒体抑制上面增加一个 车辆启动状态拦截自动锁车的选项 车辆熄火取消拦截」
+    //
+    //   语义：**车还着着（`engine_on == true`）时，不执行自动锁车**；
+    //   熄火（`engine_on == false`）⇒ 拦截自动取消，回到正常判定。
+    //
+    //   为什么需要：车没熄火人临时下车（买水 / 拿快递 / 车里有人），
+    //   走远判据照样成立 ⇒ 车被自动锁上，回来还得掏手机解一次；
+    //   更糟的是空调还开着、车里有小孩/宠物时锁车会让人误以为车已停妥。
+    //
+    //   ⚠ 判据只认**新鲜**的启动态（[ENGINE_GUARD_FRESH_MS] / 四源 15 秒窗）：
+    //     直连断开后最后一份 0x3D 快照会一直躺在 [com.qinl.car.pub.bluetooth.BleDirectSession.latestBriefJson] 里，
+    //     若拿过期数据拦锁车，人真的走远了车永远锁不上 —— 那比误锁严重得多。
+    //     ★ 3.26.61：四源（0x23/0x36/0x32）优先，0x3D 只作兜底 —— 本车 0x3D 一帧不来，
+    //       旧写法导致本开关恒不生效（QL-20261125-007）。
+    //   ⚠ 默认**关**：这颗开关会削弱防盗（车着着走远不锁），不能替用户做主。
+    //   ⚠ 只拦「自动锁车」，手动（卡片/小爱/主界面）与磁力手势、微动一律不受影响。
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 车辆启动状态拦截自动锁车（默认关）。 */
+    const val ENGINE_GUARD_LOCK = "engine_guard_lock"
+
+    /** `engine_on` 的有效期：超过它就当没读到，不拦锁车。 */
+    const val ENGINE_GUARD_FRESH_MS = 90_000L
+
+    fun engineGuardLock(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(ENGINE_GUARD_LOCK, false)
+
+    fun setEngineGuardLock(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean(ENGINE_GUARD_LOCK, on).apply()
+    }
+
+    /**
+     * 此刻车是不是**着着**（true = 启动状态且数据新鲜）。
+     *
+     * ★★★ 3.26.61（工单 QL-20261125-007「远离自动锁车，车辆启动状态抑制不起作用」）：
+     *   **先读四源实时启动态**（0x23 i1 / 0x23 i2 / 0x36 / 0x32，15 秒窗，
+     *   [com.qinl.car.pub.CarStateGate.poweredFresh]）—— 与「启动状态一律不发 0x10」
+     *   那道行驶闸同一判据、同一份缓存；四源判不出才回落到 0x3D 快照。
+     *
+     *   为什么顺序必须是这样（本单根因）：
+     *     · 现场 diag-20261125-212735（PLATE_0037）全程 **0 条 0x3D**，日志明写
+     *       「车况改为纯被动收：不发 op=0x01 查询（车机不答，30+ 次全回 0x2b、0 次 0x3d）」；
+     *     · 同一段 21:25:39~21:25:52 直连 LIVE，0x23 每 250ms 一帧报
+     *       `档位=3 新能源启动=1`（2Hz 连推，正是 3.26.08 起的车况主通道）；
+     *     · 旧实现只认 `lastCarConditionAt`（只由 0x3D 写）⇒ 本车恒 0 ⇒ 判据恒 null
+     *       ⇒ 21:25:52 车在启动态，仍然「自动锁车：锁车 完成」（纯云端）。
+     *     即：这颗开关在老钥匙/不答 0x3D 的车上**等于没实现**。
+     *
+     *   ⚠ 判不出（四源都过期且 0x3D 也过期）仍返回 null = **不拦**。
+     *     这条口径不放松：拿旧状态拦锁车会让「人真走远了车永远锁不上」——
+     *     锁不上是事故，误锁只是麻烦。
+     *
+     * `engine_on` 缺失 / 不是布尔 / 快照过期 ⇒ 返回 null（**不拦**）。
+     */
+    fun engineRunningNow(): Boolean? = try {
+        val live = try { com.qinl.car.pub.CarStateGate.poweredFresh() } catch (_: Throwable) { null }
+        if (live != null) live
+        else {
+            val at = com.qinl.car.pub.bluetooth.BleDirectSession.lastCarConditionAt
+            if (at <= 0L || System.currentTimeMillis() - at > ENGINE_GUARD_FRESH_MS) null
+            else {
+                val j = com.qinl.car.pub.bluetooth.BleDirectSession.latestBriefJson
+                if (j.isNullOrBlank()) null
+                else {
+                    val o = org.json.JSONObject(j)
+                    if (o.has("engine_on") && !o.isNull("engine_on")) o.optBoolean("engine_on", false) else null
+                }
+            }
+        }
+    } catch (_: Throwable) { null }
+
+    // ══════════════════════════════════════════════════════════════════
     // ★★★ 3.24.36（用户 2026-11-19）：**纯云端指令** 三开关（全部默认关）
     //
     //   用户原话：「在扫码授权界面 做一个纯云端指令 默认关闭 用户自己开启后
@@ -118,7 +191,7 @@ object BleRuntime {
     //     · 布防窗内从 **0x3D 车况帧**里拿到「左前门 关(1) → 开(2)」这个状态变化，
     //       就按用户选的指令发一次：`start`(0x02 上电) / `ac_on`(开空调)；
     //     · 一次布防只发一次（命中即撤防），不会反复点火。
-    //   ⚠ 默认值是 `start`（0x02），与官方 App「远程启动」同一个码 —— 见
+    //   ⚠ 默认值是 `start`（0x02），与原厂 App「远程启动」同一个码 —— 见
     //     `BydNativeBtBridge.getCommandCodes()["START_ENGINE"]`。
     // ══════════════════════════════════════════════════════════════════
 
@@ -147,6 +220,10 @@ object BleRuntime {
         e.apply()
     }
 
+    /* ★★★ 3.26.48：「刹车自动上电」不在这里存 —— 与 micro 组共用 AdvancedConfig
+       的 `micro.brakePower` 键（[MicroRemoteGate.onBrakePressed] 读它），
+       界面开关走 WebBridge.setBrakeStart → AdvancedConfig.set，单一存储源。 */
+
     /** 拉门后发哪条指令：`power` 上电 / `ac_on` 开空调（3.20.29 起二选一，`start` 已取消）。 */
     const val DOOR_START_CMD = "ble_door_start_cmd"
 
@@ -169,7 +246,7 @@ object BleRuntime {
      *   启动 上电 开空调 三选一」，并明确「启动 = APP首页的启动控制」）。
      * ★★★ 3.20.29（用户 2026-10-27：「取消启动 保留上电 开空调」）⇒ 三选一收回二选一。
      *
-     * ⚠ 必须如实记一笔：官方 so 里**电源类只有一个码** `getCtrlCodeStartEngineNotToDrive` = 0x02
+     * ⚠ 必须如实记一笔：native 码表里**电源类只有一个码** `getCtrlCodeStartEngineNotToDrive` = 0x02
      *   （实车效果：档位 1→3），云端也只有 `RUNENGINENODRIVE`（启动引擎不挂挡）。
      *   所以曾经那个「启动」和现在的「上电」发出去的都是 0x02，**车上的效果一样**。
      *   差别只在链路：上电只发蓝牙（拉门的人就在车边，快、不进风控队列；蓝牙不通就如实记失败）。
@@ -297,9 +374,6 @@ object BleRuntime {
 
     fun setTempPark(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(TEMP_PARK, on).apply()
-        // ★★★ 3.21.58：重新勾选 = 重新授权本轮「媒体判据」——
-        //   清掉 30 分钟安全阀留下的到期标记，否则上一次超时作废后勾了也不再生效。
-        try { com.qinl.car.pub.AutoPause.resetTempParkHold(ctx) } catch (_: Throwable) {}
         // ★★★ 3.21.35：「临时下车·媒体蓝牙连着」是第四条停采条件，
         //   开关一翻就得当场重判。不在这里触发的话：勾上后要等下一次心跳（1 分钟）
         //   才停采、取消勾选要等下一次心跳才恢复 —— 用户体感就是「点了没反应」。
@@ -311,14 +385,18 @@ object BleRuntime {
     }
 
     /**
-     * 自动化总状态：两个开关都开、且未选中「媒体抑制·上锁」才算开。
+     * 自动化总状态：走近解锁 + 离开锁车两个主闸都开就算开。
      *
-     * ★ 3.23.9：判据从 `!tempPark(ctx)` 换成 `!MediaBtProbe.suppressLock()` ——
-     *   临时下车自 3.21.87 起已并入「媒体抑制·上锁」，旧键 `TEMP_PARK` 只剩残留值，
-     *   再读它会让总开关显示和实际行为对不上（库里残留 true ⇒ 恒显示"关"，用户再也开不回来）。
+     * ★ 3.23.9：判据曾从 `!tempPark(ctx)` 换成 `!MediaBtProbe.suppressLock()` ——
+     *   那时「临时下车」已并入「媒体抑制·上锁」，两个键必须一致。
+     * ★★★ 3.26.06（用户 2026-11-23「媒体抑制是否脱钩了」审查）：
+     *   **把 `!suppressLock()` 从总状态里摘掉。**
+     *   3.24.80 起卡片那颗「不自动锁车」已改绑 [AUTO_FAR]（离开锁车主闸），
+     *   并顺手清掉旧的抑制值；媒体抑制·上锁只剩设置页那两颗按钮在用。
+     *   再让它参与总状态，会出现：两颗主闸都开着，总开关却显示「关」，
+     *   点一下变成「开」但实际什么都没变 —— 用户以为总开关坏了。
      */
-    fun autoAll(ctx: Context): Boolean =
-        autoNear(ctx) && autoFar(ctx) && !com.qinl.car.pub.MediaBtProbe.suppressLock()
+    fun autoAll(ctx: Context): Boolean = autoNear(ctx) && autoFar(ctx)
 
     /** 一键开关「走近解锁 + 离开锁车」。@return 切换后的状态 */
     fun setAutoAll(ctx: Context, on: Boolean): Boolean {
@@ -742,8 +820,14 @@ object BleRuntime {
         return result
     }
 
-    /** ★ 3.21.61：WiFi 读取缓存（10 秒）。网络变化由 [invalidateWifiCache] 立即作废。 */
-    private const val WIFI_CACHE_MS = 10_000L
+    /**
+     * ★ 3.21.61：WiFi 读取缓存。
+     * ★ 3.26.73（用户「WiFi 抑制停启不灵敏」）：10 秒 → **3 秒**。
+     *   10 秒的代价在停采切换那一刻最明显：WiFi 刚连上 / 刚断开，判定仍读旧缓存，
+     *   要等下一次网络事件或缓存过期才翻转 —— 体感就是"点了没反应"。
+     *   3 秒对系统调用（allNetworks + capabilities）是可接受的开销，且网络事件仍会即时作废。
+     */
+    private const val WIFI_CACHE_MS = 3_000L
 
     @Volatile
     private var wifiCache: WifiLink? = null
@@ -1003,15 +1087,8 @@ object BleRuntime {
      */
     fun bgPaused(ctx: Context): Boolean {
         if (userPauseOn(ctx)) return true
-        // ★★★ 3.21.35：第四条 —— 「临时下车 + 媒体蓝牙连着」。
-        //   ⚠ **必须跟 [com.qinl.car.pub.AutoPause.active] 同步**。
-        //   这两个判据分工不同：`active` 是「该不该睡眠」的意图，
-        //   `bgPaused` 是服务内部「要不要起采集」的闸（onStartCommand / 看门狗 / 守护循环）。
-        //   只改 active 不改这里：每分钟一次的心跳会把服务拉起来、发现 bgPaused=false 就直接起采集 ——
-        //   睡眠被心跳一分钟打破一次，停采等于没停。
-        return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx) ||
-            com.qinl.car.pub.AutoPause.tempParkMediaActive(ctx) ||
-            com.qinl.car.pub.AutoPause.mediaSupAllActive(ctx)   // ★ 3.21.80：媒体抑制全选停采，与 active 同口径
+        /* ★ 3.26.70：临时下车 / 媒体抑制全选两条停采判据已随媒体链路删除。 */
+        return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx)
     }
 
     // ══════════════════════════════════════════════════════════════════
@@ -1109,19 +1186,6 @@ object BleRuntime {
 
     fun setBgPaused(ctx: Context, on: Boolean) {
         try { prefs(ctx).edit().putBoolean(BG_PAUSE, on).apply() } catch (_: Throwable) {}
-    }
-
-    // ── ★★★ 客户需求（2026-10-29）：巴法云「双向」里的**上报**方向 ──────────
-    /** 车况/执行结果是否回传到巴法云（**默认关** —— 不填 UID 的人根本用不上，白耗流量）。 */
-    const val BEMFA_SYNC = "bemfa_state_sync"
-
-    fun bemfaSync(ctx: Context): Boolean =
-        try { prefs(ctx).getBoolean(BEMFA_SYNC, false) } catch (_: Throwable) { false }
-
-    fun setBemfaSync(ctx: Context, on: Boolean) {
-        try { prefs(ctx).edit().putBoolean(BEMFA_SYNC, on).apply() } catch (_: Throwable) {}
-        // 打开/关闭都清指纹：打开后下一次车况立刻报，不用等那 5 分钟心跳
-        try { com.qinl.car.pub.cloud.BemfaState.reset() } catch (_: Throwable) {}
     }
 
     // ── ★★★ 3.20.22：拉车门自动上电（2 选 1 指令） ──────────────────
@@ -1276,6 +1340,20 @@ object BleRuntime {
         try { prefs(ctx).edit().putBoolean(BLE_COND3D_SEEN, true).apply() } catch (_: Throwable) {}
         try { com.qinl.car.pub.AppLog.add("车机推过 0x3D（新车机）→ 启动/熄火自学习不参与") } catch (_: Throwable) {}
     }
+
+    /**
+     * ★★★ 3.26.51（用户 2026-11-25「DK 现在拿不到 0x3D 了，全部改成蓝牙实时车况判据」）：
+     * 自学习「新车机永不参与」闸门的**订阅时代版**。
+     *
+     * 为什么必须有：原判据 [cond3dSeen] 靠「收到过 0x3D」置位，而订阅帧开启后
+     * DK 车机基本不再推 0x3D ⇒ 标记永远打不上 ⇒ DK 偶发丢帧会被误学成
+     * 「本车不支持蓝牙启动」→ 之后 start 全走云端（且持久，不重装清不掉）。
+     *
+     * 补充判据：见过 **DK 专属订阅帧**（0x32 锁位 / 0x36 档位 —— 老钥匙订阅走
+     * so 密封只有 0x23+0x28，见 [com.qinl.car.pub.CarStateGate.dkLiveSeen]）。
+     */
+    fun condNewCarSeen(ctx: Context): Boolean =
+        cond3dSeen(ctx) || try { com.qinl.car.pub.CarStateGate.dkLiveSeen() } catch (_: Throwable) { false }
 
     /** 本车蓝牙**启动**已判定不可用？（true ⇒ start 一律强制云端，一次蓝牙都不试） */
     fun bleStartUnsupported(ctx: Context): Boolean =

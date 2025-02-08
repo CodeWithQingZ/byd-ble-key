@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
  *   ⇒ 选项两个，走哪条由「判据来源」决定（★ 3.20.35：双向锁死，不许兜底）：
  *     · 判据蓝牙车况 ⇒ 上电 0x02 / 开空调 0x03，**只走蓝牙**，失败如实记，不转云端；
  *     · 判据云端车况 ⇒ 上电 / 开空调**只走云端**，一个蓝牙帧都不发。
- *   ⚠ 底层事实：官方 so 电源类只有 0x02 一个码，所以当初那个「启动」和现在的「上电」
+ *   ⚠ 底层事实：native 码表电源类只有 0x02 一个码，所以当初那个「启动」和现在的「上电」
  *     车上效果相同，差别只在链路（详见 [BleRuntime.DOOR_START_CMD_POWER] 的注释）。
  *
  * ## 用户原话（本文件的需求来源，不加任何额外条件）
@@ -44,7 +44,7 @@ import kotlinx.coroutines.launch
  *   车都着着还去点火，既没意义也不安全；这一条只做**否决**，不额外要求任何前置条件。
  *
  * ## 门编码（实测标定，别改）
- *   1 = 关 / 2 = 开。证据链：官方 `CarConditionStatus.toChineseSummary()` 打 `门[LF=…]`；
+ *   1 = 关 / 2 = 开。证据链：车况摘要打 `门[LF=…]`；
  *   四门全关实测 `门[LF=1 RF=1 LR=1 RR=1 尾=1 盖=1]`；同族车窗 `doorWindowPercent*` 同编码。
  *
  * ## 一次布防只发一次
@@ -247,28 +247,8 @@ object DoorStartWatcher {
            否则顺序会变成「先上电后解锁」，而且解锁失败也照样上电。 */
         if (!BleRuntime.doorStart(app)) return
 
-        /* ★★★ 3.21.82（用户 2026-11-09 定案）：
-           「如果是媒体蓝牙断开拉起的采集，**10 秒内的解锁和启动不生效**就好了呀」。
-
-           为什么布防也要单独拦一道：自动解锁那边已经拦了，但**手动解锁**同样会走到这里。
-           媒体蓝牙刚断 = 人正在下车，此时开窗等到的「左前门 关→开」一定是**下车开门**，
-           不可能是"上车拉门"。现场（PLATE_0014 15:28）：锁车联动跑完 5 秒后信号从
-           -75 跳到 -63（跨步 12dB）被误判走近 → 自动解锁 → 布防 → 两秒后拉门就把车点着了。
-
-           窗长与自动解锁同一常量，语义一致。
-           ★ 3.24.44：判据本身没动 —— 治的是 [MediaBtProbe.noteLinkLost] 的断开时刻口径
-           （迟到几十秒的 ACL 广播不再冒充「刚刚断开」，见那里的注释）。 */
-        if (MediaBtProbe.mediaLostMuteActive(BleScanService.MEDIA_LOST_MUTE_MS)) {
-            val ago = MediaBtProbe.linkLostAgoMs()
-            val lockedFor = System.currentTimeMillis() - ActionFeedback.lastLockOkAt
-            val lockTxt = if (ActionFeedback.lastLockOkAt > 0L && lockedFor in 0..600_000L)
-                "，距锁车 ${lockedFor / 1000}s" else ""
-            AppLog.add(
-                "拉门上电：媒体蓝牙 ${if (ago >= 0L) "${ago}ms" else "刚刚"} 前刚断开$lockTxt" +
-                    "（人正在下车）→ 不布防（${BleScanService.MEDIA_LOST_MUTE_MS / 1000}s 静默窗，$why）"
-            )
-            return
-        }
+        /* ★ 3.26.70：原「媒体蓝牙刚断开 10 秒内不布防」闸随媒体链路删除。
+           熄火下车的时序改由车况帧（电源 OFF / 门位）在动作链前置判断。 */
 
         val now = System.currentTimeMillis()
 
@@ -305,8 +285,14 @@ object DoorStartWatcher {
             )
         }
         if (cloudMode) {
+            /* ★★★ 3.26.73（用户 2026-11-26「三种自动上电条件优先用蓝牙车况」）：
+               **云端判据不再把蓝牙判据挡掉** —— 两条同时布防，谁先命中谁发（fire 里有 fired 闸）。
+               BLE 实时帧（0x23 1~2Hz）天然比云端轮询快，所以实际就是「蓝牙优先、云端兜底」。
+               只有蓝牙链路不在 / 车机不推帧时，云端那一路才有机会先到。 */
+            AppLog.add(
+                "拉门上电：判据=云端，同时布防蓝牙实时帧（0x23 门沿）—— 优先用蓝牙车况，云端兜底"
+            )
             armCloud(app, why, cmd)
-            return
         }
 
         val live = try { BleDirectSession.isLive() } catch (_: Throwable) { false }
@@ -322,7 +308,18 @@ object DoorStartWatcher {
         val st0 = try { BleDirectSession.lastCarCondition } catch (_: Throwable) { null }
         val at0 = try { BleDirectSession.lastCarConditionAt } catch (_: Throwable) { 0L }
         val fresh = st0 != null && at0 > 0L && (now - at0) <= BASELINE_FRESH_MS
-        val lf0 = if (fresh) (st0!!.doorLeftFront.toInt() and 0xFF) else -1
+        /* ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了」）：0x3D 无新鲜基线时，
+           用 0x23 实时帧的主驾门位补位（i4 bit0 → 1=关/2=开，与 0x3D 同编码）。
+           没有校准的话 lastDoors[0] 可能停在 -1：门「关」的第一帧造不出沿
+           （-1≠关）反而安全，但门「开」的第一帧会像"刚拉开"一样命中 ——
+           那正是 3.24.14 删掉的误判源。校准后判定只剩真实的「关→开」沿。 */
+        val lf0Raw = if (fresh) (st0!!.doorLeftFront.toInt() and 0xFF) else -1
+        val lf0 = if (lf0Raw == DOOR_CLOSED || lf0Raw == DOOR_OPEN) lf0Raw
+        else (try { com.qinl.car.pub.CarStateGate.driverDoorLive(5_000L) } catch (_: Throwable) { null }) ?: -1
+        val lf0From23 = (lf0Raw != DOOR_CLOSED && lf0Raw != DOOR_OPEN && lf0 > 0)
+        if (lf0From23) {
+            AppLog.add("拉门上电：0x3D 无新鲜基线 → 用实时帧 0x23 主驾门=${lfTxt(lf0)} 校准")
+        }
         val stalled0 = if (fresh) runCatching {
             com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.isCarStalled(st0!!)
         }.getOrNull() else null
@@ -363,6 +360,10 @@ object DoorStartWatcher {
             )
             armedAt = 0L
             deadline = 0L
+            /* ★ 3.26.73：云端判据现在会先启动轮询，这里放弃布防时必须一并取消，
+               否则它还会在后台拉 60 秒，甚至把「人已经在车里」当成拉门开火。 */
+            cloudJob?.cancel()
+            cloudJob = null
             return
         }
 
@@ -562,8 +563,7 @@ object DoorStartWatcher {
         }
 
         if (armedAt == 0L || fired) return
-        // ★ 3.20.26：本次布防是云端判据 → 0x3D 帧一律不参与（两套判据绝不同时开火）
-        if (cloudMode) return
+        /* ★ 3.26.73：云端判据也接受蓝牙实时帧（先到先用，fired 闸保证只发一次）。 */
         if (now > deadline) {
             armedAt = 0L
             return
@@ -644,6 +644,77 @@ object DoorStartWatcher {
         fire(app)
     }
 
+    /**
+     * ★★★ 3.26.51（用户 2026-11-25「DK 现在拿不到 0x3D 了，全部改成蓝牙实时车况判据」）：
+     * **拉门上电的蓝牙门沿第二来源 —— 0x23 主状态帧**（由 [BleDirectSession] 0x23 解析处转发）。
+     *
+     * 背景：原蓝牙判据 [onCondition] 只吃 0x3D，而订阅帧开启后 DK 车机基本不再推
+     * 0x3D（问 4 次 0 回应、主动推 12.5 分钟一次，diag 实锤）⇒ 蓝牙判据整条死掉，
+     * 「拉门上电」在选了蓝牙判据的车上等于永远白等，只剩云端轮询一条路。
+     * 0x23 是 1~2Hz 连推的实时帧，i4 bit0 就是主驾门开合 —— 信息与 0x3D 的
+     * doorLeftFront 完全同源，只是编码不同（bit=1 开）。
+     *
+     * 与 [onCondition] 共用同一套门历史（[lastLf] / [lastDoors]，编码统一成 1=关/2=开），
+     * 两个来源谁先推谁更新，判定逻辑只有一份：
+     *   · 布防中（[armedAt] > 0、未 fire、非云端判据、窗内）；
+     *   · 主驾门本帧「关→开」沿（[lastDoors][0] == 关 && 本帧 == 开）；
+     *   · 安全闸：0x23 i1 电源挡位 ≥ 2（ON/START）= 已上电，不发。
+     *     （i1=1 是熄火态，与「刹车自动上电」的 powerGear==1 同口径。）
+     *
+     * ⚠ 0x23 只有主驾门位图（bit0），没有其它三门 → [otherDoorEdge] 那套
+     *   「只有别的门动了就不触发」在 0x23 上无从判起，直接跳过 —— 主判据
+     *   本来就只认主驾门（3.24.03 定案），缺其它门数据不影响触发判定。
+     * ⚠ 未布防时同样零开销（只更新门历史就 return）。
+     *
+     * @param doorByte  0x23 i4 车门位图原始字节（bit0 = 主驾，1 = 开）
+     * @param gear      0x23 i1 电源挡位原始字节（1 = 熄火态 / ≥2 = 已上电）
+     */
+    fun onCabinFrame23(ctx: Context?, doorByte: Int, gear: Int, now: Long) {
+        /* ★ 3.26.72：主驾门位优先用标定值（标定页量出来的那一位），没标定仍按 bit0。 */
+        val dm = try { CabinCalib.doorMask() } catch (_: Throwable) { 0 }
+        val lfBit = if (dm != 0) dm else 0x01
+        val lfRaw = if ((doorByte and lfBit) != 0) DOOR_OPEN else DOOR_CLOSED
+        /* 门历史常驻跟踪 —— 与 [onCondition] 同一套变量（编码已统一 1/2）。 */
+        val prevLf = lastLf
+        lastDoors[0] = lfRaw          // 其它三门 0x23 没有，保留 0x3D/云端的历史值
+        if (lastLf != lfRaw) {
+            lastLf = lfRaw
+            lastDoorAt = now
+        }
+        doorKnown = true
+
+        if (armedAt == 0L || fired) return
+        if (now > deadline) {
+            armedAt = 0L
+            return
+        }
+        val app = ctx?.applicationContext ?: return
+
+        frames++
+        lastFrameAt = now
+
+        /* 主驾门「关→开」沿 —— 与 [onCondition] 同判据。 */
+        if (!(prevLf == DOOR_CLOSED && lfRaw == DOOR_OPEN)) return
+
+        /* 安全闸：0x23 i1 ≥ 2 = 已上电（ON/START）→ 不发（与 0x3D 的 powerGear==3 同意图）。 */
+        if (gear >= 2) {
+            if (!loggedPowered) {
+                loggedPowered = true
+                AppLog.add(
+                    "拉门上电：检测到拉门（实时帧 0x23，LF $prevLf→$lfRaw），但车已上电" +
+                        "（电源挡位=$gear）→ 不发"
+                )
+            }
+            return
+        }
+
+        AppLog.add(
+            "拉门上电：拉门命中（实时帧 0x23，LF ${if (prevLf == -1) "首帧" else prevLf}→$lfRaw，" +
+                "电源挡位=$gear，蓝牙=${statusText()}，布防来源=$why）"
+        )
+        fire(app)
+    }
+
     // ──────────────────────────────────────────────────────────────────
 
     /**
@@ -652,6 +723,18 @@ object DoorStartWatcher {
      */
     private fun fire(app: Context, trigger: String = "拉门上电") {
         if (fired) return
+        /* ★★★ 3.26.73：**三种上电共用一道「已上电」闸，且优先看蓝牙车况。**
+           解锁上电 / 刹车上电原来没有这道门，车已经上电还会再发一次；
+           现在统一问 0x23/0x32/0x36（5 秒新鲜窗），明确已上电就不发。
+           判不出来（null）不拦 —— 与原来「拿不到数据就按用户原意发」同口径。 */
+        val powered = try { com.qinl.car.pub.CarStateGate.poweredFresh(5_000L) } catch (_: Throwable) { null }
+        if (powered == true) {
+            AppLog.add("$trigger：蓝牙车况显示已上电 → 不再发")
+            cancelDeadline()
+            armedAt = 0L
+            deadline = 0L
+            return
+        }
         fired = true
 
         val cmd = BleRuntime.doorStartCmd(app)
@@ -665,7 +748,13 @@ object DoorStartWatcher {
         //     · 云端：车况从云端拉，上电/开空调也**只走云端**，一个蓝牙帧都不发
         //       （老车型车机不认 0x02，试一次白等 8 秒还会把 LIVE 链路掐掉重连）；
         //     · 蓝牙：车况看 0x3D，上电/开空调**只走蓝牙**（noCloudFallback），不通如实记失败。
-        val cloudSrc = cloudMode
+        // ★★★ 3.26.49（用户 2026-11-25「三个上电统一云端上电」）：
+        //   执行通道与判据来源**拆开** —— 判据（拉门沿 / 解锁后延时）照旧按用户选择
+        //   走蓝牙帧或云端轮询（蓝牙判据快，不动）；**上电这一发统一走云端**
+        //   （拉门上电 / 解锁上电 / 刹车上电三处一致，forceCloud=true）。
+        //   原「选蓝牙判据 ⇒ 0x02 只走蓝牙」的 3.20.35 双向锁死就此放开执行端。
+        //   ⚠ 只对上电（isPower）—— 拉门开空调不在「三个上电」里，仍按用户选择走。
+        val cloudSrc = cloudMode || isPower
         val code = when {
             cloudSrc -> if (isPower) "云端上电（只走云端：不试蓝牙）" else "云端开空调（只走云端：不试蓝牙）"
             isPower -> "0x02 上电（只走蓝牙：不转云端）"

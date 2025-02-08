@@ -287,9 +287,7 @@ object CabinPresence {
     fun brief(): String {
         /* ★★★ 3.23.91：判定已整体取消 —— 诊断行只说这一句，不再列步数 / 车速 / 门位
            （那些数一个都不采，列出来反而让人以为「在看但没触发」）。 */
-        val on = try {
-            MediaBtProbe.carMac().isNotEmpty() && MediaBtProbe.carBtLinked()
-        } catch (_: Throwable) { false }
+        /* ★ 3.26.70：媒体蓝牙链路已删除，诊断行不再报它。 */
         val bcn = try {
             when (com.qinl.car.pub.InCarProbe.beaconVerdict()) {
                 "in" -> "信标=车内"
@@ -297,9 +295,8 @@ object CabinPresence {
                 else -> "信标=无结论"
             }
         } catch (_: Throwable) { "信标=?" }
-        return "车内/车外判定已取消（只看信标）" +
+        return "车内/车外：信标优先 → 蓝牙车况（0x23/0x32/0x36）次之，不用云端" +
             "｜$bcn" +
-            "｜媒体蓝牙" + (if (on) "连" else "断") + "（仅参考）" +
             "｜距上次 0x3D ${if (lastEventAt > 0L) agoText(lastEventAt) else "无记录"}"
     }
 

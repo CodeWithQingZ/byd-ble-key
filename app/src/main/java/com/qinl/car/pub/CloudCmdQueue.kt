@@ -50,7 +50,7 @@ object CloudCmdQueue {
     val TIMEOUT_MS: Long get() = AdvancedConfig.long("cloud.timeoutMs")
 
     /**
-     * ★ 3.14.101（用户：「巴法云控制延迟好高」）：**排队上限**。
+     * ★ 3.14.101：**排队上限**。
      *
      *   日志实测（phone-20261002 14:51~14:53）：一次操作被反复触发时，队列里能积压 20+ 条，
      *   每条最长 30 秒 ⇒ 最后进来的那条（ac_on）从入队到跑完 **50 秒**。

@@ -3,17 +3,19 @@
     xmlns:tools="http://schemas.android.com/tools"
     package="com.qinl.car.pub">
 
-    <!-- ★★★ 3.21.61（用户 2026-11-07「把这个定位权限完全取消」）：
-         **Android 12(API 31) 及以上，本 App 不再声明、不再申请、不再需要任何定位权限。**
-         · BLUETOOTH_SCAN 恢复 neverForLocation ⇒ 系统不再把 BLE 扫描当定位能力；
-         · 三条定位权限全部 `maxSdkVersion="30"` ⇒ 12+ 安装包里**根本不存在**这三条声明，
-           权限列表看不到、系统设置里也不会显示、运行时申请更不会弹。
-         ⚠ Android 11 及以下为什么不删：平台硬限制，BLE 扫描**必须** ACCESS_FINE_LOCATION，
-           删掉 = 老机型/车机（Android 10）彻底扫不到车。这不是我们的选择，是系统规则。
-         历史（2026-09-22）：曾因小米 HyperOS 不显示「附近的设备」去掉过 neverForLocation，
-         现在恢复，代价是 12+ 小米要重新验证一次扫描（见 3.21.61 发版说明）。 -->
+    <!-- ★★★ 3.24.97（用户 2026-11-22「新版本还是扫不到我的信标，豆包修改后可以了」）：
+         **必须去掉 neverForLocation —— 这是信标扫不到的唯一根因。**
+         Android 12+ 硬规则：BLUETOOTH_SCAN 上声明 neverForLocation ⇒ 系统在把结果投递给
+         我们**之前**就把信标类广播（iBeacon / Eddystone 这类带 manufacturer data 的）过滤掉。
+         不是扫描代码写错，换参数、换扫描器、换线程都没用 —— 数据根本没到 App。
+         代价（一并承担，见 MainActivity 3.24.97 段）：
+           去掉本 flag 后，12+ 的 BLE 扫描重新归定位权限管辖 ⇒ ACCESS_FINE_LOCATION 必须
+           声明并授权；后台/熄屏扫描还要「始终允许」。
+           这推翻了 3.21.61「完全取消定位权限」的取舍 —— 信标能力只能这样换，没有第三条路。
+         ⚠ Android 11 及以下本来就要定位，不受本改动影响。
+         历史（2026-09-22）：曾因小米 HyperOS 不显示「附近的设备」去掉过一次；
+         3.21.61 为取消定位又恢复（那时还没做信标）；3.24.97 因信标再次去掉。 -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
-        android:usesPermissionFlags="neverForLocation"
         tools:targetApi="31" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- ★★★ 车机 Android 10（API 29）的 BLE connectGatt 需要旧权限 BLUETOOTH/BLUETOOTH_ADMIN
@@ -274,16 +276,16 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- ★ 2026-09-25 清理：蓝牙解锁测试页（BleUnlockTestActivity）与林枢协议云端远控页
+        <!-- ★ 2026-09-25 清理：蓝牙解锁测试页（BleUnlockTestActivity）与旧协议云端远控页
              （CloudRemoteActivity）已整体删除，不再保留这两个模块：
                · 蓝牙测试页：曾被误设为启动页，且属排障性质；
-               · 林枢云控页：需手输比亚迪账号+密码+6位PIN，存在凭据泄露风险，
+               · 旧云控页：需手输比亚迪账号+密码+6位PIN，存在凭据泄露风险，
                  云端远控已全部由自有服务器（8788 云桥 + 8787 比亚迪云）承担。
              云控主页 = MainActivity（内嵌 WebView 全功能界面）。 -->
 
         <!-- ★ 2026-09-26 删除：SettingsActivity / QrLoginActivity / BookingActivity。
              —— 高级设置页与主窗口 WebView 设置页完全重复（服务器/保活/主题/日志全在外）
-                且仍含过时的蓝牙扫描绑定入口；巴法云 UID 已移到 WebView 设置页；
+                且仍含过时的蓝牙扫描绑定入口；
                 扫码授权改由服务器生成二维码（WebView 弹层展示）；预约空调由主窗口直控取代。
                 ⇒ 三个页面及 WheelPicker 均已整体移除，零死代码。 -->
         <!-- ★ 2026-09-25 删除：BLE 信号侦察页（BleScanActivity）与蓝牙调试页（BleDebugActivity）——
@@ -313,7 +315,7 @@
             android:stopWithTask="false"
             android:exported="false" />
 
-        <!-- ★★★ 3.16.62：**无障碍保活服务**（参照 DriveLinkPro v1.4.1 的核心手段）。
+        <!-- ★★★ 3.16.62：**无障碍保活服务**（成熟保活方案的核心手段）。
              这是目前所有保活路线里唯一一条「进程被杀后由**系统**主动重启」的通道：
              普通 Service / 前台服务只能靠 START_STICKY 或闹钟，都有延迟和成功率问题。
 
@@ -549,6 +551,7 @@
             android:exported="false"
             android:taskAffinity=""
             android:excludeFromRecents="true"
+            android:theme="@style/Theme.QinL.Card"
             android:label="小组件设置" />
 
         <!-- ★★★ 3.23.70：桌面卡片离线预览（远程排查用，不对外）。
@@ -562,6 +565,18 @@
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Black.NoTitleBar"
             android:label="卡片预览" />
+
+        <!-- ★★★ 3.26.72（用户 2026-11-26「引导用户一步一步该去做什么，标定按钮做大一点」）：
+             原「订阅测试台」改成**车况标定向导** —— 一屏一个动作、一个大按钮，
+             差值比对由 APP 自己做，界面不出现任何协议字段。
+             只走 BLE，不发云端；排障信息收在最底下（默认收起）。 -->
+        <activity
+            android:name=".SubTestActivity"
+            android:exported="true"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar"
+            android:label="车况标定" />
 
         <!-- ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
              Micro3dActivity 已删除（前端按钮与 openMicro3d 桥一并移除）。

@@ -66,6 +66,25 @@ object UpdateChecker {
     /** 自动检查的最小间隔：24 小时 */
     private const val AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000L
 
+    /**
+     * ★★★ 3.26.58（用户 2026-11-25「以后不强制更新」）：
+     * **强制提醒永久下线 —— 99999 = 大于一切存量版本号 ⇒ forceBand 恒 false。**
+     *
+     * 历史：3.26.00/3.26.01 曾把这里设为 0 —— 当时微动默认值与准入条件大改
+     * （默认关 / 车速门槛收 1 / 判不出不进通道），旧用户升上来会以旧预期解释新行为，
+     * 所以全量强制升级。那个迁移窗口已过，恢复「只提醒不强制」的原始口径。
+     *
+     * ## 口径
+     *   `forceBand = curVc >= 99999 && …` 恒 false ⇒
+     *   · 回包 force=false，前端不再隐藏「稍后再说」、不再换强制标题；
+     *   · ignoredVc / shownVc 两个节流恢复正常生效（自动提示过就不再弹）。
+     *
+     * ## 以后想再开强制（ Hopefully 不会再有 ）
+     *   把这里改成一个**小于最旧存量版本**的数（比如 0）即可；不要删判断本身 ——
+     *   删掉后 `curVc >= 0` 恒成立，等于永久强制，跑偏方向正好相反。
+     */
+    private const val FORCE_UPDATE_FROM_VC = 99999
+
     private const val CH_ID = "qinl_update"
     private const val NOTIF_ID = 8101
     private const val REQ_CODE = 8102
@@ -214,8 +233,14 @@ object UpdateChecker {
                     else -> {
                         val vc = obj.optInt("versionCode", 0)
                         val vn = obj.optString("versionName", "").ifBlank { "#$vc" }
+                        /* ★★★ 3.26.00/3.26.01 曾全量强制提醒（当时微动默认值大改）。
+                           ★★★ 3.26.58（用户 2026-11-25「以后不强制更新」）：强制提醒下线，
+                           FORCE_UPDATE_FROM_VC = 99999 ⇒ forceBand 恒 false ——
+                           任何旧版本用户都只提醒不强制；ignoredVc / shownVc 节流恢复生效。
+                           force 字段照常下发（恒 false），前端不再据此渲染强制口径。 */
+                        val forceBand = curVc >= FORCE_UPDATE_FROM_VC && curVc < vc
                         if (vc <= curVc) {
-                            out.put("has", false).put("cur", curVn)
+                            out.put("has", false).put("cur", curVn).put("curVc", curVc)
                             /* ★★★ 3.24.23（用户 2026-11-18 截图：更新日志卡片点「夸克网盘」弹
                                「这个网盘还没给链接，换另一个试试」）：
                                已是最新版本时也把两个网盘链接带出去 —— `has` 仍然是 false
@@ -226,13 +251,16 @@ object UpdateChecker {
                             out.put("apkUrl", obj.optString("apkUrl", ""))
                                 .put("apkUrlXl", obj.optString("apkUrlXl", ""))
                             if (manual) out.put("err", "已是最新版本（$curVn）")
-                        } else if (!manual && vc == ignoredVc(app)) {
+                        } else if (!manual && !forceBand && vc == ignoredVc(app)) {
                             // 用户点过「稍后」—— 自动检查就闭嘴；手动检查照样能看到
-                            out.put("has", false).put("cur", curVn).put("ignored", true)
-                        } else if (!manual && vc == shownVc(app)) {
+                            /* ★ 3.26.00：`forceBand` 时**不吃这条豁免** —— 3.24.93~最新 这一段
+                               必须每开一次 App 都提醒到，直到真的装上新版。 */
+                            out.put("has", false).put("cur", curVn).put("curVc", curVc).put("ignored", true)
+                        } else if (!manual && !forceBand && vc == shownVc(app)) {
                             // ★ 3.15.56：这一版的更新公告**已经自动提示过一次** → 不再重复弹。
                             //   （手动检查不受此约束 —— 用户主动问，就必须给结果。）
-                            out.put("has", false).put("cur", curVn).put("ignored", true)
+                            // ★ 3.26.00：同上，`forceBand` 也不吃这一条。
+                            out.put("has", false).put("cur", curVn).put("curVc", curVc).put("ignored", true)
                         } else {
                             out.put("has", true)
                                 .put("versionCode", vc)
@@ -243,6 +271,11 @@ object UpdateChecker {
                                 //   前端据此隐藏按钮，不做任何兜底猜测。
                                 .put("apkUrlXl", obj.optString("apkUrlXl", ""))
                                 .put("cur", curVn)
+                                /* ★ 3.26.00：前端要做两件事 ——
+                                   ① `force=true` ⇒ 隐藏「稍后再说」、换成强制口径的提示；
+                                   ② `curVc` 让它能在日志/诊断里对上下限。 */
+                                .put("curVc", curVc)
+                                .put("force", forceBand)
                             maybeNotify(app, out)
                             // ★ 3.15.56：自动检查弹过一次就记下 —— 同版本之后不再自动弹，
                             //   不再每次开 App 都来一遍（装好新版本后 vc<=curVc 本就不弹）。

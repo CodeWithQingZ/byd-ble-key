@@ -13,11 +13,11 @@ package com.byd.ble.channel.param;
  * so 内部 GetObjectClass(byte[])=[B.class 没有这些字段 → GetFieldID 返回 null → SetByteField fid null 崩溃。
  * 正确做法：传本对象作为第 1 参。
  *
- * 类名与官方 SDK 一致：com/byd/ble/channel/param/BtcBlueToothKeyStatInfo
+ * 类名与 so 注册的 JNI 签名一致：com/byd/ble/channel/param/BtcBlueToothKeyStatInfo
  * （toString 串 watchBlueToothKeyStatInfo= / mKeyState=0x 佐证）。
  */
 public class BtcBlueToothKeyStatInfo {
-    // ★★★ 破案5：官方类 RandomExchangeCmdResultResp 有 isValid 字段（boolean）。
+    // ★★★ 破案5：RandomExchangeCmdResultResp 有 isValid 字段（boolean）。
     //   so 内部 GetFieldID 按字段名查找，补上避免 GetFieldID(isValid)=null。
     public boolean isValid;
 

@@ -106,6 +106,20 @@ object InCarProbe {
      */
     private const val BEACON_FRESH_MS = 3_000L
     /**
+     * ★★★ 3.24.85（用户 2026-11-21「选了信标之后不点开始扫描，信标不参与」）：
+     *   **车外增强信标（boost）单独用 8 秒新鲜期。**
+     *
+     * diag-20261121-225715 实证：后台扫描 60 秒只命中 3~15 帧（≈ 4~20 秒一帧，
+     * 部分信标把广播间隔设得很长，或者被 vivo 的扫描配额稀释）。
+     * 用 3 秒新鲜期 ⇒ `bcnOutBest()` 大部分时间是 null ⇒ 心跳打「增强信标读数 无」
+     * ⇒ 融合取不到信标那一项 ⇒ 看起来就是「配了等于没配」。
+     *
+     * 为什么敢放宽到 8 秒：boost 只服务「解锁」方向，判据是趋势不是瞬时值，
+     * 8 秒前的 -45 和现在的 -45 在物理上是同一个位置（人不可能 8 秒走 10 米再回来）。
+     * ⚠ 车内抑制那条（[bcnHits]）仍然吃 3 秒 —— 那条要快，慢了会误判人在车里。
+     */
+    private const val BCN_OUT_FRESH_MS = 8_000L
+    /**
      * ★★★ 3.23.81 起**已废弃，不再参与任何判定**。
      *
      *   3.23.78 曾拿它当车外增强信标的"判定起点"，是错的 ——
@@ -122,6 +136,19 @@ object InCarProbe {
      *   为什么不是 0：车机在弱信号下 RSSI 回调会间歇几秒，立刻停会来回启停（还吃扫描配额）。
      */
     private const val CAR_SIGNAL_KEEP_MS = 60_000L
+    /**
+     * ★★★ 3.25.01（用户 2026-11-22「把这个定位改回原来的。这种用户接受不了的」）：
+     *   「信标算不算在附近」的宽限期 —— 30 分钟内真收到过这台信标，才允许判「帧率衰减」。
+     *
+     * 为什么必须有这道闸：衰减看门狗一旦在没有信标的时候也跑，就会变成
+     * **每分钟一次 startScan**。3.24.97 拆掉 neverForLocation 后，每次 startScan
+     * 都会在 MIUI「权限使用记录」里留一条「位置 | 允许」——
+     * 用户截图 13:46~13:56 每 1~2 分钟一条，就是这条链路打出来的。
+     *
+     * 30 分钟是「人车还在一起」的宽松上限：停车办点事、上楼拿东西都还在窗口内，
+     * 真掉帧照样自愈；人车分离超过半小时 ⇒ 本来就不该有信标帧，一条都不多打。
+     */
+    private const val BCN_NEAR_MS = 30 * 60_000L
     /**
      * ★★★ 3.23.77：手动扫描的存活判据 —— 这么久一帧都没有，就当它已经被系统掐了。
      *   背景：`scanning` 只是个布尔标志，页面切走/熄屏后系统停了扫描它不会变 false，
@@ -309,17 +336,17 @@ object InCarProbe {
      *
      * 现场：界面「磁力测试·碰磁铁门槛」输 1500、3000 都照样触发，示波器 magJumpUt 才 900 多。
      * 根因是两个键、两条判定路径：
-     *   · 界面「磁力触发阈值」`inMagTrigUt` → `MediaBtProbe.magTrigUt()` → `car_bt_mag_trig_ut_delta`
+     *   · 界面「磁力触发阈值」`inMagTrigUt` → `MagGesture.magTrigUt()` → `car_bt_mag_trig_ut_delta`
      *   · 界面「碰磁铁门槛」`ipJumpPeakIn`  → 本字段 `mag_jump`
      * 而 [magPulseTrigger] 与临时下车判定都读 `magTrigUt()`，且 `magTrigUt()` 的
      * `coerceIn(100,3000)` 让它**恒 > 0** ⇒ `if (u > 0f) u else magJump` 的 else 分支
      * 永远走不到 ⇒ `mag_jump` 成了「能存、能读、能显示，但不参与任何判定」的死字段。
      *
-     * 现在：本属性**直接转发** `MediaBtProbe.magTrigUt()`，不再有自己的存储。
+     * 现在：本属性**直接转发** `MagGesture.magTrigUt()`，不再有自己的存储。
      * 两个输入框读写同一个 key，改哪个都生效，回显也永远一致。
      */
     val magJump: Float
-        get() = try { com.qinl.car.pub.MediaBtProbe.magTrigUt().toFloat() } catch (_: Throwable) { 200f }
+        get() = try { com.qinl.car.pub.MagGesture.magTrigUt().toFloat() } catch (_: Throwable) { 200f }
     @Volatile var fusionAnd: Boolean = true    // true=两条都中才算车内
         private set
     /** 3.22.22 起固定 [JUMPS_NEED_NOW]（界面不再暴露）。 */
@@ -418,6 +445,68 @@ object InCarProbe {
 
     /** GATT 读到的名字缓存（MAC 大写 → 名字）。落盘，跨进程/重启都保留。 */
     private val gattNames = ConcurrentHashMap<String, String>()
+
+    /* ★★★ 3.24.86（用户 2026-11-21「信标波动太大」，原话：
+       「没有做过滤 信标信号获取后 先不要画出来。取2秒的平均值。然后再画出来。」）
+
+       现场（PLATE_0001 diag-20261121-232341）信标逐秒读数：
+         -40 -32 -33 -39 -37 -50 -39 -49 -38 -52 -37 -37 -31 -32 -37 -32 -39 -37 -49 -27
+       峰峰 **25dB**，而同一时刻车机直连只有 -49~-52（3dB）。
+       这些原始值直接进融合就变成「一会儿贴脸、一会儿走远」，橙线也在抖。
+
+       做法：**每台配置信标各自维护一个 2 秒滑动窗，窗口内算术平均**。
+       为什么是算术（dBm 域）不是功率域：功率域平均会被最强的单帧主导
+       （-27 和 -52 平均出来还是 -28），曲线照样贴着脸，判断「走远」也不灵；
+       dBm 域平均才是肉眼看到的"中线"，-27/-52 会老老实实落在 -39。
+
+       ⚠ 窗口跟着真实广播帧走（[noteBcnFrame] 在 ingest 里推），不是 200ms 主循环。
+         帧稀疏（4~20 秒一帧）时窗口里就 1 帧，均值退化成原始值 —— 不会凭空编数据。 */
+    private const val BCN_AVG_SPAN_MS = 2_000L
+
+    private class BcnAvg {
+        private val ts = ArrayList<Long>(16)
+        private val vs = ArrayList<Int>(16)
+
+        @Synchronized
+        fun push(now: Long, dbm: Int) {
+            ts.add(now); vs.add(dbm)
+            var i = 0
+            while (i < ts.size && now - ts[i] > BCN_AVG_SPAN_MS) i++
+            if (i > 0) { ts.subList(0, i).clear(); vs.subList(0, i).clear() }
+            /* 硬上限：广播爆发（固件重连后补发）时不无限增长。 */
+            if (ts.size > 64) { val d = ts.size - 64; ts.subList(0, d).clear(); vs.subList(0, d).clear() }
+        }
+
+        /** 2 秒窗均值；窗口里最后一帧超过 [BCN_OUT_FRESH_MS] 就返回 null（和原始读数同口径）。 */
+        @Synchronized
+        fun avg(now: Long): Int? {
+            if (vs.isEmpty()) return null
+            if (now - ts[ts.size - 1] > BCN_OUT_FRESH_MS) return null
+            var s = 0L
+            for (v in vs) s += v
+            return Math.round(s.toDouble() / vs.size).toInt()
+        }
+
+        @Synchronized
+        fun frames(): Int = vs.size
+    }
+
+    private val bcnAvgWins = ConcurrentHashMap<String, BcnAvg>()
+
+    /** 收到一帧配置信标的广播 → 推进它的 2 秒平均窗。 */
+    private fun noteBcnFrame(mac: String, now: Long, dbm: Int) {
+        try {
+            bcnAvgWins.getOrPut(mac.uppercase()) { BcnAvg() }.push(now, dbm)
+        } catch (_: Throwable) { }
+    }
+
+    /** 某台信标当前的 2 秒均值；没有窗口就返回 null（调用方退回原始读数）。 */
+    private fun bcnAvgOf(mac: String, now: Long): Int? =
+        try { bcnAvgWins[mac.uppercase()]?.avg(now) } catch (_: Throwable) { null }
+
+    /** 诊断用：这台信标的平均窗里有几帧（0 = 还没推过）。 */
+    fun bcnAvgFrames(mac: String): Int =
+        try { bcnAvgWins[mac.uppercase()]?.frames() ?: 0 } catch (_: Throwable) { 0 }
 
     private const val K_GATT_NAMES = "bcn_gatt_names"
 
@@ -764,15 +853,15 @@ object InCarProbe {
         }
         /* ★★★ 3.24.59（用户 2026-11-20「磁力要改啊，现在自定义一直不生效」）：
            **一次性迁移** —— 老版本「碰磁铁门槛」存在 K_MAG_JUMP，但那个键从来没被判定读过
-           （见 [magJump] 改转发的注释）。现在统一到 MediaBtProbe.magTrigUt()，
+           （见 [magJump] 改转发的注释）。现在统一到 MagGesture.magTrigUt()，
            把用户真正设过的值搬过去，搬完清零，只迁一次。
 
            只在目标键还是默认 200 时搬 —— 用户若已在新框里设过值，不能被旧键覆盖。 */
         try {
             val legacyJump = p.getFloat(K_MAG_JUMP, 0f)
             if (legacyJump >= 100f) {
-                if (com.qinl.car.pub.MediaBtProbe.magTrigUt() == 200) {
-                    com.qinl.car.pub.MediaBtProbe.setMagTrigUt(legacyJump.toInt())
+                if (com.qinl.car.pub.MagGesture.magTrigUt() == 200) {
+                    com.qinl.car.pub.MagGesture.setMagTrigUt(legacyJump.toInt())
                     AppLog.add("磁力测试 ▶ 门槛迁移：${legacyJump.toInt()} μT（旧键 mag_jump → 统一门槛）")
                 }
                 p.edit().putFloat(K_MAG_JUMP, 0f).apply()
@@ -785,7 +874,7 @@ object InCarProbe {
         mountUt = p.getFloat(K_MOUNT_UT, 0f)
         magDelta = p.getFloat(K_MAG_DELTA, 800f).coerceIn(1f, 5000f)
         magDir = normDir(p.getString(K_MAG_DIR, "ge"))
-        // ★ 3.24.58：magJump 不再有自己的存储（转发 MediaBtProbe.magTrigUt）。
+        // ★ 3.24.58：magJump 不再有自己的存储（转发 MagGesture.magTrigUt）。
 
         fusionAnd = p.getBoolean(K_FUSION_AND, true)
         jumpsNeed = JUMPS_NEED_NOW
@@ -899,6 +988,9 @@ object InCarProbe {
         val advIdentity = try {
             com.qinl.car.pub.bluetooth.BydBleSignClient.mfrIdentityMac(r.scanRecord)
         } catch (_: Throwable) { "" }
+        /* ★ 3.24.86：配置信标的每一帧广播都推进 2 秒平均窗（用户「取2秒的平均值然后再画出来」）。
+           只推配置过的设备 —— devs 里可能有 200 台别人的设备，没必要都开窗。 */
+        if (isConfiguredBcn(mac.uppercase(), advIdentity)) noteBcnFrame(mac, now, r.rssi)
         if (advIdentity.isNotEmpty()) {
             e.identity = advIdentity
             /* ★★★ 3.24.13：懒迁移 —— 老版本存下来的信标条目只有 MAC、没有真身。
@@ -1039,6 +1131,41 @@ object InCarProbe {
     @Volatile private var bgFailLogAt = 0L
     @Volatile private var bgEverStarted = false
 
+    /* ★★★ 3.24.88（用户 2026-11-21「信标扫描为什么在 5 分钟后自动会停止？这绝对不是系统的原因」）：
+       排查结论 —— **5 分钟这个数字只有一处能产生，就是我们自己的退避封顶**：
+         `onScanFailed` → `bgFailStreak >= 4` → `bgRetryAt = now + 300_000L`，
+       而 `startBgScan()` 第一行 `if (now < bgRetryAt) return` **静默返回、一个字都不写**。
+       于是界面「判据扫描」变成"未运行"、日志里只有一条 `code=6`，之后整 5 分钟人间蒸发。
+       用户看到的正是"好好的用着，5 分钟后自己停了"。
+
+       三道修正（本版）：
+         1. 退避阶梯 15s / 60s / 300s → 5s / 15s / 30s / 60s 封顶。信标扫描是解锁的
+            唯一早期证据，5 分钟空窗不可接受；系统 SCAN_FAILED_SCANNING_TOO_FREQUENTLY
+            本身也只要求冷却 30 秒。
+         2. 退避期间的静默 return 改成**限频写日志**（15 秒一条），"为什么没扫"永远可见。
+         3. 配置了增强信标 + 自动解锁（[keepByBoost]）时，**退避不生效** —— 人就在车边，
+            扫描必须活着，哪怕系统刚拒过一次。 */
+    @Volatile private var bgRetryLogAt = 0L
+    @Volatile private var bgFailCode = 0
+    /** ★★★ 3.24.88：上一次真去 startScan 的时刻 —— 强制重试时用它做 3 秒防抖。 */
+    @Volatile private var bgLastStartAt = 0L
+
+    /**
+     * ★★★ 3.24.88：帧率衰减（60s < 10 帧）重建的独立计数。
+     *
+     * 3.24.87 让它和「90 秒零回调」共用 [bgZeroRounds]，后果是**两套看门狗互相把对方
+     * 的额度烧掉**：帧率衰减 3 次之后，零回调那套一进来就判 `> 3` 直接永久停扫。
+     * 两个计数分开、各自有独立上限，才不会合谋造出新的自锁。
+     */
+    @Volatile private var bgDecayRounds = 0
+    /** ★★★ 3.24.88：帧率衰减降到「每 4 分钟一次」之后，上一次重建的时刻。 */
+    @Volatile private var bgLastDecayRebuildAt = 0L
+    /** ★★★ 3.24.88 / 3.26.65：零回调重建的最小间隔（现在固定 20 秒一拍，不再有 5 分钟档）。 */
+    @Volatile private var bgLastZeroGiveUpAt = 0L
+
+    /** ★★★ 3.26.65：回前台 / 服务复活时强制重建扫描的时刻（15 秒防抖，别把配额打爆）。 */
+    @Volatile private var bgForegroundKickAt = 0L
+
     /**
      * ★★★ 3.24.64：**最近一次真收到配置信标**的时刻（elapsedRealtime，0 = 从没收到）。
      *
@@ -1153,6 +1280,11 @@ object InCarProbe {
             /* 任意一包都算"扫描活着"（用于 90 秒零回调看门狗 + 心跳计数）。 */
             bgLastAt = SystemClock.elapsedRealtime()
             bgFrames += 1
+            /* ★★★ 3.24.88：零回调计数**必须在这一刻清**，不能放在 [startBgScan] 里。
+               放在 startBgScan 里的后果：低频重建一成功就归零 ⇒ 下一轮又从 1 开始数，
+               「超过 3 次后每 5 分钟重建」这条分支永远进不去，退化成一分钟一重建。
+               真正的语义是「连续多少轮没收到帧」，收到帧就该清。 */
+            bgZeroRounds = 0
             /* ★ 3.23.79：软件过滤 —— 只把用户配置的信标喂进判据表。
                别的设备（耳机、手环、别人的车）在这里就 return，不进 devs、不进判据。 */
             val a = try { result.device?.address?.uppercase() } catch (_: Throwable) { null }
@@ -1164,12 +1296,20 @@ object InCarProbe {
             } catch (_: Throwable) { "" }
             if (!isConfiguredBcn(a, id)) return
             bgBcnFrames += 1
+            /* ★★★ 3.25.01（用户 2026-11-22「把这个定位改回原来的。这种用户接受不了的」）：
+               **衰减计数唯一的清零点 = 真收到配置信标。**
+               旧写法在 [startBgScan] 里清零 ⇒ 每分钟重建一次、每次都归零 ⇒
+               3.24.88 设计的「超过 3 次退避」永远进不去，变成**永久每分钟一次 startScan**。
+               3.24.97 拆掉 neverForLocation 后，每一次 startScan 都会在 MIUI
+               「权限使用记录」里记一条「位置」—— 用户看到的就是每 1~2 分钟一条。 */
+            bgDecayRounds = 0
             lastCfgBcnAt = SystemClock.elapsedRealtime()   // ★ 3.24.64：“信标就在附近”的证据
             ingest(result)
         }
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             bgLastAt = SystemClock.elapsedRealtime()
             bgFrames += results.size
+            bgZeroRounds = 0     // ★ 3.24.88：同上，收到帧即清零
             for (r in results) {
                 val a = try { r.device?.address?.uppercase() } catch (_: Throwable) { null }
                 if (a == null) continue
@@ -1178,6 +1318,7 @@ object InCarProbe {
                 } catch (_: Throwable) { "" }
                 if (!isConfiguredBcn(a, id)) continue
                 bgBcnFrames += 1
+                bgDecayRounds = 0     // ★ 3.25.01：同 onScanResult，收到配置信标即清零
                 lastCfgBcnAt = SystemClock.elapsedRealtime()   // ★ 3.24.64
                 ingest(r)
             }
@@ -1198,12 +1339,16 @@ object InCarProbe {
             }
             bgScanning = false
             bgFailStreak += 1
-            /* ★★★ 3.24.41：指数退避 15s → 60s → 300s 封顶。
-               系统级失败（配额 / 蓝牙栈状态）不该 2 次/秒重试。 */
+            bgFailCode = errorCode
+            /* ★★★ 3.24.88：阶梯从「15s → 60s → 300s 封顶」收紧成「5s → 15s → 30s → 60s 封顶」。
+               300 秒那档正是用户说的「5 分钟后自己停了」：一次 code=6 就能让扫描人间蒸发 5 分钟，
+               而系统对 SCAN_FAILED_SCANNING_TOO_FREQUENTLY 的官方要求只是冷却 30 秒。
+               信标扫描是解锁的唯一早期证据，任何超过 1 分钟的空窗都不可接受。 */
             val backoff = when {
-                bgFailStreak <= 1 -> 15_000L
-                bgFailStreak <= 3 -> 60_000L
-                else -> 300_000L
+                bgFailStreak <= 1 -> 5_000L
+                bgFailStreak <= 3 -> 15_000L
+                bgFailStreak <= 6 -> 30_000L
+                else -> 60_000L
             }
             bgRetryAt = now + backoff
             if (bgFailLogAt == 0L || now - bgFailLogAt >= 60_000L) {
@@ -1277,8 +1422,32 @@ object InCarProbe {
         val justMoved = stillMs >= 0L && stillMs < 60_000L
         val bcnRecent = lastCfgBcnAt > 0L &&
             SystemClock.elapsedRealtime() - lastCfgBcnAt <= 120_000L
+        /* ★★★ 3.24.85（用户 2026-11-21「为什么我选了信标之后不点开始扫描，信标不参与呢？」）：
+           **三重条件的死锁，配了增强信标 + 自动解锁就该无条件扫。**
+
+           现场（PLATE_0029 diag-20261121-225715）：22:44:04 后台扫描启动，
+           22:46:26 / 22:47:49 各成功解锁一次，之后心跳反复打「增强信标读数 无」；
+           用户 22:54:23 手动点「开始扫描」后，22:54:32 / 22:55:50 / 22:56:27 / 22:56:38
+           连续解锁 —— 用户的原话就是「开着扫描可以解锁」。
+
+           死锁怎么形成的：人走到车边站定那一刻
+             · carSignalFresh = false（车机还没连上，或者已经断超 60 秒）
+             · justMoved      = false（站着不动，计步没触发）
+             · bcnRecent      = false（超过 2 分钟没收到信标 —— 因为扫描已经停了）
+           ⇒ `need = false` ⇒ 停扫 ⇒ 永远收不到信标 ⇒ 三个条件永远 false，只能手动点扫描破局。
+
+           ⇒ 配了「车外·增强」信标 **且**「靠近自动解锁」开着时，无视上面三条，常驻扫。
+             这类信标存在的唯一目的就是判解锁，收不到等于没配。
+           ⚠ 仍然受 [autoPaused]（WiFi/夜间/充电休眠）约束 —— 那是「人确实不在车边」的强证据，
+             3.24.67 的省电定案不为这条改动让路。 */
+        val boostCfg = bcns.any { it.mode == "boost" }
+        val autoNearOn = try {
+            val c = appCtx
+            c != null && com.qinl.car.pub.wui.BleRuntime.autoNear(c)
+        } catch (_: Throwable) { false }
+        val keepByBoost = boostCfg && autoNearOn && !autoPaused
         val need = needSampling && bcns.isNotEmpty() &&
-            (carSignalFresh() || justMoved || bcnRecent)
+            (carSignalFresh() || justMoved || bcnRecent || keepByBoost)
         if (need) {
             /* ★ 3.23.28：看门狗 —— 部分 ROM 会静默掐掉扫描（既不回调、也不回 onScanFailed），
                `bgScanning` 会永远停在 true。90 秒一帧都没有就重建一次（含刚启动那 90 秒）。 */
@@ -1294,29 +1463,94 @@ object InCarProbe {
                        而界面上又没有任何地方显示它，用户只能看到"波形没变化"。
                        现在诊断包里这一行就能直接判断：读到值 / 读到 0。 */
                     val out = bcnOutRssi()
+                    val frames60 = bgFrames
+                    val bcnFrames60 = bgBcnFrames
+                    /* ★★★ 3.24.88：心跳必须能自证「扫描到底在不在跑」。
+                       旧版只打帧数 —— 用户看到「0 帧」时分不清是「注册没了」还是
+                       「注册在、系统不投递」，也不知道是不是正在退避。现在把状态一起打出来。 */
+                    val stTxt = when {
+                        bgScanning -> "扫描中"
+                        bgRetryAt > now -> "退避中·还剩 ${(bgRetryAt - now) / 1000}s"
+                        else -> "未运行"
+                    }
                     AppLog.add(
-                        "信标扫描 ▶ 60s 心跳：任意广播 ${bgFrames} 帧 / 命中配置信标 ${bgBcnFrames} 帧 · " +
-                            "增强信标读数 ${if (out == 0) "无" else "$out dBm"}" +
-                            if (bgFrames == 0) "（一帧都没收到：扫描被系统压制或权限异常）" else ""
+                        "信标扫描 ▶ 60s 心跳：任意广播 $frames60 帧 / 命中配置信标 $bcnFrames60 帧 · " +
+                            "增强信标读数 ${if (out == 0) "无" else "$out dBm"} · 状态=$stTxt" +
+                            if (frames60 == 0) "（一帧都没收到）" else ""
                     )
                     bgFrames = 0
                     bgBcnFrames = 0
+                    /* ★★★ 3.24.87（用户 2026-11-21「为什么信标扫描好好的用着呢？他自己停了。」）：
+
+                       diag-20261121-232624（PLATE_0001）心跳帧数逐分钟衰减：
+                         431 → 200 → 130 → 144 → 89 → **0**
+                       扫描注册一直活着（bgScanning=true），系统就是不投递了。
+                       而原来的看门狗只认「90 秒一帧都没有」—— 帧率是 89、30、5 一路滑下来的，
+                       `bgLastAt` 每分钟还在刷，看门狗永远判"还活着"，直到真的掉到 0
+                       再等满 90 秒才动手。用户体感就是「用着用着自己停了」。
+
+                       ⇒ 心跳这一拍直接判**帧率衰减**：配了信标却收不到 10 帧/60s 就重建。
+
+                       ★★★ 3.24.88：计数改用独立的 [bgDecayRounds]，并且**超过 3 次也不再放弃** ——
+                       3.24.87 与「90 秒零回调」共用 bgZeroRounds，两套看门狗会互相烧掉对方的额度，
+                       4 次心跳衰减就直接永久停扫，反而造出新的「用着用着自己停了」。
+                       现在的口径：前 3 次每分钟重建；之后降到每 4 分钟一次，
+                       永不永久放弃 —— 人可能就站在车边，停了等于功能报废。 */
+                    /* ★★★ 3.25.01（用户 2026-11-22「把这个定位改回原来的。这种用户接受不了的」）：
+                       **衰减判据必须先排除「信标本来就不在附近」这种正常情况。**
+
+                       旧判据只有 `bcns.isNotEmpty() && bcnFrames60 < 10` ——
+                       「配置了信标」不等于「信标在身边」。人坐在家里，车在楼下，
+                       60 秒收不到 10 帧是物理必然，却被当成「扫描衰减」每分钟重建一次。
+                       3.24.97 拆掉 neverForLocation 后，每次 startScan 都被 MIUI
+                       记一条「位置 | 允许」⇒ 用户看到每 1~2 分钟一条，接受不了。
+
+                       现在三条与门，任一不成立就不判衰减：
+                         · bcnSeenRecently —— 30 分钟内**真收到过**这台信标（车确实在附近过）；
+                         · frames60 > 0    —— 扫描本身在投递（不是附近一片空白）；
+                         · bcnFrames60 < 10 —— 收不到信标。
+                       ⇒ 人车分离期间一条 startScan 都不会多打；
+                         真在车边掉帧时自愈照旧（3.24.88 的退避现在也能生效了）。 */
+                    val bcnSeenRecently = lastCfgBcnAt > 0L &&
+                        now - lastCfgBcnAt <= BCN_NEAR_MS
+                    if (bcns.isNotEmpty() && bcnSeenRecently && frames60 > 0 && bcnFrames60 < 10) {
+                        bgDecayRounds += 1
+                        val gap = if (bgDecayRounds <= 3) 120_000L else 300_000L
+                        if (now - bgLastDecayRebuildAt >= gap) {
+                            bgLastDecayRebuildAt = now
+                            AppLog.add(
+                                "信标后台扫描 ▶ 帧率衰减（60s 仅 ${bcnFrames60} 帧，" +
+                                    "累计 ${bgDecayRounds} 次）→ 重建一次"
+                            )
+                            stopBgScan("帧率衰减重建")
+                            startBgScan(force = keepByBoost)
+                            return
+                        }
+                    }
                 }
                 val last = maxOf(bgLastAt, bgStartedAt)
                 if (last > 0L && now - last > 90_000L) {
                     /* ★ 3.23.79：注意这里只可能因为"扫描被系统掐了"触发 ——
                        全量扫之后，附近任何设备的广播都会刷 bgLastAt，
-                       90 秒一帧都没有基本等于扫描真的死了。 */
-                    bgZeroRounds += 1
-                    /* ★ 3.23.80：重建 3 次还收不到就别再死循环了（那只会更费电）。 */
-                    if (bgZeroRounds > 3) {
-                        AppLog.add("信标后台扫描 ▶ 连续 ${bgZeroRounds} 次零回调，暂停重建（等下次车钥匙信号刷新再试）")
-                        stopBgScan("连续零回调，暂停")
-                        return
+                       90 秒一帧都没有基本等于扫描真的死了。
+
+                       ★★★ 3.26.65（用户 2026-11-26「信标未扫出」/「后台几分钟回来，信标不稳定」）：
+                       **18 小时把 bgZeroRounds 数到 6254，然后把重建退化成 5 分钟一次。**
+                       这个计数原来每跑一拍 sync（约 1 秒）就 +1，不是每 90 秒 +1；
+                       一进 `>3` 分支就只剩每 5 分钟重建 —— 用户回到 App 看到「未扫出」，
+                       最长要干等 5 分钟，只能手动点「开始扫描」破局（一按就出信号）。
+                       现在：**零回调一律 20 秒重建一次，不再有 5 分钟档**。
+                       零回调时系统里根本没有投递，20 秒一次 startScan 的配额/耗电都可忽略；
+                       真正贵的是「人站在车边，扫描却是死的」。 */
+                    if (now - bgLastZeroGiveUpAt >= 20_000L) {
+                        bgLastZeroGiveUpAt = now
+                        bgZeroRounds += 1
+                        AppLog.add(
+                            "信标后台扫描 ▶ 90 秒零回调（第 ${bgZeroRounds} 次）→ 立即重建（20 秒最快一拍）"
+                        )
+                        stopBgScan("看门狗重建")
+                        startBgScan(force = keepByBoost)
                     }
-                    AppLog.add("信标后台扫描 ▶ 90 秒零回调（第 ${bgZeroRounds} 次），重建一次")
-                    stopBgScan("看门狗重建")
-                    startBgScan()
                 }
                 return
             }
@@ -1337,7 +1571,7 @@ object InCarProbe {
                     return
                 }
             }
-            startBgScan()
+            startBgScan(force = keepByBoost)
         } else {
             /* ★★★ 3.24.41：不再用 `else if (bgScanning)` —— 注册失败重试期间 bgScanning=false，
                但系统里那份注册可能还活着（僵尸），那样永远停不掉、一直扫到进程结束耗电。
@@ -1346,9 +1580,48 @@ object InCarProbe {
             stopBgScan(
                 "车钥匙信号断联 / 判据已关 / 未配信标" +
                     "（stillMs=" + stillMs + " justMoved=" + justMoved + " bcnRecent=" + bcnRecent +
-                    " carSignalFresh=" + carSignalFresh() + " autoPaused=" + autoPaused + "）"
+                    " carSignalFresh=" + carSignalFresh() + " autoPaused=" + autoPaused +
+                    " keepByBoost=" + keepByBoost + "）"
             )
         }
+    }
+
+    /**
+     * ★★★ 3.26.65（用户 2026-11-26「信标未扫出，一按开始扫描就有信号」）：
+     * **回到前台 / 服务被闹钟拉起时，按“最后一次收帧年龄”决定要不要立刻重建扫描。**
+     *
+     * 现场（20261126051035 三份包）：10:19:50 / 10:20:51 / 10:21:51 连续三个 60s 心跳
+     * 都是「任意广播 0 帧」，但 `bgScanning=true`（界面显示“扫描中”）；直到 10:22:50
+     * 低频看门狗才重建，紧接着 10:23:51 心跳就变成 1637 帧 —— 用户体感就是
+     * 「回 App 显示未扫出，点一下开始扫描立马出来」。
+     *
+     * 系统把扫描掐掉时不会回调、也不回 onScanFailed；唯一可靠的信号是“多久没收到帧”。
+     * 人回到 App = 强证据“用户就在手机边”，此时 8 秒没帧就重建，不再等 90 秒看门狗，
+     * 更不等已经被 [bgLastZeroGiveUpAt] 拉到 5 分钟的低频档。
+     *
+     * @param reason 日志来源（"回到前台" / "看门狗拉起服务"…）
+     */
+    fun onAppForeground(reason: String = "回到前台") {
+        try {
+            val c = appCtx ?: return
+            if (bcns.isEmpty()) return
+            val needSampling = beaconOn || bcns.any { it.mode == "boost" }
+            if (!needSampling) return
+            if (AutoPause.active(c)) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - bgForegroundKickAt < 15_000L) return
+            val last = maxOf(bgLastAt, lastIngestAt)
+            val age = if (last > 0L) now - last else Long.MAX_VALUE
+            if (age <= 8_000L) return
+            bgForegroundKickAt = now
+            AppLog.add(
+                "信标后台扫描 ▶ $reason：" +
+                    (if (last > 0L) "${age / 1000}s 没有收到广播" else "本次进程还没扫到过帧") +
+                    " → 立即重建一次（不等 90 秒看门狗）"
+            )
+            stopBgScan("回前台自愈")
+            startBgScan(force = true)
+        } catch (_: Throwable) {}
     }
 
     /** 车钥匙信号是否新鲜（[CAR_SIGNAL_KEEP_MS] 内有过连接态 RSSI 回调）。 */
@@ -1359,10 +1632,29 @@ object InCarProbe {
 
     @SuppressLint("MissingPermission")
     @Synchronized
-    private fun startBgScan() {
+    private fun startBgScan(force: Boolean = false) {
         val c = appCtx ?: return
-        /* ★★★ 3.24.41：退避闸 —— 失败后这段时间内不再尝试（尤其别 2 次/秒重试）。 */
-        if (SystemClock.elapsedRealtime() < bgRetryAt) return
+        /* ★★★ 3.24.41：退避闸 —— 失败后这段时间内不再尝试（尤其别 2 次/秒重试）。
+           ★★★ 3.24.88：**这行以前是静默 return，正是「5 分钟后自己停了」看不见的那一半。**
+             现在退避期间限频写日志（15 秒一条），并且 [force] 场景（配了增强信标 + 自动解锁）
+             可以提前结束退避 —— 人就在车边，不能干等。
+             但 force 也不是无脑重试：连续失败 ≥ 6 次后仍然完整遵守退避，
+             否则就成了 3.24.41 之前那个「500ms 一轮注册」的死循环。 */
+        val now0 = SystemClock.elapsedRealtime()
+        if (now0 < bgRetryAt) {
+            val canForce = force && bgFailStreak < 6 && now0 - bgLastStartAt >= 3_000L
+            if (!canForce) {
+                if (now0 - bgRetryLogAt >= 15_000L) {
+                    bgRetryLogAt = now0
+                    AppLog.add(
+                        "信标后台扫描 ▶ 退避中：还剩 ${(bgRetryAt - now0) / 1000}s 才重试" +
+                            "（上次失败 code=${bgFailCode}，连续 ${bgFailStreak} 次，force=$force）"
+                    )
+                }
+                return
+            }
+            AppLog.add("信标后台扫描 ▶ 增强信标常驻：提前结束退避，立即重注册（第 ${bgFailStreak} 次失败后）")
+        }
         if (!scanPermOk(c)) {
             AppLog.add("信标后台扫描 ▶ 没有扫描权限（蓝牙扫描/定位），信标判据将没有输入")
             return
@@ -1392,10 +1684,10 @@ object InCarProbe {
                    00:42:49 和 00:43:09 两次启动，仍然 **0 帧回调、0 条命中**。
                    ⇒ 问题不在过滤，在**扫描本身没被投递**。
                    同一个坑 [BleScanService] 在车钥匙广播上早就踩过并且解决了
-                   （见 `BleScanService.kt:3973` 那段注释）：BALANCED 占空比太低
+                   （见 `BleScanService` 那段注释）：BALANCED 占空比太低
                    （扫 2 秒停 3 秒），小米 HyperOS 上再叠一层省电压制，
                    稀疏广播经常一个窗口都撞不上，表现就是"注册成功、零回调"。
-                   车钥匙那边最后也是靠 LOW_LATENCY 解决的，信标参照同一结论。
+                   车钥匙那边最后也是靠 LOW_LATENCY 解决的，信标照抄同一结论。
                    代价：只在"车钥匙信号新鲜"时才扫（断联 60 秒就停），
                    不会像以前那样整夜常驻，所以 LOW_LATENCY 的耗电是可接受的。 */
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -1407,10 +1699,20 @@ object InCarProbe {
             bgScanning = true
             bgEverStarted = true
             bgFailStreak = 0
+            bgFailCode = 0
             bgRetryAt = 0L
+            bgRetryLogAt = 0L
+            bgLastStartAt = SystemClock.elapsedRealtime()
             bgStartedAt = SystemClock.elapsedRealtime()
             bgLastAt = bgStartedAt
-            bgZeroRounds = 0
+            /* ★★★ 3.24.88：**这里不再清 bgZeroRounds。**
+               它现在唯一的清零点是「真收到一帧」（bgScanCb.onScanResult）。
+               在启动时清零会让「连续零回调 > 3 次 → 每 5 分钟低频重建」
+               这条分支永远进不去：每次低频重建成功就归零，下一轮又从 1 开始数。
+               ★★★ 3.25.01：**bgDecayRounds 同理，也从这里删掉。**
+               它原来就在下面一行，正是「每分钟一次重建」永不退避的根因 ——
+               重建 → 归零 → 下一拍又算第 1 次 → gap=0 → 又立即重建。
+               现在的唯一清零点：bgScanCb 里真收到**配置信标**帧。 */
             bgFrames = 0
             /* ★★★ 3.24.41：两个计数必须同一时刻归零 —— 原来只清 bgFrames，而重注册
                每 500ms 一次 ⇒ 心跳打出「任意广播 0 帧 / 命中 691 帧」这种自相矛盾的数据，
@@ -1435,6 +1737,7 @@ object InCarProbe {
            但系统里那份注册还活着；旧写法直接 return ⇒ 永远停不掉。 */
         if (!bgEverStarted && !bgScanning) return
         val was = bgScanning
+        val hadReg = bgEverStarted
         bgScanning = false
         bgEverStarted = false
         bgBeatAt = 0L
@@ -1442,8 +1745,14 @@ object InCarProbe {
         bgFailStreak = 0
         try { adapter()?.bluetoothLeScanner?.stopScan(bgScanCb) } catch (_: Throwable) { }
         /* ★ 3.23.80：停扫必须留痕。以前这里是静默的，diag 里 00:42:49 启动、
-           00:43:09 又启动，中间 20 秒为什么停过一次完全看不出来。 */
-        if (was && reason.isNotEmpty()) AppLog.add("信标后台扫描 ▶ 已停止（$reason）")
+           00:43:09 又启动，中间 20 秒为什么停过一次完全看不出来。
+
+           ★★★ 3.24.88：判据从 `was` 改成 `was || hadReg`。
+           `onScanFailed`（非 code=1）会把 bgScanning 直接置 false，等 syncBeaconScan
+           走到 else 分支时 `was` 已经是 false ⇒ **一行日志都不写**，
+           用户和排查的人都只能看到一个"凭空消失"的扫描。
+           现在只要系统里可能还有注册（hadReg），停扫就一定有痕迹。 */
+        if (reason.isNotEmpty() && (was || hadReg)) AppLog.add("信标后台扫描 ▶ 已停止（$reason）")
     }
 
     private fun scanErrText(code: Int): String = when (code) {
@@ -1712,11 +2021,16 @@ object InCarProbe {
         return "已移除"
     }
 
-    /** 某台信标此刻的 RSSI；超过新鲜期返回 null。 */
-    private fun rssiOf(mac: String): Int? {
+    /**
+     * 某台信标此刻的 RSSI；超过新鲜期返回 null。
+     * ★ 3.24.86：返回的是 **2 秒窗均值**（[BCN_AVG_SPAN_MS]），不是单帧原始值 ——
+     *   用户「取2秒的平均值然后再画出来」。没有窗口（还没推过帧）时退回原始读数。
+     */
+    private fun rssiOf(mac: String, freshMs: Long = BEACON_FRESH_MS): Int? {
         val d = devs[mac] ?: return null
-        if (SystemClock.elapsedRealtime() - d.at > BEACON_FRESH_MS) return null
-        return d.rssi
+        val now = SystemClock.elapsedRealtime()
+        if (now - d.at > freshMs) return null
+        return bcnAvgOf(mac, now) ?: d.rssi
     }
 
     /**
@@ -1730,18 +2044,20 @@ object InCarProbe {
      *  - 新鲜期仍然生效：全部过期就返回 null（宁可报没读数，也不拿残影喂判定）。
      * `identity` 为空 ⇒ 退回按 MAC 查，普通 ESP32 信标行为与旧版完全一致。
      */
-    private fun rssiOf(b: Bcn): Int? {
+    private fun rssiOf(b: Bcn, freshMs: Long = BEACON_FRESH_MS): Int? {
         /* ★★★ 3.24.41：ident = identityOf —— 「信标就是本车」的老条目（没存真身）
            也要按本车真身跨 5 个发射器找，找最强的那一路。 */
         val ident = identityOf(b)
-        if (ident.isEmpty()) return rssiOf(b.mac)
+        if (ident.isEmpty()) return rssiOf(b.mac, freshMs)
         val now = SystemClock.elapsedRealtime()
         var best: Int? = null
         for (d in devs.values) {
             if (!d.identity.equals(ident, ignoreCase = true)) continue
-            if (now - d.at > BEACON_FRESH_MS) continue
+            if (now - d.at > freshMs) continue
+            /* ★ 3.24.86：逐路各取自己的 2 秒均值，再比强弱。 */
+            val v = bcnAvgOf(d.mac, now) ?: d.rssi
             val cur = best
-            if (cur == null || d.rssi > cur) best = d.rssi
+            if (cur == null || v > cur) best = v
         }
         return best
     }
@@ -1812,7 +2128,8 @@ object InCarProbe {
         var best: Int? = null
         for (b in bcns) {
             if (b.mode != "boost") continue
-            val r = rssiOf(b) ?: continue
+            /* ★ 3.24.85：boost 用 8 秒新鲜期 —— 稀疏广播（4~20 秒一帧）在 3 秒窗口里大部分时间是"无"。 */
+            val r = rssiOf(b, BCN_OUT_FRESH_MS) ?: continue
             if (best == null || r > best) best = r
         }
         return best ?: 0
@@ -1895,15 +2212,17 @@ object InCarProbe {
             if (ident.isEmpty()) {
                 val d = devs[b.mac.uppercase()] ?: continue
                 val a = now - d.at
-                if (a > BEACON_FRESH_MS) continue
-                rssi = d.rssi
+                /* ★ 3.24.85：boost 用 8 秒新鲜期（见 [BCN_OUT_FRESH_MS]）。 */
+                if (a > BCN_OUT_FRESH_MS) continue
+                rssi = bcnAvgOf(b.mac, now) ?: d.rssi
                 age = a
             } else {
                 for (d in devs.values) {
                     if (!d.identity.equals(ident, ignoreCase = true)) continue
                     val a = now - d.at
-                    if (a > BEACON_FRESH_MS) continue
-                    if (d.rssi > rssi) { rssi = d.rssi; age = a }
+                    if (a > BCN_OUT_FRESH_MS) continue
+                    val v = bcnAvgOf(d.mac, now) ?: d.rssi
+                    if (v > rssi) { rssi = v; age = a }
                 }
                 if (rssi == Int.MIN_VALUE) continue
             }
@@ -2006,13 +2325,41 @@ object InCarProbe {
     }
 
     /**
+     * 车内外综合裁决（**信标 / 蓝牙车况**，不碰云端）。
+     *
+     * ★★★ 3.26.73（用户 2026-11-26「车内外判据优先用信标 其次用蓝牙车况 不需用云端」）
+     * ★★★ 3.26.74（用户「标定完之后应该出标定结果，然后让用户选择车内外判据条件」）：
+     *   顺序改由标定完成页的选择决定（[CabinCalib.cabinOrder]）：
+     *     0 = 信标优先（默认）/ 1 = 车况优先 / 2 = 只看信标 / 3 = 只看蓝牙车况。
+     *   ⚠ 云端从来不参与这条判据（[CarStateGate.cabinVerdict] 只吃 0x23/0x32/0x36）。
+     */
+    fun cabinVerdictPriority(): String {
+        val b0 = try { beaconVerdict() } catch (_: Throwable) { "" }
+        val b = if (b0 == "in" || b0 == "out") b0 else ""
+        val c = try {
+            when (CarStateGate.cabinVerdict()) {
+                1 -> "in"
+                2 -> "out"
+                else -> ""
+            }
+        } catch (_: Throwable) { "" }
+        val order = try { CabinCalib.cabinOrder() } catch (_: Throwable) { 0 }
+        return when (order) {
+            1 -> if (c.isNotEmpty()) c else b
+            2 -> b
+            3 -> c
+            else -> if (b.isNotEmpty()) b else c
+        }
+    }
+
+    /**
      * 判定结果的短码："in" = 车内 / "out" = 车外 / "" = 判不出。
      *
-     * ★★★ 3.23.91：**只看信标** —— [CabinPresence] 的推导已整体退场。
-     *   示波器判定格显示的就是这个值。
+     * ★★★ 3.23.91：只看信标；3.26.29 加入车况帧；3.26.73 定死优先级 ——
+     *   **信标优先，其次蓝牙车况，不用云端**。
      */
     fun inCarStateCode(): String = try {
-        beaconVerdict()
+        cabinVerdictPriority()
     } catch (_: Throwable) { "" }
 
     // ───────────────────────────── ② 磁力 ─────────────────────────────
@@ -2088,9 +2435,9 @@ object InCarProbe {
         if (refreshing) return
         refreshing = true
         try {
-            val u = try { MediaBtProbe.magTriggerUnlock() } catch (_: Throwable) { false }
-            val l = try { MediaBtProbe.magTriggerLock() } catch (_: Throwable) { false }
-            magPulseUt = if (u || l) (try { MediaBtProbe.magTrigUt() } catch (_: Throwable) { 1000 }) else 0
+            val u = try { MagGesture.magTriggerUnlock() } catch (_: Throwable) { false }
+            val l = try { MagGesture.magTriggerLock() } catch (_: Throwable) { false }
+            magPulseUt = if (u || l) (try { MagGesture.magTrigUt() } catch (_: Throwable) { 1000 }) else 0
             val want = magOn || u || l || magTempOn
             val need = want && magGateOpen()
             if (need == magListening) return
@@ -2120,6 +2467,24 @@ object InCarProbe {
      */
     private fun magGateOpen(): Boolean {
         if (magSuspended) return false
+        /* ★★★ 3.26.88（用户 2026-11-27「各种停止采集……要么不停止」）：
+           **用户总开关关着 ⇒ 磁力一律不采。**
+
+           3.24.32 删掉了 enterIdleMode 里的 `setMagSuspended(true)`，注释里写着
+           「用户手动总开关仍走 magSuspended / off 路径」—— 但全项目再无任何一处
+           把 magSuspended 置 true，那条路径根本不存在。
+           结果：用户关掉「后台采集」后，只要有人调一次 [refreshPulseConfig]
+           （服务被拉起、界面刷新、桌面卡点一下），闸门⑤「蓝牙 90s 宽限窗」成立
+           ⇒ 磁力计又被打开，日志写「磁力采样 ▶ 已开启」。
+           diag-20261127-080206 08:01:47 实证：服务已经 onCreate 收工，
+           下一秒磁力采样就开了。 */
+        val userOff = try {
+            val c = appCtx
+            c != null && com.qinl.car.pub.wui.BleRuntime.userPauseOn(c)
+        } catch (_: Throwable) {
+            false
+        }
+        if (userOff) return false
         val live = try { com.qinl.car.pub.bluetooth.BleDirectSession.isLive() } catch (_: Throwable) { false }
         if (live) return true
         /* ★★★ 3.24.32（用户「磁力本来就不耗电，没必要停吧？」）：自动停采（WiFi/定时/
@@ -2450,7 +2815,7 @@ object InCarProbe {
              （施密特），所以"贴着磁铁不掉"不会连发，"磕一下就松手"也只需一次。 */
         /* ★★★ 3.23.98（用户 2026-11-16「磁力解锁上锁、临时下车失效」diag-20261116-173517）：
            **门槛改成界面那个值 + 增加「缓进」通道。** 两个独立 bug：
-             · 3.23.92 起界面「磁力触发阈值」写的是 `MediaBtProbe.magTrigUt`（手势阈值），
+             · 3.23.92 起界面「磁力触发阈值」写的是 `MagGesture.magTrigUt`（手势阈值），
                而这里读的是另一个键 `magJump` —— 现场：设 100，日志照打 200，完全脱钩；
              · 判据只有「200ms 峰峰值」，只能抓磕碰。用户把手机**缓缓挪到磁铁旁**时
                真实增量 199 μT、200ms 峰峰值只有 4 μT ⇒ 永远不触发。
@@ -2461,7 +2826,7 @@ object InCarProbe {
         /* ★ 3.24.58：只认一个源。旧写法 `if (u > 0f) u else magJump` 的 else 是死分支
            （magTrigUt 的 coerceIn 下限 100 ⇒ 恒 > 0），正是「设了值不生效」的直接原因。 */
         val thr = try {
-            com.qinl.car.pub.MediaBtProbe.magTrigUt().toFloat()
+            com.qinl.car.pub.MagGesture.magTrigUt().toFloat()
         } catch (_: Throwable) { 200f }
         val inst = if (hasUncal) uncalMag else uncalSmooth
         val rise = if (magBaseSlow > 0f) inst - magBaseSlow else 0f
@@ -2641,23 +3006,23 @@ object InCarProbe {
                  · 信标判在车外 / 没配信标 / 拦截开关关掉 ⇒ 手势接管（按车锁状态解/锁）。
                没配信标时「临时下车」与「磁力解锁/上锁」是**二选一**（设置页互斥，
                写入时也会互相关掉，见 [setMagTempOn] 与 MediaBtProbe 的两个 setter），
-               所以这里不会出现"两个都要干"的歧义 —— 走到这里就说明用户选的是手势。 */
-            /* ★★★ 3.24.37（用户「自启后碰磁铁临停不启动 为啥还没修」）：**「信标无结论」
-               不再让手势接管** —— 服务刚重建 / 信标扫描没就绪时 verdict=""（第三态），
-               原来落进「手势接管」后：这条链只 return 不动作，而 BleScanService.magPulseTrigger
-               那条链又因为「车锁状态未知」（0x3D 还没来）也不动 ⇒ **两头全空**，碰磁铁
-               什么都没发生、临停不进、音效不播（用户现场）。
-               现在第三态且「碰磁铁临时下车」开着 ⇒ **临停优先**：
-                 · 临停是安全动作（只暂停自动锁车+停采集，10 分钟窗，人回车边解锁自动取消），
-                   误触发无害；手势在车内外判不出时执行反而危险（乱解锁）。
-                 · 信标**明确判 out** / 没配信标 / 拦截关 ⇒ 手势接管原样不动。
-                 · magTempOn 关（用户只要手势）⇒ 第三态照旧手势接管。 */
+               所以这里不会出现"两个都要干"的歧义 —— 走到这里就说明用户选的是手势。
+               ★★★ 3.26.52（用户 2026-11-25「磁力临时下车和磁力解锁上锁取消信标限制」）：
+               **车内外判定加 0x23 实时状态机作为独立源**（与 BleScanService.magPulseTrigger
+               同步改，防双触发判定不一致）：
+                 · 车内 = 信标判 in **或** CarStateGate.cabinVerdict()==1 ⇒ 按「临时下车」处理；
+                 · 0x23 明确判**车外**（==2）⇒ 手势直接接管，不被信标「无结论」卡住；
+                 · 0x23 也判不出（==0）→ 保持信标原判定不变。 */
+            val cabin23 = try { CarStateGate.cabinVerdict() } catch (_: Throwable) { 0 }
+            /* ★ 3.26.73：信标优先，其次蓝牙车况 —— 不再把两源 OR 在一起
+               （信标明确说车外时，0x23 的旧「车内」粘滞态不能把它翻回来）。 */
+            val vp = try { cabinVerdictPriority() } catch (_: Throwable) { "" }
             val bcnIn = try {
-                CabinPresence.isInterceptOn() && beaconVerdict() == "in"
+                CabinPresence.isInterceptOn() && vp == "in"
             } catch (_: Throwable) { false }
             if (!bcnIn) {
                 val bcnUncertain = try {
-                    CabinPresence.isInterceptOn() && hasBeacons() && beaconVerdict() == ""
+                    vp == "" && CabinPresence.isInterceptOn() && hasBeacons()
                 } catch (_: Throwable) { false }
                 if (bcnUncertain && magTempOn) {
                     AppLog.add(
@@ -2668,9 +3033,10 @@ object InCarProbe {
                     markScopeEvent(1)
                     val why = try {
                         when {
+                            vp == "out" && cabin23 == 2 -> "0x23 实时帧判在车外（${CarStateGate.cabinWhy}）"
+                            beaconVerdict() == "out" -> "信标判在车外"
                             !CabinPresence.isInterceptOn() -> "车内外拦截已关"
                             !hasBeacons() -> "没配信标"
-                            beaconVerdict() == "out" -> "信标判在车外"
                             else -> "信标无结论（碰磁铁临时下车未开 → 手势接管）"
                         }
                     } catch (_: Throwable) { "判不出" }
@@ -2681,9 +3047,13 @@ object InCarProbe {
                     return
                 }
             } else {
+                val srcTxt = try {
+                    if (beaconVerdict() == "in") "信标判在车内"
+                    else "0x23 实时帧判在车内（${CarStateGate.cabinWhy}）"
+                } catch (_: Throwable) { "车内外判定=车内" }
                 AppLog.add(
                     "磁力测试 ▶ 碰磁铁（${via} ${v.toInt()} μT ≥ 门槛 ${th.toInt()}）" +
-                        "→ 信标判在车内，手势让开 → 按「临时下车」处理"
+                        "→ $srcTxt，手势让开 → 按「临时下车」处理"
                 )
             }
         }
@@ -2721,7 +3091,7 @@ object InCarProbe {
                 "（基线 " + magBaseSlow.toInt() + "）" +
                 "｜校准 " + smoothMag.toInt() + " μT｜bias " + biasMag.toInt() + " μT" +
                 "｜车外态 " + magBase.toInt() + "｜吸附态 " + mountUt.toInt() +
-                "｜吸附门槛 " + (if (dirGe) "≥" else "≤") + magDelta.toInt() + "（仅显示）" +
+                "｜吸附门槛 " + (if (dirGe) "≥" else "≤") + magDelta.toInt() + "（不参与判定）" + "（不参与判定，判定看「碰磁铁门槛」）" +
                 "｜碰磁铁门槛" + magJump.toInt() + "（界面值优先）" +
                 "｜" + (if (isMounted) "已吸附" else "未吸附") + tail
         )
@@ -2804,6 +3174,135 @@ object InCarProbe {
         return verdict
     }
 
+    /* ══════════════════════════════════════════════════════════════════════
+       ★★★ 3.26.57（用户「点击示波器判定框 做一个车内车外测试界面
+         如果我们默认的识别方式有问题 就让用户自己判定」）：
+       车内车外测试页（InCarTestActivity）的证据出口 —— 只读，无副作用。
+       ══════════════════════════════════════════════════════════════════════ */
+
+    /**
+     * 磁力一行话证据（与 [magSnapshot] 同源，去掉节流）—— 测试页直接显示。
+     * 采样没开时返回停止原因（[magStopCode]），页面照样有得看。
+     */
+    fun magEvidenceLine(): String {
+        if (!magListening) return "磁力：未在采样（" + magStopCode() + "）"
+        if (!hasUncal && smoothMag <= 1f) return "磁力：无读数"
+        val hit = if (hasUncal) uncalMag else uncalSmooth
+        return "磁力 ▶ 未校准 " + uncalSmooth.toInt() + " μT（瞬时 " + hit.toInt() + "）" +
+            "｜200ms 跳变 " + magJumpUt.toInt() + " μT" +
+            "｜缓进 " + (if (magBaseSlow > 0f) hit - magBaseSlow else 0f).toInt() + " μT" +
+            "（基线 " + magBaseSlow.toInt() + "）" +
+            "｜校准 " + smoothMag.toInt() + " μT｜bias " + biasMag.toInt() + " μT" +
+            "｜车外态 " + magBase.toInt() + "｜吸附态 " + mountUt.toInt() +
+            "｜吸附门槛 " + (if (dirGe) "≥" else "≤") + magDelta.toInt() + "（不参与判定）" +
+            "｜碰磁铁门槛 " + magJump.toInt() +
+            "｜" + (if (isMounted) "已吸附" else "未吸附") +
+            (if (hasUncal) "" else "｜⚠本机无未校准通道，判据已退回校准值")
+    }
+
+    /**
+     * 信标逐台证据行 —— **每颗配置的信标都出**（命中与否都显示），
+     * 页面上「判到没有、读数多少、门槛多少」一眼可见。
+     * 行格式：`[车内·抑制] 名称(MAC尾) 当前=-58 均值=-61 门槛=-70 帧=12`
+     */
+    fun beaconEvidenceLines(): List<String> {
+        if (bcns.isEmpty()) return listOf("信标：未配置（判据只剩 0x23 车况帧一路）")
+        val now = System.currentTimeMillis()
+        val out = ArrayList<String>(bcns.size)
+        for (b in bcns) {
+            val r = rssiOf(b)
+            val avg = try { bcnAvgOf(b.mac, now) } catch (_: Throwable) { null }
+            val roleTag = when {
+                b.mode == "boost" -> "车外·增强"
+                b.role == "in" -> "车内·抑制"
+                else -> "车外·命中"
+            }
+            out.add(
+                "[$roleTag] " +
+                    (if (b.name.isNotBlank()) b.name + "(" else "(") +
+                    (if (b.mac.length >= 5) b.mac.takeLast(5) else b.mac) + ")" +
+                    " 当前=" + (r?.toString() ?: "收不到") +
+                    " 均值=" + (avg?.toString() ?: "—") +
+                    (if (b.mode == "sup") " 门槛=${b.rssi}" else "") +
+                    " 帧=" + bcnAvgFrames(b.mac)
+            )
+        }
+        return out
+    }
+
+    /** 采点落盘键（cabin_truth_marks = JSONArray，最新在前，cap 12）。 */
+    private const val K_TRUTH_MARKS = "cabin_truth_marks"
+
+    /**
+     * 用户手工标定：「我此刻就在车内 / 车外」。把**当下的全部证据**打上真人标签落盘 ——
+     * 默认识别不可信时，这些点就是对照真相，将来调门槛/查误判全靠它。
+     * 只记证据、不改任何判定参数（改门槛仍是设置页手填那条路）。
+     */
+    fun markCabinTruth(inCar: Boolean): String {
+        val c23 = try { CarStateGate.cabinVerdict() } catch (_: Throwable) { 0 }
+        val why = try { CarStateGate.cabinWhy } catch (_: Throwable) { "" }
+        val best = bcnHits().firstOrNull()
+        val cur = inCarStateCode()
+        val o = JSONObject()
+        o.put("t", System.currentTimeMillis())
+        o.put("side", if (inCar) "in" else "out")
+        o.put("mag", magNowUt())
+        o.put("bcnVerdict", beaconVerdict())
+        o.put(
+            "bcnBest",
+            if (best != null) best.first.name.ifBlank { best.first.mac.takeLast(5) } + "=" + best.second else ""
+        )
+        o.put("c23", c23)
+        o.put("c23Why", why)
+        o.put("auto", cur)
+        val arr = try {
+            val s = prefs?.getString(K_TRUTH_MARKS, null)
+            if (s != null) JSONArray(s) else JSONArray()
+        } catch (_: Throwable) {
+            JSONArray()
+        }
+        val newArr = JSONArray()
+        newArr.put(o)
+        for (i in 0 until minOf(arr.length(), 11)) newArr.put(arr.get(i))
+        try { prefs?.edit()?.putString(K_TRUTH_MARKS, newArr.toString())?.apply() } catch (_: Throwable) {}
+        val line = "车内车外标定 ▶ 用户判定=" + (if (inCar) "车内" else "车外") +
+            "｜App 判定=" + when (cur) {
+                "in" -> "车内"; "out" -> "车外"; else -> "判不出"
+            } +
+            "｜0x23=" + when (c23) { 1 -> "车内"; 2 -> "车外"; else -> "未知" } + (if (why.isNotBlank()) "（$why）" else "") +
+            "｜信标=" + (if (beaconVerdict().isNotBlank()) beaconVerdict() else "无") +
+            "｜磁力=" + magNowUt() + " μT"
+        AppLog.add(line)
+        return line
+    }
+
+    /** 测试页读标定记录（最新在前，每条一行话）。 */
+    fun truthMarks(): List<String> {
+        val arr = try {
+            val s = prefs?.getString(K_TRUTH_MARKS, null)
+            if (s != null) JSONArray(s) else JSONArray()
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val out = ArrayList<String>(arr.length())
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.add(
+                fmt.format(java.util.Date(o.optLong("t"))) +
+                    "｜用户=" + (if (o.optString("side") == "in") "车内" else "车外") +
+                    "｜App=" + when (o.optString("auto")) {
+                        "in" -> "车内"; "out" -> "车外"; else -> "判不出"
+                    } +
+                    "｜0x23=" + when (o.optInt("c23")) { 1 -> "车内"; 2 -> "车外"; else -> "未知" } +
+                    "｜信标=" + (if (o.optString("bcnVerdict").isNotBlank()) o.optString("bcnVerdict") else "无") +
+                    (if (o.optString("bcnBest").isNotBlank()) "（最强 " + o.optString("bcnBest") + "）" else "") +
+                    "｜磁力=" + o.optInt("mag") + " μT"
+            )
+        }
+        return out
+    }
+
     // ───────────────────────────── ③ 融合 + 出口 ─────────────────────────────
 
     /**
@@ -2821,26 +3320,37 @@ object InCarProbe {
             1 -> return true
             0 -> return false
         }
-        /* ★★★ 3.23.91（用户 2026-11-16「**新老钥匙的车内外全部取消判定  只用信标做车内外的判定**」）：
-           判据只剩信标一条。[CabinPresence] 的推导（READY / 门序 / 步数 / 静置 / 车速）
-           已整体退场，[CabinPresence.isInside] 恒 null —— 所以这里不再问它。
-           「车内外拦截」开关（[CabinPresence.isInterceptOn]）仍然有效，但现在管的是信标：
-             关掉 ⇒ 信标照判照显示，只是不拿它拦动作（磁力手势改按车锁状态解/锁）。
-           ⚠ "out" 与"无结论"都返回 false：前者是明确在车外，后者是判不出，都不该拦。 */
+        /* ★★★ 3.26.29（用户 2026-11-24「车内外拦截那个按钮。现在也可以加入车况判断的
+           车内外数据了」）：**「车内外拦截」开关现在同时管两个来源** ——
+             · 信标（用户贴的那个，3.23.91 起是唯一来源）；
+             · 车况帧（0x23：踩刹车 ⇒ 车内；P/N + 主驾门开 ⇒ 车外）。
+           开关关掉 ⇒ 两个来源照判照显示，但不拿它们拦任何动作。 */
         return try {
-            CabinPresence.isInterceptOn() && beaconVerdict() == "in"
+            CabinPresence.isInterceptOn() && inCarStateCode() == "in"
         } catch (_: Throwable) { false }
     }
 
-    /** 「为什么判在车内」的人话 —— 只给日志 / 诊断用。★ 3.23.91：只剩信标。 */
+    /** 「为什么判在车内」的人话 —— 只给日志 / 诊断用。 */
     fun inCarWhy(): String {
-        if (beaconVerdict() != "in") return ""
-        if (!CabinPresence.isInterceptOn()) {
-            return "信标判在车内，但「车内外拦截」已关闭 → 不拦任何动作"
+        /* ★ 3.26.73：先看信标（优先），信标有结论时车况帧不参与。 */
+        val b = try { beaconVerdict() } catch (_: Throwable) { "" }
+        if (b == "in") {
+            if (!CabinPresence.isInterceptOn()) {
+                return "信标判在车内，但「车内外拦截」已关闭 → 不拦任何动作"
+            }
+            val h = try { bcnHits().firstOrNull { it.first.role == "in" } } catch (_: Throwable) { null }
+            val nm = h?.let { x -> x.first.name.ifBlank { AppLog.maskId(x.first.mac) } } ?: "信标"
+            return "信标判在车内（$nm ${h?.second ?: 0} dBm）"
         }
-        val h = bcnHits().firstOrNull { it.first.role == "in" }
-        val nm = h?.let { x -> x.first.name.ifBlank { AppLog.maskId(x.first.mac) } } ?: "信标"
-        return "信标判在车内（$nm ${h?.second ?: 0} dBm）"
+        val c = try { CarStateGate.cabinVerdict() } catch (_: Throwable) { 0 }
+        if (c == 1) {
+            if (!CabinPresence.isInterceptOn()) {
+                return "车况帧判在车内（${CarStateGate.cabinWhy}），但「车内外拦截」已关闭 → 不拦任何动作"
+            }
+            if (b == "out") return "信标判在车外 → 不采用车况帧的车内结论"
+            return "车况帧判在车内（${CarStateGate.cabinWhy}）"
+        }
+        return ""
     }
 
     fun suppressUnlockNow(): Boolean = inCarNow()
@@ -3014,15 +3524,15 @@ object InCarProbe {
     /** 磁力手势三开关的快照/恢复（3.24.36）。快照落 qinl_incar_probe，开关本体仍在各自模块。 */
     private fun gestureSnapshotSave(tag: String) {
         val e = sp()?.edit() ?: return
-        e.putBoolean("gsnap_mag_u", runCatching { MediaBtProbe.magTriggerUnlock() }.getOrDefault(false))
-        e.putBoolean("gsnap_mag_l", runCatching { MediaBtProbe.magTriggerLock() }.getOrDefault(false))
+        e.putBoolean("gsnap_mag_u", runCatching { MagGesture.magTriggerUnlock() }.getOrDefault(false))
+        e.putBoolean("gsnap_mag_l", runCatching { MagGesture.magTriggerLock() }.getOrDefault(false))
         e.putBoolean("gsnap_temp", magTempOn)
         e.putBoolean("gsnap_has", true)
         e.apply()
         AppLog.add(
             tag + " ▶ 已存档磁力手势配置（磁力解锁=" +
-                (if (runCatching { MediaBtProbe.magTriggerUnlock() }.getOrDefault(false)) "开" else "关") +
-                " 磁力上锁=" + (if (runCatching { MediaBtProbe.magTriggerLock() }.getOrDefault(false)) "开" else "关") +
+                (if (runCatching { MagGesture.magTriggerUnlock() }.getOrDefault(false)) "开" else "关") +
+                " 磁力上锁=" + (if (runCatching { MagGesture.magTriggerLock() }.getOrDefault(false)) "开" else "关") +
                 " 临时下车=" + (if (magTempOn) "开" else "关") + "）—— 关信标时自动恢复"
         )
     }
@@ -3032,8 +3542,8 @@ object InCarProbe {
         if (!sp.getBoolean("gsnap_has", false)) {
             /* 没有存档：按既有互斥规则收敛 —— 磁力解/锁任一开着就关临停（磁力手势优先，
                与 WebBridge.magExclusiveToGesture 完全同语义），用户手上的开关不会被静默全灭。 */
-            val u = runCatching { MediaBtProbe.magTriggerUnlock() }.getOrDefault(false)
-            val l = runCatching { MediaBtProbe.magTriggerLock() }.getOrDefault(false)
+            val u = runCatching { MagGesture.magTriggerUnlock() }.getOrDefault(false)
+            val l = runCatching { MagGesture.magTriggerLock() }.getOrDefault(false)
             if ((u || l) && magTempOn) {
                 setMagTempOn(false)
                 AppLog.add("$tag ▶ 无上次存档，按互斥规则自动关闭「碰磁铁进临时下车」（磁力解/锁优先）")
@@ -3045,8 +3555,8 @@ object InCarProbe {
         val u = sp.getBoolean("gsnap_mag_u", false)
         val l = sp.getBoolean("gsnap_mag_l", false)
         val t = sp.getBoolean("gsnap_temp", false)
-        runCatching { if (MediaBtProbe.magTriggerUnlock() != u) MediaBtProbe.setMagTriggerUnlock(u) }
-        runCatching { if (MediaBtProbe.magTriggerLock() != l) MediaBtProbe.setMagTriggerLock(l) }
+        runCatching { if (MagGesture.magTriggerUnlock() != u) MagGesture.setMagTriggerUnlock(u) }
+        runCatching { if (MagGesture.magTriggerLock() != l) MagGesture.setMagTriggerLock(l) }
         if (magTempOn != t) setMagTempOn(t)
         AppLog.add(
             "$tag ▶ 已恢复上次互斥配置（磁力解锁=" + (if (u) "开" else "关") +
@@ -3120,7 +3630,7 @@ object InCarProbe {
     fun setMagJump(v: Float) {
         /* ★ 3.24.58：写进唯一的那把尺子（`car_bt_mag_trig_ut_delta`），
            和「磁力触发阈值」输入框同一个 key —— 两个框改哪个都生效。 */
-        com.qinl.car.pub.MediaBtProbe.setMagTrigUt(v.toInt())
+        com.qinl.car.pub.MagGesture.setMagTrigUt(v.toInt())
         AppLog.add("磁力测试 ▶ 碰磁铁门槛（200ms 内跳变）→ ${magJump.toInt()} μT")
     }
 
@@ -3183,9 +3693,9 @@ object InCarProbe {
            ⇒ 用户把「磁力解锁 / 磁力上锁」点开，1 秒后又被刷回关闭，看起来就是"点了没反应"；
            连带「触发阈值」那行也永远不显示（它的显隐读的也是这个字段）。
            值存在 CredentialManager（SP 内存 map，读不到盘），这里补上即可。 */
-        o.put("magTrigUnlock", runCatching { MediaBtProbe.magTriggerUnlock() }.getOrDefault(false))
-        o.put("magTrigLock", runCatching { MediaBtProbe.magTriggerLock() }.getOrDefault(false))
-        o.put("magTrigUt", runCatching { MediaBtProbe.magTrigUt() }.getOrDefault(1000))
+        o.put("magTrigUnlock", runCatching { MagGesture.magTriggerUnlock() }.getOrDefault(false))
+        o.put("magTrigLock", runCatching { MagGesture.magTriggerLock() }.getOrDefault(false))
+        o.put("magTrigUt", runCatching { MagGesture.magTrigUt() }.getOrDefault(1000))
         o.put("fusionAnd", fusionAnd)
         o.put("jumpsNeed", jumpsNeed)
         o.put("tempMinutes", tempMinutes)
@@ -3307,9 +3817,9 @@ object InCarProbe {
                 .put("beaconOn", beaconOn)
                 .put("magOn", magOn)
                 .put("magTempOn", magTempOn)
-                .put("magTrigUnlock", runCatching { MediaBtProbe.magTriggerUnlock() }.getOrDefault(false))
-                .put("magTrigLock", runCatching { MediaBtProbe.magTriggerLock() }.getOrDefault(false))
-                .put("magTrigUt", runCatching { MediaBtProbe.magTrigUt() }.getOrDefault(1000))
+                .put("magTrigUnlock", runCatching { MagGesture.magTriggerUnlock() }.getOrDefault(false))
+                .put("magTrigLock", runCatching { MagGesture.magTriggerLock() }.getOrDefault(false))
+                .put("magTrigUt", runCatching { MagGesture.magTrigUt() }.getOrDefault(1000))
                 .put("beacons", org.json.JSONArray())
                 .put("list", org.json.JSONArray())
                 .toString()

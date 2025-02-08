@@ -266,8 +266,17 @@ object ActionFeedback {
      *     · 拦截 = 判定链自己决定不做，车压根没收到 → 不该响，响只会误导成"执行失败"。
      *   拦截点请一律走这里，不要直接 `report(ok = false)` —— 后者会播失败音。
      */
-    fun blocked(ctx: Context, action: String, via: String, detail: String) {
-        report(ctx, action, false, via, detail, notif = true, sound = false)
+    /**
+     * ★★★ 3.26.95（工单「锁车为什么失败 日志没显示也没警报」）：拦截提示，默认**静默**
+     * （保持 3.21.88「拦下 = 没发指令，不播提示音」的定案）。
+     *
+     * 但**手动点按钮**被拦是另一回事：用户就在手机前等着反馈，静默 = 什么都没发生。
+     * 现场 13:08:55 / 13:09:52 两次手动锁车被门控拒绝，WebBridge 那条路**连这个方法都没调**，
+     * 只有一行日志 + 前端推一条失败 → 用户的原话就是「日志没显示也没警报」。
+     * 所以给手动路径开一个显式的 [sound] 开关，默认不变、只在那条路上打开。
+     */
+    fun blocked(ctx: Context, action: String, via: String, detail: String, sound: Boolean = false) {
+        report(ctx, action, false, via, detail, notif = true, sound = sound)
     }
 
     /**

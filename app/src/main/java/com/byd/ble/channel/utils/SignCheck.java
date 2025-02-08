@@ -13,7 +13,7 @@ import android.util.Log;
  *   1) 3.5.7 用 static 成员时报
  *      `NoSuchFieldError: no "Ljava/lang/String;" field "realCer" in class "...SignCheck;"`
  *      —— 文本**不含 static**，说明 so 走的是 GetFieldID（实例字段）而非 GetStaticFieldID；
- *   2) 与官方 libjniutil.so 中的同构接口表
+ *   2) 与 libjniutil.so 中的同构接口表
  *      (SignCheck + realCer + Ljava/lang/String; + check + ()Z) 一致。
  *
  * 第三方集成包 byd_ble_package 未附带该类，导致 native 调用全部失败。

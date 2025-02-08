@@ -1,7 +1,7 @@
 package com.wbsk;
 
 /**
- * 白盒 AES 工具 —— 对齐比亚迪林枢 App 的原厂 JNI 声明。
+ * 白盒 AES 工具 —— 对齐原厂 JNI 声明。
  *
  * 对应的原生库 libwbsk_crypto_tool.so（已随 APK 打包，**只依赖 libc/libdl/liblog**），
  * 导出符号：Java_com_wbsk_CryptoTool_aesEncryptByteArr / aesDecryptByteArr

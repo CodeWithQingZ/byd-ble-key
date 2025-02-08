@@ -14,7 +14,7 @@ import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.BleScanService
 
 /**
- * ★★★ 3.16.62：**无障碍保活**（参照 DriveLinkPro v1.4.1 的核心手段）。
+ * ★★★ 3.16.62：**无障碍保活**（成熟保活方案的核心手段）。
  *
  * ══════════════════════════════════════════════════════════════════════════
  * ── 为什么它能保活，而前台服务不行 ──
@@ -26,7 +26,7 @@ import com.qinl.car.pub.BleScanService
  *      低内存回收时基本排在最后。
  *   ③ **1×1 覆盖层**：`TYPE_ACCESSIBILITY_OVERLAY`(2032) 的窗口只要还挂着，
  *      系统就认为该进程"正在显示 UI"，进一步抬高优先级。
- *      这一条是 DriveLinkPro 里 `windowManager.addView(view, 1×1)` 的真正用途 ——
+ *      这一条是成熟保活方案里 `windowManager.addView(view, 1×1)` 的真正用途 ——
  *      **不是遮罩，是续命**。
  *
  * ══════════════════════════════════════════════════════════════════════════
@@ -34,12 +34,12 @@ import com.qinl.car.pub.BleScanService
  * ══════════════════════════════════════════════════════════════════════════
  *   `TYPE_ACCESSIBILITY_OVERLAY` 是**专供无障碍服务**的窗口类型，
  *   由无障碍框架授权，**不需要 SYSTEM_ALERT_WINDOW**。
- *   （DriveLinkPro 的 Manifest 里确实没有 SYSTEM_ALERT_WINDOW —— 用的就是这个 type。）
+ *   （成熟方案的 Manifest 里确实没有 SYSTEM_ALERT_WINDOW —— 用的就是这个 type。）
  *
  * ══════════════════════════════════════════════════════════════════════════
  * ── 为什么不伪装成 Google 的包名 ──
  * ══════════════════════════════════════════════════════════════════════════
- *   DriveLinkPro 把服务放在 `com.google.android.accessibility.selecttospeak` 包下，
+ *   有的保活实现把服务放在 `com.google.android.*` 形态的包名下，
  *   属于伪装成系统组件的典型恶意特征，且**对保活没有任何加成** ——
  *   起到作用的只有 `isAccessibilityTool="true"` + 覆盖层 + 系统重启。
  *   本类用自己包名，效果一样，也不会让应用市场/安全软件判成木马。

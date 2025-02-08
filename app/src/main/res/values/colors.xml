@@ -2,6 +2,15 @@
 <resources>
     <!-- 启动图标背景 -->
     <color name="ic_launcher_background">#0B1220</color>
+
+    <!-- ★★★ 3.26.83（用户 2026-11-27「冷启动先加载黑色主题再切白色」）：
+         Android 12+ 的启动画面（SplashScreen）底色。夜间档见 values-night/colors.xml。
+         为什么按系统深浅走而不是按 App 内的主题：启动画面由系统在**进程起来之前**绘制，
+         读的是 Manifest 里的静态主题，拿不到 App 里存的主题选择；而界面默认就是「跟随系统」，
+         所以按系统深浅取色是唯一能在默认口径下做到"启动画面 → 首帧"同色的方案。
+         浅色值与 styles.css 的浅色背景变量值相同（#F0F3F8），
+         夜间值与深色值相同（#080C14），与网页第一帧严格同色。 -->
+    <color name="app_splash_bg">#F0F3F8</color>
     <!-- ★ 3.20.64：三套可选桌面图标各自的 adaptive 背景色（与前景图底色对齐） -->
     <color name="ic_bg_white">#FFFFFF</color>
     <color name="ic_bg_black">#1B1B1D</color>
@@ -79,7 +88,7 @@
     <color name="w_ico_mag">#7C5CE0</color>         <!-- 磁力（解锁/上锁/抑制共用）：饱和紫，和走近解锁的靛紫拉开 -->
     <color name="w_ico_ac_off">#7A8B99</color>       <!-- 关闭空调：雪花+斜杠（灰，区别于彩色雪花） -->
     <!-- ★★★ 3.23.74：本机开关「关」态图标统一用这个灰 + 一条斜杠。
-         底图参照彩色版（同一形状 ⇒ 用户认得出是同一个功能），只换色加杠 ⇒ 一眼看出开/关。 -->
+         底图照抄彩色版（同一形状 ⇒ 用户认得出是同一个功能），只换色加杠 ⇒ 一眼看出开/关。 -->
     <color name="w_ico_sw_off">#8A98A8</color>
     <!-- 卡片左侧 5 枚车况的小图标（9dp 线条，固定色，不随昼夜换） -->
     <color name="w_ico_st_door">#3D6FA8</color>     <!-- 车门 -->

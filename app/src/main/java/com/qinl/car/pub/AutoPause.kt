@@ -104,159 +104,32 @@ object AutoPause {
             com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) -> "sched"
             com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) -> "charge"
             com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) -> "wifi"
-            tempParkReadOnly(ctx) -> "temp"
-            supAllReadOnly(ctx) -> "media"
             else -> ""
         }
     } catch (_: Throwable) { "" }
 
-    /**
-     * ★★★ 3.21.86：「临时下车」停采判据的**只读**版本（给 [stopReasonCode] 用）。
-     *  与 [tempParkMediaActive] 同源三条：勾了 + 没到期 + 媒体/通话蓝牙连着。
-     */
-    private fun tempParkReadOnly(ctx: Context): Boolean = try {
-        /* ★ 3.24.72：媒体抑制不再停采 ⇒ 这里恒 false。
-           保留函数是为了 [stopReasonCode] / [mediaPauseCond] 的调用点不动 ——
-           它们问「是不是媒体停采」，现在的正确答案永远是「不是」。 */
-        false
-    } catch (_: Throwable) { false }
+    /* ★ 3.26.70：媒体链路停采判据（tempParkMediaActive / mediaSupAllActive / 两套复核标记 / tempParkLog）整段删除。
+       采集恒跑，停采只剩 WiFi / 定时 / 充电 / 手动四条。 */
 
     /**
-     * ★★★ 3.21.86：「媒体抑制全选停采」的**只读**版本。
-     *  与 [mediaSupAllActive] 同源：未被空调豁免 + 全选且车机蓝牙连着 + 没到 30 分钟上限。
-     */
-    private fun supAllReadOnly(ctx: Context): Boolean = try {
-        /* ★ 3.24.72：全选也不再停采（与 [mediaSupAllActive] 同一条定案）⇒ 恒 false。 */
-        false
-    } catch (_: Throwable) { false }
-
-    /**
-     * ★★★ 3.21.80（用户 2026-11-09「媒体蓝牙抑制 上锁解锁全选 就停止采集 断开要能立马恢复
-     * 单选不停采集」）：**第五条停采判据** —— 媒体抑制「解锁+上锁」两颗全选时，
-     * 判定链没有决定要做 ⇒ 直接停采最省电。
+     * ★★★ 3.26.75（用户「WiFi 抑制要灵敏」连问三次）：
+     * **有没有开任何一条 WiFi 停采判据** —— 决定主循环要不要用 2 秒级自检。
      *
-     *   · **恢复路径（即时）**：ACL / profile 连接态广播 → MediaBtProbe 接收器 →
-     *     onLinkLost → [sync] → 本判据重算 → false ⇒ 立刻醒（3.21.80 修好了
-     *     「广播来了 sync 叫不到」的病根）。
-     *   · **单选不停采**：只选一颗时本判据恒 false，保持原语义（只拦那个方向）。
-     *   · **30 分钟安全阀**：链路状态广播可能被 ROM 吞 ⇒ 防止永久停采，
-     *     连续停满 30 分钟强制恢复；断开重连会重新计时（与临时下车同款但独立计时）。
+     * 为什么必须问这个：15 秒周期自检是"无系统事件时的唯一重判点"，
+     * 而 WiFi 信号是**渐变量** —— RSSI 从 -60 掉到 -85 时 ConnectivityManager
+     * 不一定发 `onCapabilitiesChanged`（它只在网络能力等级变化时才回调）。
+     * 所以"人走出覆盖区"这条路径最坏要等满 15 秒，加上 3 秒缓存 ≈ 18 秒。
+     * 开了 WiFi 判据时把自检压到 2 秒，最坏 ≈ 5 秒；没开就仍旧 15 秒，不白耗。
+     *
+     * 判定成本：两次 prefs 读取 + 一次场景 JSON 解析，2 秒一次可忽略。
      */
-    fun mediaSupAllActive(ctx: Context): Boolean = try {
-        /* ★★★ 3.24.72（用户 2026-11-21）：「媒体抑制 不抑制采样 只拦截指令」。
-           与 [tempParkMediaActive] 同一条定案 —— 全选（解锁+上锁）**也不停采**。
-           原来停采的理由是「判定链没有决定要做」，但实测车机蓝牙在几十米外仍连着，
-           停采等于把「人真的走远」这条唯一的证据源掐掉。现在采集恒跑，
-           抑制只在动作层（`BleScanService.autoActionInner`）拦指令。 */
-        false
+    fun wifiWatchOn(ctx: Context): Boolean = try {
+        val rt = com.qinl.car.pub.wui.BleRuntime
+        rt.bgWifiAny(ctx) ||
+            rt.bgWifiSsids(ctx).isNotBlank() ||
+            com.qinl.car.pub.BgScene.wifi(ctx).any { it.usable }
     } catch (_: Throwable) {
         false
-    }
-
-    /* ★ 3.23.40：KEY_SUPALL_EXPIRED 已删（取消 30 分钟上限）。KEY_SUPALL_SINCE 只作日志去重标记。 */
-    private const val KEY_SUPALL_SINCE = "auto_pause_supall_since"
-
-    private fun supAllHoldSince(ctx: Context): Long = try {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_SUPALL_SINCE, 0L)
-    } catch (_: Throwable) { 0L }
-
-    private fun setSupAllHoldSince(ctx: Context, v: Long) {
-        try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putLong(KEY_SUPALL_SINCE, v).apply()
-        } catch (_: Throwable) {}
-    }
-
-    /** 断开 / 取消全选 ⇒ 清掉「本次已记录」标记。 */
-    fun resetSupAllHold(ctx: Context) {
-        if (supAllHoldSince(ctx) != 0L) setSupAllHoldSince(ctx, 0L)
-    }
-
-    /**
-     * ★★★ 3.21.35：**第四条 —— 「临时下车」且媒体蓝牙还连着 ⇒ 停采。**
-     *
-     * ★★★ 3.21.87（用户 2026-11-10）：**「临时下车」开关已删除，合并进「媒体抑制 · 上锁」。**
-     *   用户原话：「把媒体抑制下面的上锁那个按钮当成临时下车不就好了吗？把临时下车这个按钮取消，
-     *   本来他俩就是一个功能。」
-     *
-     *   事实核对（改写前）：两条判据的连接条件完全一样（A2DP 或 HFP-开关），30 分钟安全阀也一样，
-     *   唯一差别只是「上锁」原来**不停采**。既然停采状态下判定链根本不跑，拦不拦锁车没有区别 ⇒
-     *   上锁本来就该等于临时下车。现在判据直接从 `suppressLock()` 取，不再读 `tempPark` 配置
-     *   （那个 key 保留只为兼容老数据，不再有 UI 入口）。
-     *
-     * 前提（车主实测确认，2026-11-05）：**车机一熄火，媒体蓝牙立马断开；**
-     * **不熄火则一直保持连接**。于是「媒体蓝牙连接态」就等价于「车辆是否通电」：
-     *
-     *   · 连着  ⇒ 车没熄火 ⇒ 人临时下车但还在车边 ⇒ 判定链这段时间**没有任何决定要做**
-     *            （不用判走近、也不用判走远）⇒ 停了不损失功能，反而避开了
-     *            「人蹲后备箱整理东西，RSSI 拖在阈值上下定」这类误动作；
-     *   · 断开  ⇒ 车已下电 ⇒ 本场景结束 ⇒ 断开广播当场把采集叫醒（见 [MediaBtProbe.onLinkLost]），
-     *            然后走原来的判定链（屋里走远 → 判定锁车；回来 → 正常解锁）。
-     *
-     * ⚠ 这不是「无条件停采」：没绑媒体蓝牙 / 媒体蓝牙没连 ⇒ 判据不成立，
-     *   一切照旧。这也是为什么它只能建立在「熄火即断」这个实测前提上。
-     */
-    fun tempParkMediaActive(ctx: Context): Boolean = try {
-        /* ★★★ 3.24.72（用户 2026-11-21，群「21宋plusdmi阵雨」现场）：
-           **媒体抑制只拦指令，不停采集。** 本函数恒 false，判据整体退役。
-
-           ## 用户原话
-             「在媒体抑制不抑制采样 只拦截指令 这个和临时下车无关。」
-
-           ## 为什么原来要停
-             3.21.87 把「临时下车」合并进「媒体抑制·上锁」，前提是
-             「车机一熄火媒体蓝牙立马断、不熄火则一直连着」⇒ 连着就等于车还通着电、
-             人还在车边、判定链没有决定要做。
-
-           ## 为什么这个前提在实车上不成立
-             群友现场（2026-11-21）：启动车辆时车机蓝牙连上，之后**人离开车、车机蓝牙仍连着**
-             ⇒ 本判据一直为 true ⇒ 采集全程停着。于是：
-               · 走远判定根本跑不起来（没有采样输入）
-               · 就算跑了，动作也会被 `BleScanService` 的「临时下车」闸拦下
-             用户看到的就是「下车没锁车、日志里只有启动那一条拦截」。
-             车机 BLE 的有效距离是几十米，不能用「链路还在」推断「人还在车边」。
-
-           ## 现在的口径
-             · 采集**永远不停**（采样 / 判定链照跑，才能及时发现真的走远）
-             · 「媒体抑制·上锁」只在**动作层**拦截（`BleScanService.autoActionInner` 那道闸）
-             · 代价是多耗一点电 —— 这是用户明确选择的取舍，不许再加回来。
-           ⚠ 保留函数签名：BleRuntime / WebBridge / BgRecheckReceiver 还在问「是不是媒体停采」，
-             恒 false 就是正确答案（现在永远不会因媒体停采）。 */
-        false
-    } catch (_: Throwable) {
-        false
-    }
-
-    /** ★ 3.24.72：已随 [tempParkMediaActive] 一并退役（媒体抑制不再停采）。
-     *   原「连着 ⇒ 停采」判据整段删除 —— 车机 BLE 在几十米外仍连着，
-     *   用链路存在推断「人在车边」是错的。仅保留 key 兼容与日志去重标记。 */
-
-    /* ★ 3.23.40：TP_HOLD_MAX_MS（30 分钟安全阀）已删，用户要求「取消30分钟限定时间」。
-       KEY_TP_SINCE 保留，只当「本次进入是否已记录」的标记（用来去重日志）。 */
-    private const val KEY_TP_SINCE = "auto_pause_tp_since"
-
-    private fun tpHoldSince(ctx: Context): Long = try {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_TP_SINCE, 0L)
-    } catch (_: Throwable) { 0L }
-
-    private fun setTpHoldSince(ctx: Context, v: Long) {
-        try {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putLong(KEY_TP_SINCE, v).apply()
-        } catch (_: Throwable) {}
-    }
-
-    /** 条件不再成立 ⇒ 清掉「本次已记录」标记，下次进入重新打一条日志。 */
-    fun resetTempParkHold(ctx: Context) {
-        if (tpHoldSince(ctx) != 0L) setTpHoldSince(ctx, 0L)
-    }
-
-    @Volatile private var lastTpLogAt = 0L
-    private fun tempParkLog(msg: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastTpLogAt < 60_000L) return
-        lastTpLogAt = now
-        try { AppLog.add(msg) } catch (_: Throwable) {}
     }
 
     private fun hadActive(ctx: Context): Boolean = try {
@@ -305,9 +178,6 @@ object AutoPause {
              * ⇒ 判据取**配置意图**（had），只补一种情况：该休眠但服务没在休眠（被杀 / 刚被拉起）。
              */
             if (want == had) {
-                /* ★ 3.24.46：停采期间持续刷新「是不是媒体在压着」——
-                   停采条件是个 OR，另一条先立起来、媒体后来才接上时不会走下面的 want 分支。 */
-                if (want && !pausedByMedia) pausedByMedia = mediaPauseCond(app)
                 if (want && !userOff && !com.qinl.car.pub.BleScanService.isIdleNow()) {
                     val now = System.currentTimeMillis()
                     if (now - lastRepairAt >= REPAIR_GAP_MS) {
@@ -320,8 +190,6 @@ object AutoPause {
             }
             putActive(app, want)
             if (want) {
-                // ★ 3.24.46：记下本次停采的「性质」（见 [pausedByMedia]）。只读判据，无副作用。
-                pausedByMedia = mediaPauseCond(app)
                 // ── 进入自动停采 ──
                 if (userOff) {
                     // 用户总开关也关着 ⇒ 服务真的停掉（用户 2026-10-28 定案「关直接停后台所有动作」）
@@ -334,6 +202,18 @@ object AutoPause {
                 }
                 scheduleResume(app, why)
                 scheduleWifiRecheck(app)
+                /* ★★★ 3.26.04：**WiFi 停采 = 锁车判定停摆，锁车不会再有第二次机会。**
+                   现场（diag-20261123-123703）：12:29:11~13 净化已越过锁车线、确认窗只攒了
+                   2~3 秒；12:29:13~50 进程被杀重启；12:29:55 WiFi -39dBm 连回来 ⇒ 停扫生效
+                   ⇒ 之后 5 分钟再没有任何锁车判定，云端查到 lock=0。
+                   而 WiFi 补锁只在 12:29:08「WiFi 刚连上」那一下跑过，当时蓝牙还连着就被劝退了。
+                   ⇒ 停采生效时补判一次（WifiRelock 内部：10 分钟冷却 + 先查云端 + 门箱熄火全过才补）。 */
+                try {
+                    if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(app)) {
+                        com.qinl.car.pub.WifiRelock.onEnterWifiPause(app)
+                    }
+                } catch (_: Throwable) {
+                }
                 // ★ 3.21.15：充电停采没有"到点"，插拔会发广播；但 ROM 可能吞掉广播 ⇒ 兜底复核
                 scheduleChargeRecheck(app)
                 try {
@@ -341,14 +221,7 @@ object AutoPause {
                         AppLog.add("停采原因：手机正在充电（已开「充电时停止采集」）")
                     }
                 } catch (_: Throwable) {}
-                // ★★★ 3.21.35：第四条停采——临时下车 + 媒体蓝牙连着。
-                try {
-                    if (tempParkMediaActive(app)) {
-                        AppLog.add("临时下车：媒体蓝牙连着 ⇒ 车未熄火，人就在车边 ⇒ 暂停采集（断开即恢复）")
-                    }
-                } catch (_: Throwable) {}
-                try { scheduleTempParkRecheck(app) } catch (_: Throwable) {}
-                // ★ 3.20.63：把"为什么停"写清楚（SSID / 信号值 / 门槛）。
+                /* ★ 3.26.70：媒体链路停采判据（临时下车 / 抑制全选）已删，不再排复核闹钟。 */                // ★ 3.20.63：把"为什么停"写清楚（SSID / 信号值 / 门槛）。
                 try {
                     if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(app)) {
                         val v = com.qinl.car.pub.wui.BleRuntime.wifiVerdict
@@ -359,16 +232,8 @@ object AutoPause {
                 try { MotionWake.arm(app) } catch (_: Throwable) {}
             } else {
                 // ── 解除 ──
-                /* ★ 3.24.46：这一次解除如果是「媒体连着」判据松开的（= 熄火把蓝牙断掉），
-                   记下时刻 —— BleScanService 用它把「熄火拉起的采集恢复」从恢复直通里摘出去。
-                   总开关关着时不记：那种情况服务根本没起，没有"恢复"可言。 */
-                if (pausedByMedia) {
-                    pausedByMedia = false
-                    if (!userOff) lastMediaPauseReleaseAt = System.currentTimeMillis()
-                }
                 cancelWifiRecheck(app)
                 cancelChargeRecheck(app)
-                cancelTempParkRecheck(app)
                 // ★ 3.20.68：停采结束，交回服务内 MotionGate（同一个传感器不挂两份监听）
                 try { MotionWake.disarm(app) } catch (_: Throwable) {}
                 if (!userOff) {
@@ -396,41 +261,6 @@ object AutoPause {
 
     @Volatile
     private var lastRepairAt: Long = 0L
-
-    /**
-     * ★★★ 3.24.46：**本次停采是不是「媒体蓝牙连着」这条判据立起来的**（"temp" / "media"）。
-     *
-     * 为什么需要这个标记：BleScanService 要判断「这次采集恢复是不是熄火拉起的」，
-     * 好关掉恢复直通。只看「最近 60 秒内有没有断开记录」不够 —— 迟到的 ACL 广播
-     * （深睡时排队几十秒甚至几分钟才投递）会把一次**跟断开无关**的恢复（WiFi 停采恢复 /
-     * 系统冻结后唤醒）也扣上「媒体断开」的帽子，于是人到车边、信号在线上方却不解锁，
-     * 正好打死 3.21.54 / 3.24.06 修的那两个现场。
-     *
-     * 只有「媒体连着」这条判据立起来的停采，解除时**必然**是车机蓝牙断了（熄火）——
-     * 也只有这种恢复，才该关掉恢复直通。
-     */
-    @Volatile private var pausedByMedia = false
-
-    /** 最近一次「媒体停采」解除的时刻（0 = 本次进程内没发生过）。 */
-    @Volatile var lastMediaPauseReleaseAt: Long = 0L
-        private set
-
-    /** [ms] 毫秒内是否有一次「媒体停采」刚被解除（= 熄火把采集叫醒）。 */
-    fun mediaPauseReleasedWithin(ms: Long): Boolean {
-        if (ms <= 0L) return false
-        val t = lastMediaPauseReleaseAt
-        return t > 0L && System.currentTimeMillis() - t <= ms
-    }
-
-    /**
-     * ★ 3.24.46：本次停采期间，「媒体连着」这条判据是否压着（只读，无副作用）。
-     * ⚠ `want == had` 早退分支也要刷新 —— 否则「先 WiFi 停采、上车后蓝牙连上、
-     *   开走时 WiFi 掉出覆盖」这条链上，停采从头到尾没离开过，`pausedByMedia`
-     *   就永远停在停采开始时那个 false，熄火时白白漏掉这一刀。
-     */
-    private fun mediaPauseCond(ctx: Context): Boolean = try {
-        tempParkReadOnly(ctx) || supAllReadOnly(ctx)
-    } catch (_: Throwable) { false }
 
     /**
      * 定时停扫 → 按「时段结束时刻」排恢复闹钟。
@@ -513,7 +343,7 @@ object AutoPause {
      *
      * 旧写法是 `PendingIntent.getForegroundService(BleScanService, AUTO_RECHECK)` ——
      * 每 5 分钟**把整个前台服务拉起来一次**：onCreate 全套（恢复接近状态、建通知渠道、
-     * 起扫描看门狗、连巴法云 MQTT、读凭据…）+ onStartCommand → 发现还在停扫 → stopSelf。
+     * 起扫描看门狗、读凭据…）+ onStartCommand → 发现还在停扫 → stopSelf。
      * 也就是说"停扫期间最耗电的恰恰是复核本身"：为了判断该不该停，先把整个 App 启动一遍。
      *
      * 现在改成**广播接收器 + 自适应退避**：
@@ -676,57 +506,6 @@ object AutoPause {
      *   2 分钟一次的 onReceive 只读一个 prefs + BatteryManager，开销可忽略。
      */
     const val CHARGE_RECHECK_MS = 2 * 60_000L
-
-    /**
-     * ★★★ 3.21.35：「临时下车停采」的保底复核周期。
-     *
-     * 正常情况下它永远不会被用到 —— 媒体蓝牙断开的广播会当场把采集叫醒。
-     * 它只管三种异常：
-     *   ① 广播被 ROM 吞掉 / 注册失败 ⇒ 没人叫醒；
-     *   ② 媒体 proxy 被系统回收 ⇒ 状态卡在「连着」；
-     *   ③ 用户忘了取消勾选、而车又没熄火（比如在车里睡觉）。
-     * 10 分钟一次 onReceive 只读两个 prefs + 一次 binder，成本可忽略。
-     */
-    const val TEMPPARK_RECHECK_MS = 10 * 60_000L
-    private const val TEMPPARK_RECHECK_REQ = 4523
-
-    fun scheduleTempParkRecheck(ctx: Context) {
-        try {
-            if (!tempParkMediaActive(ctx)) return
-            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val pi = tempParkRecheckPi(ctx) ?: return
-            val at = System.currentTimeMillis() + TEMPPARK_RECHECK_MS
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-                } else {
-                    am.set(AlarmManager.RTC_WAKEUP, at, pi)
-                }
-            } catch (_: SecurityException) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun cancelTempParkRecheck(ctx: Context) {
-        try {
-            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            tempParkRecheckPi(ctx)?.let { am.cancel(it) }
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun tempParkRecheckPi(ctx: Context): PendingIntent? = try {
-        val i = Intent(ctx, com.qinl.car.pub.BgRecheckReceiver::class.java)
-            .setAction(com.qinl.car.pub.BgRecheckReceiver.ACTION_RECHECK)
-        PendingIntent.getBroadcast(
-            ctx, TEMPPARK_RECHECK_REQ, i,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    } catch (_: Throwable) {
-        null
-    }
 
     fun scheduleChargeRecheck(ctx: Context) {
         try {

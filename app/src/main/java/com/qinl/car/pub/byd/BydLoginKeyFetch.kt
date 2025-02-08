@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 「登录直连蓝牙控车」—— **不扫码**，用登录会话走官方**只读**接口取物料，再纯本地落盘。
+ * 「登录直连蓝牙控车」—— **不扫码**，用登录会话走云端**只读**接口取物料，再纯本地落盘。
  *
  * ═══ 来源（2026-10-09 研究副本 `qinl-car-official-ble` 的实机结论，交接文档 §1~§5）═══
  *   · 目标成立：「不扫码 → 账号登录 → 走 legacy 链路 → 蓝牙控车」已完全跑通；
@@ -61,7 +61,7 @@ internal object BydLoginKeyFetch {
      * 每步完成即回调 [onStep]（界面据此把四步一条条点亮）；**任一步失败即中断**
      * （后一步都以前一步为前提），调用方据返回列表决定是否放行「退出登录」。
      *
-     * ⚠ 控制密码校验（官方 `verifyControlPassword`）技术上**需要 VIN** ——
+     * ⚠ 控制密码校验（`verifyControlPassword`）技术上**需要 VIN** ——
      *   第①步内部先静默取一次 VIN（幂等），第③步只是把它显式列出来。
      */
     suspend fun runLoginFlow(onStep: (LoginStep) -> Unit): List<LoginStep> {
@@ -86,12 +86,12 @@ internal object BydLoginKeyFetch {
             emit(1, "登录", false, "账户校验通过，但名下没取到车辆（未绑定 / 未激活车联网？）"); return out
         }
         // 远程控制密码（PIN）——只**探测状态并显示**，不阻断登录。
-        //   ★★★ 2026-10-11（用户实测「PIN 对却报密码错误」）：官方口径是
-        //     `commandPwd = md5Hex(pin)`（`BydCore.verifyControlPassword` BydCore）。
+        //   ★★★ 2026-10-11（用户实测「PIN 对却报密码错误」）：协议口径是
+        //     `commandPwd = md5Hex(pin)`（`BydCore.verifyControlPassword`）。
         //     之前这里把**明文 PIN** 直接塞进 inner 的 commandPwd（buildVerifyPinInner 原样 put），
         //     云端拿明文去比对已存 PIN ⇒ 必回 code=3「密码错误」——PIN 是对的也报错。
         //     现改为 [BydCar.commandPwd]（= md5Hex，与控车链路同源）。
-        //   ★「是否开启远程控制验证」：官方**没有**独立查询接口（autokey 全库仅 3 个
+        //   ★「是否开启远程控制验证」：没有独立查询接口（参考实现全库仅 3 个
         //     vehicleswitch 端点）——只能**送验一次**看云端回码：
         //       · 成功（code=0）      ⇒ 已开启，且 PIN 正确；
         //       · code=3             ⇒ 已开启，但云端认的 PIN 与我们发的 md5 不符（PIN 不对 / 剩余次数见 message）；
@@ -378,7 +378,7 @@ internal object BydLoginKeyFetch {
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, carOwnerPhone)
         }
 
-        // ★ ④ 车机 MAC —— 云端 `bluetoothMacAddress` 是**官方权威值**（老钥匙车同样返回，实测）。
+        // ★ ④ 车机 MAC —— 云端 `bluetoothMacAddress` 是**协议权威值**（老钥匙车同样返回，实测）。
         //   只在**本机还没绑**时才写：不覆盖用户手选 / 已核验过的绑定（守 3.14.164/169 铁律）。
         //   删掉扫码后，这里是新装用户**第一次拿到车机地址**的唯一自动来源。
         val boundMac = CredentialManager.normMac(macRaw)

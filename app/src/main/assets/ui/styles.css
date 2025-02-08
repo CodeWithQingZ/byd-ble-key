@@ -746,6 +746,11 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
    哪个模式」）：卡片标题右侧的**常驻「当前生效档」**文字 —— 弹窗一闪就没了，得有一直看得见的。
    （`.sec-inline` 本身已是 flex + space-between ⇒ 直接当第二个子元素即可右对齐。） */
 .sec-now{font-size:12px;font-weight:500;color:var(--accent);letter-spacing:.2px}
+/* ★★★ 3.25.08（用户「把 BLE5 还是 BLE3 显示到示波器右上角 MAC 前面，这样截图我就能明白」）：
+   右上角变成「BLE5 · AA:BB:CC:DD:EE:FF」，比原来长 7 个字符。
+   ⇒ 这一段**必须不折行**（折成两行截图里就看不全），标题那头允许省略号收缩。 */
+#page-ble .sec-inline > .sec-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#page-ble .sec-inline > .sec-now{white-space:nowrap;flex:0 0 auto;margin-left:8px}
 
 /* 全局按钮 */
 .btn{
@@ -2152,7 +2157,7 @@ html[data-theme="light"] .alarm-bar .ab-ack{background:rgba(211,47,47,.12);color
    既不遮住车辆卡片，又一直在视野里。 */
 .cloud-lost-bar{
   position:fixed;left:12px;right:12px;z-index:120;
-  bottom:calc(env(safe-area-inset-bottom, 0px) + 78px);
+  bottom:calc(var(--sab-safe) + 54px);
   display:flex;align-items:center;gap:10px;
   padding:11px 13px;border-radius:14px;
   background:linear-gradient(120deg, rgba(255,122,69,.96), rgba(226,72,40,.96));
@@ -2612,18 +2617,34 @@ body.ble-standby .ble-badge{opacity:.45;transform:scale(.92)}
 /* 1. 基础适配与版本号隐藏 */
 #appVer { display: none !important; }
 
+/* ══════════════════════════════════════════════════════════════
+   ★★★ 3.26.79（群友方案1）：**边到边下的安全区基准**
+   原生侧把真实系统栏高度写成 --sat/--sab（见 MainActivity.bindSafeAreaInsets）：
+     · env() 在 Android WebView 基本恒为 0，只能当"有就用"的第一优先；
+     · --sat/--sab 是原生日志量出来的真实值（px = dp）；
+     · 两个都拿不到才退回 36px / 29px 硬兜底（群里补丁实测可用）。
+   下面所有「顶栏 / 内容 / 报警条 / 底栏」的偏移都吃这两个变量，改一处全跟着走。
+   ══════════════════════════════════════════════════════════════ */
+:root{
+  --sat-safe: max(env(safe-area-inset-top, 0px), var(--sat, 36px));
+  --sab-safe: max(env(safe-area-inset-bottom, 0px), var(--sab, 29px));
+}
+
 /* ── 核心：将顶栏脱离文档流悬浮，以便下方内容滑动穿透到其背后 ── */
 .topbar {
   position: absolute !important;
   top: 0 !important;
   left: 0 !important;
   right: 0 !important;
-  z-index: 100 !important;
+  /* ★ 3.26.79：100 → 85 —— 弹层遮罩（.modal-mask z-index:90）必须能盖住顶栏，
+     否则弹窗打开时顶栏浮在遮罩上面，看着像没盖全。仍高于底栏（80）。 */
+  z-index: 85 !important;
   background: transparent !important;
   border-bottom: none !important;
   /* ★★★ 3.21.29：顶部留白从 max(52, safe+44) 收到 safe+10 —— 原文案自己写的
-     「加大顶部安全区兜底」在状态栏 40px 的机器上算出来是 84px，比状态栏本身还高出一倍多。 */
-  padding: calc(env(safe-area-inset-top, 0px) + 10px) 18px 8px !important; 
+     「加大顶部安全区兜底」在状态栏 40px 的机器上算出来是 84px，比状态栏本身还高出一倍多。
+     ★ 3.26.79：边到边之后网页顶到屏幕最上沿，留白必须等于**真实状态栏高度** + 6px 呼吸。 */
+  padding: calc(var(--sat-safe) + 6px) 18px 8px !important; 
   pointer-events: none; 
 }
 .topbar > * {
@@ -2633,17 +2654,20 @@ body.ble-standby .ble-badge{opacity:.45;transform:scale(.92)}
 /* ── 内容区增加顶部留白，防止初始加载时被顶栏盖住 ──
    ★★★ 3.21.29：原来写的是 `calc(max(52, safe+44) + 70)`，在状态栏 40px 的机器上 = 154px，
    顶栏底下空出一大块。现在顶栏收成 safe+10，内容只要「顶栏实际高度（safe+10+46+8）
-   + 8px 呼吸」即可 ⇒ safe + 72。比原来少了 80px 左右。 */
+   + 8px 呼吸」即可 ⇒ safe + 72。比原来少了 80px 左右。
+   ★ 3.26.79：基准改成 --sat-safe（+6 呼吸），内容 = 基准 + 68（6 + 46 + 8 + 8）。 */
 .content { 
-  padding-top: calc(env(safe-area-inset-top, 0px) + 72px) !important; 
-  padding-bottom: 96px !important; 
+  padding-top: calc(var(--sat-safe) + 68px) !important; 
+  /* 底栏是 position:fixed; bottom:--sab-safe，自高约 56px ⇒ 内容底部要留 sab+60，
+     三键导航（48px）时自动变宽，不会被底栏压住最后一行。 */
+  padding-bottom: calc(var(--sab-safe) + 60px) !important; 
   touch-action: pan-y !important; 
 }
 
 /* ── 兼容报警条：若有报警提示，推至顶栏下方，避免被遮挡 ── */
 .alarm-bar:not([hidden]) {
   /* ★★★ 3.21.29：跟随顶栏收紧（原 max(52, safe+44)+10 同样偏高）。 */
-  margin-top: calc(env(safe-area-inset-top, 0px) + 62px) !important;
+  margin-top: calc(var(--sat-safe) + 68px) !important;
   position: relative;
   z-index: 90;
 }
@@ -2701,7 +2725,9 @@ html[data-theme="dark"] .topbar::before {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   position: fixed;
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 24px);
+  /* ★ 3.26.79：边到边后底栏要自己避开导航栏 —— 手势条 24px / 三键导航 48px 都由
+     --sab-safe 给出；env() 有值时优先 env，两个都读不到才用 29px 兜底。 */
+  bottom: var(--sab-safe);
   left: 16px;
   right: 16px;
   border-radius: 999px;

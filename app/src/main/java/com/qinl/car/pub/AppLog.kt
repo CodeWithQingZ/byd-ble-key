@@ -114,6 +114,22 @@ object AppLog {
         override fun initialValue() = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
     }
 
+    /**
+     * ★★★ 3.26.83（用户 2026-11-27「冷启动太慢」）：
+     * 从**进程诞生**到此刻的毫秒数（含 Application 初始化 / WebView 创建 / 页面解析）。
+     *
+     * 日志时间戳只有秒，原来根本分不清「慢在原生初始化」还是「慢在网页」——
+     * 3.26.82 只量到 loadUrl→首帧 227ms，但那之前还有 Application 与 WebView 两段黑箱。
+     * 把 uptime 差值直接写进启动打点，下一份诊断包就能一眼看出时间花在哪一段。
+     * API 24+ 才有 Process.getStartUptimeMillis()，本包 minSdk 25，安全。
+     */
+    fun bootElapsedMs(): Long = try {
+        val s = android.os.Process.getStartUptimeMillis()
+        if (s > 0L) android.os.SystemClock.uptimeMillis() - s else 0L
+    } catch (_: Throwable) {
+        0L
+    }
+
     fun add(msg: String) {
         val ts = tsFormat.get().format(Date())
         var line = "[$ts] $msg"

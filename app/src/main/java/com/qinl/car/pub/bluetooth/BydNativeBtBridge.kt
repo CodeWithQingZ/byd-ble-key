@@ -36,7 +36,7 @@ object BydNativeBtBridge {
      *
      *   补齐项：3.14.38 新增 `FLASH_LIGHT`（getCtrlCodeFlashLight）——
      *   「只闪灯」此前因协议表里没有单独编码而被迫走云端（同一张表的 0x0a 是"闪灯鸣笛"），
-     *   而官方 so 一直都有这个函数（见 byd_jni_exports.txt #132），只是没被桥接进来。
+     *   而 native 层一直都有这个函数（见 JNI 导出表 #132），只是没被桥接进来。
      */
     fun getCommandCodes(): Map<String, Int> {
         if (!isLoaded) return emptyMap()
@@ -79,7 +79,7 @@ object BydNativeBtBridge {
     private var dumped = false
 
     /**
-     * ★★★ 3.16.74：把官方 so 的车控码表**打进日志**（每个进程只打一次）。
+     * ★★★ 3.16.74：把 native 车控码表**打进日志**（每个进程只打一次）。
      *
      * 起因（用户 2026-10-21：「解锁熄火上电都测试了啊，只有锁车不行」）：
      *   闪灯实测能行、码是 **0x16**；而 WebBridge 里硬编码的 `0x0a` 是协议导出表的「闪灯鸣笛」推断值。
@@ -95,7 +95,7 @@ object BydNativeBtBridge {
         }
         Log.i(TAG, "车控码表（$why）：$body")
         try {
-            com.qinl.car.pub.AppLog.add("[码表] 官方 so（$why）：$body")
+            com.qinl.car.pub.AppLog.add("[码表] native（$why）：$body")
         } catch (_: Throwable) {
         }
     }

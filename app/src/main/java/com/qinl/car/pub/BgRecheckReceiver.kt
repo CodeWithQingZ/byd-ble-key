@@ -11,7 +11,7 @@ import android.content.Intent
  * ══ 旧做法为什么费电 ══
  *   WiFi 停扫期间每 5 分钟一颗 `getForegroundService(BleScanService, AUTO_RECHECK)`：
  *   到点系统把**整个前台服务**拉起来一次 —— `onCreate` 要恢复接近状态、建通知渠道、
- *   起扫描看门狗、连巴法云 MQTT、初始化凭据、读一次服务创建计数…… `onStartCommand`
+ *   起扫描看门狗、初始化凭据、读一次服务创建计数…… `onStartCommand`
  *   里再发现"还在停扫" → `stopSelf()`。为了做一个"还该不该停"的布尔判断，
  *   先把整个 App 启动一遍。停扫本来是为了省电，结果复核自己成了耗电源头。
  *
@@ -60,36 +60,24 @@ class BgRecheckReceiver : BroadcastReceiver() {
             } catch (_: Throwable) {
                 false
             }
-            // ★★★ 3.21.35：第四条 —— 临时下车 + 媒体蓝牙还连着。
-            //   ⚠ 这里走的是缓存判据（mediaLinkedCached），不查 binder。
-            //     10 分钟一次的保底复核靠它才能便宜地重判。
-            val tempStop = try {
-                AutoPause.tempParkMediaActive(app)
-            } catch (_: Throwable) {
-                false
-            }
-
             // ★★★ 3.21.32：**当场算出"到底是哪一条在让它停"，日志与恢复原因共用这一个字符串。**
             //
             //   以前这条日志写的是 `BleRuntime.wifiVerdict` —— 那是 WiFi 的判定文案，
-            //   充电场景也参照。于是充电停采在日志里长得和 WiFi 停扫一模一样，
+            //   充电场景也照抄。于是充电停采在日志里长得和 WiFi 停扫一模一样，
             //   排查时会以为「是 WiFi 复查把它拉起来的」，其实是充电那条。这一句就是那个坑。
             val reason = when {
                 userOff -> "后台采集总开关关"
-                chargeStop && !wifiStop && !schedStop && !tempStop -> "手机正在充电"
-                tempStop && !chargeStop && !wifiStop && !schedStop ->
-                    "临时下车·媒体蓝牙连着"
+                chargeStop && !wifiStop && !schedStop -> "手机正在充电"
                 wifiStop && !chargeStop && !schedStop ->
                     "WiFi「${com.qinl.car.pub.wui.BleRuntime.wifiVerdict}」"
                 else -> buildString {
                     if (wifiStop) append("WiFi「${com.qinl.car.pub.wui.BleRuntime.wifiVerdict}」")
                     if (chargeStop) { if (isNotEmpty()) append(" + "); append("手机正在充电") }
                     if (schedStop) { if (isNotEmpty()) append(" + "); append("处于停扫时段") }
-                    if (tempStop) { if (isNotEmpty()) append(" + "); append("临时下车·媒体蓝牙连着") }
                 }.ifEmpty { "停采条件" }
             }
 
-            if (userOff || wifiStop || schedStop || chargeStop || tempStop) {
+            if (userOff || wifiStop || schedStop || chargeStop) {
                 // 仍该停：只排下一颗，不进服务
                 AutoPause.bumpRecheckStreak(app)
                 // ★★★ 3.21.32：**只排真正成立的那一颗；不成立的当场撤掉。**
@@ -102,7 +90,6 @@ class BgRecheckReceiver : BroadcastReceiver() {
                 //   · WiFi 与充电同时成立时，两颗闹钟各拉一次进程 —— 同一件事唤醒两次。
                 if (wifiStop && !userOff) AutoPause.scheduleWifiRecheck(app) else AutoPause.cancelWifiRecheck(app)
                 if (chargeStop) AutoPause.scheduleChargeRecheck(app) else AutoPause.cancelChargeRecheck(app)
-                if (tempStop) AutoPause.scheduleTempParkRecheck(app) else AutoPause.cancelTempParkRecheck(app)
                 // ★ 3.20.82：若「定时段还没结束」就触发了这颗复核（相邻 / 重叠时段，
                 //   上一时段到点时下一时段已经生效），重新排一颗定时恢复闹钟；
                 //   否则下一时段结束不会有任何东西来拉起后台，等于白停半天。
@@ -126,7 +113,6 @@ class BgRecheckReceiver : BroadcastReceiver() {
                 //   现场表现就是"已经恢复采集了，过一会儿又自己重启一下"。
                 AutoPause.cancelWifiRecheck(app)
                 AutoPause.cancelChargeRecheck(app)
-                AutoPause.cancelTempParkRecheck(app)
                 val last = AutoPause.pauseReason(app)
                 AppLog.add(
                     "停扫复核：条件已解除（上次是${if (last.isEmpty()) "未知" else "「$last」"}）→ 恢复后台采集"
