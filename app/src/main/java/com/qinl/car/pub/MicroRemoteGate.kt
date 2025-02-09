@@ -937,7 +937,7 @@ object MicroRemoteGate {
            「点亮后 45 秒内被掐 = 车机不接受 ⇒ 封 5 分钟」—— 明明是我们自己解完锁被车机掐的，
            却把下一轮微动也封掉。必须在核对之后、判定之前把它摘出来。 */
         if (lastFireAt > 0L && now - lastFireAt <= DEDUP_MS) {
-            lastNote = "断链 status=$status：这次按压已在 0x23 那一刻用蓝牙解过锁 → 只收尾，不重判、不封禁"
+            lastNote = "断链 status=$status：这次按压已在 0x23 那一刻用蓝牙处理过（方向见上一行）→ 只收尾，不重判、不封禁"
             AppLog.add("[微动·遥控] ✓ $lastNote（${now - lastFireAt}ms 前）")
             muteUntil = now + MUTE_AFTER_UNLOCK_MS
             if (armedBefore) {
@@ -1708,16 +1708,28 @@ object MicroRemoteGate {
     /* ══════════════════════════════════════════════════════════════════════
        ★★★ 3.26.39（用户 2026-11-24 口径）：**老钥匙微动方向状态机** —— 与 DK 分开。
 
-       老钥匙蓝牙链没有锁态真值（0x23 无锁字段 / 0x28 不回 / 0x32 无 so 帧函数 /
-       0x3D 没有——3.26.36~38 真车实证），lockedFresh() 在老钥匙上恒 null ⇒
-       3.26.30 的「锁位相反」永远走「按解锁兜底」⇒ 老钥匙微动锁不了车。
+       ## 3.26.96 修订：**能拿到 0x32 锁态的，先信真值，状态机退回兜底**
 
-       用户定的事件驱动状态机（不用锁态真值，用**事件序列**模拟方向）：
+       原判据（3.26.39）写的是「老钥匙蓝牙链没有锁态真值（0x23 无锁字段 / 0x28 不回 /
+       0x32 无 so 帧函数）」。这条在 3.26.36 之后已经不成立了 —— 老钥匙订阅改成 so 密封
+       的 0x23 + 0x28 + 0x32 + 0x36，0x32 的 p[2] 就是锁态（0x00 已上锁 / 0x0F 已解锁），
+       1~2Hz 连推；3.26.71 还加了按本车标定的映射（CabinCalib.mapLock）。
+
+       现场（QL-20261127-009 PLATE_1002，3.26.88）：熄火下车按把手，0x32 每一帧都是
+       `32 00 0F 0F 01 …`（已解锁），方向状态机却因为没有「车内→车外」的翻转沿
+       （连上时人已经下车、门已全关）停在默认值「解锁」⇒ 用户要锁车，App 发了 0x05
+       解锁。车机同一份 0x32 在 12:33:27 发 0x07 之后 8 秒就翻成 `32 00 00 0F …`（已上锁）
+       —— 真值不但有，而且准。
+
+       ⇒ 方向优先级改为：
+         ① 0x32 实时锁态（15 秒窗，覆盖一次断链重连）→ 取反当动作方向；
+         ② 拿不到（本车不推 0x32 / 超过 15 秒没帧）→ 退回 3.26.39 事件状态机。
+
+       事件状态机保留（它管的是「没有真值」的车型）：
          · 下次微动 = **锁车**：车内→车外 且 已熄火（人刚下车按把手是想锁车）
          · 下次微动 = **解锁**：信号断开 / 任意途径检测到门锁 / App 任一途径发出过锁车指令
-       蓝牙链上拿不到锁态真值（0x23 门字段是开合位图、0x24 门位不可用），只能用记账状态机，护栏对齐：
          · 默认解锁方向（缺省按「已锁→按把手解锁」的安全默认）
-         · DK 车完全不走本状态机（lockedFresh 有真值，保持 3.26.30 判法）。
+       DK 车不受影响（本来就走 lockedFresh 真值，保持 3.26.30 判法）。
        ══════════════════════════════════════════════════════════════════════ */
 
     const val DIR_UNLOCK: Int = 0
@@ -1759,10 +1771,33 @@ object MicroRemoteGate {
     }
 
     /**
+     * ★★★ 3.26.96：0x32 实时锁态（15 秒窗）。null = 本车不推 0x32 / 太久没帧。
+     *
+     * 为什么是 15 秒：微动按压的常态就是车机掐链，一次断链 + 重连实测 3~5 秒
+     * （QL-20261127-009 12:32:41 断 → 12:32:45 重连），5 秒窗会在按压那一刻刚好过期；
+     * 15 秒和 DK 侧 [CarStateGate.lockedFresh] 的绝对时效同口径。
+     * **只用 0x32，不掺云端 brief** —— 车机离线时云端是冻结快照（3.26.95 的教训）。
+     */
+    private fun legacyLiveLock(): Boolean? = try {
+        com.qinl.car.pub.CarStateGate.lockedLiveFresh(15_000L)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * 老钥匙：下一次微动要不要走「锁车」方向。
+     * 优先 0x32 真值取反；拿不到才退回事件状态机 [legacyDir]。
+     */
+    private fun legacyWantLock(): Boolean {
+        val live = legacyLiveLock()
+        return if (live != null) !live else (legacyDir == DIR_LOCK)
+    }
+
+    /**
      * 老钥匙微动的动作方向。DK 车不走这里（见 [pendingActionLockedNow]）。
      * @return "lock" / "unlock"
      */
-    private fun legacyPendingAction(): String = if (legacyDir == DIR_LOCK) "lock" else "unlock"
+    private fun legacyPendingAction(): String = if (legacyWantLock()) "lock" else "unlock"
 
     /**
      * 动作方向判定（老钥匙 / DK 分流）。
@@ -1771,7 +1806,9 @@ object MicroRemoteGate {
      */
     private fun pendingActionLockedNow(): Boolean? {
         return if (isLegacyCar()) {
-            legacyDir == DIR_LOCK
+            /* 语义提醒：老钥匙这里返回的是「要不要锁」，不是「车锁没锁」——
+               调用点的老钥匙分支按这个语义写文案。3.26.45 就是在这里被反写过一次。 */
+            legacyWantLock()
         } else {
             try { com.qinl.car.pub.CarStateGate.lockedFresh(15_000L) } catch (_: Throwable) { null }
         }
@@ -1842,7 +1879,11 @@ object MicroRemoteGate {
            锁车方向只登记前提，不翻状态。 */
         markNearProof(src, pendingAction == "unlock")
         lastActionWhy = if (isLegacyCar()) {
+            /* ★ 3.26.96：先看 0x32 真值有没有参与，日志里要能一眼分出是哪条判据。 */
+            val live = legacyLiveLock()
             when {
+                live == false -> "0x32 实时锁态=已解锁 → 发上锁 0x07（直锁，不走联动）"
+                live == true -> "0x32 实时锁态=已上锁 → 发解锁 0x05"
                 lockedNow == true -> "方向状态机=锁车（车内→车外 且 已熄火）→ 发上锁 0x07（直锁，不走联动）"
                 lockedNow == false -> "方向状态机=解锁（断链/检测到已锁/发过锁车指令）→ 发解锁 0x05"
                 else -> "方向状态机读不到 → 按解锁 0x05 兜底"
@@ -2005,7 +2046,11 @@ object MicroRemoteGate {
         bleRetryAt = 0L
         micro23Issued = true
         lastActionWhy = if (isLegacyCar()) {
+            /* ★ 3.26.96：与 [beginBleUnlock] 同一套判据/文案，别只改一处。 */
+            val live = legacyLiveLock()
             when {
+                live == false -> "0x32 实时锁态=已解锁 → 发上锁 0x07（直锁，不走联动）"
+                live == true -> "0x32 实时锁态=已上锁 → 发解锁 0x05"
                 lockedE == true -> "方向状态机=锁车（车内→车外 且 已熄火）→ 发上锁 0x07（直锁，不走联动）"
                 lockedE == false -> "方向状态机=解锁（断链/检测到已锁/发过锁车指令）→ 发解锁 0x05"
                 else -> "方向状态机读不到 → 按解锁 0x05 兜底"

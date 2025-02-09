@@ -76,8 +76,9 @@
     var v = $('dySave');
     if (v) v.addEventListener('click', function () {
       try { haptic('light'); } catch (e) {}
-      // 分享版已移除作者名片图（原 assets/ui/douyin-card.webp），这里直接给提示。
-      toast('分享版不含名片图，请自行替换 assets/ui 下的图片', 'warn');
+      var r = {};
+      try { r = json(call('saveAssetImage', 'douyin-card.webp'), {}) || {}; } catch (e) { r = {}; }
+      toast(r.msg || (r.ok ? '已保存到相册' : '保存失败'), r.ok ? 'ok' : 'warn');
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initDyCard);

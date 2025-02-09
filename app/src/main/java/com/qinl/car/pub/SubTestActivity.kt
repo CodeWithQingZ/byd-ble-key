@@ -826,7 +826,7 @@ class SubTestActivity : Activity() {
                 "gear", "档位 P / R / N / D",
                 CabinCalib.gearReady(),
                 when {
-                    !CabinCalib.gearReady() -> "没标定（可跳过，车外会自动改用熄火 / 关门计时）"
+                    !CabinCalib.gearReady() -> "没标定（可跳过）"
                     CabinCalib.gearRValue() >= 0 && CabinCalib.gearNValue() >= 0 -> "四个都认"
                     else -> "只认 P / D"
                 }
@@ -859,10 +859,18 @@ class SubTestActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(9), 0, dp(9))
             }
+            /* ★★★ 3.26.98（用户截图 2026-11-27 14:37）：**「档位 P / R / N / D」被挤成一字一行。**
+               根因：行是水平 LinearLayout，name 用 weight=1、status 是 WRAP_CONTENT。
+               LinearLayout 先把非权重子项按「想要多宽给多宽」量掉，第五项的
+               「没标定（可跳过，车外会自动改用熄火 / 关门计时）」一长，就把整行宽度吃光，
+               name 只剩 1 个字符宽 ⇒ 中文被裁成一条竖线、逐字换行。
+               修法：status 限宽 162dp / 最多 3 行，name 至少能拿到约 1/3 屏宽，
+               同时允许 name 折 2 行（360dp 窄屏下「档位 P / R / N / D」仍完整可读）。 */
             val name = TextView(this).apply {
                 text = item.name
                 setTextColor(Color.parseColor("#D7E1EE"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                maxLines = 2
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             val status = TextView(this).apply {
@@ -870,6 +878,8 @@ class SubTestActivity : Activity() {
                 setTextColor(Color.parseColor(if (item.ok) "#7CE38B" else "#8A94A6"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(dp(8), 0, dp(10), 0)
+                maxLines = 3
+                maxWidth = dp(148)
             }
             val btn = TextView(this).apply {
                 text = if (item.ok) "重做" else "标定"
@@ -885,6 +895,16 @@ class SubTestActivity : Activity() {
             row.addView(status)
             row.addView(btn)
             resultBox.addView(row)
+            /* ★ 3.26.98：档位没标定时的解释**单独占一行** —— 原来塞在状态列里，
+               28 个字把整行宽度吃光，左边的「档位 P / R / N / D」被挤成一字一行。 */
+            if (item.group == "gear" && !item.ok) {
+                resultBox.addView(TextView(this).apply {
+                    text = "不标也能用：车外判据会自动改用「熄火 + 关门计时」。"
+                    setTextColor(Color.parseColor("#6B7A90"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setPadding(dp(2), 0, 0, dp(4))
+                })
+            }
         }
     }
 

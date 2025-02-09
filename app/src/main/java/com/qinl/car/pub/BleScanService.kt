@@ -1566,6 +1566,20 @@ class BleScanService : Service() {
         const val AUTO_UNLOCK_AFTER_LOCK_MS: Long = 20_000L
 
         /**
+         * ★★★ 3.26.97（工单 QL-20261127-011「离开不锁车」）：**被「车辆启动状态拦截」
+         *   挡下的锁车，多久后重判一次**（见 [lockRetryAt] / [lockBlockedByEngine]）。
+         *
+         * 现场 14:23:38 远离判定成立 → autoAction 被熄火闸拦下；判定层却已把状态置 FAR、
+         * 窗口清空 ⇒ 14:26 熄火后也再没有任何路径能补锁（FAR 状态下断联判锁要求 NEAR、
+         * 60 秒兜底要求 != FAR、建窗同样要求 != FAR）。
+         *
+         * 10 秒：判定的空闲轮询是 200ms~3s，重判太密会刷日志和动作台账；
+         * 太慢则熄火后要干等。10 秒既不会重复下发（真下发过一次就有 20 秒硬限流兜着），
+         * 也能让「车一熄火就补锁」落在用户可感知的范围内。
+         */
+        const val LOCK_ENGINE_RETRY_MS: Long = 10_000L
+
+        /**
          * ★★★ 3.24.78：锁后冷静期「补判」的最长等待（见 [unlockRetryAt]）。
          *
          * 冷静期一过就补，但只认「人还在车边」（净化 ≥ 进入阈值且本帧平滑）；
@@ -5534,8 +5548,58 @@ class BleScanService : Service() {
     /** 3.21.59：上一次「因断联触发锁车」的时刻 —— 30 秒内不重复触发（冷却 60s 之外的第二道）。 */
     private var silentLockAt: Long = 0L
 
+    /**
+     * ★★★ 3.26.97（QL-20261127-011）：被「车辆启动状态拦截」挡下后的**重判闸**。
+     *
+     * 上一轮已被熄火闸挡下、而此刻车**还确认着着** ⇒ 本轮不再走一遍动作链
+     * （否则每 10 秒重复一条「自动锁车 → 已抑制：车辆处于启动状态」），
+     * 只把 [lockRetryAt] 往后推，日志 5 分钟一条。
+     *
+     * 车一熄火（或 15 秒内读不到启动态）⇒ 返回 false，立刻放回动作链重判 ——
+     * 这正是 [lockRetryAt] 要兑现的「熄火即补锁」。
+     *
+     * @return true = 本轮跳过（车还着着）；false = 可以放行。
+     */
+    private fun holdForEngineGuard(now: Long, what: String): Boolean {
+        if (!lockBlockedByEngine) return false
+        val running = try {
+            com.qinl.car.pub.wui.BleRuntime.engineRunningNow()
+        } catch (_: Throwable) { null }
+        if (running != true) return false
+        lockRetryAt = now + LOCK_ENGINE_RETRY_MS
+        if (now - lockEngineLogAt >= 300_000L) {
+            lockEngineLogAt = now
+            log("$what：车仍处于启动状态（「车辆启动状态拦截自动锁车」已开），" +
+                "保留远离证据、继续等熄火（熄火即补锁）")
+        }
+        return true
+    }
+
     /** ★ 3.22.06：断联判锁条件已满足、但因「状态不是 NEAR」被拦下时的日志节流（30s 一条）。 */
     private var breakSkipLogAt: Long = 0L
+
+    /**
+     * ★★★ 3.26.97（工单 QL-20261127-011「离开不锁车」）：
+     * **被「车辆启动状态拦截」挡下的这次锁车，最早什么时候重判。**
+     *
+     * 现场（11-27 14:23:38）：阈值/断联三条路都判出「远离」，`autoAction("lock")` 被
+     * 「车未熄火」挡下返回 false —— 但三条路**在调用之前**就把 `currentState` 置成了 FAR、
+     * 把确认窗清掉了。于是 14:26:26 云端已确认熄火、14:28:00 状态仍是 FAR、净化 -91、
+     * 再没有任何一条锁车路径能成立（断联判锁要求 NEAR，60 秒兜底要求 != FAR，
+     * 新建确认窗也要求 != FAR）⇒ 用户看到的就是「离开一直不锁车，只能远程锁」。
+     *
+     * 这颗开关的注释自己写着「车一熄火，这颗开关自动失效、回到正常判定」，
+     * 而判定层把这次「远离」一次性消费掉了，那句话根本没落地。
+     * ⇒ 被它挡下时**不消费证据**，保留确认窗/状态，[LOCK_ENGINE_RETRY_MS] 后再判一次。
+     */
+    private var lockRetryAt: Long = 0L
+
+    /** ★ 3.26.97：上一次 autoAction("lock") 的 false 是不是「车辆启动状态拦截」造成的（只认这一种）。 */
+    @Volatile
+    private var lockBlockedByEngine = false
+
+    /** ★ 3.26.97：「仍在等熄火」的日志节流（同一条原因 5 分钟一条，避免 10s 重判刷屏）。 */
+    private var lockEngineLogAt: Long = 0L
 
     /** 最近一次「真身命中的本车广播」时刻（onScanResult 写入，evaluateProximity 读）。 */
     @Volatile
@@ -7235,11 +7299,22 @@ class BleScanService : Service() {
                     "交给 60 秒失联兜底（要求末净化已越过远离线）")
             }
         }
-        if (breakHit && currentState == State.NEAR) {
-            silentLockAt = now
-            silentSinceAt = 0L
+        if (breakHit && currentState == State.NEAR && now >= lockRetryAt) {
+            if (holdForEngineGuard(now, "断联判锁仍未锁")) return
             val windowTxt = if (farSinceAt > 0L) "已建 ${(now - farSinceAt) / 1000}s" else "未建"
             val wasState = currentState
+            /* ★★★ 3.26.97（QL-20261127-011）：与阈值路径同一条口径 —— 先发动作，
+               真发起了才把状态推到 FAR / 清窗口。被熄火闸挡下时保留 NEAR 与确认窗，
+               10 秒后重判（否则熄火之后既不能重连判锁、也不能走 60 秒兜底）。 */
+            val dispatched = autoAction("lock")
+            if (!dispatched && lockBlockedByEngine) {
+                lockRetryAt = now + LOCK_ENGINE_RETRY_MS
+                log("断联判锁条件已成立（${windowTxt}），但车未熄火 → 本次不锁；" +
+                    "保留状态 NEAR，" + "${LOCK_ENGINE_RETRY_MS / 1000}s 后重判（熄火即补锁）")
+                return
+            }
+            silentLockAt = now
+            silentSinceAt = 0L
             farSinceAt = 0L
             farBaseJudged = null
             currentState = State.FAR
@@ -7254,7 +7329,7 @@ class BleScanService : Service() {
                autoAction 返回 false 表示被静默期 / 硬限流 / 车况门控 / 媒体抑制等门槛挡下，
                那一下既没发蓝牙也没发云端，波形上就不该留一条看起来像"锁过车"的竖线。
                时间戳仍用判定时刻 now，不随后续执行耗时而偏移。 */
-            if (autoAction("lock")) scopeAddTriggerIfEnabled(now, "lock")
+            if (dispatched) scopeAddTriggerIfEnabled(now, "lock")
             return
         }
         // ★★★ 3.16.28 常连模式：失联基准 hitAt 见上方定义（广播/连接两源头取最新）。
@@ -7309,7 +7384,18 @@ class BleScanService : Service() {
                     refreshNotification(force = true)
                     pushState()
                 }
-                if (crossedFarLine && nearPreOkLost) {
+                if (crossedFarLine && nearPreOkLost && now >= lockRetryAt) {
+                    if (holdForEngineGuard(now, "失联兜底仍未锁")) return
+                    /* ★★★ 3.26.97（QL-20261127-011）：同上 —— 先发动作，真发起了才消费证据。
+                       被熄火闸挡下时**不清净化链**（清了下次连末值都没得比），保留状态重判。 */
+                    val dispatched = autoAction("lock")
+                    if (!dispatched && lockBlockedByEngine) {
+                        lockRetryAt = now + LOCK_ENGINE_RETRY_MS
+                        log("失联兜底条件已成立（末净化 ${lastPurified}dBm ≤ 远离线 $exitThreshold），" +
+                            "但车未熄火 → 本次不锁；保留判定样本，" +
+                            "${LOCK_ENGINE_RETRY_MS / 1000}s 后重判（熄火即补锁）")
+                        return
+                    }
                     currentState = State.FAR
                     farSinceAt = 0L
                     proximityState = "远离"
@@ -7324,7 +7410,7 @@ class BleScanService : Service() {
                     refreshNotification(force = true)
                     pushState()
                     // ★ 3.24.70：真的发起了才打标（未执行不画，见上一条注释）
-                    if (autoAction("lock")) scopeAddTriggerIfEnabled(now, "lock")
+                    if (dispatched) scopeAddTriggerIfEnabled(now, "lock")
                     return
                 }
                 // 未越过远离线 ⇒ 只打日志（30s 一次，别刷屏），继续往下走正常判定
@@ -8043,7 +8129,22 @@ class BleScanService : Service() {
                0 应该解释成「用最短的合理窗口」，不是「不需要确认」。
                1.5 秒 ≈ 连接态 1~2 个读数，足够让"方向闸"看到第二个点；广播态远小于帧间隔，不增加延迟。 */
             val farNeedMs = maxOf(FAR_CONFIRM_MS, FAR_CONFIRM_FLOOR_MS)
-            if (heldMs >= farNeedMs) {
+            if (heldMs >= farNeedMs && now >= lockRetryAt) {
+                if (holdForEngineGuard(now, "远离确认仍未锁")) return
+                /* ★★★ 3.26.97（QL-20261127-011）：**先发动作，真发起了才消费这次「远离」**。
+                   原来先置 FAR、清确认窗，再调 autoAction —— 被「车辆启动状态拦截」挡下
+                   （11-27 14:23:38 现场：0x23=3 + 0x36=3 + 0x32=3，车未熄火）时，
+                   这次远离已经被吃掉：之后熄火（14:26:26 云端已确认）也再没有任何路径能补锁。
+                   现在只有「熄火闸」这一种挡下会保留证据并 10 秒后重判；
+                   其它闸（限流 / 跳变冷却 / 车况门控…）维持旧行为，避免语义变化。 */
+                val dispatched = autoAction("lock")
+                if (!dispatched && lockBlockedByEngine) {
+                    lockRetryAt = now + LOCK_ENGINE_RETRY_MS
+                    log("远离已确认（净化 $judged ≤ $exitThreshold 已持续 ${heldMs / 1000}s），" +
+                        "但车未熄火 → 本次不锁；**保留确认窗**，" +
+                        "${LOCK_ENGINE_RETRY_MS / 1000}s 后重判（熄火即补锁）")
+                    return
+                }
                 currentState = State.FAR
                 proximityState = "远离"
                 log(">>> 远离（源=$srcTag 平滑进入远侧 $exitThreshold → 净化 $judged" +
@@ -8058,8 +8159,10 @@ class BleScanService : Service() {
                 refreshNotification(force = true)
                 pushState()
                 // ★ 3.24.70：真的发起了才打标（未执行不画）
-                if (autoAction("lock")) scopeAddTriggerIfEnabled(now, "lock")
+                if (dispatched) scopeAddTriggerIfEnabled(now, "lock")
                 return
+            } else if (heldMs >= farNeedMs) {
+                /* 3.26.97：被熄火闸挡下后的等待期 —— 不重复打「确认中」，也不重复调动作。 */
             } else if (now - farConfirmLogAt >= 2000L) {
                 farConfirmLogAt = now
                 log("远离确认中：净化=$judged ≤ $exitThreshold 已持续 ${heldMs / 1000}s" +
@@ -9217,6 +9320,9 @@ class BleScanService : Service() {
      *   挡回去的那些，不占窗口，免得"该解的时候被自己的限流挡住"。
      */
     private fun autoAction(action: String, fromMicro: Boolean = false, fromMag: Boolean = false, fromGesture: Boolean = false): Boolean {
+        /* ★ 3.26.97（QL-20261127-011）：每次重新判定「这次 false 是不是熄火闸造成的」，
+           避免上一轮的值串到别的闸（限流 / 跳变冷却 / 车况门控）头上。 */
+        lockBlockedByEngine = false
         val autoPath = !fromMicro && !fromMag && !fromGesture
         if (!autoPath) {
             return autoActionInner(action, fromMicro, fromMag, fromGesture)
@@ -9500,6 +9606,9 @@ class BleScanService : Service() {
                         (if (why.isBlank()) "" else "（$why）") + "（熄火后自动恢复）→ 本次不执行")
                     logAutoSkipped(action, "engineon",
                         "「车辆启动状态拦截自动锁车」已开，车未熄火 —— 不自动锁车")
+                    /* ★ 3.26.97（QL-20261127-011）：让判定层知道「这次是该重判的挡下」，
+                       而不是「已经被消费掉的远离」—— 见 [lockRetryAt]。 */
+                    lockBlockedByEngine = true
                     return false
                 }
                 /* ★ 3.26.61（QL-20261125-007）：**判不出也要留一行**。
