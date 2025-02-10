@@ -200,19 +200,14 @@ object WidgetCfg {
         //   （同一份 BleRuntime prefs），在卡片上也能直接翻，不用进 App。
         BtnDef("near_unlock_toggle", "走近解锁", R.drawable.ic_w_near, Kind.TOGGLE, "near_unlock_toggle",
             R.drawable.ic_w_near_off),
-        // ★★★ 3.23.10（用户 2026-11-13）：「磁力上锁这个标签删除 代码也删除」
-        //   ⇒ 当时桌面卡片这一格整条移除（开关本身在 App 「抑制」页里），
-        //   动作 id "temp_park_toggle" 保留在 CarActionRunner 里做兼容提示。
+        // ★★★ 3.24.02（用户 2026-11-16）：「临时下车的开关做到桌面卡片，点击开启就保持 10 分钟；
+        //   如果已经是手动开启状态，显示关闭按钮，点击后关闭」。
         //
-        // ★★★ 3.24.02（用户 2026-11-16）：「磁力临时下车的开关做到桌面卡片，点击开启就保持 10 分钟，
-        //   取消原则和磁力触碰一样；如果已经是手动开启或此磁力开启状态，显示关闭按钮，点击后关闭」。
-        //
-        //   ⇒ 这一格**重新回到卡片**，但换了动作名（`temp_away_toggle`），
+        //   ⇒ 这一格**重新回到卡片**，动作名用 `temp_away_toggle`，
         //     与老的空壳 `temp_park_toggle` 彻底分开：老配置点下去仍是「已移除」提示，
         //     新配置点下去是真正的临停开关，不会互相干扰。
         //   ⇒ 文案/图标随状态翻转：窗口内 → 「关闭」+ 带圈图标（点了就取消）。
-        //     判断依据是 [com.qinl.car.pub.InCarProbe.tempAwayActive]，
-        //     磁力触发与手动开启**共用同一个窗口**，所以磁力碰出来的也显示「关闭」。
+        //     判断依据是 [com.qinl.car.pub.InCarProbe.tempAwayActive]。
         BtnDef("temp_park", "临时下车", R.drawable.ic_w_temp, Kind.TOGGLE, "temp_away_toggle",
             R.drawable.ic_w_temp_close),
         // ★ 客户需求（2026-10-29）：「智能上电加卡片里」—— 翻「拉门自动上电」开关（不是发 0x02）。
@@ -235,11 +230,10 @@ object WidgetCfg {
 
            · **车窗透气**（`air_vent`）—— 降下缝隙通风，云端有这条命令（WatchCloud / BydCar
              都映射到 DOWNWINDOW），卡片白名单里却一直没有它；
-           · **磁力解锁 / 磁力上锁**（`mag_unlock_toggle` / `mag_lock_toggle`）—— 磁力页那两颗
-             触发开关，纯本机 prefs，进 `TOGGLE_ROUTE` 就能在卡片上直接翻；
            · **充电暂停** —— BleRuntime.setChargePauseOn，同样是本机开关；
-           · **蓝牙抑制两颗**（不解锁 / 不锁车）+ **磁力抑制两颗** —— 抑制页的四颗，
+           · **蓝牙抑制两颗**（不解锁 / 不锁车）—— 抑制页那两颗，
              以前只敢放在 App 里，其实都是"翻一个 prefs 值"的开关，卡片上一样安全。
+           （3.26.99：解锁抑制 / 上锁抑制 / 磁力相关四格整体删除，卡片只留上面这些。）
 
            ⚠ 名字都压到 5 个字以内：卡片按钮是 4 列等分（≈74dp/列），
              8.5sp 下大概只放得下 5~6 个汉字，超了就被 ellipsize 截成「不自动解…」。
@@ -248,10 +242,6 @@ object WidgetCfg {
              其余 7 项都是**本机开关**，点一下只翻 prefs，不发任何控车指令。 */
         /* ★ 3.24.13：`air_vent` 已并进上面的 smart_window（车窗关着 / 未上报时点它就是透气），
            不再单独出现在可选列表里 —— 两颗同时留着，卡片上又是一对撞脸键。 */
-        BtnDef("mag_u", "磁力解锁", R.drawable.ic_w_mag_u, Kind.TOGGLE, "mag_unlock_toggle",
-            R.drawable.ic_w_mag_u_off),
-        BtnDef("mag_l", "磁力上锁", R.drawable.ic_w_mag_l, Kind.TOGGLE, "mag_lock_toggle",
-            R.drawable.ic_w_mag_l_off),
         BtnDef("charge_pause", "充电停采", R.drawable.ic_w_charge_pause, Kind.TOGGLE, "charge_pause_toggle",
             R.drawable.ic_w_charge_pause_off),
         /* ★★★ 3.24.80（用户 2026-11-21「不自动锁车你链接错了，应该说的是离开自动锁车这个按钮」）：
@@ -262,10 +252,6 @@ object WidgetCfg {
            原「蓝牙连着不锁车」仍在 App「抑制」页有入口（媒体抑制·上锁），功能没丢。 */
         BtnDef("sup_lock", "离开自动锁车", R.drawable.ic_w_bt_sup_l, Kind.TOGGLE, "far_lock_toggle",
             R.drawable.ic_w_bt_sup_l_off),
-        BtnDef("supmag_u", "磁力不解锁", R.drawable.ic_w_mag_sup_u, Kind.TOGGLE, "supmag_unlock_toggle",
-            R.drawable.ic_w_mag_sup_u_off),
-        BtnDef("supmag_l", "磁力不上锁", R.drawable.ic_w_mag_sup_l, Kind.TOGGLE, "supmag_lock_toggle",
-            R.drawable.ic_w_mag_sup_l_off),
 
         /* ══════════════════ ★★★ 3.24.22：固定方向档（单项功能）══════════════════
 
@@ -381,15 +367,13 @@ object WidgetCfg {
      *
      * 长度约束：卡片 4 列等分（≈74dp），8.5sp 下只放得下 5~6 个汉字，超了被 ellipsize。
      *
-     * ⚠ 抑制类（sup_* / supmag_*）故意维持功能名：它们的语义是「永久关闭某条自动化」，
+     * ⚠ 抑制类（sup_*）故意维持功能名：它们的语义是「永久关闭某条自动化」，
      *   写成「开不解锁 / 关不解锁」双重否定，用户更晕；图标翻面已经足够表达状态。
      */
     fun toggleActLabelOf(cmd: String, swOn: Boolean): String = when (cmd) {
         "bg_toggle" -> if (swOn) "暂停采集" else "开始采集"
         "near_unlock_toggle" -> if (swOn) "关走近解锁" else "开走近解锁"
         "door_start_toggle" -> if (swOn) "关拉门上电" else "开拉门上电"
-        "mag_unlock_toggle" -> if (swOn) "关磁力解锁" else "开磁力解锁"
-        "mag_lock_toggle" -> if (swOn) "关磁力上锁" else "开磁力上锁"
         // 这一项的开关名是「充电停采」：开 = 手机充电时停掉整条采集栈，点它 = 恢复采集。
         // ★ 3.24.77：原文案「暂停充电 / 继续充电」被用户读成「给车充电暂停」，改成采集口径。
         "charge_pause_toggle" -> if (swOn) "恢复采集" else "充电停采"

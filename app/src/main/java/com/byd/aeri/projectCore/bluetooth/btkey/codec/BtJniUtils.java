@@ -32,15 +32,15 @@ public class BtJniUtils {
     public static native int getCtrlVehicleStalling();
 
     // ══════════════════════════════════════════════════════════════════════
-    // ★★★ 3.24.90：遥控行驶 —— 只补桥接微动解锁要用的两个码。
+    // ★★★ 3.24.90：遥控行驶 —— 补桥接遥控通道要用的两个码。
     //
     //   同目录 `libJniBtLib.so` 与测试台那份 **md5 完全一致**
     //   （4557131f60c59ca2ca901f3111279e1e，680160 B），测试台已实机跑通这两个符号，
     //   所以这里只是把 Java 侧声明补齐，不是猜签名。
     //
-    //   用途见 com.qinl.car.pub.MicroRemoteGate：
+    //   用途：
     //     · 左转 0x10 —— 点亮遥控通道（单发一次车不动，遥控行驶要按住才走）
-    //     · 退出通道 0x43 —— 微动解锁完成后收尾
+    //     · 退出通道 0x43 —— 遥控通道使用完毕后收尾
     // ══════════════════════════════════════════════════════════════════════
     public static native int getCtrlCodeAutoTurnLeft();
     public static native int getCtrlCodeTcpExit();
@@ -379,13 +379,13 @@ public class BtJniUtils {
     public static native byte[] createCtrlCmdFrameLocal(byte cmdCode);
 
     // ══════════════════════════════════════════════════════════════════════
-    // ★★★ 3.26.07：**状态帧订阅 + 微动应答帧** —— 车况实时反馈的根
+    // ★★★ 3.26.07：**状态帧订阅** —— 车况实时反馈的根
     //
     //   为什么要这套：0x3D 车况帧是「状态变化触发」的（14:12:40 熄火推一批、
     //   14:25:10 锁车推一批，中间 12.5 分钟一条没有），靠它做判据必然「罚站」。
     //   真正的实时源是这两条**订阅帧**，认证完成后主动下发，车机按 interval 连推：
-    //     · 0x23 主状态帧   AutoStates       7 字段（档位/启动态/门/微动/是否允许遥控行驶）
-    //     · 0x28 辅助状态A  NTAutoTcpStates 14 字段（档位/启动态/门/微动/tcp 通道态）
+    //     · 0x23 主状态帧   AutoStates       7 字段（档位/启动态/门/小开关/是否允许遥控行驶）
+    //     · 0x28 辅助状态A  NTAutoTcpStates 14 字段（档位/启动态/门/小开关/tcp 通道态）
     //   订阅节拍按 800ms 起、12s / 45s / 150s 逐轮续订。
     //
     //   签名按 native 注册的真实签名逐字确认，
@@ -441,19 +441,5 @@ public class BtJniUtils {
 
     /** 多帧合并请求码（0x28 长帧被拆包时车机先发这个）。 */
     public static native byte getBtResponseMultiFrameReq();
-
-    // ── 微动：「回授权应答帧让车端自己开门」这条路 ─────────────────────
-    //   可信来源一按下就回这一帧（判据恒真），
-    //   车端收到即开门 —— **不需要点亮遥控通道、不需要任何车况判据**。
-    //   ⚠ 这条路只负责「让车端开门」；手机侧要不要跟着发解锁，是另一条独立的链。
-
-    /** 微动授权应答帧（12B）。第 1 参 = 标准按下值，第 2 参 = 1。 */
-    public static native byte[] createMicroSwitchResponseFrame(byte pressed, byte type);
-
-    /** 「按下」的标准值，用来区分真实按下与非标准取值（滚动码/雷达）。 */
-    public static native byte getSmallSwitchPressed();
-
-    /** 微动事件帧的类型码（0x25；判为误报后丢弃，只用于识别）。 */
-    public static native byte getBtResponseTypeMicroSwitch();
 
 }

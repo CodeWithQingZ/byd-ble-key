@@ -8,16 +8,16 @@ import java.util.UUID
 /**
  * 比亚迪云 **业务层**：控车 + 车况 + 空调状态。
  *
- * 照抄服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
+ * 参照服务器上真正跑的那份 `qinl-srv/byd_service.py`（1011 行），
  * 不是 2026-09-13 的旧稿 —— 两者在 `off` / 唤醒 / timeSpan 默认值上**不一致**，
  * 差异与取舍记录在 `byd_kotlin/移植蓝图.md` §4.2.1。
  *
  * ★ 本文件只做「拼报文 + 编排时序」，加密与传输全在 [BydCloud]。
- * ★ 每个 inner 的字段顺序都是**逐字照抄**的：字节序一变签名就错。
+ * ★ 每个 inner 的字段顺序都是**逐条参照**的：字节序一变签名就错。
  */
 internal object BydCar {
 
-    // ── 动作表（`byd_service.py:94`，逐字照抄）─────────────────────────
+    // ── 动作表（`byd_service.py:94`，逐条参照）─────────────────────────
     private val CMDS: Map<String, Pair<String, String?>> = mapOf(
         "lock" to ("LOCKDOOR" to "1005"),
         "unlock" to ("OPENDOOR" to "1006"),
@@ -28,7 +28,7 @@ internal object BydCar {
         "find" to ("FINDCAR" to "1007"),
         "windows" to ("CLOSEWINDOW" to "1026"),
         // ★★★ 3.16.30 修复：车窗透气（DOWNWINDOW）。
-        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud 实现），
+        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt），
         //   账户直连的 BydCar.CMDS 一直漏收 ⇒ 账号模式点「车窗透气」必抛
         //   `unknown_cmd 未知指令：air_vent`（3.16.29 全量日志里 100% 复现，非偶发）。
         //   动作名与 watch 域一致，云端不带 functionNo。
@@ -223,7 +223,7 @@ internal object BydCar {
         if (raw.isEmpty()) return null
         // ★★★ 3.14.184：**全角 → 半角归一化**。
         //   2026-10-08 查证：有用户「官方 App 同一 PIN 能过、我们回 code=16 操作密码错误」。
-        //   协议层已逐字对拍官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
+        //   协议层已逐条比对官方（md5 大写 / 端点 / inner 键 / outer 键序 / identifierType 规则
         //   / trim 口径），没有任何差异 ⇒ 差异只可能在**用户实际输入的字符**上。
         //   最典型的一类：中文输入法在密码框里把数字打成**全角**（１２３４５６，U+FF11…）——
         //   肉眼看上去一模一样，但 md5 完全不同 ⇒ 云端永远判"密码错误"，
@@ -312,7 +312,7 @@ internal object BydCar {
      *        （`ac_final.py`）补了这三个，实证不但没解决循环，还让整包更容易被拒。
      *     ③ **温度 scale = ℃ - 16**（这个原本就对）。合法区间 **17–33℃** ——
      *        3.21.93 曾按旧注释改成 16–30，与协议常量
-     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud）冲突，
+     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt）冲突，
      *        且用户 3.21.87 明确要求过 17–33。3.21.96 统一回 17–33，
      *        三个地方（前端滑条 / Params.from / 这里）不再各说各话。
      */
@@ -1057,7 +1057,7 @@ internal object BydCar {
         //       → 【直接】→ remoteControl 也回 240（`/control/rc/remoteControl`）
         //   而全库 `remoteAwakeRequest` 请求计数 = **0** —— 闪灯 `flash` 不在旧白名单里，
         //   我们**从来没发过唤醒**就直奔 remoteControl。这是目前查出的**唯一**一处
-        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐字对拍一致）。
+        //   我方与官方在控车链路上的行为差异（协议字段/header/常量已逐条比对一致）。
         //
         //   ⚠ 唤醒失败**不阻塞**后续指令（[awake] 内部 try/catch 吞掉，照官方 `onAwakeError` 语义）。
         out["awake"] = awake(http, config, session, vin, serialProvider(), nowMs, randomHex)

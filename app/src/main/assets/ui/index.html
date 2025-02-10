@@ -831,18 +831,11 @@
                  连接格的问号留在「已直连」右侧（点开仍是状态解释），不单独占一行。 -->
           <div class="scope-live-item"><span class="scope-live-hd"><span class="scope-live-v" id="scopeConn">--</span><span class="qmark" id="qConn">?</span></span></div>
 
-          <!-- ★★★ 3.23.24（用户 2026-11-13）：「使用磁力的时候，信号只显示这里数值没有左对齐，
-               数值和单位之间空出来一点，然后单位也左对齐。当用户没有选择磁力的时候，
-               跟之前的版本单纯显示蓝牙信号值一模一样，单独显示，还是以前那种」
-               ⇒ 两种形态彻底分开，不是一套排版硬改字号：
-                 · 磁力关：**旧版原样**——「信号」在上、`-50 dBm` 在下，整格居中，16px；
-                 · 磁力开：3 列 × 2 行的网格（标签 / 数值 / 单位），两行共享列宽
-                   ⇒ 数值左对齐、单位左对齐、数值与单位之间留 5px。
-                 值+单位用 .sig-v-wrap 包着：磁力关时它是一行（值 大 + 单位 小），
-                 磁力开时 `display:contents` 炸开，六件直接参与网格对齐。 -->
+          <!-- ★★★ 3.23.24（用户 2026-11-13）：「单纯显示蓝牙信号值，单独显示，还是以前那种」
+               ⇒ 单行居中：数值 16px + 单位 11px，值+单位用 .sig-v-wrap 包成一行。
+               （3.26.99：磁力两行网格那套随磁力功能删除。） -->
           <div class="scope-live-item" id="scopeSigCell">
             <span class="sig-v-wrap"><span class="sig-v accent" id="scopeRssi">--</span><span class="sig-u" id="scopeRssiU">dBm</span></span>
-            <span class="sig-v-wrap sig-mag"><span class="sig-v" id="scopeMag">--</span><span class="sig-u" id="scopeMagU">μT</span></span>
           </div>
 
           <div class="scope-live-item"><span class="scope-live-v" id="scopeState">--</span></div>
@@ -871,8 +864,9 @@
         <button class="ble-tab" data-tab="far">离开</button>
         <button class="ble-tab" data-tab="misc">抑制</button>
         <!-- ★★★ 3.23.16（用户 2026-11-13）：「6 个标签做成统一的都是两个字」
-             ⇒ 波形 / 走近 / 离开 / 抑制 / 磁力 / 信标。 -->
-        <button class="ble-tab" data-tab="mag">磁力</button>
+             ⇒ 波形 / 走近 / 离开 / 抑制 / 临停 / 信标。
+             ★ 3.26.99：原「磁力」页改名「临停」（磁力功能整体删除，只留临时下车）。 -->
+        <button class="ble-tab" data-tab="park">临停</button>
         <button class="ble-tab" data-tab="bcn">信标</button>
       </div>
 
@@ -942,10 +936,10 @@
 
               <div class="hint">进入阈值 = 自动解锁的信号门槛（默认 -70）；离开阈值 = 自动锁车的门槛（默认 -80，比进入低 10dB 防抖）。也可直接在波形上长按<B>绿线 / 橙线</B>拖动设定。</div>
 
-              <!-- ★★★ 3.23.13（用户 2026-11-13）：「磁力阈值标定这个玩意现在有什么用？
+              <!-- ★★★ 3.23.13（用户 2026-11-13）：「阈值标定这个玩意现在有什么用？
                    你为什么要在我的信号调节栏放个这玩意儿？」
                    ⇒ 这块「阈值标定」（在解锁位置采样 / 在锁车位置采样 / 应用建议 / 清除记录）
-                     **整块删除**。它跟磁力没有一点关系，是无线路由式的 RSSI 两点采样标定；
+                     **整块删除**。它是无线路由式的 RSSI 两点采样标定；
                      阈值本身上面两个输入框能直接填、也能在波形上拖线，多这一套只是占屏。
                    ⇒ 3.23.50 起后端 RssiCalib.kt 与 WebBridge 的 calib* 方法也已一并删除。 -->
 
@@ -1083,68 +1077,6 @@
                `inpBgWifi` / `inpBgSched` 仍留作**数据载体**（hidden）：loadConfig 回填、
                change → saveConfig 两条老路一字不改，只是不再让人对着输入框打字。 -->
 
-          <!-- ★★★ 3.20.93（用户：「这几个不应该都是按钮吗？不应该让用户自定义」）：
-               微动/后备箱按压解锁只给**一个开关**，数字项不常驻。
-               ★★★ 3.24.91（用户 2026-11-22「微动 0x3d 删 没用了 / 信号必须＞-85」）：
-               判定换成「车机主动掐链 + 掐链前收到微动事件」，门槛写死 -85dBm，
-               所以下面的说明整段重写 —— 旧文案「车已上锁 + 成对推两条 0x3D」已经不存在了。 -->
-          <div class="bgstop">
-
-            <div class="bgstop-t">微动解锁</div>
-
-            <div class="kv switch-row"><span class="kv-k">按门把手 / 后备箱微动自动解锁</span>
-
-              <span class="switch" id="swMicroUnlock"><i></i></span>
-              <span class="qmark" id="qMicroUnlock">?</span></div>
-
-            <!-- ★★★ 3.26.32（用户「方案只保留 0x10 和 0x28，其余删除，前端显示也删除」）：
-                 只留两个方案。原来那个「③ 官方 12B 应答」整条删掉。
-                 ★★★ 3.26.40（用户 2026-11-24）：默认方案一；切到方案②时弹警示二次确认
-                 （风险只在方案②）。说明角标试过一版（qMicroMode），.fld 布局下渲染成
-                 孤立椭圆，用户定案直接删除——方案说明只保留弹层与警示文案。
-                 ★ 3.26.56：方案②恢复「0x10 主动」（自造明文帧实验作废回退）。 -->
-            <div class="fld"><span>微动方案</span>
-              <div class="opt-row" id="optMicroMode">
-                <label class="opt on"><input type="radio" name="microMode" value="1" checked>① 0x28 被动</label>
-                <label class="opt"><input type="radio" name="microMode" value="2">② 0x10 主动</label>
-              </div>
-            </div>
-
-            <!-- ★★★ 3.26.32：这台车被判定「不支持 0x10」时在这里出红字（Linux 端写 micro.turnUnsupported） -->
-            <div id="microTurnBad" style="display:none;color:#FF5A5A;font-size:12px;
-                 line-height:1.5;padding:6px 0 2px;font-weight:bold"></div>
-
-            <!-- ★★★ 3.26.63（用户「微动功能再做个两个单选框 云端发送 蓝牙发送 默认蓝牙
-                 选哪个就直接用哪个」）：解锁指令的发送通道二选一，只选发送、判定照旧。
-                 默认蓝牙（原行为）；选云端 = 微动确认后按方向直接走云端指令，蓝牙一帧不发
-                 —— 避免蓝牙断连/写帧慢时用户站在车边罚站。 -->
-            <div class="fld"><span>发送通道</span>
-              <div class="opt-row" id="optMicroChannel">
-                <label class="opt on"><input type="radio" name="microChannel" value="1" checked>蓝牙发送</label>
-                <label class="opt"><input type="radio" name="microChannel" value="2">云端发送</label>
-              </div>
-            </div>
-
-            <!-- ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
-                 微动直锁成功后是否补发关车窗 —— 用户可选，默认开（保持 3.26.31 行为） -->
-            <div class="kv switch-row"><span class="kv-k">微动锁车后自动关车窗</span>
-
-              <span class="switch" id="swMicroWinClose"><i></i></span>
-              <span class="qmark" id="qMicroWinClose">?</span></div>
-
-            <div class="kv">
-
-              <span class="kv-k">微动信号门槛</span>
-
-              <input class="tune-input" id="inMicroRssiMin" type="number" inputmode="numeric"
-                     min="-95" max="-40" step="1" value="-55">
-              <span class="unit" style="display:inline-flex;align-items:center">dBm
-                <span class="qmark" id="qMicroRssi">?</span></span>
-
-            </div>
-
-          </div>
-
           <!-- ★★★ 3.21.24（用户 2026-11-04）：「这些锁车和解锁的选项应该放在锁车和上锁的页面里面，
                不应该出现在调节示波器里面」。
                解锁方向的可调参数从「波形调整」搬到这里 —— 数据源仍是同一份 TUNE_ITEMS，
@@ -1179,11 +1111,11 @@
                  · 发什么（上电 0x02 / 开空调 0x03）和走哪条（蓝牙车况 / 云端车况）
                    完全用下面那两行，不另立一套配置。 -->
           <!-- ★★★ 3.26.48（用户 2026-11-24「下面是自动上电，然后是三个选项：
-               拉门上电 解锁上电 刹车上电」）：上电三开关独立成组、与微动隔开。
+               拉门上电 解锁上电 刹车上电」）：上电三开关独立成组。
                · 拉门/解锁仍是**二选一**（互斥由原生 setUnlockStart / setDoorStart 保证），
                  共用「拉门后发送 / 判据来源」两行配置；
                · 刹车上电是**第三条独立触发**（老钥匙熄火踩刹车 → 上电），
-                 与前两颗可并存、不共享配置（闸门在 MicroRemoteGate.onBrakePressed）。
+                 与前两颗可并存、不共享配置（闸门在 BrakeStart.onBrakePressed）。
                ★ 3.26.49（用户「三个上电统一云端上电」）：三颗开关的上电动作
                  全部走云端通道（判据不变：拉门沿 / 解锁后延时 / 熄火踩刹车沿）。 -->
           <div class="sec-inline" style="margin-top:14px">自动上电</div>
@@ -1462,9 +1394,9 @@
       <div id="bleTabMisc" style="display:none">
 
         <!-- ★★★ 3.23.18（用户 2026-11-13）：「你看这个媒体抑制和 WiFi 界面的标签是不是重叠的？
-             我上次让你改，你为什么不改？」+「我有没有说把磁力相关的设置全放到磁力里面，
+             我上次让你改，你为什么不改？」
              你留个这干什么吃的吗？」
-             ⇒ 3.23.11 删磁力块时多留了一层**没有标题的空 .card**，把「车机蓝牙/媒体抑制」
+             ⇒ 3.23.11 删旧块时多留了一层**没有标题的空 .card**，把「车机蓝牙/媒体抑制」
                和「WiFi 停采」套进了同一个外框 —— 两个标题挤在一起、边框重叠，
                那层空壳就是用户说的「留个这干什么吃的」。现在拆成两张平级卡。 -->
         <!-- ★★★ 3.22.16（用户 2026-11-11）：「别再区分了 取消所有相关的区分 包括界面 用户以前的配置
@@ -1541,25 +1473,25 @@
 
         <!-- ═══════════════════════════════════════════════════════════════════
              ★★★ 3.23.10（用户 2026-11-13）：
-               「磁力判断车内外标签整体移动到抑制标签 默认关闭 磁力自学习稳态
+               「判断车内外标签整体移动到抑制标签 默认关闭 自学习稳态
                 没信号且没有抑制实时学习车外 拉门进入3秒学习车内 动态学习 不使用历史数值
                 不再开放自定义 通过瞬间变化 大于或小于30 判断车内外 不再显示专业数据」
-               「临时下车和信标做到媒体抑制下方 临时下车开启磁力自定义 默认1000 取消累计值显示
+               「临时下车和信标做到媒体抑制下方 临时下车开启自定义 默认1000 取消累计值显示
                 信标开启多信标功能 可单独选车内和车外 每一个信标信号值自定义 每个都可选抑制或增强」
              ═══════════════════════════════════════════════════════════════════ -->
 
         <!-- ★★★ 3.23.11（用户 2026-11-13）：
              ·「临时下车 文字说明，你做成角标 放到自动锁车里面 自定义内容压缩 它只能占用一行
                 不显示瞬间值」⇒ 临时下车卡整体搬到「离开锁车」页（#bleTabFar），
-                说明压成角标，参数压成一行，瞬时磁力行删除；
+                说明压成角标，参数压成一行，瞬时值行删除；
              ·「把信标单独拎出来做一个标签栏 放在抑制标签栏后边」⇒ 信标卡整体搬到 #bleTabBcn；
              ·「把抑制标签最下面的显示取消」⇒ 原「现在」（#bgSigLine）整卡删除 ——
                 抑制状态在示波器顶部「连接」那一格已经写着（stopReason 角标）。 -->
 
       </div>
 
-      <!-- ═══════════════ 磁力（独立标签页）═══════════════ -->
-      <div id="bleTabMag" style="display:none">
+      <!-- ═══════════════ 临停（独立标签页，3.26.99 前叫「磁力」）═══════════════ -->
+      <div id="bleTabPark" style="display:none">
 
         <!-- ★★★ 3.23.55（用户 2026-11-14）：「删除磁力判据 判据测试这两个卡片和代码」
              磁力基线那套判据（车内/车外采集点 + 分离度 + 室内禁止自动解锁/锁车）
@@ -1567,75 +1499,16 @@
              ★★★ 3.23.91：「人在车内还是车外」也**只由信标判定**了 ——
              CabinPresence 那套推导（READY / 门序 / 步数 / 车速）已整体取消。
              结果直接显示在蓝牙示波器的判定格里。 -->
-        <div class="card">
-          <div class="sec-inline">磁力触发</div>
 
-          <!-- ★★★ 3.23.91（用户 2026-11-16「只用信标做车内外的判定  如果用户没有选择信标，
-               触碰临时下车 和 上锁解锁只能选一个」）：
-               同一块磁铁、同一个手势。有信标时按信标分流（车内 ⇒ 临时下车，车外 ⇒ 解/锁）；
-               没信标就分不了流，只能二选一 —— 文案由 ipPaint 按实际配置实时切换。 -->
-          <div class="hint" id="magExclHint" style="margin:2px 0 10px"></div>
-
-          <div class="kv switch-row"><span class="kv-k">磁力解锁</span>
-            <span class="switch" id="swMagTrigU"><i></i></span>
-            <span class="qmark" id="qMagTrigU">?</span></div>
-          <div class="kv switch-row"><span class="kv-k">磁力上锁</span>
-            <span class="switch" id="swMagTrigL"><i></i></span>
-            <span class="qmark" id="qMagTrigL">?</span></div>
-
-          <!-- 解锁/上锁通用一个阈值：吸一下磁铁，看车锁状态决定解还是锁 -->
-          <!-- ★★★ 3.23.92（用户 2026-11-16「磁力的所有自定义的值应该做成跳变值才对」）：
-               这个数现在填的是**跳变量**（200ms 内磁场的峰峰值），不是读数绝对值。
-               绝对值里含手机硬铁偏移（每台不同）+ 车体干扰，换个手机同一个数字就不成立；
-               跳变把这些常量减掉，所以 200 这个默认值跨机型通用，不用再按手机调。 -->
-          <div class="kv kv-th" id="magTrigUtRow" style="display:none">
-            <span class="kv-k">触发跳变</span>
-            <input class="tune-input" id="inMagTrigUt" type="number" inputmode="numeric" min="100" max="3000" step="10" value="200">
-            <span class="unit">μT/200ms</span>
-          <!-- 3.23.66：磁力触发的诊断行 —— 把原生读到的四个开关值直接摆出来，点完开关一眼能看出是原生没写进去还是界面没刷新。 -->
-          <div class="hint" id="magDiag" style="margin-top:8px;font-size:11px;opacity:.75">原生读取：--</div>
-          </div>
-
-          <!-- ★★★ 3.24.72（用户 2026-11-21「磁力解锁上锁这个标签中加一个蓝牙信号值」）：
-               上面那个数管「磁铁动得多厉害」，这一行管「离车够不够近」——
-               两个都过，手势才真的执行。
-               起因：群友小白车外较远（-91 / -95 dBm），裤兜挂扣上的磁铁扫过手机就误解锁；
-               车机 BLE 在几十米外照样连着，只靠「蓝牙连着」挡不住。
-               默认 -75 dBm：正常贴车门 -50~-65，不误伤；弱于它判「人不在车边」→ 不动作。
-               ⚠ 磁力读数无样本时放行（没数据不否决用户的手势）。 -->
-          <div class="kv kv-th" id="magTrigRssiRow" style="display:none">
-            <span class="kv-k">信号门槛</span>
-            <input class="tune-input" id="inMagTrigRssi" type="number" inputmode="numeric" min="-100" max="-40" step="1" value="-75">
-            <span class="unit">dBm</span>
-          </div>
-          <!-- ★ 3.23.92：实时跳变量。填的是一个看不见的量，必须让用户能当场对照 ——
-               磕一下看它冲到多少，就知道门槛该填多少（参考：磕碰 800~2000，转手机 <100）。 -->
-          <div class="hint" id="magJumpNow" style="margin-top:6px;font-size:11px;opacity:.8">当前 200ms 跳变：-- μT</div>
-        </div>
-
-        <!-- ★★★ 3.23.19（用户 2026-11-13）：「临时下车是不是磁力功能？放到哪了？」
-             ⇒ 是。它就是**靠磁力翻转进入**的（碰磁铁 → 判你还在车边 → 不自动锁车 + 暂停采集），
-               三颗控件「碰磁铁就进入 / 峰值 μT / 时长」全是磁力判据。
-               3.23.11 之所以搬去「离开锁车」页，是照当时那句「放到自动锁车里面」办的；
-               但你后来定的是「磁力相关的设置全部放到磁力页」，所以搬回这里，
-               跟「磁力判据」「磁力触发」并列第三张卡。 -->
+        <!-- ★★★ 3.26.99（用户 2026-11-27「删除磁力所有相关代码」）：
+             临时下车只剩**手动**入口（App 里点「立即进入」/ 桌面卡片「临时下车」），
+             磁力触发那两颗开关（进入 / 跳变）随磁力功能一起删除；
+             本页标签也从「磁力」改名「临停」，只留这一张卡。 -->
         <div class="card" id="ipTempCard">
           <div class="sec-inline">临时下车<span class="chan-tag ghost" id="ipTempTag">未开启</span>
             <span class="qmark" id="qTempAway">?</span></div>
 
-          <div class="kv switch-row"><span class="kv-k">碰磁铁就进入</span>
-            <span class="switch on" id="swIpTempMag"><i></i></span></div>
 
-          <!-- ★★★ 3.23.21（用户 2026-11-13）：「临时下车的输入框里做的好乱呀！
-               怎么能单位在前面，输入框在后面呢？你把它规划一下好不好？」
-               ⇒ 原来「峰值 μT [输入框] 时长 分 [输入框]」四个东西挤一行，
-                 单位粘在标签后面、输入框被拉到很长。现在拆成**两行**，每行都要
-                 「标签 — 输入框 — 单位」：峰值 [1000] μT / 时长 [10] 分。 -->
-          <div class="kv kv-th">
-            <span class="kv-k">触发跳变</span>
-            <input class="tune-input" id="ipJumpPeakIn" type="number" inputmode="numeric" min="100" max="3000" step="10" value="200">
-            <span class="unit">μT/200ms</span>
-          </div>
 
           <div class="kv kv-th">
             <span class="kv-k">时长</span>
@@ -1643,7 +1516,7 @@
             <span class="unit">分</span>
           </div>
 
-          <!-- ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
+          <!-- ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏和自定义音效」。
                通知与音效互相独立：通知管"看得见"，音效管"听得见"，各有一个开关/入口。 -->
           <div class="kv switch-row"><span class="kv-k">通知栏提醒</span>
             <span class="switch on" id="swTempNotify"><i></i></span></div>
@@ -2330,6 +2203,14 @@
           <span class="qmark" id="qLowScan">?</span>
           <span class="switch" id="swLowScan"><i></i></span></div>
 
+        <!-- ★★★ 3.26.100（用户 2026-11-27）：「老钥匙蓝牙连接慢毛病 这个是需要怎么调节？
+             能不能开放一个选项？比如说连接频率什么的」
+             ⇒ 一颗开关，把三段（发现 / 建连 / 认证）一起收紧；默认关。
+             位置紧挨「常驻扫描」：两者都是扫描/连接节拍，放一起好比较。 -->
+        <div class="kv switch-row qrow"><span class="kv-k">连接加速（老钥匙）</span>
+          <span class="qmark" id="qFastConn">?</span>
+          <span class="switch" id="swFastConn"><i></i></span></div>
+
         <!-- ★★★ 3.20.80（用户）：「保活设置里加个按钮，隐藏最近任务卡片」。
              开启 = 桌面入口改用 excludeFromRecents=true 的隐藏 alias，App 不进多任务列表，
              用户无法从最近任务划掉它（正好堵住「划掉卡片后保活拉不起来」）。
@@ -2463,7 +2344,7 @@
 
         <div class="kv"><span class="kv-k">制作者</span><span class="kv-v">YOUR_NAME</span></div>
 
-        <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
+        <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN 这是我的抖音号 加入关于作者」。 -->
         <!-- ★★★ 3.20.68（用户 2026-10-30）：「好多人反馈说你添加那个抖音ID他找不到。点击一下复制」
              抖音号是带下划线的 `YOUR_DOUYIN`，用户照着屏幕念/敲几乎必错（`_` 看成空格、大小写拼错），
              搜不到人 ⇒ **整行可点**，点一下抄进剪贴板（走原生 ClipboardManager，见 WebBridge.copyText）。 -->
@@ -2694,48 +2575,6 @@
 
 </div>
 
-<!-- ★★★ 3.26.00（用户 2026-11-23）：微动解锁 **默认关**，开启必须走两道确认。
-     为什么两道：这一条链会真的往车上发遥控指令（点亮通道那一下是方向码），
-     车会「嘀」一声。一道确认用户是"点过去"的，两道才能让人真读一遍代价。
-     为什么措辞这么重：3.24.93~3.25.09 这一段发出去的包，微动行为和界面提示对不上，
-     现场已经出过「行驶中弹遥控驾驶暂停使用」和「车自己响一声」。这个功能必须被当成
-     一个需要明确知情的车控动作，而不是一个顺手打开的开关。 -->
-<div class="sheet" id="sheetMicroWarn1" hidden>
-  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
-    <div class="sheet-title">⚠️ 开启前请先读完（1/2）</div>
-    <div class="sheet-sub" id="mw1Body" style="min-height:0;white-space:pre-line"></div>
-    <div class="sheet-actions">
-      <button class="btn btn-ghost" id="btnMw1Cancel">取消</button>
-      <button class="btn btn-danger" id="btnMw1Ok">我已读完，继续</button>
-    </div>
-  </div>
-</div>
-
-<div class="sheet" id="sheetMicroWarn2" hidden>
-  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
-    <div class="sheet-title">⚠️ 最后确认（2/2）</div>
-    <div class="sheet-sub" id="mw2Body" style="min-height:0;white-space:pre-line"></div>
-    <div class="sheet-actions">
-      <button class="btn btn-ghost" id="btnMw2Cancel">取消</button>
-      <button class="btn btn-danger" id="btnMw2Ok">确认开启微动解锁</button>
-    </div>
-  </div>
-</div>
-
-<!-- ★★★ 3.26.40（用户 2026-11-24）：切到方案②（0x10 主动）时弹警示二次确认 ——
-     「熄火态可能触发车辆报警」这个风险只存在于方案②，方案①不弹。取消 = 留在方案①。
-     ★ 3.26.56：方案②恢复 0x10 口径。 -->
-<div class="sheet" id="sheetMicroModeWarn" hidden>
-  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
-    <div class="sheet-title">⚠️ 切到方案② 0x10 主动前请确认</div>
-    <div class="sheet-sub" id="mm2Body" style="min-height:0;white-space:pre-line"></div>
-    <div class="sheet-actions">
-      <button class="btn btn-ghost" id="btnMm2Cancel">取消，留在方案①</button>
-      <button class="btn btn-danger" id="btnMm2Ok">确认用方案②</button>
-    </div>
-  </div>
-</div>
-
 <!-- ★★★ 3.21.79：通用确认弹窗（WebChromeClient 是空实现，window.confirm 在部分 ROM 上不弹 ——
      项目铁律：破坏性操作一律用这里的 sheet 弹窗确认，点两次那种只适合列表内的小删除）。 -->
 <div class="sheet" id="sheetConfirm" hidden>
@@ -2892,7 +2731,7 @@
 
          <b>your@email.com</b><br>
 
-         <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN这是我的抖音号 加入关于作者」。 -->
+         <!-- ★★★ 3.20.30（用户 2026-10-27）：「YOUR_DOUYIN 这是我的抖音号 加入关于作者」。 -->
 
          <!-- ★ 3.20.68：同一个号，弹层里也给一处可点复制（这里没有 kv 格子，用行内样式）。 -->
          抖音：<b class="cp-inline" data-copy="YOUR_DOUYIN" data-copy-pic="1">YOUR_DOUYIN<em class="cp-tag">点击复制</em></b>（抖音搜这个号就能找到我，更新和使用问题也会发在上面）</p>
@@ -2911,7 +2750,7 @@
 
 <!-- ★★★ 3.20.68（用户 2026-10-30）：「把这张图片美化一下。点击作者的抖音ID之后，复制的同时弹出这个图片」
      ── 抖音名片弹层 ──
-     图是 assets/ui/douyin-card.webp（1125×1680，90KB）。
+     图是 assets/ui 下的名片图（分享版已移除，避免带上作者二维码）。
      为什么是图片不是 HTML 画的：
        中间那圈抖音码是**原图裁下来的位图**，重画会扫不出来；而外围背景/文字/图标重画一遍
        比原图清晰得多（原图文字是糊的）。⇒ 「二维码保留 + 其余重排」最后导出成一张位图最稳。
@@ -2920,7 +2759,7 @@
 
   <div class="sheet-card dy-card">
 
-    <img class="dy-pic" id="dyPic" src="douyin-card.webp" alt="抖音名片">
+    <div class="dy-pic" id="dyPic" style="display:flex;align-items:center;justify-content:center;min-height:120px;color:var(--muted);font-size:13px">名片图已移除（分享版不含作者二维码）</div>
 
     <div class="sheet-actions">
 

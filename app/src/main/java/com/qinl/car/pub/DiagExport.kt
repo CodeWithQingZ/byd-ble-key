@@ -312,8 +312,8 @@ object DiagExport {
      * 导出那一刻的**活对象状态**一次性摊平。
      *
      * 全部走现成只读出口 —— 与车内车外测试页（InCarTestActivity.buildSnapshot）同一套
-     * 读法，零新逻辑：InCarProbe（车内外判定/信标逐台/磁力）、CarStateGate（0x23）、
-     * MicroRemoteGate（微动闸门）、CloudRoute（云端通道）、MediaBtProbe（媒体抑制）、
+     * 读法，零新逻辑：InCarProbe（车内外判定/信标逐台）、CarStateGate（0x23）、
+     * CloudRoute（云端通道）、MediaBtProbe（媒体抑制）、
      * BleDirectSession.phase（直连状态）。每项独立 runCatching：坏一个不拖全包。
      */
     private fun snapshotText(ctx: Context): String {
@@ -343,8 +343,6 @@ object DiagExport {
             val ls = InCarProbe.beaconEvidenceLines()
             item("信标逐台证据", if (ls.isEmpty()) "（无信标在采样）" else ls.joinToString("\n"))
         }
-        runCatching { item("磁力证据", InCarProbe.magEvidenceLine()) }
-        runCatching { item("微动闸门", MicroRemoteGate.stateLine()) }
         runCatching {
             item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
                 "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
@@ -377,10 +375,6 @@ object DiagExport {
             }
             item("靠近诊断（最新一条，每 5s 落一条）", line)
         }
-        runCatching {
-            val marks = InCarProbe.truthMarks()
-            if (marks.isNotEmpty()) item("人工标定记录（最新在前，最多 12 条）", marks.joinToString("\n"))
-        }
         return sb.toString()
     }
 
@@ -393,16 +387,15 @@ object DiagExport {
      *
      * ① **关键行索引**：含 失败/异常/超时/断开/未回执 的行单独拎出来（最近 80 条）
      *    —— 大多数问题到这里就能定位；
-     * ② **按主题分段**：一行按关键词归入第一个命中的主题（控车动作/微动/车内外判定/
+     * ② **按主题分段**：一行按关键词归入第一个命中的主题（控车动作/车内外判定/
      *    蓝牙直连/云端账号/保活守护），段内保持时间序，每段最多 500 行（超出截断注明）。
      *    完整混流流水原样保留在第五节，分错不丢信息。
      */
     private val LOG_SECTIONS: List<Pair<String, List<String>>> = listOf(
         "控车动作（锁车/解锁/熄火/上电/空调/关窗…）" to
             listOf("锁车", "解锁", "熄火", "上电", "关窗", "后备箱", "空调", "寻车", "鸣笛", "闪灯"),
-        "微动" to listOf("微动"),
-        "车内外判定（信标/磁力/靠近/远离/标定）" to
-            listOf("信标", "靠近", "远离", "磁力", "车内", "车外", "标定", "口袋", "增强", "示波器", "判定"),
+        "车内外判定（信标/靠近/远离/标定）" to
+            listOf("信标", "靠近", "远离", "车内", "车外", "标定", "口袋", "增强", "示波器", "判定"),
         "蓝牙直连（连接/断开/认证/写帧）" to
             listOf("直连", "GATT", "连接", "断开", "认证", "发现服务", "MTU", "写帧", "读探针", "status"),
         "云端·账号·车况（扫码/登录/车况查询）" to

@@ -160,24 +160,19 @@ open class CarWidgetProvider : AppWidgetProvider() {
         // ── ★ 3.23.72：新开关的动作名（与 WidgetCfg.CATALOG 里的 cmd 一一对应）
         //   必须写在 TOGGLE_ROUTE 之前 —— Kotlin 的 val 属性按声明顺序初始化，
         //   后声明的成员在初始化前者时还没就位（const 也一样会被当成未初始化）。
-        private const val ACT_MAG_U = "mag_unlock_toggle"
-        private const val ACT_MAG_L = "mag_lock_toggle"
         private const val ACT_CHARGE_PAUSE = "charge_pause_toggle"
-        /* ★ 3.26.70：ACT_SUP_U / ACT_SUP_L（媒体抑制·解锁 / 上锁）随媒体链路删除。 */
-        private const val ACT_SUPMAG_U = "supmag_unlock_toggle"
-        private const val ACT_SUPMAG_L = "supmag_lock_toggle"
 
         /**
          * ★★★ 3.24.02：临时下车（卡片开关）。
          *
          * 与老的 [CarActionRunner.ACTION_TEMP_PARK]（`temp_park_toggle`）**不是一个动作** ——
-         * 那个是 3.23.10 移除「磁力上锁」留下的空壳，点下去只回一句「已移除」。
+         * 那个是历史遗留的空壳动作，点下去只回一句「已移除」。
          * 这里用新名字，老卡片配置与新卡片各走各的，互不干扰。
          */
         private const val ACT_TEMP_AWAY = "temp_away_toggle"
 
         /** ★ 3.24.30：原硬编码「卡片点击 = 10 分钟」已删 —— 改读设置页「临时下车·时长」
-         *  （[com.qinl.car.pub.InCarProbe.tempMinutes]，磁力触发同一个值），两入口一个来源。 */
+         *  （[com.qinl.car.pub.InCarProbe.tempMinutes]），单一来源。 */
 
         private val TOGGLE_ROUTE = setOf(
             CarActionRunner.ACTION_NEAR,      // near_unlock_toggle
@@ -191,8 +186,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
                不发控车命令、不进云端队列、不改车况，所以不需要门控也不需要刷新。
                ⚠ 这七个**不走 CarActionRunner**（执行器里没有它们的分支，
                  硬塞进去会被当成未知动作），由 [localToggle] 直接落到各自模块。 */
-            ACT_MAG_U, ACT_MAG_L, ACT_CHARGE_PAUSE,
-            ACT_SUPMAG_U, ACT_SUPMAG_L,
+            ACT_CHARGE_PAUSE,
             // ★ 3.24.02：临时下车（10 分钟窗口，纯本机状态，同样不发控车命令）
             ACT_TEMP_AWAY,
         )
@@ -1308,8 +1302,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 /* ★ 3.24.80：卡片「离开自动锁车」读的就是主闸本身（与设置页同一份 prefs）。
                    swOn=true = 离开会自动锁 → 按钮画「不自动锁车」。 */
                 CarActionRunner.ACTION_FAR -> BleRuntime.autoFar(ctx)
-                // ★ 3.23.10：「磁力上锁」这格已从卡片目录删除（见 WidgetCfg），
-                //   这里不再回显；老配置命中时按「关」处理（待几天自然消失）。
+                // ★ 3.26.99：历史遗留动作，已不在卡片目录中；老配置命中时按「关」处理。
                 CarActionRunner.ACTION_DOOR_START -> BleRuntime.doorStart(ctx)
                 /* ★★★ 3.21.52（用户 2026-11-07）：「**卡片显示必须和手动完全挂钩，手动优先级永远最高**」。
                  *
@@ -1325,14 +1318,9 @@ open class CarWidgetProvider : AppWidgetProvider() {
 
                 /* ★ 3.23.72：新补的 7 个本机开关回显 —— 桌面图标淡/亮必须和 App 里那颗一致，
                    否则"App 显示开着、卡片显示关着"的投诉会立刻来。 */
-                ACT_MAG_U -> com.qinl.car.pub.MagGesture.magTriggerUnlock()
-                ACT_MAG_L -> com.qinl.car.pub.MagGesture.magTriggerLock()
                 ACT_CHARGE_PAUSE -> BleRuntime.chargePauseOn(ctx)
-                ACT_SUPMAG_U -> com.qinl.car.pub.MagGesture.magSuppressUnlock()
-                ACT_SUPMAG_L -> com.qinl.car.pub.MagGesture.magSuppressLock()
 
-                /* ★ 3.24.02：临时下车读的是**运行时窗口**（InCarProbe 内存态），不是 prefs ——
-                   磁力碰出来的窗口与手动开的窗口同一个判据，所以磁力触发时卡片也显示「关闭」。
+                /* ★ 3.24.02：临时下车读的是**运行时窗口**（InCarProbe 内存态），不是 prefs。
                    进程重启后这个值归 0（窗口本身也只在内存里），显示回到「临时下车」是对的。 */
                 ACT_TEMP_AWAY -> com.qinl.car.pub.InCarProbe.tempAwayActive()
                 else -> false
@@ -1826,12 +1814,12 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 if (i < slotLabIds.size) {
                     try {
                         /* ★ 3.24.02：临时下车这一格的文字随窗口翻转 —— 窗口内写「关闭」
-                           （用户 2026-11-16：「如果已经是手动开启或此磁力开启状态，显示关闭按钮」）。
+                           （用户 2026-11-16：「如果已经是手动开启状态，显示关闭按钮」）。
                            ★ 3.24.13：其余格改成按**实际要发的动作**取名（[actLabelOf]）——
                              图标按车况翻了两态，文字却一直用固定功能名，就是「图标翻了字没翻」。
                            ★ 3.24.22（用户「智能按钮的文字 我让你改了好多次」）：
                              文字改成**在 snap() 里算好的 [Snap.lab]**，与图标同一份状态源 ——
-                             TOGGLE 类（采集 / 走近解锁 / 磁力…）现在能跟着开关状态翻成
+                             TOGGLE 类（采集 / 走近解锁 / 临时下车…）现在能跟着开关状态翻成
                              「开始采集 ⇄ 暂停采集」，不再永远是功能名。下面这段只作兜底。 */
                         val sid = slotIdsNow.getOrElse(i) { "" }
                         val act = s.cmd.getOrElse(i) { "" }
@@ -2540,10 +2528,9 @@ open class CarWidgetProvider : AppWidgetProvider() {
          * ★★★ 3.23.72：新补进卡片的 7 个**本机开关**的写入口。
          *
          * 与 [CarActionRunner] 的分工：
-         *   · 走近解锁 / 拉门自动上电 / 后台采集 —— 执行器里有现成分支，走 [doToggle] 的老路；
-         *   · 磁力解锁 / 磁力上锁 / 充电暂停 / 两颗蓝牙抑制 / 两颗磁力抑制 ——
-         *     这些值分别落在 MediaBtProbe 与 BleRuntime 的 prefs 里，执行器不认，
-         *     直接调各自的 setter 最省事，也不用进云端队列。
+         *   · 走近解锁 / 拉门自动上电 / 后台采集 / 离开自动锁车 —— 执行器里有现成分支，走 [doToggle] 的老路；
+         *   · 充电暂停 / 临时下车 —— 值落在 BleRuntime 的 prefs 与 InCarProbe 的内存态里，
+         *     执行器不认，直接调各自的 setter 最省事，也不用进云端队列。
          *
          * 返回 true = 已认领（调用方只管重渲染，不再走执行器）。
          * ⚠ 每一条都必须成对：读当前值 → 取反 → 写回。写成 `set(true)` 会变成
@@ -2551,45 +2538,19 @@ open class CarWidgetProvider : AppWidgetProvider() {
          */
         private fun localToggle(ctx: Context, action: String): Boolean = try {
             when (action) {
-                ACT_MAG_U -> {
-                    com.qinl.car.pub.MagGesture.setMagTriggerUnlock(
-                        !com.qinl.car.pub.MagGesture.magTriggerUnlock(),
-                    )
-                    try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
-                    true
-                }
-                ACT_MAG_L -> {
-                    com.qinl.car.pub.MagGesture.setMagTriggerLock(
-                        !com.qinl.car.pub.MagGesture.magTriggerLock(),
-                    )
-                    try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
-                    true
-                }
                 ACT_CHARGE_PAUSE -> {
                     val on = !BleRuntime.chargePauseOn(ctx)
                     BleRuntime.setChargePauseOn(ctx, on)
                     AppLog.add("充电暂停（卡片）→ " + if (on) "开" else "关")
                     true
                 }
-                ACT_SUPMAG_U -> {
-                    val on = !com.qinl.car.pub.MagGesture.magSuppressUnlock()
-                    com.qinl.car.pub.MagGesture.setMagSuppressUnlock(on)
-                    true
-                }
-                ACT_SUPMAG_L -> {
-                    val on = !com.qinl.car.pub.MagGesture.magSuppressLock()
-                    com.qinl.car.pub.MagGesture.setMagSuppressLock(on)
-                    true
-                }
-
                 /* ★★★ 3.24.02（用户 2026-11-16）：**临时下车 → 卡片开关**。
                  *
-                 *   「点击开启就保持 10 分钟，取消原则和磁力触碰一样；
-                 *     如果已经是手动开启或此磁力开启状态，显示关闭按钮，点击后关闭」
+                 *   「点击开启就保持 10 分钟；如果已经是手动开启状态，显示关闭按钮，点击后关闭」
                  *
                  * 语义完全复用 App 里那一套（[InCarProbe.setTempAway] / [InCarProbe.cancelTempAway]）：
-                 *   · 开 = 进入 10 分钟窗口，期间只拦**自动锁车**（云端/靠近都拦）；
-                 *   · 取消 = 与磁力触发同一批出口：自动解锁真的执行 / 车速 ≥ 5km/h；
+                 *   · 开 = 进入窗口，期间只拦**自动锁车**（云端/靠近都拦）；
+                 *   · 取消 = 上车 / 开走 / 再点一下；
                  *   · 手动关 = 立刻取消，不用等窗口走完。
                  *
                  * ⚠ **不是**「临时停采」那种 30 分钟媒体窗口（tempParkMediaActive），
@@ -2603,8 +2564,8 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         /* ★ 3.24.30（用户 2026-11-18，抖音群友 ccccttg 反馈）：卡片窗口时长
                            原来硬编码 10 分钟，用户在「临时下车」设置卡里把时长改成 60 分后，
                            卡片点开的通知仍报 10 分钟 —— 两个入口不是一个值，用户以为是 bug。
-                           现在改读设置卡里的那个时长（[InCarProbe.tempMinutes]，磁力触发
-                           用的同一个值）⇒ 两处一个来源；没改过的用户默认也是 10，行为不变。 */
+                           现在改读设置卡里的那个时长（[InCarProbe.tempMinutes]）
+                           ⇒ 两处一个来源；没改过的用户默认也是 10，行为不变。 */
                         val mins = try { com.qinl.car.pub.InCarProbe.tempMinutes } catch (_: Throwable) { 10 }
                         com.qinl.car.pub.InCarProbe.setTempAway(mins, "manual")
                         detail = "已开启（$mins 分钟内不自动锁车；上车 / 开走 / 再点一下即取消）"

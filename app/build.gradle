@@ -683,7 +683,7 @@ android {
         //   `code=15 车辆云服务正在锁定中` 三类 —— 云端**明确在说"你发的密码不对"**，
         //   而不是签名/会话错（那类会回别的 code）。
         //
-        //   协议层已逐字对拍原厂实现，**零差异**：
+        //   协议层已逐条比对原厂实现，**零差异**：
         //     · `md5Hex`：两边都是**大写** hex（`BydCrypto` `bytesToHexUpper`）；
         //     · 端点：`/vehicle/vehicleswitch/verifyControlPassword`（同名）；
         //     · `verifyControlPassword` 的 inner / `buildTokenOuterEnvelope` 的 outer
@@ -740,7 +740,7 @@ android {
         //       · **但 `remoteControl` 自己也回 240**（`/control/rc/remoteControl`，respondData=32字符）
         //       ⇒ 240 **不是 verify 那个端点特有的** —— verify 与 remoteControl 两端都回 240，
         //         说明问题在**这两条控车链路共有的那一层**（身份/上下文），不是端点本身。
-        //     把原厂控车链路逐字对拍后的结论：
+        //     把原厂控车链路逐条比对后的结论：
         //       · 协议字段（outer 13 键 + checkcode 算法 + inner 12 键）、
         //         header（accept-encoding/content-type/user-agent/version/platform/BrandFlag）、
         //         常量（UA=okhttp/4.12.0、appChannel、targetBrand=1、vehicleBrand=1、brandFlag=dynasty）
@@ -1594,7 +1594,7 @@ android {
         //           （日志实证：用户ID帧 / 口令帧 / 0x21E2 / isUserInfoAuthPass 次数**全为 0**）。
         //         ⇒ 修复：不再拦截 —— checkIkeyValid 仅记一行日志；setSocG2 保留（喂会话 G_dh 必需），
         //           随后照常发 UserId/Pwd 帧，**以车机应答为唯一判据**（isUserInfoAuthPass==1）。
-        //         ⇒ 依据 3.15.83：老钥匙链 `BydBleSignClient legacyRunLocked` 的 `feedKa()`
+        //         ⇒ 依据 3.15.83：老钥匙链 `BydBleSignClient.kt legacyRunLocked` 的 `feedKa()`
         //           只做 clearVerifyCode + parseG2 + parseVerifyCode + setSocG2，全程不调 checkIkeyValid；
         //           其 `app/build.gradle:177-179` 原文：「checkIkeyValid 的 crc(-842905528) 只对内置钥匙
         //           有效 → 真实钥匙下**跳过该本地自检**（它本来就不阻断流程）」。
@@ -2244,7 +2244,7 @@ android {
         // ── 3.21.97（用户 2026-11-10「空调温度生效 时长没有生效」）──
         //   温度已验证通过（3.21.96 的 Double → "28.0" 修复成立）。
         //   时长仍无效，因为 `WatchCloud.airParams` 里 `timeSpan` **写死 1**，
-        //   而官方手表域构造（WatchCloud 注释，17 参）第 14 位也是常量 1 ——
+        //   而官方手表域构造（WatchCloud.kt 注释，17 参）第 14 位也是常量 1 ——
         //   官方 OPENAIR 从来不带自定义时长，时长/循环只存在于 BOOKINGAIR 预约
         //   （官方「新建预约」页才有 25 分钟 + 内循环）。
         //   本版是一次**单变量试探**：timeSpan 改发用户选的分钟数，其余 16 个字段
@@ -2502,7 +2502,7 @@ android {
 
            根因已核实（diag-20261111-194400），不是操作问题：
              · 面板「夏/冬」只存 localStorage（app.js SEASON_KEY），是纯 UI 记忆；
-             · 执行读的是**计划自己的 season**（CarPrep `p.isSummer()`）；
+             · 执行读的是**计划自己的 season**（CarPrep.kt `p.isSummer()`）；
              · 两者从来不同步 —— 用户点「夏」看到通风行、选好档位，
                已保存的那条计划 season 仍是 winter，到点就发座椅加热。
 
@@ -3360,9 +3360,9 @@ android {
            一、核对 —— 14 次「主线程已连续阻塞 3000~3317ms」，栈**全部**落在 bleState() 内，
                  且**全部**由 MainActivity.onResume → pushBleState() 触发（没有一次来自
                  示波器的 200ms 循环）：
-                   · WebBridge  JSONArray(scopeTriggersJson()) 解析   6 次
-                   · WebBridge  JSONObject.toString() 序列化          6 次
-                   · WebBridge   push() 里的 JSONObject.quote         2 次
+                   · WebBridge.kt  JSONArray(scopeTriggersJson()) 解析   6 次
+                   · WebBridge.kt  JSONObject.toString() 序列化          6 次
+                   · WebBridge.kt   push() 里的 JSONObject.quote         2 次
                  同一时段 18:15~18:35 有 6 次「MainActivity 已创建」+ 多次「屏幕点亮」，
                  即 onResume 被反复触发，每次都在主线程完整构造一遍 120 字段的 bleState。
 
@@ -3505,8 +3505,8 @@ android {
            到 00:43:50 导出 **仍是一帧回调都没有**。既然过滤已经不存在了，那问题就不在过滤，
            在扫描本身没被系统投递。
            ⇒ SCAN_MODE_BALANCED（扫 2s / 停 3s，占空比 4 成）叠厂商省电压制，
-             稀疏广播经常一整个窗口撞不上 —— 车钥匙广播那边 BleScanService
-             早就踩过同一个坑并靠 LOW_LATENCY 解决，信标照抄同一结论。
+             稀疏广播经常一整个窗口撞不上 —— 车钥匙广播那边 BleScanService.kt
+             早就踩过同一个坑并靠 LOW_LATENCY 解决，信标参照同一结论。
            同时加 60 秒心跳日志（任意广播 N 帧 / 命中配置信标 M 帧），
            把"扫描被压制""MAC 不匹配""链路正常只是门槛高"三种情况一次分开。 */
         /* ★★★ 3.23.81（用户 2026-11-16，原话带三个感叹号）
@@ -6192,7 +6192,7 @@ android {
              · 手动点按钮被拦时补 ActionFeedback.blocked(sound=true)：以前 WebBridge 这条路
                连 blocked 都没调，只有一行日志 —— 用户原话「日志没显示也没警报」。
                自动锁车仍由 AlarmCenter.lock_blocked 出声，不双响。
-        3.26.96（工单 QL-20261127-009「宋 PlusDmi 按压微动无法锁车」PLATE_1002 12:32）：
+        3.26.96（工单 QL-20261127-009「宋 PlusDmi 按压微动无法锁车」PLATE_0043 12:32）：
              · 现场：熄火下车按把手，方向判成「解锁」→ 发 0x05。用户要的是锁车。
              · 根因：老钥匙方向一直用 3.26.39 的事件状态机，而它只在「连着的这一刻看到
                车内→车外翻转」时才置锁车方向；这次连上时人已下车、门已全关，翻转沿没看见
@@ -6225,9 +6225,80 @@ android {
                前四项状态都是「✓ 已标定」很短，所以只有第五项坏。
              · 改法：status 限宽 162dp + 最多 3 行；name 允许折 2 行。
                纯排版修复，不动标定数据与判定。
-             · 不动阈值、不动判定、不动存储格式。 */
-        versionCode 1049
-        versionName "3.26.98"
+             · 不动阈值、不动判定、不动存储格式。
+        3.26.99（用户 2026-11-27 两项需求）：
+             A「删除微动所有相关代码 删除磁力所有相关代码，包括桌面卡片相关的全部删除」
+               （随后澄清：「我没让你直接把我桌面卡片删了」⇒ 卡片本体保留，只摘卡片里的磁力/微动）
+               · 微动：遥控通道执行侧（点亮 0x10 / 退出 0x43 / 云端解锁 / 0x05 补发 / 窗口关闭补发）
+                 整条删除；0x3D 微动判定、0x36 与 0x27 的微动候选路、回授权应答帧、
+                 pendingResend 微动补发全部删除；MicroRemoteGate / Micro3dMonitor 两个文件删除；
+                 只剩「锁位记忆」的 MicroSwitchGate 改名 LockStateMemo（行为一字未改）；
+                 刹车上电独立成 BrakeStart（沿用原冷却 20 秒，键名 micro.brakePower → brake.power）。
+               · 磁力：磁力计采样、峰峰值跳变判据、示波器、磁力手势、磁力解锁/上锁/两颗抑制
+                 全删；9 个死配置键删除；桌面卡片目录摘掉 mag_u / mag_l / supmag_u / supmag_l
+                 四格与 8 个图标；「磁力」标签页改名「临停」，只留临时下车（手动入口）。
+               · 桌面卡片本体（4×2 / 4×3 / 4×1 / 1×1 四尺寸、全部按钮与数据格、
+                 刷新链、息屏监听）完整保留；老卡片配置里的 mag_* 槽位由 byId 兜底回填默认按钮。
+               · 保留：0x23 / 0x28 / 0x32 / 0x36 状态订阅、锁位记忆、信标车内外判定、临时下车。
+             B「为什么自动锁车不执行联动动作了 为什么不熄火？」
+               · 根因一：「熄火」在锁车动作里默认不勾（3.15.114 起）⇒ 自动锁车只关窗不熄火。
+                 这是既有设计，不是 bug —— 要熄火必须在「锁车动作」里勾上。
+               · 根因二（真 bug）：「车辆启动状态拦截自动锁车」闸在动作链**最前面** return false，
+                 蓝牙与云端一个字节都不发，熄火那一步同样发不出去 ⇒ 车一直着着、闸一直拦、
+                 永远不熄火，整条联动（关窗/锁车）也一起不执行。
+               · 改法：闸前先读锁车动作，链里含 off / ac_off ⇒ 放行整条链（链自己会熄火，
+                 不存在「着着被锁」），日志记一行「勾了熄火 → 放行，由联动链先熄火再锁」；
+                 没勾熄火的用户语义一字不变。
+             · 不动阈值、不动迟滞、不动扫描/订阅/信标/BLE5、不动联动顺序与步骤间隔。
+        /* 3.26.100（用户 2026-11-27 追问：连接快到没等回执就误判、反复重连）：
+             A「不能让用户自己调认证频率 / 等待返回的时间，写死会让慢车刚开始连不上」
+               · 新增 AuthTuning：认证时序**按车自学习**，绝不写死单一值，也不暴露任何开关。
+                 下限 = 原厂口径（版本 / KA / 认证结果各 3s、随机数 2s、唤醒间隔 200ms、
+                 帧间隔 60ms）⇒ 默认行为与 3.26.99 完全一致，不会因为"等更久"变慢。
+                 上限随车长：某步实测应答吃掉当前上限 70%，或真超时一次 ⇒ 该步 +1s；
+                 唤醒间隔 +100ms（封顶 600ms）；帧间隔 +40ms（封顶 250ms）。
+                 连续 5 次认证成功逐档回落，避免一次弱信号把时序永久拖慢。
+                 按 VIN 落盘，换车自动复位；诊断日志打一行「认证时序（按车自学习）」。
+               · BleAuthSession 的帧间隔 / 逐帧超时 / 唤醒后等待全部改读 AuthTuning；
+                 每个成功步记一次实测时延，每步超时记一次抬档。
+               · 修「自己判自己失败」三处：
+                 ① 认证看门狗原写死 2.5s（比版本帧自身的 3s 还短，慢车在 2.1~3.0s 回帧
+                    必被判死），改为本车整轮预算 roundBudgetMs()，并在认证开始时重新布防，
+                    不再把服务发现的时间算进认证；
+                 ② 老钥匙版本帧固定给 2 轮同连接机会（原来 1 轮就断链重建 3~8s），
+                    且与任何用户开关解耦；
+                 ③ 「认证额度用完后静默保持、定时重试」间隔回到 5s（3.26.100 早期版本
+                    在加速档压到 3s，会加剧"没回执就重连"，已收回）。
+             B「老钥匙蓝牙连接慢，能不能开放个选项」
+               · 新增「连接加速（老钥匙）」开关（默认关）：常驻快扫（等价于单开「常驻扫描」）
+                 + 断线重连 1.2s→0.8s、连续失败 3s→2s、盲连阶梯前几档 3/3/5/5→2/2/3/3。
+               · 本开关**只管扫描与重连节奏，完全不碰认证时序**（认证归 A 项自学习），
+                 前端问号角标与 toast 已同步说明；1 秒内生效。
+               · 代价：满速扫描 + 更密重连，耗电明显上升（与「常驻扫描」同量级或略高）。
+             · 不动阈值、不动迟滞、不动订阅/信标/BLE5、不动联动顺序与步骤间隔。
+
+        3.26.104（2026-11-28 现场三报收尾）：
+             A「示波器顶格不显示实时信号值」：3.26.99 删磁力时，把同一格里的蓝牙信号更新
+               一起带走了（HTML/CSS 都在，只少了那两行赋值）⇒ 补回信号值 + 单位。
+             B「信标选了不显示」：3.26.99 重写 InCarProbe 时 statusJson 漏了 beacons 数组
+               ⇒ 前端读 st.beacons 恒 undefined（列表空、诊断一律写"未配置"）。补回，
+               逐项 runCatching 兜底。
+             C「积分与签到」整块删除：扫码授权是手表域会话，club/sea 属 App 域、只认 App
+               会话，服务端一律回 code=22（会话无效）。卡片、原生服务、协议代码、seal.dat
+               一并移除，账户页不再出现；控车与车况未受影响。
+             · 不动控车、蓝牙、订阅、联动任何逻辑。 */
+        /* 3.26.105（用户 2026-11-28「移除车窗标定」）：
+             车况标定向导里的「车窗」整项移除 —— 结果页不再有这一行，向导不再走
+             「四窗升顶 / 降一扇」两步，单项重做入口一并去掉。
+             · CabinCalib：删 win.* 三个键与 windowReady / mapWindowOpen / saveWindow；
+               lock 标定与其它项一字不动。
+             · CarStateGate / BleScanService / BleDirectSession：删「标定过车窗就用
+               0x32 p3 判有/无」这条旁路，锁车复核勾了车窗时一律回云端确认；锁态映射不变。
+             · 前端：删 windows_any_known / windows_any_open 的显示分支，车窗只认云端
+               windows_known / windows_open_n（3.20.x 原口径）。
+             · 不动控车、蓝牙连接、订阅、信标、联动任何逻辑。 */
+        versionCode 1056
+        versionName "3.26.105"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

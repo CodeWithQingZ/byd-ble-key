@@ -2328,7 +2328,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★★★ 3.14.190：`code=3` 是**云端对「远程控制密码」的真实判定**（原文「密码错误，您今天还有N次机会」）。
             //   ⚠ 每个比亚迪账号的远程控制密码是**各自独立**的。实测同一台机同一天：
             //     账号 HASH_A 的 PIN 送验 ⇒ code=0 全链路通；账号 HASH_B 用 PIN_B ⇒ code=3。
-            //     所以换了账号必须换成**那个账号**的密码，照抄上一个账号的必然撞 3。
+            //     所以换了账号必须换成**那个账号**的密码，参照上一个账号的必然撞 3。
             //   ⚠ 输错次数用完当天会被锁 ⇒ 文案必须把「别乱试」说清楚。
             "3" -> {
                 val cloud3 = cloudMsgOf(e)
@@ -2636,7 +2636,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /**
      * 伪造一帧 0x3D 车况（模拟器收不到真帧）。喂三个消费方：
      *   · [CabinPresence] 车内/车外状态机；
-     *   · [MicroSwitchGate] 微动判定（notify=1 时，相当于车机主动推）/校准（notify=0）；
+     *   · [LockStateMemo] 锁位记忆（notify=1 时，相当于车机主动推）/校准（notify=0）；
      *   · [DoorStartWatcher] 拉门上电的主驾门沿判定。
      * json 示例：{"lf":2,"locks":1,"gear":0}
      */
@@ -2670,9 +2670,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 com.qinl.car.pub.bluetooth.BleDirectSession.simInjectCondition(st, now)
             } catch (_: Throwable) {}
             try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (_: Throwable) {}
-            // ★ 3.24.91：微动判定已删，这里只更新锁位记忆（notify 与否不影响结果）。
+            // ★ 3.24.91：0x3D 判定已删，这里只更新锁位记忆（notify 与否不影响结果）。
             try {
-                com.qinl.car.pub.MicroSwitchGate.noteCondition(st, now, st.carStatus.toInt() and 0xFF)
+                com.qinl.car.pub.LockStateMemo.noteCondition(st, now, st.carStatus.toInt() and 0xFF)
             } catch (_: Throwable) {}
             try { com.qinl.car.pub.DoorStartWatcher.onCondition(act, st, now) } catch (_: Throwable) {}
             AppLog.add("(sim) 注入车况帧 0x3D：" + st.toChineseSummary() + "（notify=$notify）")
@@ -2742,7 +2742,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏」。
+     * ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏」。
      * 开关落在 InCarProbe 的 SP（qinl_incar_probe / temp_notify），原生分支直接读它——
      * 不走前端 localStorage，避开“WebView 被清就丢设置”那个老坑。
      */
@@ -3750,7 +3750,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   · model = 车况 brief 缓存里的 model（= 车辆列表 modelName 的净化值，账户线）；
             //     brief 还没跑过就回落 CredentialManager("car_model")（扫码线落盘值）；再没有 → 空串。
             //   · year = 车型名里「XXXX款」提取的年份数字。云端**没有**独立年款字段（全库 grep 零命中），
-            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal）；没有 → 空串。
+            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal.kt）；没有 → 空串。
             //   ⚠ bleState 心跳每秒都推 —— model/year 按 lastBriefAt 缓存，别每秒重 parse 一遍 114 字段。
             put("brand", com.qinl.car.pub.byd.BrandOverride.brandCn(
                 com.qinl.car.pub.byd.BrandOverride.brandKey)
@@ -3780,15 +3780,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             /* ★ 3.26.70：媒体蓝牙链路整体删除 —— mediaSuppress / mediaSupUnlock / mediaSupLock /
                mediaSupActive / mediaLinked / mediaBound / mediaBoundName / mediaBoundHeadset 全部下线。
                车内外与在车边判定改由信标 + 蓝牙车况帧（0x23/0x28/0x36）承担。 */
-            // ★ 3.23.10：「解锁 / 上锁」两颗下面的磁力子选项 + 各自阈值
-            put("mediaMagUnlock", com.qinl.car.pub.MagGesture.magSuppressUnlock())
-            put("mediaMagLock", com.qinl.car.pub.MagGesture.magSuppressLock())
-            put("mediaMagUnlockUt", com.qinl.car.pub.MagGesture.magUnlockUt().toInt())
-            put("mediaMagLockUt", com.qinl.car.pub.MagGesture.magLockUt().toInt())
-            // ★ 3.23.10：示波器「信号值」框里的磁力值与车内外判定
-            put("magNowUt", com.qinl.car.pub.InCarProbe.magNowUt())
-            // ★ 3.23.76：没在采的原因码（空 = 正在采）。界面据此把「--」换成能看懂的一句话。
-            put("magStop", try { com.qinl.car.pub.InCarProbe.magStopCode() } catch (_: Throwable) { "" })
             put("incarState", com.qinl.car.pub.InCarProbe.inCarStateCode())
             // ★★★ 3.23.57（用户 2026-11-15）：示波器标题栏那颗「车内拦截」按钮 ——
             //   cabinGuard = 拦截开关当前状态；cabinHasTel = 这台车到底会不会上报车况
@@ -3809,14 +3800,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   存在 SP 里、覆盖安装不丢 —— 界面文案以它为准，cabinHasTel 只当兜底。
             put("keyFamily", try { com.qinl.car.pub.CabinPresence.keyFamily() } catch (_: Throwable) { "unknown" })
             put("oldKeyCar", try { com.qinl.car.pub.CabinPresence.isOldKeyCar() } catch (_: Throwable) { false })
-            // ★ 3.23.11：前端要区分「判定格显示车内外」是不是因为磁力判据开着
-            put("magOn", com.qinl.car.pub.InCarProbe.magOn)
-            // ★ 3.23.14：磁力**触发**（不是抑制）—— 翻转时真的去解/锁
-            put("magTrigUnlock", com.qinl.car.pub.MagGesture.magTriggerUnlock())
-            put("magTrigLock", com.qinl.car.pub.MagGesture.magTriggerLock())
-            put("magTrigUt", com.qinl.car.pub.MagGesture.magTrigUt())
-            // ★ 3.24.72：磁力手势的蓝牙信号门槛（dBm）—— 前端在「磁力触发」卡里回填输入框
-            put("magTrigRssi", com.qinl.car.pub.MagGesture.magTrigRssi())
             // ★ 3.15.103：`debounceCount` 字段已删除（去抖次数/确认轮数整体移除，前端 #inDeb 输入框同删）。
             // ★ 3.14.14：音效开关（主页右上角 🔊/🔇）
             put("sound", com.qinl.car.pub.ActionFeedback.soundEnabled(act))
@@ -3844,8 +3827,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             /* ★ 3.24.13：解锁即上电（与拉门上电二选一，指令/判据来源复用下面两项）。 */
             put("unlockStart", BleRuntime.unlockStart(act))
             /* ★★★ 3.26.48：「自动上电」区块第三颗 —— 刹车上电（老钥匙熄火踩刹车 → 0xFA）。
-               存储复用 [MicroRemoteGate.onBrakePressed] 读的 `micro.brakePower` 键。 */
-            put("brakeStart", AdvancedConfig.bool("micro.brakePower"))
+               存储复用 [com.qinl.car.pub.BrakeStart.onBrakePressed] 读的 `brake.power` 键。 */
+            put("brakeStart", AdvancedConfig.bool("brake.power"))
             put("doorStartCmd", BleRuntime.doorStartCmd(act))
             // ★★★ 3.20.26：判据来源二选一（ble / cloud）。
             // ★★★ 3.20.31（用户 2026-10-27）：云端延迟不再可填、窗口固定 60 秒，
@@ -3882,6 +3865,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             val ble5 = try { CredentialManager.isBle5Car() } catch (_: Throwable) { false }
             put("low_scan", if (AdvancedConfig.bool("keepalive.lowScan")) "1" else "0")
             put("low_scan_forced", if (ble5) "1" else "0")
+            // ★★★ 3.26.100（用户「老钥匙蓝牙连接慢毛病 … 能不能开放一个选项？比如说连接频率什么的」）：
+            //   连接加速档回显（字段 fast_connect，'1'=开，默认关）。
+            //   开 = 常驻快扫（等价 lowScan）+ 重连更密 + 版本帧多给一轮同连接机会。
+            put("fast_connect", if (AdvancedConfig.bool("ble.fastConnect")) "1" else "0")
             // ★★★ 3.21.83（用户 2026-11-09）：**停采原因码** —— 示波器「重新连接」按钮的角标靠它。
             //   固定五档（wifi / sched / charge / media / manual），见 AutoPause.stopReasonCode；
             //   空串 = 当前没在停采。前端不再解析 free-form 的 idleReason。
@@ -4135,47 +4122,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /* ★ 3.26.70：setCarBtSuppress / setCarBtSupLock 两个桥随媒体抑制一起删除。
-       磁力子选项（setCarBtSupMagUnlock / setCarBtSupMagLock）保留，见下。 */
+       ★ 3.26.99：磁力子选项两个桥（setCarBtSupMagUnlock / setCarBtSupMagLock）随磁力功能删除。 */
 
-    /* ═══ 3.23.10：「解锁 / 上锁」下面的磁力子选项 ═══
-     *   用户原话「重新在解锁和上锁中加入磁力选择 如果开启 就显示自定义磁力阈值输入框
-     *   默认关闭 只允许蓝牙 不允许云端指令」。
-     *   ⚠ 只作用于自动链路（BleScanService.autoAction），手动/云端指令不受影响。
-     */
-    @JavascriptInterface
-    fun setCarBtSupMagUnlock(v: String) {
-        com.qinl.car.pub.MagGesture.setMagSuppressUnlock(v.trim() == "1")
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-    }
-
-    @JavascriptInterface
-    fun setCarBtSupMagLock(v: String) {
-        com.qinl.car.pub.MagGesture.setMagSuppressLock(v.trim() == "1")
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-    }
-
-
-    /**
-     * ★★★ 3.23.21（用户 2026-11-13）：「磁力解锁和磁力上锁，这两个按钮打不开，
-     *   你要确定这些按钮能让用户打开关闭，且能生效」
-     *
-     * 上面那个双参数 `setCarBtMagTrig(dir, v)` 在真机上开关点了不保持（页面 1 秒轮询回显时读回 false）。
-     * 为了排除「多参数桥」这个变量，这里补两个**单参数**版本，写法和已经跑通的
-     * `setCarBtSupMagUnlock(v)` 完全同构；并且**返回写入后的真实值**（"1"/"0"），
-     * 前端据此判定成功/失败，不再靠猜。
-     *   · 写不进去（prefs 未就绪等）⇒ 返回 "0"，前端把开关复位并提示失败；
-     *   · 写进去了 ⇒ 返回 "1"，`BleScanService.magTrigger()` 读到的也是同一个值，立即生效。
-     */
-    /**
-     * ★★★ 3.23.91（用户 2026-11-16「只用信标做车内外的判定 … 如果用户没有选择信标，
-     *   触碰临时下车 和 上锁解锁只能选一个」）：
-     *
-     * **没配信标**时，同一块磁铁不能同时干两件事 —— 打开「磁力解锁/上锁」就关掉
-     * 「碰磁铁进临时下车」。有信标时不互斥（信标负责分流：车内 ⇒ 临停，车外 ⇒ 解/锁）。
-     *
-     * 为什么放在桥里而不是 MediaBtProbe 里：MediaBtProbe 与 InCarProbe 互相引用，
-     * 在 `object` 的 <clinit> 里互调有拿到半初始化对象的风险；WebBridge 两边都已经是老朋友。
-     */
     /**
      * ★★★ 3.24.36：**首页空调预设 → 后端镜像**（AirPreset）。
      *
@@ -4355,80 +4303,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun chargeBookingPref(): String = cbPrefs().getString("charge_booking_pref", "") ?: ""
 
 
-    private fun magExclusiveToGesture(who: String) {        try {
-            if (com.qinl.car.pub.InCarProbe.hasBeacons()) return
-            if (!com.qinl.car.pub.InCarProbe.magTempOn) return
-            com.qinl.car.pub.InCarProbe.setMagTempOn(false)
-            AppLog.add(
-                "磁力设置 ▶ 没配信标：已打开「$who」→ 自动关闭「碰磁铁进临时下车」" +
-                    "（两者只能选一个；配了信标就按信标分流）"
-            )
-        } catch (_: Throwable) {}
-    }
-
-    @JavascriptInterface
-    fun setCarBtMagTrigU(v: String): String {
-        val on = v.trim() == "1"
-        com.qinl.car.pub.MagGesture.setMagTriggerUnlock(on)
-        if (on) magExclusiveToGesture("磁力解锁")
-        try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-        val real = try { com.qinl.car.pub.MagGesture.magTriggerUnlock() } catch (_: Throwable) { false }
-        AppLog.add("磁力解锁开关 → 请求 " + (if (on) "开" else "关") + "，落库实值 " + (if (real) "开" else "关"))
-        return if (real) "1" else "0"
-    }
-
-    @JavascriptInterface
-    fun setCarBtMagTrigL(v: String): String {
-        val on = v.trim() == "1"
-        com.qinl.car.pub.MagGesture.setMagTriggerLock(on)
-        if (on) magExclusiveToGesture("磁力上锁")
-        try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-        val real = try { com.qinl.car.pub.MagGesture.magTriggerLock() } catch (_: Throwable) { false }
-        AppLog.add("磁力上锁开关 → 请求 " + (if (on) "开" else "关") + "，落库实值 " + (if (real) "开" else "关"))
-        return if (real) "1" else "0"
-    }
-
-    /**
-     * ★★★ 3.23.23（用户 2026-11-13）：「解锁和上锁通用一个数值」——
-     * 磁力手势的触发阈值，一个数管两个方向。范围 100~5000 μT，默认 1000。
-     * 返回值 = 落库后的真实值，前端据此回填，写失败能看出来。
-     */
-    @JavascriptInterface
-    fun setCarBtMagTrigUt(v: String): String {
-        val n = v.trim().toIntOrNull() ?: com.qinl.car.pub.MagGesture.magTrigUt()
-        com.qinl.car.pub.MagGesture.setMagTrigUt(n)
-        try { com.qinl.car.pub.InCarProbe.refreshPulseConfig() } catch (_: Throwable) {}
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-        return com.qinl.car.pub.MagGesture.magTrigUt().toString()
-    }
-
-    /**
-     * ★★★ 3.24.72（用户 2026-11-21「磁力解锁上锁这个标签中加一个蓝牙信号值
-     *   ……这次一次性做到调用行不行？」）：
-     * 磁力手势的**蓝牙信号门槛**（dBm，-100 ~ -40，默认 -75）。
-     *
-     * 与 [setCarBtMagTrigUt] 同一张卡：上面那个数管"磁铁动得多厉害"，
-     * 这个数管"离车够不够近"。两个都过，手势才真的执行。
-     * ⚠ 落库即刻生效（[com.qinl.car.pub.MagGesture.magTrigRssi] 每次都读盘），
-     *   不是只存不用的表样 —— 判定见 `BleScanService.magPulseTrigger`。
-     * 返回值 = 落库后的真实值，前端据此回填，写失败能看出来。
-     */
-    @JavascriptInterface
-    fun setCarBtMagTrigRssi(v: String): String {
-        val raw = v.trim().toIntOrNull() ?: com.qinl.car.pub.MagGesture.magTrigRssi()
-        val real = com.qinl.car.pub.MagGesture.setMagTrigRssi(raw)
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
-        return real.toString()
-    }
-
     /**
      * ★★★ 3.23.57（用户 2026-11-15）：「这个开关是用来做 抑制的  它不影响车内和车外的判决
      *   但是他影响的是 判决之后是否拦截  打开就拦截  关闭就不能拦截」
      *
      *   示波器标题栏那颗按钮。**只切拦截**：判定照跑、判定格照显示，关掉后
-     *   自动解锁/锁车与磁力手势都不再吃这条判据（= 回到 3.23.52 的手感）。
+     *   自动解锁/锁车都不再吃这条判据（= 回到 3.23.52 的手感）。
      */
     @JavascriptInterface
     fun setCabinGuard(v: String): String {
@@ -4475,13 +4355,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     //   留着只是一条永远没人调的 JSON 组装（每次还白查一遍 A2DP 连接态）。
 
     // ═══════════════ ★★★ 3.22.18（用户 2026-11-12）：车内判定测试探针 ═══════════════
-    //   「做个测试界面 蓝牙信标测试 单纯扫描 判断 磁力检测 都加车内外判据 判据数据自己填
-    //     车内抑制自动功能 临时下车 3次磁力变化开启 时长自定义分钟」
+    //   「做个测试界面 蓝牙信标测试 单纯扫描 判断 车内外 都加车内外判据 判据数据自己填
+    //     车内抑制自动功能 临时下车 时长自定义分钟」
     //
-    //   实现全在 [com.qinl.car.pub.InCarProbe]，这里只是薄壳。三件事：
+    //   实现全在 [com.qinl.car.pub.InCarProbe]，这里只是薄壳。两件事：
     //     · 信标：只扫不连（不占 GATT 槽，绝不碰主链路的连接）
-    //     · 磁力：磁力计实时值 + 手填 μT 门槛
-    //     · 两个出口：判车内 ⇒ 抑制自动解锁/锁车；磁力突变 3 次 ⇒ 临时下车（只拦锁车）
+    //     · 出口：判车内 ⇒ 抑制自动解锁/锁车
     //
     //   ⚠ 全部参数独立落盘（SharedPreferences `qinl_incar_probe`），不碰 CredentialManager，
     //     不碰任何既有开关键；总开关默认关 ⇒ 不打开就是零影响。
@@ -4491,31 +4370,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun incarStatus(): String = try {
         incarInit()
-        /* ★★★ 3.23.16（用户 2026-11-13）：「磁力标签页界面的所有按钮都是失效的
+        /* ★★★ 3.23.16（用户 2026-11-13）：「标签页界面的所有按钮都是失效的
            点了只有个提示」——
-           根因：前端 ipPaint() 每秒拿这一份做回显，但磁力页那四个开关存在
+           根因：前端 ipPaint() 每秒拿这一份做回显，但页面上那几个开关存在
            MediaBtProbe（不在 InCarProbe 的 statusJson 里）⇒ 字段永远 undefined
            ⇒ 点完 150ms 就被刷回原样，看起来就是"点不动、只弹个 toast"。
-           这里把四项并进同一份返回，前端不用再发第二次请求。 */
+           这里把开关并进同一份返回，前端不用再发第二次请求。 */
         val o = org.json.JSONObject(com.qinl.car.pub.InCarProbe.statusJson())
-        /* ★ 3.23.91：顺带核一次「磁铁两个功能」的互斥（幂等，冲突时才动手）。
-           放在这里是为了覆盖**升级上来的老用户**：他可能两个都开着、又没配信标。 */
-        magCheckExclusive()
-        /* ★ 3.23.64：五项各自兜底 —— 任何一个读失败都不能把整份快照打成 ok:0。 */
-        o.put("mediaMagUnlock", runCatching { com.qinl.car.pub.MagGesture.magSuppressUnlock() }.getOrDefault(false))
-        o.put("mediaMagLock", runCatching { com.qinl.car.pub.MagGesture.magSuppressLock() }.getOrDefault(false))
-        o.put("magTrigUnlock", runCatching { com.qinl.car.pub.MagGesture.magTriggerUnlock() }.getOrDefault(false))
-        o.put("magTrigLock", runCatching { com.qinl.car.pub.MagGesture.magTriggerLock() }.getOrDefault(false))
-        /* ★ 3.24.58：兜底值与 MediaBtProbe 自己的默认（200）对齐。
-           原来写 1000，异常时界面会显示一个根本不是生效值的数。 */
-        o.put("magTrigUt", runCatching { com.qinl.car.pub.MagGesture.magTrigUt() }.getOrDefault(200))
         o.toString()
     } catch (t: Throwable) {
         org.json.JSONObject().put("ok", 0)
             .put("err", t.message ?: t.javaClass.simpleName).toString()
     }
 
-    /** "1"=开始扫描 / "0"=停止。信标扫描与磁力采样互相独立。 */
+    /** "1"=开始扫描 / "0"=停止。信标扫描独立开关。 */
     @JavascriptInterface
     fun incarScan(on: String): String {
         incarInit()
@@ -4529,36 +4397,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
 
     /** 选信标（MAC；空串=清除）。只认扫描列表里见过的设备，名字一并记住。 */
-    /**
-     * ★ 3.23.91：信标表变化后核一次冲突 —— **没信标**时「碰磁铁进临时下车」与
-     * 「磁力解锁/上锁」只能留一个。这里保留「临时下车」（它是默认项），关掉手势。
-     * 有信标则什么都不做：信标负责分流（车内 ⇒ 临停，车外 ⇒ 解/锁）。
-     */
-    private fun magCheckExclusive() {
-        try {
-            if (com.qinl.car.pub.InCarProbe.hasBeacons()) return
-            /* ⚠ 只有**两个都开着**才算冲突。只开一个的（用户已经选好了）一律不动 ——
-               否则会和「打开一个就关另一个」互相拆台，把两个都关掉。 */
-            if (!com.qinl.car.pub.InCarProbe.magTempOn) return
-            val u = com.qinl.car.pub.MagGesture.magTriggerUnlock()
-            val l = com.qinl.car.pub.MagGesture.magTriggerLock()
-            if (!u && !l) return
-            com.qinl.car.pub.MagGesture.setMagTriggerUnlock(false)
-            com.qinl.car.pub.MagGesture.setMagTriggerLock(false)
-            com.qinl.car.pub.InCarProbe.refreshPulseConfig()
-            AppLog.add(
-                "磁力设置 ▶ 现在没有信标：磁力解锁/上锁自动关闭" +
-                    "（没信标时它和「碰磁铁进临时下车」只能选一个）"
-            )
-        } catch (_: Throwable) {}
-    }
-
     @JavascriptInterface
     fun incarPick(mac: String?): String {
         incarInit()
         return try {
             val r = com.qinl.car.pub.InCarProbe.pickBeacon(mac.orEmpty())
-            magCheckExclusive()
             r
         } catch (t: Throwable) {
             "异常：" + (t.message ?: t.javaClass.simpleName)
@@ -4591,8 +4434,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /**
      * 批量改参数。JSON 里出现哪个键改哪个，缺的键不动：
-     * `enabled` `beaconOn` `magOn` `magTempOn` `beaconRssi` `magDelta` `magJump` `magBase`
-     * `fusionAnd` `jumpsNeed` `tempMinutes` `tempAwayMin`（>0 进入 / 0 清除）
+     * `enabled` `beaconOn` `beaconRssi` `tempMinutes` `tempAwayMin`（>0 进入 / 0 清除）
      */
     @JavascriptInterface
     fun incarCfg(json: String?): String {
@@ -4602,30 +4444,6 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             val o = org.json.JSONObject(json.orEmpty().ifBlank { "{}" })
             if (o.has("enabled")) P.setEnabled(o.optBoolean("enabled", false))
             if (o.has("beaconOn")) P.setBeaconOn(o.optBoolean("beaconOn", true))
-            if (o.has("magOn")) P.setMagOn(o.optBoolean("magOn", true))
-            if (o.has("magTempOn")) {
-                /* ★ 3.23.91（用户「没选信标时 触碰临时下车 和 上锁解锁只能选一个」）：
-                   反过来也要互斥 —— 打开「碰磁铁进临时下车」且**没配信标** ⇒
-                   关掉「磁力解锁/上锁」，否则同一块磁铁会同时想干两件事。
-                   配了信标就不动它们：信标负责分流（车内 ⇒ 临停，车外 ⇒ 解/锁）。 */
-                val on = o.optBoolean("magTempOn", true)
-                P.setMagTempOn(on)
-                if (on && !P.hasBeacons()) {
-                    try {
-                        val u = com.qinl.car.pub.MagGesture.magTriggerUnlock()
-                        val l = com.qinl.car.pub.MagGesture.magTriggerLock()
-                        if (u || l) {
-                            com.qinl.car.pub.MagGesture.setMagTriggerUnlock(false)
-                            com.qinl.car.pub.MagGesture.setMagTriggerLock(false)
-                            try { P.refreshPulseConfig() } catch (_: Throwable) {}
-                            AppLog.add(
-                                "磁力设置 ▶ 没配信标：已打开「碰磁铁进临时下车」→ 自动关闭「磁力解锁/上锁」" +
-                                    "（两者只能选一个；配了信标就按信标分流）"
-                            )
-                        }
-                    } catch (_: Throwable) {}
-                }
-            }
             if (o.has("bcnAdd")) {
                 val b = o.optJSONObject("bcnAdd")
                 if (b != null) P.addBeacon(
@@ -4644,36 +4462,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }
             if (o.has("bcnRemove")) P.removeBeacon(o.optString("bcnRemove", ""))
             if (o.has("beaconRssi")) P.setBeaconRssi(o.optInt("beaconRssi", -70))
-            if (o.has("magDelta")) P.setMagDelta(o.optDouble("magDelta", 800.0).toFloat())
-            if (o.has("magDir")) P.setMagDir(o.optString("magDir", "ge"))
-            /* ★ 3.24.58：默认值 35 → 当前生效值。
-               旧写法前端漏传时会给 35，被 coerceIn(100,3000) 拉到 **100** ——
-               等于门槛悄悄变成"任何磕碰都触发"，而且用户完全不知道。 */
-            if (o.has("magJump")) P.setMagJump(
-                o.optDouble("magJump", P.magJump.toDouble()).toFloat()
-            )
-            if (o.has("magBase")) P.setMagBase(o.optDouble("magBase", 0.0).toFloat())
-            if (o.has("fusionAnd")) P.setFusionAnd(o.optBoolean("fusionAnd", true))
-            if (o.has("jumpsNeed")) P.setJumpsNeed(o.optInt("jumpsNeed", 3))
             if (o.has("tempMinutes")) P.setTempMinutes(o.optInt("tempMinutes", 10))
             if (o.has("tempAwayMin")) P.setTempAway(o.optInt("tempAwayMin", 0), "manual")
-            /* ★ 3.23.91：信标表变了 → 重新核一次「磁铁两个功能」是否冲突（没信标就只能留一个）。 */
-            if (o.has("bcnAdd") || o.has("bcnRemove")) magCheckExclusive()
             org.json.JSONObject().put("ok", 1).toString()
         } catch (t: Throwable) {
             org.json.JSONObject().put("ok", 0)
                 .put("err", t.message ?: t.javaClass.simpleName).toString()
         }
-    }
-
-    // ═══════════ 磁力采样率切换（磁力示波器已删，这个还在用）═══════════
-    /** "1"=50Hz / "0"=16Hz。只重挂监听，不动判据状态。 */
-    @JavascriptInterface
-    fun magScopeRate(on: String?): String = try {
-        incarInit()
-        com.qinl.car.pub.InCarProbe.setScopeRate(on?.trim() == "1")
-    } catch (t: Throwable) {
-        "异常：" + (t.message ?: t.javaClass.simpleName)
     }
 
     /* ★ 3.26.70：carBtPaired / carBtBind / carBtClear 三个桥随媒体蓝牙绑定功能删除。 */
@@ -4794,13 +4589,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /**
      * ★★★ 3.26.48（用户 2026-11-24）：**刹车自动上电** 总开关。
      * 与拉门/解锁上电不互斥（触发点不同）：老钥匙熄火态踩刹车 → 蓝牙直发 0xFA。
-     * 闸门（老钥匙 / 熄火 / 冷却）全在 [com.qinl.car.pub.MicroRemoteGate.onBrakePressed]。
-     * 存储走 AdvancedConfig `micro.brakePower`（与 onBrakePressed 同键）。
+     * 闸门（老钥匙 / 熄火 / 冷却）全在 [com.qinl.car.pub.BrakeStart.onBrakePressed]。
+     * 存储走 AdvancedConfig `brake.power`（与 onBrakePressed 同键）。
      */
     @JavascriptInterface
     fun setBrakeStart(v: String) {
         val on = v == "1"
-        try { AdvancedConfig.set("micro.brakePower", if (on) "1" else "0") } catch (_: Throwable) {}
+        try { AdvancedConfig.set("brake.power", if (on) "1" else "0") } catch (_: Throwable) {}
         nativeLog("刹车上电：已${if (on) "开启（老钥匙熄火踩刹车 → 发遥控启停上电）" else "关闭"}")
         try { push("onBleState", bleState()) } catch (_: Throwable) {}
     }
@@ -5559,6 +5354,29 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
+     * ★★★ 3.26.100（用户 2026-11-27）：「老钥匙蓝牙连接慢毛病 这个是需要怎么调节？
+     *   能不能开放一个选项？比如说连接频率什么的」。
+     *
+     * **连接加速档**开关。落点 [AdvancedConfig] 的 `ble.fastConnect`（默认关）。
+     *   · 开 ⇒ ① 常驻 LOW_LATENCY 快扫（BleScanService.legacyScanOn 直接为真）；
+     *           ② 重连节拍 1.2s→0.8s / 3s→2s，盲连阶梯前几档压到 2~5s；
+     *           ③ 老钥匙版本帧没回时同连接多试一轮（原来一次就断链重建，重建 3~8s）。
+     *   · 关 ⇒ 与原来逐字一致。
+     * ⚠ 两个读取点都是**现读**（BleScanService 主循环 0.5s 一轮 / BleDirectSession 每次重连），
+     *   所以这里写完 1 秒内即生效，不用重启、不用重连。
+     */
+    @JavascriptInterface
+    fun setFastConnect(v: String) {
+        val on = v == "1"
+        AdvancedConfig.set("ble.fastConnect", if (on) "1" else "0")
+        nativeLog(
+            if (on) "连接加速：开 —— 常驻快扫 + 重连 0.8s + 版本帧多试 1 轮（耗电会上升），0.5 秒内生效"
+            else "连接加速：关 —— 恢复正常节拍（按需稀疏采样 / 重连 1.2s / 版本帧 1 轮）"
+        )
+        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+    }
+
+    /**
      * ★★★ 3.24.22（用户 2026-11-17）：「老钥匙 授权账户没有蓝牙权限的，这个是因为获取不到
      *   车主的手机号码。如果获取不到，扫码后弹出窗口，让用户主动填写车主账户、手机号码」。
      *
@@ -6064,8 +5882,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /* ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
-       `openMicro3d()` 桥方法已随 Micro3dActivity 一起删除（前端按钮也没了，无调用点）。
-       0x3D 判定链路（MicroSwitchGate / Micro3dMonitor）原样保留。 */
+       0x3D 的测试界面 / 按钮 / 桥方法均已删除。0x3D 判定链路（LockStateMemo）保留。 */
 
     // ── ★★★ 3.21.15：「充电时停止采集」开关（默认关）────────────────────────
     /** 返回 `"1"` = 已开启（充电就停采）；`"0"` = 关闭（充电照常采集）。 */

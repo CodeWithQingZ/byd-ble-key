@@ -17,7 +17,7 @@ package com.byd.aeri.projectCore.bluetooth.bean;
  *   <li>{@link #mCarDoorState} 车门位图</li>
  *   <li>{@link #isAllowTCDrive} 是否允许遥控行驶</li>
  *   <li>{@link #NotAllowTCDriveReason} 不允许的原因码</li>
- *   <li>{@link #mSmallSwitchState} 微动开关按下态（语义同 `getSmallSwitchPressed()`）</li>
+ *   <li>{@link #mSmallSwitchState} DM 小开关状态位</li>
  * </ul>
  */
 public class AutoStates {
@@ -41,6 +41,6 @@ public class AutoStates {
             + " 门=" + h(mCarDoorState)
             + " 允许遥控行驶=" + (isAllowTCDrive & 0xFF)
             + " 不允许原因=" + (NotAllowTCDriveReason & 0xFF)
-            + " 微动=" + h(mSmallSwitchState);
+            + " smallSwitch=" + h(mSmallSwitchState);
     }
 }

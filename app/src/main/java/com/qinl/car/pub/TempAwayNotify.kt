@@ -9,7 +9,7 @@ import android.content.Intent
 import androidx.core.app.NotificationCompat
 
 /**
- * ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
+ * ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏和自定义音效」。
  *
  * 为什么需要：临时下车进入后**车没熄火、人就在车边**，但手机进入停采（不自动上锁）。
  * 这是个"看不见的状态" —— 用户走开两步回头发现车没锁，或者反过来一直以为已经走了。
@@ -48,7 +48,7 @@ object TempAwayNotify {
             if (m.getNotificationChannel(CHANNEL_ID) != null) return
             m.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "临时下车", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "磁力碰一下进入「临时下车」时的状态提示"
+                    description = "进入「临时下车」时的状态提示"
                     setShowBadge(false)
                     enableVibration(false)
                     setSound(null, null)
@@ -75,17 +75,12 @@ object TempAwayNotify {
      * 进入 / 刷新剩余时间。同一条通知原地更新（不重复弹）。
      * @param leftSec 剩余秒数，≤0 时不显示"还剩"。
      */
-    fun show(ctx: Context, leftSec: Long, by: String) {
+    fun show(ctx: Context, leftSec: Long) {
         ensureChannel(ctx)
         val m = nm(ctx) ?: return
         val leftMin = ((leftSec.coerceAtLeast(0L) + 59) / 60).toInt()
         val title = if (leftMin > 0) "临时下车中 · 还剩 $leftMin 分钟" else "临时下车中"
-        val src = if (by.startsWith("mag")) "碰磁铁进入" else "手动进入"
-        /* ★ 3.24.80：只有「碰磁铁开临时下车」开着时，磁铁才是退出的手段
-           （关掉它就是纯磁力手势，碰一下是解/锁车，不该在这里承诺）。 */
-        val byMag = try { InCarProbe.magTempOn } catch (_: Throwable) { true }
-        val body = "车未熄火，已暂停自动上锁与采集（$src）。点右侧「结束」" +
-            (if (byMag) "或再碰一次磁铁" else "") + "即可退出。"
+        val body = "车未熄火，已暂停自动上锁与采集（手动进入）。点右侧「结束」即可退出。"
         val n: Notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_w_cover_car)
             .setContentTitle(title)

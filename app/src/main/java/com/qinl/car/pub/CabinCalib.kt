@@ -4,16 +4,16 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * ★★★ 3.26.69：**车况标定 / 微动标定**（本地学习，只存本机，不上传）。
+ * ★★★ 3.26.69：**车况标定**（本地学习，只存本机，不上传）。
  *
  * ## 为什么要有它
  * 0x23 / 0x28 / 0x32 / 0x36 的位定义来自协议文档 + 三台车实测，但每台车的固件分支
  * （域控 / 非域控 / 老钥匙）可能不同。判据把 bit 号写死，一旦某台车不是这个位，
- * 现象就是「车内外永远判错」「微动永远抓不到」，而日志里看不出来是映射错了。
+ * 现象就是「车内外永远判错」「锁态永远判错」，而日志里看不出来是映射错了。
  * 标定把这台车自己的位量出来存下来，判据优先用标定值；没标定就保持原硬编码口径。
  *
  * ## 边界（必须说清，避免把标定当万能）
- * · 标定只能修正**映射**：哪个 bit 是刹车、哪个 bit 是主驾门、微动按下值是多少；
+ * · 标定只能修正**映射**：哪个 bit 是刹车、哪个 bit 是主驾门、锁态取值是多少；
  * · 标定不能创造**不存在的数据**：老钥匙链路没有锁态和车窗，标定一百遍也没有。
  */
 object CabinCalib {
@@ -24,15 +24,9 @@ object CabinCalib {
     private const val K_DOOR_MASK = "cabin.doorMask"
     private const val K_DOOR_ALL = "door.allMask"
     private const val K_CABIN_AT = "cabin.at"
-    private const val K_MICRO_VALUE = "micro.value"
-    private const val K_MICRO_SRC = "micro.src"
-    private const val K_MICRO_AT = "micro.at"
     private const val K_LOCK_LOCKED = "lock.lockedValue"
     private const val K_LOCK_UNLOCKED = "lock.unlockedValue"
     private const val K_LOCK_AT = "lock.at"
-    private const val K_WIN_CLOSED = "win.closedValue"
-    private const val K_WIN_OPEN = "win.openValue"
-    private const val K_WIN_AT = "win.at"
     private const val K_TRUNK_TYPE = "trunk.frameType"
     private const val K_TRUNK_IDX = "trunk.byteIdx"
     private const val K_TRUNK_BIT = "trunk.bit"
@@ -134,38 +128,7 @@ object CabinCalib {
     }
 
     // ══════════════════════════════════════════════════════════════════
-    // 微动标定
-    // ══════════════════════════════════════════════════════════════════
-
-    /** 标定出的「按下值」；-1 = 未标定（走官方 getSmallSwitchPressed）。 */
-    fun microValue(): Int = getI(K_MICRO_VALUE, -1)
-
-    /** 这个按下值是从哪条通道量出来的（人话，日志/界面用）。 */
-    fun microSrc(): String = getS(K_MICRO_SRC)
-
-    fun microAt(): Long = getL(K_MICRO_AT, 0L)
-
-    fun saveMicro(value: Int, src: String) {
-        if (value < 0) return
-        try {
-            sp?.edit()
-                ?.putInt(K_MICRO_VALUE, value)
-                ?.putString(K_MICRO_SRC, src)
-                ?.putLong(K_MICRO_AT, System.currentTimeMillis())
-                ?.apply()
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun clearMicro() {
-        try {
-            sp?.edit()?.remove(K_MICRO_VALUE)?.remove(K_MICRO_SRC)?.remove(K_MICRO_AT)?.apply()
-        } catch (_: Throwable) {
-        }
-    }
-
-    // ══════════════════════════════════════════════════════════════════
-    // 0x32 锁态 / 车窗标定
+    // 0x32 锁态标定
     // ══════════════════════════════════════════════════════════════════
 
     /** 已上锁时 0x32 p[2] 的值；-1 = 未标定（走硬编码 0x00）。 */
@@ -174,25 +137,11 @@ object CabinCalib {
     /** 已解锁时 0x32 p[2] 的值；-1 = 未标定（走硬编码 0x0F）。 */
     fun lockUnlockedValue(): Int = getI(K_LOCK_UNLOCKED, -1)
 
-    /** 四窗全关时 0x32 p[3] 的值；-1 = 未标定（车窗判据不启用）。 */
-    fun winClosedValue(): Int = getI(K_WIN_CLOSED, -1)
-
-    /** 至少一扇窗开着时 0x32 p[3] 的值；-1 = 未标定。 */
-    fun winOpenValue(): Int = getI(K_WIN_OPEN, -1)
-
     fun lockAt(): Long = getL(K_LOCK_AT, 0L)
-
-    fun windowAt(): Long = getL(K_WIN_AT, 0L)
 
     fun lockReady(): Boolean {
         val a = lockLockedValue()
         val b = lockUnlockedValue()
-        return a >= 0 && b >= 0 && a != b
-    }
-
-    fun windowReady(): Boolean {
-        val a = winClosedValue()
-        val b = winOpenValue()
         return a >= 0 && b >= 0 && a != b
     }
 
@@ -215,20 +164,6 @@ object CabinCalib {
         }
     }
 
-    /**
-     * 0x32 车窗原始字节 → 是否**有窗开着**。
-     * 未标定 / 值不在两个标定点上 = 未知（返回 null，交给云端），绝不把"不知道"当"关着"。
-     */
-    fun mapWindowOpen(raw: Int): Boolean? {
-        if (raw < 0 || raw == 0xFF) return null
-        val closed = winClosedValue()
-        if (closed < 0) return null
-        if (raw == closed) return false
-        val open = winOpenValue()
-        if (open >= 0 && raw == open) return true
-        return null
-    }
-
     fun saveLock(locked: Int, unlocked: Int) {
         if (locked < 0 || unlocked < 0 || locked == unlocked) return
         try {
@@ -241,23 +176,10 @@ object CabinCalib {
         }
     }
 
-    fun saveWindow(closed: Int, open: Int) {
-        if (closed < 0 || open < 0 || closed == open) return
-        try {
-            sp?.edit()
-                ?.putInt(K_WIN_CLOSED, closed and 0xFF)
-                ?.putInt(K_WIN_OPEN, open and 0xFF)
-                ?.putLong(K_WIN_AT, System.currentTimeMillis())
-                ?.apply()
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun clearLockWindow() {
+    fun clearLock() {
         try {
             sp?.edit()
                 ?.remove(K_LOCK_LOCKED)?.remove(K_LOCK_UNLOCKED)?.remove(K_LOCK_AT)
-                ?.remove(K_WIN_CLOSED)?.remove(K_WIN_OPEN)?.remove(K_WIN_AT)
                 ?.apply()
         } catch (_: Throwable) {
         }
@@ -464,7 +386,7 @@ object CabinCalib {
     fun hasAnyCalib(): Boolean = try {
         doorMask() != 0 || doorAllMask() != 0 || brakeMask() != 0 ||
             trunkReady() || gearReady() || powerReady() ||
-            lockReady() || windowReady()
+            lockReady()
     } catch (_: Throwable) {
         false
     }
@@ -575,10 +497,6 @@ object CabinCalib {
         out.add(
             if (lockReady()) "锁态：上锁 / 解锁都能认"
             else "锁态：没标定，按默认值判断（你的车可能不上报）"
-        )
-        out.add(
-            if (windowReady()) "车窗：全关 / 有窗开着都能认"
-            else "车窗：没标定，车窗状态仍然问云端"
         )
         out.add(
             if (trunkReady()) "后备箱：开着 / 关着都能认"

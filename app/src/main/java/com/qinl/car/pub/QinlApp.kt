@@ -113,7 +113,7 @@ class QinlApp : Application() {
             AdvancedConfig.init(this)
         } catch (_: Throwable) {
         }
-        // ★★★ 3.26.69：车况/微动标定（本机学习）。越早 init 越好 —— CarStateGate 在
+        // ★★★ 3.26.69：车况标定（本机学习）。越早 init 越好 —— CarStateGate 在
         //   BLE 回调里随时可能读标定值，未 init 时返回"未标定"，自动走原硬编码口径。
         try {
             CabinCalib.init(this)

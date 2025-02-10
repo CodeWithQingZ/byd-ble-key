@@ -32,8 +32,8 @@ import java.util.concurrent.Executors
  * ## 蓝牙车况里还能标的字段（也一并加了）
  * · 档位：0x32 p[10] / 0x36 p[2]（1P / 2R / 3N / 4D 是协议默认，不是每台车都一样）
  * · 上电：0x23 i1 的熄火值 / 上电值（默认 0=OFF 1=ACC 2=ON 3=START，判据 `>=2`）
- * · 车门、后备箱、刹车（车内外）、锁态、车窗 —— 前一版已有
- * · 微动：明确不标（用户要求）；钥匙位 / 方向位域：语义未验证，标了也没有消费方，不做
+ * · 车门、后备箱、刹车（车内外）、锁态 —— 前一版已有
+ * · 钥匙位 / 方向位域：语义未验证，标了也没有消费方，不做
  *
  * ## 用法
  * ```
@@ -59,9 +59,8 @@ class SubTestActivity : Activity() {
         var door = -1
         var reason = -1
         var power = -1
-        var micro = -1
+        var p7 = -1
         var lock = -1
-        var win = -1
         var gear = -1
         var gear36 = -1
         var at23 = 0L
@@ -99,7 +98,6 @@ class SubTestActivity : Activity() {
     private var usedDoorBits = 0
     private var brakeDownSample = -1
     private var lockedSample = -1
-    private var winClosedSample = -1
 
     /** 档位四点缓存。 */
     private var gearP = -1
@@ -514,7 +512,7 @@ class SubTestActivity : Activity() {
                         live.power = pl[1].toInt() and 0xFF
                         live.door = pl[4].toInt() and 0xFF
                         live.reason = pl[6].toInt() and 0xFF
-                        live.micro = pl[7].toInt() and 0xFF
+                        live.p7 = pl[7].toInt() and 0xFF
                         live.at23 = ts
                         live.n23++
                         if (!ready) {
@@ -525,7 +523,6 @@ class SubTestActivity : Activity() {
                 }
                 0x32 -> {
                     if (pl.size > 2) live.lock = pl[2].toInt() and 0xFF
-                    if (pl.size > 3) live.win = pl[3].toInt() and 0xFF
                     if (pl.size > 10) live.gear = pl[10].toInt() and 0xFF
                     live.at32 = ts
                     live.n32++
@@ -538,7 +535,7 @@ class SubTestActivity : Activity() {
                 else -> {}
             }
             /* ★ 3.26.92：**不再只留三条**。
-               车机主动推的类型远不止 0x23/0x32/0x36（实测有 0x25 微动、0x27 车身状态、
+               车机主动推的类型远不止 0x23/0x32/0x36（实测有 0x25、0x27 车身状态、
                0x37 等），旧写法把它们全丢了，于是「后备箱在哪条帧哪一位」只能靠猜。
                现在只要收到就留最后一帧 —— 后备箱差分（diffAll）自动遍历全部类型 × 全部字节。
                上限 32 类 / 64 字节，约 2KB；不订阅任何东西，只是把已经在收的帧存下来。 */
@@ -576,7 +573,7 @@ class SubTestActivity : Activity() {
 
     /**
      * 全量步骤。顺序按**人的动线**排：
-     * 车外关门 → 四门 → 后备箱 → 进车踩刹车 → 熄火/上电 → 挂 P/R/N/D → 车窗 → 下车锁车/解锁。
+     * 车外关门 → 四门 → 后备箱 → 进车踩刹车 → 熄火/上电 → 挂 P/R/N/D → 下车锁车/解锁。
      * 门序按用户要求：**先左后右**。
      */
     private fun allSteps(): List<Step> {
@@ -641,8 +638,6 @@ class SubTestActivity : Activity() {
             )
         )
         if (!legacy) {
-            l.add(Step("win_closed", "win", "四扇车窗全部升起", "把四个车窗都升到顶，等两秒。", "窗都关好了"))
-            l.add(Step("win_open", "win", "把一扇窗降下来一半", "任意一扇窗，降一半就行，然后点按钮。", "窗已经降下"))
             l.add(Step("lock", "lock", "下车 · 把车锁上", "下车关好门，用钥匙或门把手把车锁上，等两秒。", "已经锁上了"))
             l.add(Step("unlock", "lock", "把车解锁", "把车解锁，等两秒。", "已经解锁"))
         }
@@ -659,7 +654,6 @@ class SubTestActivity : Activity() {
             "power" -> listOf("power_off", "power_on")
             "gear" -> listOf("gear_p", "gear_r", "gear_n", "gear_d")
             "lock" -> listOf("lock", "unlock")
-            "win" -> listOf("win_closed", "win_open")
             else -> all.map { it.id }
         }
         return ids.mapNotNull { id -> all.firstOrNull { it.id == id } }
@@ -676,7 +670,7 @@ class SubTestActivity : Activity() {
             /* ★★★ 3.26.87（用户「不是所有老用户都没有档位数据」）：
                标定页**不再按 keyFamily 猜**，三条订阅帧一律都订。
                旧版 legacy 只订 0x23 —— 车机明明会推 0x32/0x36 的老用户，
-               在标定页永远量不到档位 / 锁态 / 车窗，还被判成「你的车没有」。
+               在标定页永远量不到档位 / 锁态，还被判成「你的车没有」。
                多订两条没有副作用：车不回就是没有。 */
             val types = intArrayOf(0x23, 0x32, 0x36)
             for ((i, t) in types.withIndex()) {
@@ -746,7 +740,6 @@ class SubTestActivity : Activity() {
         "power" -> "上电"
         "gear" -> "档位"
         "lock" -> "锁态"
-        "win" -> "车窗"
         else -> "标定"
     }
 
@@ -838,13 +831,6 @@ class SubTestActivity : Activity() {
                     "lock", "锁态",
                     CabinCalib.lockReady(),
                     if (CabinCalib.lockReady()) "已标定" else "没标定"
-                )
-            )
-            out.add(
-                Item(
-                    "win", "车窗",
-                    CabinCalib.windowReady(),
-                    if (CabinCalib.windowReady()) "已标定" else "没标定"
                 )
             )
         }
@@ -952,7 +938,6 @@ class SubTestActivity : Activity() {
         usedDoorBits = 0
         brakeDownSample = -1
         lockedSample = -1
-        winClosedSample = -1
         gearP = -1
         gearR = -1
         gearN = -1
@@ -968,7 +953,6 @@ class SubTestActivity : Activity() {
         usedDoorBits = 0
         brakeDownSample = -1
         lockedSample = -1
-        winClosedSample = -1
         gearP = -1
         gearR = -1
         gearN = -1
@@ -1066,7 +1050,6 @@ class SubTestActivity : Activity() {
     private fun reasonByte(): Int = synchronized(lock) { live.reason }
     private fun powerByte(): Int = synchronized(lock) { live.power }
     private fun lockByte(): Int = synchronized(lock) { live.lock }
-    private fun winByte(): Int = synchronized(lock) { live.win }
 
     /** 未就绪门位：车机刚醒会推 3F / 7F / FF，不能当"四门全开"。 */
     private fun doorReady(v: Int): Boolean = v >= 0 && v != 0x3F && v != 0x7F && v != 0xFF
@@ -1080,7 +1063,7 @@ class SubTestActivity : Activity() {
                 val dm = try { CabinCalib.doorAllMask().let { if (it != 0) it else 0x0F } } catch (_: Throwable) { 0x0F }
                 if ((d and dm) != 0) return Res(false, "还有车门开着，把四个门全关好再点。")
                 /* ★ 3.26.92：本车常推的帧到齐了没有 —— 基准缺一条，开后备箱后那条就永远比不了。
-                   只看最近 30 秒活跃的类型：只在按微动那一瞬间才推的偶发帧不算，
+                   只看最近 30 秒活跃的类型：偶发帧不算，
                    否则永远等不齐。少一条就提示再点一次（车全关着，重复采基准是安全的）。 */
                 val missing = try {
                     val active = PassiveFrameBook.typesWithin(30_000L)
@@ -1160,21 +1143,6 @@ class SubTestActivity : Activity() {
                 if (v == lockedSample) return Res(false, "还是上锁时的状态 —— 先解锁，等两秒再点。")
                 CabinCalib.saveLock(lockedSample, v)
                 Res(true, "学会了：以后上锁 / 解锁都能认。")
-            }
-            "win_closed" -> {
-                if (!fresh32()) return Res(false, "车辆还没回车窗数据，等两秒再点。")
-                val v = winByte()
-                if (v < 0 || v == 0xFF) return Res(false, "车辆没上报车窗，等两秒再点。")
-                winClosedSample = v
-                Res(true, "已记住四窗全关的状态。")
-            }
-            "win_open" -> {
-                if (!fresh32()) return Res(false, "车辆还没回车窗数据，等两秒再点。")
-                if (winClosedSample < 0) return Res(false, "上一步没采到，先回去把窗全关。")
-                val v = winByte()
-                if (v == winClosedSample) return Res(false, "车窗状态没变化 —— 先降下一扇窗，等两秒再点。")
-                CabinCalib.saveWindow(winClosedSample, v)
-                Res(true, "学会了：以后有窗开着也能认出来。")
             }
             else -> Res(false, "这一步不需要操作。")
         }
@@ -1373,9 +1341,8 @@ class SubTestActivity : Activity() {
 
     private fun liveHint(): String {
         val s = steps.getOrNull(idx) ?: return ""
-        /* 锁态 / 车窗 / 档位走 0x32、0x36，不依赖 0x23。 */
-        val need23 = s.id != "lock" && s.id != "unlock" &&
-            s.id != "win_closed" && s.id != "win_open" && !s.id.startsWith("gear_")
+        /* 锁态 / 档位走 0x32、0x36，不依赖 0x23。 */
+        val need23 = s.id != "lock" && s.id != "unlock" && !s.id.startsWith("gear_")
         if (need23 && !fresh23()) {
             return "车辆暂时没回数据…（等它一下，或回首页确认连上了）"
         }
@@ -1459,12 +1426,6 @@ class SubTestActivity : Activity() {
                 else if (lockedSample >= 0 && lockByte() == lockedSample) "还是上锁时的状态，先解锁"
                 else "已收到解锁后的状态 ✓"
             }
-            "win_closed" -> if (fresh32()) "已收到车窗状态（点按钮记住）" else "还没收到车窗数据…"
-            "win_open" -> {
-                if (!fresh32()) "还没收到车窗数据…"
-                else if (winClosedSample >= 0 && winByte() == winClosedSample) "车窗没变化，先降下一扇"
-                else "已检测到车窗变化 ✓"
-            }
             else -> ""
         }
     }
@@ -1499,7 +1460,7 @@ class SubTestActivity : Activity() {
         val snap = synchronized(lock) {
             intArrayOf(
                 live.n23, live.n32, live.n36, live.door, live.reason,
-                live.micro, live.lock, live.win, live.gear, live.gear36
+                live.p7, live.lock, live.gear, live.gear36
             )
         }
         val link = try { BleDirectSession.subTestStatus() } catch (_: Throwable) { "链路：读取失败" }
@@ -1516,13 +1477,13 @@ class SubTestActivity : Activity() {
             append("帧数（页面打开期间）：").append(counts).append('\n')
             /* 台账含页面打开之前收到的 —— 刚进页面就知道本车推过哪些类型，不用干等。 */
             if (book.isNotEmpty()) append("本车推过（含进页面前）：").append(book).append('\n')
-            append("车门=0x%02X 刹车=0x%02X 微动=0x%02X 锁=0x%02X 窗=0x%02X 电源=0x%02X\n"
+            append("车门=0x%02X 刹车=0x%02X p7=0x%02X 锁=0x%02X 电源=0x%02X\n"
                 .format(
                     snap[3] and 0xFF, snap[4] and 0xFF, snap[5] and 0xFF,
-                    snap[6] and 0xFF, snap[7] and 0xFF, powerByte() and 0xFF
+                    snap[6] and 0xFF, powerByte() and 0xFF
                 ))
             append("档位：0x32p10=%d 0x36p2=%d（映射后=%d）\n"
-                .format(snap[8], snap[9], try { CabinCalib.mapGear(if (snap[9] >= 0) snap[9] else snap[8]) } catch (_: Throwable) { 0 }))
+                .format(snap[7], snap[8], try { CabinCalib.mapGear(if (snap[8] >= 0) snap[8] else snap[7]) } catch (_: Throwable) { 0 }))
             if (note.isNotEmpty()) append(note)
         }
     }

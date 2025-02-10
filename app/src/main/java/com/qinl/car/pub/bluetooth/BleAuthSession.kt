@@ -1,6 +1,7 @@
 package com.qinl.car.pub.bluetooth
 
 import android.os.Handler
+import android.os.SystemClock
 import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp
 import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
 import com.qinl.car.pub.CredentialManager
@@ -86,7 +87,7 @@ class BleAuthSession(
     private val onResult: (ok: Boolean, detail: String) -> Unit,
 ) {
     private companion object {
-        /* ★★★ 3.26.26（用户 2026-11-24「再看一下原厂微动开关实现方案 老钥匙和dk的认证思路
+        /* ★★★ 3.26.26（用户 2026-11-24「再看一下原厂开关实现方案 老钥匙和dk的认证思路
            检查我们为什么慢？」）：**把固定延时压到原厂水平。**
 
            原厂链路的节奏（实测口径，逐条对齐）：
@@ -98,23 +99,22 @@ class BleAuthSession(
              · **carRnd 到 → 立刻** Authentication     （我们 180ms，慢 180）
            ⇒ 老钥匙一轮我们比原厂多 ~760ms，新钥匙多 ~180ms。这里全部压到 60ms
              （不是 0：留一点 ATT 写通道回收的余量，避免下一帧撞 mDeviceBusy 又补发 40ms）。 */
-        const val AUTH_INTERVAL_MS = 60L         // 认证帧间隔（原厂是应答即发，60ms 留余量）
-        const val VERSION_TO_KA_MS = 60L         // 版本应答 → KA（同上）
-        const val WAKE_TO_APPRND_MS = 200L       // 唤醒① → AppRnd（原厂同值）
-        const val SECOND_WAKE_TO_VERSION_MS = 200L // 唤醒② → 版本帧（原厂 200，我们原来 400）
+        /* ★★★ 3.26.100：下面这些「等多久」不再写死，也不让用户调 ——
+           全部走 [AuthTuning]：下限 = 原厂协议值（版本/KA/认证结果 3000ms、随机数 2000ms、
+           帧间隔 60ms），上限随这台车的实测应答自己长、连续成功后自己回落，按 VIN 落盘。
+           现场依据：每台车回包速度不一样，写死一个紧值就会出现「车机只是慢半拍，我们先判死」。 */
+        val AUTH_INTERVAL_MS: Long get() = AuthTuning.gapMs()      // 应答 → 下一帧
+        val VERSION_TO_KA_MS: Long get() = AuthTuning.gapMs()      // 版本应答 → KA（同上）
+        val WAKE_TO_APPRND_MS: Long get() = AuthTuning.wakeMs()      // 唤醒① → ② / AppRnd
+        val SECOND_WAKE_TO_VERSION_MS: Long get() = AuthTuning.wakeMs() // 唤醒② → 版本帧（原厂 200）
         const val RETRY_APPRND_MS = 200L         // keyState≠1 → 换 keyNo 重发 AppRnd 的间隔
 
         /* ★★★ 3.21.30：**逐帧应答超时**（对应原厂 CommandDurationManager 的帧级预算）。
-
-           ★★★ 3.26.26：**超时对齐原厂** —— 这是「慢」的另一半根因：
-           超时太短 → 车机只是慢一点就判死 → 整轮重来（一轮 4~9 秒），体感比"多等 1 秒"糟得多。
-             原厂口径：版本帧 3000ms / KA 1500ms / AppRnd 8000ms
-             我们原来：版本 1600 / KA 1600 / AppRnd 900
-           现场证据（3.23.6 注释里那两包PLATE_0011）：同样的车机、同样的帧，
-           一次 900ms 内回、一次 900ms 外，成败只在毫秒之差 —— 这种"边界失败"最伤。 */
-        const val STEP_FAST_MS = 2_000L          // 版本 / KA / AppRnd 这类纯应答
-        const val STEP_LEGACY_SLOW_MS = 3_000L   // 老钥匙：版本帧 / KA 帧（对齐原厂 3000）
-        const val STEP_SLOW_MS = 3_000L          // 口令帧 / DK 认证结果（车机要算）
+           数值见 [AuthTuning]：下限 3s/2s 对齐原厂，上限按本车实测自动长。 */
+        val STEP_FAST_MS: Long get() = AuthTuning.appRndMs()      // 随机数交换
+        val STEP_VER_MS: Long get() = AuthTuning.verMs()          // 老钥匙版本帧
+        val STEP_KA_MS: Long get() = AuthTuning.kaMs()            // 老钥匙 KA
+        val STEP_SLOW_MS: Long get() = AuthTuning.authMs()        // 口令帧 / DK 认证结果
     }
 
     @Volatile private var cancelled = false
@@ -124,6 +124,19 @@ class BleAuthSession(
 
     private var sessionId = 0
     private var rx: ((ByteArray) -> Unit)? = null
+
+    /** ★ 3.26.100：上一条帧写出的时刻 —— 只用来量「车机多久才回」，喂给 [AuthTuning]。 */
+    private var sentAt = 0L
+
+    /** 认证帧统一从这里出：记时刻 + 原样写（铁律：帧内容一个字节都不改）。 */
+    private fun send(frame: ByteArray) {
+        sentAt = SystemClock.elapsedRealtime()
+        io.write(frame)
+    }
+
+    /** 最近一次 [send] 到现在的毫秒数（没有则 0）。 */
+    private fun latencyMs(): Long =
+        if (sentAt > 0L) SystemClock.elapsedRealtime() - sentAt else 0L
 
     /* ★★★ 3.20.71（diag-20261030-145204 定案）：**回调代次**。
        现场：4 轮认证里 3 轮「每一步都发两份帧」（版本→KA→用户ID→口令 全部 ×2），
@@ -174,12 +187,14 @@ class BleAuthSession(
         stepTimer = null
     }
 
-    private fun armStepTimeout(sid: Int, label: String, timeoutMs: Long) {
+    private fun armStepTimeout(sid: Int, step: String, label: String, timeoutMs: Long) {
         cancelStepTimeout()
         val token = rxToken
         val r = Runnable {
             stepTimer = null
             if (!alive(sid) || rxToken != token || cancelled) return@Runnable
+            // ★ 3.26.100：这一步真的超时了 ⇒ 教 [AuthTuning] 下次多给一点（只抬上限，不重发帧）
+            AuthTuning.onTimeout(step)
             fail("$label 超时 ${timeoutMs}ms 无车机应答")
         }
         stepTimer = r
@@ -297,7 +312,7 @@ class BleAuthSession(
         val wake = try { BtJniUtils.createWakeUpFrame() } catch (t: Throwable) { fail("createWakeUpFrame: ${t.message}"); return }
         if (wake == null || wake.isEmpty()) { fail("createWakeUpFrame null"); return }
         log("唤醒帧 len=${wake.size} hex=${hex(wake)}")
-        io.write(wake)
+        send(wake)
         // 参考：onWriteSuccess → postDelayed(200ms) → createAppRndFrame(keyNo)
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
@@ -336,7 +351,7 @@ class BleAuthSession(
      */
     private fun expectNewKeyRandomThenAuth(sid: Int, dk: String, cands: List<Int>, idx: Int, appRnd: ByteArray) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeExchangeRandom() }
-        attach(sid, "AppRnd 随机数应答", STEP_FAST_MS) { payload ->
+        attach(sid, "appRnd", "AppRnd 随机数应答", STEP_FAST_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val resp = RandomExchangeCmdResultResp()
@@ -361,6 +376,7 @@ class BleAuthSession(
                 return@attach
             }
             detach()
+            AuthTuning.noteLatency("appRnd", latencyMs())
             if (idx > 0) learnKeyNo(dk, cands[idx])
             val goodAppRnd = appRnd
             handler.postDelayed({
@@ -392,15 +408,15 @@ class BleAuthSession(
                 }
                 log("认证帧=软件手表算法 ${authFrame.size}B " + hex(authFrame))
                 expectNewKeyAuthResult(sid, dk, cands, idx)
-                io.write(authFrame)
+                send(authFrame)
             }, AUTH_INTERVAL_MS)
         }
-        io.write(appRnd)
+        send(appRnd)
     }
 
     private fun expectNewKeyAuthResult(sid: Int, dk: String, cands: List<Int>, idx: Int) {
         val expect = codeOf { BtJniUtils.getBtResponseCodeNewBtKeyAuth() }
-        attach(sid, "DK 认证结果", STEP_SLOW_MS) { payload ->
+        attach(sid, "auth", "DK 认证结果", STEP_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val r = try { BtJniUtils.parseAuthResultFrame(payload) and 0xFF } catch (_: Throwable) { -1 }
@@ -423,6 +439,7 @@ class BleAuthSession(
                 return@attach
             }
             detach()
+            AuthTuning.noteLatency("auth", latencyMs())
             log("DK 认证通过 parseAuthResultFrame=1")
             ok("DK 认证通过")
         }
@@ -434,7 +451,7 @@ class BleAuthSession(
         val wake = try { BtJniUtils.createWakeUpFrame() } catch (t: Throwable) { fail("createWakeUpFrame: ${t.message}"); return }
         if (wake == null || wake.isEmpty()) { fail("createWakeUpFrame null"); return }
         log("唤醒① len=${wake.size} hex=${hex(wake)}")
-        io.write(wake)
+        send(wake)
         /* ★★★ 3.24.15（用户 2026-11-17「看一下老钥匙认证思路 我感觉我们的有问题」）：
            **唤醒①→② 原来只等 50ms，太快了。**
            DK 新钥匙这条路走的是 [WAKE_TO_APPRND_MS]=200ms（下方 sendFirstWakeNewKey 用的就是它），
@@ -453,7 +470,7 @@ class BleAuthSession(
         val wake = try { BtJniUtils.createWakeUpFrame() } catch (t: Throwable) { fail("createWakeUpFrame②: ${t.message}"); return }
         if (wake == null || wake.isEmpty()) { fail("createWakeUpFrame② null"); return }
         log("唤醒② len=${wake.size} hex=${hex(wake)}")
-        io.write(wake)
+        send(wake)
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
             sendVersionFrame(sid, phone, pwd)
@@ -465,18 +482,19 @@ class BleAuthSession(
         if (f == null || f.isEmpty()) { fail("createVersionFrame null"); return }
         log("版本帧 len=${f.size} hex=${hex(f)}")
         val expect = codeOf { BtJniUtils.getBtResponseCodeVersion() }
-        attach(sid, "版本帧应答", STEP_LEGACY_SLOW_MS) { payload ->
+        attach(sid, "ver", "版本帧应答", STEP_VER_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val ver = try { BtJniUtils.parseVersion(payload) } catch (_: Throwable) { -1 }
             if (ver != 1) { fail("版本号 ver=$ver（应为 1）"); return@attach }
             detach()
+            AuthTuning.noteLatency("ver", latencyMs())
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
                 sendKaAgreement(sid, phone, pwd)
             }, VERSION_TO_KA_MS)
         }
-        io.write(f)
+        send(f)
     }
 
     private fun sendKaAgreement(sid: Int, phone: String?, pwd: String?) {
@@ -484,7 +502,7 @@ class BleAuthSession(
         if (f == null || f.isEmpty()) { fail("createKaFrame null"); return }
         log("KA 帧 len=${f.size} hex=${hex(f)}")
         val expect = codeOf { BtJniUtils.getBtResponseCodeKA() }
-        attach(sid, "KA 帧应答", STEP_LEGACY_SLOW_MS) { payload ->
+        attach(sid, "ka", "KA 帧应答", STEP_KA_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             if (type != expect) return@attach
             val g2 = try { BtJniUtils.parseG2(payload) } catch (_: Throwable) { -1 }
@@ -512,19 +530,20 @@ class BleAuthSession(
             //   失败也不 return —— 让它照常往下走，由车机应答决定成败。
             try { BtJniUtils.setSocG2(g2) } catch (t: Throwable) { log("⚠ setSocG2 异常（继续）：${t.message}") }
             detach()
+            AuthTuning.noteLatency("ka", latencyMs())
             handler.postDelayed({
                 if (!alive(sid)) return@postDelayed
                 sendUserIdThenPwd(sid, phone, pwd)
             }, AUTH_INTERVAL_MS)
         }
-        io.write(f)
+        send(f)
     }
 
     private fun sendUserIdThenPwd(sid: Int, phone: String, pwd: String) {
         val f = try { BtJniUtils.createUserIdFrame(phone) } catch (t: Throwable) { fail("createUserIdFrame: ${t.message}"); return }
         if (f == null || f.isEmpty()) { fail("createUserIdFrame null"); return }
         log("用户ID帧 len=${f.size} hex=${hex(f)}")
-        io.write(f)
+        send(f)
         handler.postDelayed({
             if (!alive(sid)) return@postDelayed
             sendPwdFrame(sid, pwd)
@@ -538,7 +557,7 @@ class BleAuthSession(
         val expectType = codeOf { BtJniUtils.getBtResponseCodeBtKeyUserInfo() }
         val expectCtrl = codeOf { BtJniUtils.getBtReqCodePwdCheck() }
         log("口令帧已发；等认证应答（type 期望 0x${expectType.toString(16)} / ctrl 期望 0x${expectCtrl.toString(16)}）")
-        attach(sid, "口令帧认证应答", STEP_SLOW_MS) { payload ->
+        attach(sid, "auth", "口令帧认证应答", STEP_SLOW_MS) { payload ->
             val type = codeOf { BtJniUtils.parseRespTypeCodeResult(payload) }
             // ★ 3.16.17：认证阶段把每一帧都记下来 —— 车机认/拒的唯一证据就在这几行。
             log("认证阶段下行 type=0x${type.toString(16)} len=${payload.size}")
@@ -548,10 +567,11 @@ class BleAuthSession(
             val pass = try { BtJniUtils.isUserInfoAuthPass(payload) } catch (_: Throwable) { 0 }
             if (pass != 1) { fail("isUserInfoAuthPass=$pass"); return@attach }
             detach()
+            AuthTuning.noteLatency("auth", latencyMs())
             log("老钥匙用户鉴权通过 isUserInfoAuthPass=1")
             ok("老钥匙认证通过")
         }
-        io.write(f)
+        send(f)
     }
 
     // ───────────────────────── 工具 ─────────────────────────
@@ -597,6 +617,7 @@ class BleAuthSession(
      */
     private fun attach(
         sid: Int,
+        step: String,
         label: String,
         timeoutMs: Long,
         listener: (ByteArray) -> Unit,
@@ -609,7 +630,7 @@ class BleAuthSession(
                同一帧重复上报的第二份，是在第一份触发 detach 之前就排进队列的。 */
             handler.post { if (alive(sid) && rxToken == token) listener(payload) }
         }
-        if (timeoutMs > 0) armStepTimeout(sid, label, timeoutMs)
+        if (timeoutMs > 0) armStepTimeout(sid, step, label, timeoutMs)
     }
 
     private inline fun codeOf(block: () -> Byte): Int =
@@ -619,6 +640,7 @@ class BleAuthSession(
         if (finished) return
         finished = true
         cancelStepTimeout()
+        AuthTuning.onSuccess()
         onResult(true, detail)
     }
 
