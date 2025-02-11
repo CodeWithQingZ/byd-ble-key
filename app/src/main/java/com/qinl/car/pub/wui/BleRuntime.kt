@@ -169,6 +169,21 @@ object BleRuntime {
         false
     }
 
+    /**
+     * ★★★ 3.26.108（用户「特定 WiFi 信号阈值设置不起作用」）：**命中的是哪一条场景**。
+     *
+     * 判定层（[wifiPauseActive]）用 `ssidMatch` 取第一条命中的场景；
+     * 界面显示门槛（WebBridge.bgStopStat）原来自己写了一套宽松匹配（裸 endsWith），
+     * 两边口径不一致时，界面上的门槛和真正拿来判的门槛就不是同一个数 ——
+     * 用户改的那条"看着生效、实际没在判"。现在两边共用这一个入口。
+     */
+    fun wifiSceneHit(ctx: Context, ssid: String): com.qinl.car.pub.BgScene.WifiScene? = try {
+        if (ssid.isBlank()) null
+        else com.qinl.car.pub.BgScene.wifi(ctx).firstOrNull { it.usable && ssidMatch(ssid, it.ssid) }
+    } catch (_: Throwable) {
+        null
+    }
+
     /** ★ 3.15.114「临时下车」：勾选时**暂停**走近自动解锁 / 离开自动锁车
      *  （不熄火、不动用户的 autoNear/autoFar 原设置；取消勾选即恢复原行为）。 */
     const val TEMP_PARK = "ble_temp_park"
@@ -879,6 +894,38 @@ object BleRuntime {
     private var wifiHoldSsid = ""
 
     /**
+     * ★★★ 3.26.108（用户 2026-11-29「特定 WiFi 信号阈值设置不起作用」）：
+     * **上一次判定用的门槛**。门槛一改就把迟滞重置，否则新门槛会被旧状态掩盖。
+     *
+     * 现场形状：已经在停扫（`wifiRssiAbove=true`）时把门槛从 -80 调到 -70，
+     * 旧写法继续用「旧状态推出来的退出门槛 -75」判 —— 只要信号在 -75~-70 之间，
+     * 判定结果和调门槛之前**一模一样**，用户看到的就是「改了没用」。
+     * 现在门槛一变 ⇒ 清 `wifiRssiAbove`，按新的进入门槛重判一次（并落一条日志，
+     * 让「设置有没有生效」以后不用猜）。
+     */
+    @Volatile
+    private var wifiHoldThr = Int.MIN_VALUE
+
+    /** 不限名字模式的迟滞 key（它没有 SSID，用一个不会撞名的占位）。 */
+    private const val WIFI_HOLD_ANY = "#any"
+
+    private fun noteHold(key: String, thr: Int) {
+        if (wifiHoldSsid == key && wifiHoldThr == thr) return
+        if (wifiHoldThr != Int.MIN_VALUE && wifiHoldThr != thr) {
+            try {
+                com.qinl.car.pub.AppLog.add(
+                    "WiFi 停扫门槛变化：${if (key == WIFI_HOLD_ANY) "不限名字" else key} " +
+                        "${wifiHoldThr} → $thr dBm，迟滞重置、按新门槛重判"
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        wifiHoldSsid = key
+        wifiHoldThr = thr
+        wifiRssiAbove = false
+    }
+
+    /**
      * ★★★ 3.20.68：**信号是不是正贴在门槛边上**（|rssi − hold| < 8dB）。
      *
      * 只给 [com.qinl.car.pub.AutoPause.recheckIntervalMs] 用：贴边说明人正在门口/楼道里
@@ -961,6 +1008,8 @@ object BleRuntime {
                 return true
             }
             val enter = bgWifiRssi(ctx)
+            /* ★ 3.26.108：门槛改了就重置迟滞（否则新门槛被旧状态掩盖，看着像没生效）。 */
+            noteHold(WIFI_HOLD_ANY, enter)
             val exit = enter - BG_WIFI_RSSI_HYST
             val hold = if (wifiRssiAbove) exit else enter
             val ok = link.rssi >= hold
@@ -1035,11 +1084,8 @@ object BleRuntime {
                 wifiHoldSsid = ""
                 return false
             }
-            // ★ 迟滞记忆跟着场景走（见 [wifiHoldSsid]）
-            if (wifiHoldSsid != hit.ssid) {
-                wifiHoldSsid = hit.ssid
-                wifiRssiAbove = false
-            }
+            // ★ 迟滞记忆跟着场景走（见 [wifiHoldSsid] / [wifiHoldThr]）
+            noteHold(hit.ssid, hit.rssi)
             if (!link.rssiKnown) {
                 // 读不到信号值：按 SSID 照旧停扫，但如实记下"没判信号"
                 wifiVerdict = "${link.ssid}（信号值不可读，仅按 SSID 判定）"

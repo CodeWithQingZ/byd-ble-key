@@ -578,8 +578,10 @@
         '车一熄火，拦截自动取消，无需回来手动关 —— 所以你平时可以一直开着它。',
         '典型场景：临时下车买水 / 拿快递 / 车里有人吹空调，车没熄火，人走开几步不该被锁在外面。',
         '',
-        '判据只看车况里的「是否熄火」，且必须是 90 秒内的新鲜数据：'
+        '判据只看车况里的「是否熄火」，且必须是最近收到的数据：'
         + '直连断开太久读不到车况时，这颗开关自动失效、照常锁车（否则人真走远了车会锁不上）。',
+        '⚠ 这颗开着时，锁车联动里勾的「熄火」也不会执行 —— 车没熄火就不自动锁车。',
+        '要「走远自动熄火并锁车」，请先关掉这颗开关。',
         '⚠ 不拦：手动锁车（卡片 / 小爱 / 主界面）—— 那些是你明确的动作。'
       ].join('\n');
     };
@@ -4944,12 +4946,17 @@
       var h = '';
       BG.wifi.forEach(function (s, i) {
         var empty = !String(s.ssid || '').trim();
-        var cur = '';
+        /* ★★★ 3.26.108（用户 2026-11-29「特定 WiFi 信号阈值设置不起作用」）：
+           结论角标改成**常驻占位 + 原位刷新**（bgPaintLiveBadge 在 3 秒轮询里改字）。
+           旧写法只在 bgPaint() 那一刻画一次，之后信号怎么变都不动 ——
+           用户改完门槛、走到门口，角标还停在几分钟前的「正在停扫」，
+           看起来就是"这个门槛设了没反应"。 */
+        var curTxt = '', curCls = 'scene-cur';
         if (!empty && curSsid && ssidHit(curSsid, s.ssid)) {
           var onNow = Number(BG.stat.on || 0) === 1;
           var dbm = Number(BG.stat.rssi == null ? -127 : BG.stat.rssi);
-          cur = '<span class="scene-cur' + (onNow ? '' : ' weak') + '">' +
-                (onNow ? '正在停扫' : (dbm + 'dBm 未达门槛')) + '</span>';
+          curTxt = onNow ? '正在停扫' : (dbm + 'dBm 未达门槛');
+          if (!onNow) curCls += ' weak';
         }
         h += '<div class="scene' + (s.on ? '' : ' off') + '" data-kind="wifi" data-idx="' + i + '">' +
              '<div class="scene-h">' +
@@ -4968,7 +4975,9 @@
                    '<span class="scene-k">信号门槛</span>' +
                    '<input class="scene-thr" data-act="thr" type="text" inputmode="numeric" ' +
                      'autocomplete="off" value="' + Number(s.rssi || BG.defRssi) + '">' +
-                   '<span class="scene-u">dBm</span>' + cur +
+                   '<span class="scene-u">dBm</span>' +
+                   '<span class="' + curCls + '" data-live="' + i + '"' +
+                     (curTxt ? '' : ' style="display:none"') + '>' + bgEsc(curTxt) + '</span>' +
                  '</div>') +
            '</div>';
       });
@@ -5306,6 +5315,32 @@
     setTimeout(function () { try { refreshBgStop(); } catch (e) {} }, 400);
   });
 
+  /**
+   * ★★★ 3.26.108：把「正在停扫 / 未达门槛」**原位**刷到场景卡上。
+   *
+   * 为什么不能直接再调 bgPaint()：它整段重写 innerHTML，用户正在门槛输入框里打字时
+   * 会被夺焦 —— 改一个字、框就失焦，比不刷新还难受。这里只动那几个角标节点。
+   */
+  function bgPaintLiveBadge() {
+    var r = (BG.stat && !BG.stat.error) ? BG.stat : null;
+    var box = $('wifiSceneList');
+    if (!r || !box) return;
+    var curSsid = String(r.ssid || '');
+    var onNow = Number(r.on || 0) === 1;
+    var dbm = Number(r.rssi == null ? -127 : r.rssi);
+    var nodes = box.querySelectorAll('.scene-cur[data-live]');
+    for (var k = 0; k < nodes.length; k++) {
+      var el = nodes[k];
+      var i = parseInt(el.getAttribute('data-live'), 10);
+      var s = BG.wifi[i];
+      var hit = s && String(s.ssid || '').trim() && curSsid && ssidHit(curSsid, s.ssid);
+      if (!hit) { el.textContent = ''; el.style.display = 'none'; continue; }
+      el.style.display = '';
+      el.classList.toggle('weak', !onNow);
+      el.textContent = onNow ? '正在停扫' : (dbm + 'dBm 未达门槛');
+    }
+  }
+
   /* 停在子页时 3 秒刷一次「现在」那行；页面不可见直接跳过，不白烧 CPU */
   setInterval(function () {
     if (document.hidden) return;
@@ -5313,7 +5348,7 @@
     if (!box || box.offsetParent === null) return;
     var r = {};
     try { r = json(call('bgStopStat'), {}) || {}; } catch (e) { return; }
-    if (r && !r.error) { BG.stat = r; paintBgWifiSig(); }
+    if (r && !r.error) { BG.stat = r; paintBgWifiSig(); try { bgPaintLiveBadge(); } catch (e) {} }
   }, 3000);
 
   /* ★ 3.20.68：首次回填要等 WebBridge 注入（原来只读本地 input，

@@ -909,8 +909,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         //   没有命中任何场景时退回全局 `bgstop.wifiRssi`，界面上的数字不会突然变空。
         val hitThr = try {
             val ss = link?.ssid ?: ""
-            if (anyMode || ss.isEmpty()) null else com.qinl.car.pub.BgScene.wifi(act)
-                .firstOrNull { it.usable && (ss == it.ssid || ss.endsWith(it.ssid) || it.ssid.endsWith(ss)) }?.rssi
+            /* ★ 3.26.108：与判定层同一个匹配入口。原来这里自己写裸 endsWith，
+               和 ssidMatch（精确 + 频段后缀）口径不一致时，界面显示的门槛
+               并不是真正在判的那个数。 */
+            if (anyMode || ss.isEmpty()) null
+            else com.qinl.car.pub.wui.BleRuntime.wifiSceneHit(act, ss)?.rssi
         } catch (_: Throwable) {
             null
         }
@@ -1026,6 +1029,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }
             com.qinl.car.pub.BgScene.saveTimes(act, list)
         }
+        /* ★ 3.26.108：场景门槛是判定的直接输入 —— 改完不能还拿 3 秒缓存里的旧信号判一次，
+           否则「改完门槛 → 界面结论没变」又要被当成"设置不起作用"。 */
+        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
         try { com.qinl.car.pub.AutoPause.sync(act, "改停扫场景") } catch (_: Throwable) {}
         try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(act) } catch (_: Throwable) {}
         // 配置变了要进存档（清数据后能拿回来）
@@ -4093,6 +4099,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         //   否则用户把门槛从 -70 调到 -60，界面灰字立刻显示"信号弱不停扫"，
         //   但服务其实还停着，要等到下一次网络事件才对齐（看着像没生效）。
         if (ok && key.startsWith("bgstop.")) {
+            // ★ 3.26.108：同上 —— 门槛改完必须用**最新**信号重判，不吃 3 秒缓存。
+            try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
             try { com.qinl.car.pub.AutoPause.sync(act, "改停扫门槛") } catch (_: Throwable) {}
         }
         // ★ 3.20.64：高级参数（含媒体卡片四键、阈值、锁车次序…）也是"自定义配置"，

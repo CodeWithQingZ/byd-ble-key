@@ -8730,7 +8730,7 @@ class BleScanService : Service() {
            为什么单独一颗开关而不是并进「车内外拦截」：
              车内外拦截判的是「人在不在车里」，这里判的是「车还在不在运转」，
              两个事实可以同时不成立（人下车了、但车没熄火等人 / 空调还开着）。
-           为什么只认 90 秒内的 engine_on：
+           为什么只认新鲜车况（四源 15 秒窗；0x3D 快照 90 秒内）：
              [BleDirectSession.latestBriefJson] 在直连断开后还留着最后一份快照。
              拿几分钟前的「未熄火」去拦锁车，人真走远了车就永远锁不上 ——
              误锁只是麻烦，锁不上是事故。
@@ -8744,39 +8744,42 @@ class BleScanService : Service() {
                     com.qinl.car.pub.wui.BleRuntime.engineRunningNow()
                 } catch (_: Throwable) { null }
                 if (running == true) {
-                    /* ★★★ 3.26.99（用户「为什么自动锁车不执行联动动作了 为什么不熄火」）：
-                       **链里勾了「熄火」就绝不能在这里把整条链拦掉。**
+                    /* ★★★ 3.26.107（用户 2026-11-28「用户联动里面选熄火，不影响启动拦截
+                       选项啊 —— 启动拦截开启后不应该拦截锁车指令吗？」）：
 
-                       这颗闸的语义是「车还着着，就别锁上」。但锁车联动本身可能就勾了
-                       「熄火」—— 而闸在动作链**最前面** return，蓝牙和云端一个字节都不发，
-                       熄火那一步连发都发不出去 ⇒ 车一直着着、闸一直拦 ⇒ 永远不熄火。
-                       用户勾了联动熄火，就是明确要求「锁车时把车熄掉」，链自己会做这件事，
-                       不存在「着着被锁」的风险 ⇒ 放行，交给联动链处理。
+                       **联动里勾没勾熄火，跟这颗闸无关。车着着就拦，勾了熄火也拦。**
 
-                       ⚠ 只在勾了 off / ac_off 时放行；没勾熄火的用户，语义一字不变。 */
-                    val willOff = try {
+                       3.26.99 曾在这里按 lockSteps() 含 off / ac_off 整条放行，今天的
+                       结论是错的，回退：
+                         · 这颗闸防的正是「车没熄火、人走开几步」——典型场景是车里有人
+                           吹空调。放行等于让联动关掉空调再把车锁上，恰好是用户开这颗闸
+                           要避免的事；
+                         · 「熄火候选」发的是关空调（0x08），多数车不会真熄火 ——
+                           放行之后车还着着就锁了，闸等于没开；
+                         · 两个设置冲突时安全闸必须赢。要「走远自动熄火并锁车」，
+                           先关掉这颗开关，而不是让联动把闸旁路掉。
+
+                       日志把「为什么没熄火」写明白，免得下一单又变成「为什么不熄火」。 */
+                    val offWanted = try {
                         CredentialManager.lockSteps().any { it == "off" || it == "ac_off" }
                     } catch (_: Throwable) { false }
-                    if (willOff) {
-                        log("自动锁车：车处于启动状态，但「锁车动作」里勾了熄火 → 放行，" +
-                            "由联动链先熄火再锁（不再被启动状态闸拦下）")
-                    } else {
-                        /* 判据来源如实写：四源说启动 → 带 powerWhy（如 `0x23=3`）；
-                           四源判不出、是 0x3D 快照兜底 → 写「0x3D 快照」。
-                           不能无条件读 powerWhy —— 它可能是上一轮「都没有新鲜帧」的残留文案。 */
-                        val why = try {
-                            if (com.qinl.car.pub.CarStateGate.poweredFresh() == true)
-                                com.qinl.car.pub.CarStateGate.powerWhy else "0x3D 快照"
-                        } catch (_: Throwable) { "" }
-                        log("自动锁车 → 已抑制：车辆处于启动状态" +
-                            (if (why.isBlank()) "" else "（$why）") + "（熄火后自动恢复）→ 本次不执行")
-                        logAutoSkipped(action, "engineon",
-                            "「车辆启动状态拦截自动锁车」已开，车未熄火 —— 不自动锁车")
-                        /* ★ 3.26.97（QL-20261127-011）：让判定层知道「这次是该重判的挡下」，
-                           而不是「已经被消费掉的远离」—— 见 [lockRetryAt]。 */
-                        lockBlockedByEngine = true
-                        return false
-                    }
+                    /* 判据来源如实写：四源说启动 → 带 powerWhy（如 `0x23=3`）；
+                       四源判不出、是 0x3D 快照兜底 → 写「0x3D 快照」。
+                       不能无条件读 powerWhy —— 它可能是上一轮「都没有新鲜帧」的残留文案。 */
+                    val why = try {
+                        if (com.qinl.car.pub.CarStateGate.poweredFresh() == true)
+                            com.qinl.car.pub.CarStateGate.powerWhy else "0x3D 快照"
+                    } catch (_: Throwable) { "" }
+                    log("自动锁车 → 已抑制：车辆处于启动状态" +
+                        (if (why.isBlank()) "" else "（$why）") +
+                        (if (offWanted) "；联动里的熄火本次也不执行（要自动熄火请先关掉这颗开关）" else "") +
+                        "（熄火后自动恢复）→ 本次不执行")
+                    logAutoSkipped(action, "engineon",
+                        "「车辆启动状态拦截自动锁车」已开，车未熄火 —— 不自动锁车")
+                    /* ★ 3.26.97（QL-20261127-011）：让判定层知道「这次是该重判的挡下」，
+                       而不是「已经被消费掉的远离」—— 见 [lockRetryAt]。 */
+                    lockBlockedByEngine = true
+                    return false
                 }
                 /* ★ 3.26.61（QL-20261125-007）：**判不出也要留一行**。
                    上一单的死法就是「闸在、判据恒 null、日志全静默」—— 用户只能说

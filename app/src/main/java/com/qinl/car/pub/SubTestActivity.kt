@@ -57,6 +57,8 @@ class SubTestActivity : Activity() {
     /** 实时原始值（只在本类内部用，界面不直接显示）。 */
     private class Live {
         var door = -1
+        /** ★ 3.26.109：0x28 的 mCarDoorState（车门开合位图，0x36 的「车门」是锁态，不是开合）。 */
+        var door28 = -1
         var reason = -1
         var power = -1
         var p7 = -1
@@ -64,9 +66,11 @@ class SubTestActivity : Activity() {
         var gear = -1
         var gear36 = -1
         var at23 = 0L
+        var at28 = 0L
         var at32 = 0L
         var at36 = 0L
         var n23 = 0
+        var n28 = 0
         var n32 = 0
         var n36 = 0
     }
@@ -505,6 +509,9 @@ class SubTestActivity : Activity() {
 
     private fun handleFrame(type: Int, pl: ByteArray, ts: Long) {
         var becameReady = false
+        /* ★ 3.26.109：0x28 的车门位要过 so 解析（`mCarDoorState` 不在固定字节偏移上），
+           放在锁外做，避免持锁读 so。 */
+        val d28 = if (type == 0x28) parse28Door(pl) else -1
         synchronized(lock) {
             when (type) {
                 0x23 -> {
@@ -526,6 +533,14 @@ class SubTestActivity : Activity() {
                     if (pl.size > 10) live.gear = pl[10].toInt() and 0xFF
                     live.at32 = ts
                     live.n32++
+                }
+                0x28 -> {
+                    /* ★ 3.26.109：以前只订 0x23/0x32/0x36，0x28 从来没进过标定页 ——
+                       而车门开合位图（0x36 的「车门」是锁态不是开合）就在这一帧里。
+                       解析失败也照样记时间戳：能收到帧本身就是「这台车推 0x28」的证据。 */
+                    if (d28 >= 0) live.door28 = d28
+                    live.at28 = ts
+                    live.n28++
                 }
                 0x36 -> {
                     if (pl.size > 2) live.gear36 = pl[2].toInt() and 0x0F
@@ -668,11 +683,15 @@ class SubTestActivity : Activity() {
         subTries++
         io.execute {
             /* ★★★ 3.26.87（用户「不是所有老用户都没有档位数据」）：
-               标定页**不再按 keyFamily 猜**，三条订阅帧一律都订。
+               标定页**不再按 keyFamily 猜**，订阅帧一律都订（3.26.109 起四条）。
                旧版 legacy 只订 0x23 —— 车机明明会推 0x32/0x36 的老用户，
                在标定页永远量不到档位 / 锁态，还被判成「你的车没有」。
-               多订两条没有副作用：车不回就是没有。 */
-            val types = intArrayOf(0x23, 0x32, 0x36)
+               多订几条没有副作用：车不回就是没有。 */
+            /* ★ 3.26.109：**补 0x28** —— 车门开合位图 `mCarDoorState` 只在它里面
+               （0x36 的「车门」是锁态，不是开合）。以前标定页三条订阅里没有 0x28，
+               于是「车况标定无数据」里有一批其实是「帧有、我们没要」。
+               老钥匙走 so 密封的 createAutoTCPStateUploadFrame；DK 走本会话密封。 */
+            val types = intArrayOf(0x23, 0x28, 0x32, 0x36)
             for ((i, t) in types.withIndex()) {
                 if (i > 0) try { Thread.sleep(320) } catch (_: InterruptedException) { return@execute }
                 try { BleDirectSession.subTestSend(t, 4, true) } catch (_: Throwable) {}
@@ -1014,6 +1033,26 @@ class SubTestActivity : Activity() {
         return at > 0L && System.currentTimeMillis() - at <= 3000L
     }
 
+    /** ★ 3.26.109：0x28 是否在 3 秒内来过（标定页从这一版起也订 0x28）。 */
+    private fun fresh28(): Boolean {
+        val at = synchronized(lock) { live.at28 }
+        return at > 0L && System.currentTimeMillis() - at <= 3000L
+    }
+
+    /**
+     * ★ 3.26.109：0x28 的车门开合位图 —— `mCarDoorState` 不在固定字节偏移上，
+     * 必须过 so 解析（与正式链路 [BleDirectSession] 同一条路）。
+     * @return 位图；解析失败 -1
+     */
+    private fun parse28Door(pl: ByteArray): Int = try {
+        val st = com.byd.aeri.projectCore.bluetooth.bean.NTAutoTcpStates()
+        if (com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
+                .parseNTAutoTCPStateUploadResult(st, pl)
+        ) st.mCarDoorState.toInt() and 0xFF else -1
+    } catch (_: Throwable) {
+        -1
+    }
+
     private fun fresh32(): Boolean {
         val at = synchronized(lock) { live.at32 }
         return at > 0L && System.currentTimeMillis() - at <= 3000L
@@ -1046,7 +1085,18 @@ class SubTestActivity : Activity() {
         return -1
     }
 
-    private fun doorByte(): Int = synchronized(lock) { live.door }
+    /**
+     * ★ 3.26.109：门位图按**字段级并集**取源 —— 0x23 的 i4 新鲜就用它；
+     * 否则用 0x28 的 `mCarDoorState`（0x36 的「车门」是锁态，不是开合）。
+     * 两条都不新鲜时返回最后一次的 0x23 值（保持旧行为，由调用方的 doorReady 判未就绪）。
+     */
+    private fun doorByte(): Int {
+        val d23 = synchronized(lock) { live.door }
+        if (d23 >= 0 && fresh23()) return d23
+        val d28 = synchronized(lock) { live.door28 }
+        if (d28 >= 0 && fresh28()) return d28
+        return d23
+    }
     private fun reasonByte(): Int = synchronized(lock) { live.reason }
     private fun powerByte(): Int = synchronized(lock) { live.power }
     private fun lockByte(): Int = synchronized(lock) { live.lock }
@@ -1460,7 +1510,8 @@ class SubTestActivity : Activity() {
         val snap = synchronized(lock) {
             intArrayOf(
                 live.n23, live.n32, live.n36, live.door, live.reason,
-                live.p7, live.lock, live.gear, live.gear36
+                live.p7, live.lock, live.gear, live.gear36,
+                live.n28, live.door28
             )
         }
         val link = try { BleDirectSession.subTestStatus() } catch (_: Throwable) { "链路：读取失败" }
@@ -1484,6 +1535,10 @@ class SubTestActivity : Activity() {
                 ))
             append("档位：0x32p10=%d 0x36p2=%d（映射后=%d）\n"
                 .format(snap[7], snap[8], try { CabinCalib.mapGear(if (snap[8] >= 0) snap[8] else snap[7]) } catch (_: Throwable) { 0 }))
+            /* ★ 3.26.109：0x28 单列一行 —— 门位取源现在是 0x23/0x28 字段级并集，
+               这里能直接看出这台车到底推没推 0x28、门位是多少。 */
+            append("0x28：n=%d 门位=0x%02X（mCarDoorState %s）\n"
+                .format(snap[9], snap[10] and 0xFF, if (fresh28()) "新鲜" else "过期"))
             if (note.isNotEmpty()) append(note)
         }
     }

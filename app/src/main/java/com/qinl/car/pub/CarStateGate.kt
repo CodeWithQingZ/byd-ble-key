@@ -800,10 +800,22 @@ object CarStateGate {
                抑制闸拦死整条通道（不发 0x10），10:17:56 走近的自动解锁也被拦。
                真正的踩下值实测只有 0xF7（其它位有 1）；正常未踩 0xFF/0x3E/0x3A/0x3C。
                ⇒ **刹车踩下必须同时满足：bit3=0 且 i6 != 0x00。** */
-            val brake = reasonByte != 0x00 &&
+            /* ★★★ 3.26.106（工单 QL-20261127-022「走近不解锁」）：
+               **0xFE 不是刹车，按「无数据」处理。**
+               现场 `走近不解锁-20261127-131834`（用户包 3.26.79）：0x23 全帧 i6=0xFE
+               （bit0 置位的另一种「不允许原因」，本车熄火空闲时的常态值；bit3=1 ⇒
+               按文档本来就不是踩下）。而日志同一段既报「车内 ← 刹车踩下（i6=0xFE）」
+               又报「刹车松开（i6=0xFE）」—— 同一个字节不可能既是踩下又是松开，
+               只有 legacy 刹车标定（mask=0x01 / down=0，FE 与 FF 只差 bit0）能造出这种
+               自相矛盾。后果：每次唤醒都锁存「车内」⇒ 13:16:01 走近（信号 -64 已上穿
+               -70）的自动解锁被 `InCarProbe.suppressUnlockNow()` 抑制。
+               ⇒ 0xFE 不参与刹车判定（未知帧，与 i6=0x00 同处理）；坏标定由
+                 [CabinCalib.brakeMask] 的实测未踩集合校验自愈。 */
+            val brakeIdle = reasonByte == 0xFE
+            val brake = !brakeIdle && reasonByte != 0x00 &&
                 (if (calBrakeMask != 0) (reasonByte and calBrakeMask) == calBrakeDown
                  else (reasonByte and 0x08) == 0)
-            val brakeUnknown = reasonByte == 0x00
+            val brakeUnknown = reasonByte == 0x00 || brakeIdle
             /* ★★★ 3.26.48（用户「刹车自动上电」）：**刹车按下沿** —— 上一帧未踩、这一帧踩下
                才触发一次（i6=0x00 未知帧既不构成「踩下」也不构成「松开」，保持原值，
                防刚醒来那串垃圾帧造出假沿）。闸门/去重都在 BrakeStart.onBrakePressed 内。 */
@@ -890,7 +902,9 @@ object CarStateGate {
                  · 车外 → 车内：主驾门刚开合过 + 电源 OFF→ON（★3.26.77，短踩漏帧的兜底）
                唤醒垃圾帧骗出的车内，同样由「车外硬沿」纠错（3.26.33 的主修复
                i6=0x00 不判刹车仍保留），不再需要回退未知。 */
-            if (cabinVerdict == 1 && !clearedByLock && !brakeUnknown && (reasonByte and 0x08) != 0) {
+            /* ★ 3.26.106：判据必须与上面 `brake` 同一个 —— 旧写法固定看 bit3，标定生效时
+               会出现「3.26.79 那样同一字节既报踩下又报松开」的自相矛盾日志。 */
+            if (cabinVerdict == 1 && !clearedByLock && !brakeUnknown && !brake) {
                 val now0 = System.currentTimeMillis()
                 if (now0 - lastBrakeReleaseLogAt > 30_000L) {
                     lastBrakeReleaseLogAt = now0
@@ -909,7 +923,13 @@ object CarStateGate {
             }
             if (brake) {
                 next = 1
-                why = "刹车踩下（i6 bit3=0，i6=0x%02X）".format(reasonByte and 0xFF)
+                /* ★ 3.26.106：标定生效时如实写「标定命中」，不再一律谎报 bit3=0
+                   （QL-20261127-022 的日志就是被这行带偏成「0xFE 的 bit3=0」）。 */
+                why = if (calBrakeMask != 0)
+                    "刹车踩下（i6=0x%02X 命中标定 mask=0x%02X）"
+                        .format(reasonByte and 0xFF, calBrakeMask and 0xFF)
+                else
+                    "刹车踩下（i6 bit3=0，i6=0x%02X）".format(reasonByte and 0xFF)
             } else if (powerInEvidence) {
                 next = 1
                 why = "上电（电源挡位 %d→%d，主驾门 %d 秒前刚开合、此刻已关）".format(

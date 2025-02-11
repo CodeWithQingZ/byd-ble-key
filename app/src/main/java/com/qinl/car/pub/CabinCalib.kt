@@ -64,8 +64,44 @@ object CabinCalib {
     // 车内外标定
     // ══════════════════════════════════════════════════════════════════
 
-    /** 刹车位掩码；0 = 未标定（走原来的硬编码 bit3）。 */
-    fun brakeMask(): Int = getI(K_BRAKE_MASK, 0)
+    /**
+     * 刹车位掩码；0 = 未标定（走原来的硬编码 bit3）。
+     *
+     * ★★★ 3.26.106（工单 QL-20261127-022「走近不解锁」）：**坏标定自愈。**
+     *   文档实测的「未踩」值是 `0xFF` / `0x3E` / `0x3A` / `0x3C`（bit3 全为 1）；
+     *   `0xFE` 是「不允许原因」只置 bit0 的另一种取值（熄火空闲常态，bit3=1，也不是刹车）。
+     *   ⇒ 一份刹车标定只要把其中任何一个判成「踩下」，抓的就不是刹车位：现场
+     *     mask=0x01 / down=0 的 legacy 标定（FE 与 FF 只差 bit0）把每一帧 0xFE 都判成
+     *     「刹车踩下」，车内外锁死在「车内」，走近自动解锁整段被抑制。
+     *     这种标定清掉，回落硬编码 bit3；正确标定（bit3 为 0 才算踩，如 0xF7）全不受影响。
+     */
+    fun brakeMask(): Int {
+        val m = getI(K_BRAKE_MASK, 0)
+        if (m == 0) return 0
+        val d = getI(K_BRAKE_DOWN, 0)
+        val bad = (0xFF and m) == d || (0x3E and m) == d ||
+            (0x3A and m) == d || (0x3C and m) == d || (0xFE and m) == d
+        if (bad) {
+            clearBrake()
+            try {
+                AppLog.add(
+                    "[车内外] ⚠ 刹车标定把实测「未踩」值判成踩下（mask=0x%02X/down=0x%02X）→ 坏标定，已清除、回落 bit3"
+                        .format(m and 0xFF, d and 0xFF)
+                )
+            } catch (_: Throwable) {
+            }
+            return 0
+        }
+        return m
+    }
+
+    /** 只清刹车标定（门位 / 四门 / 锁态 / 档位 / 后备箱一律不动）。 */
+    fun clearBrake() {
+        try {
+            sp?.edit()?.remove(K_BRAKE_MASK)?.remove(K_BRAKE_DOWN)?.apply()
+        } catch (_: Throwable) {
+        }
+    }
 
     /** 踩下刹车时 [brakeMask] 对应的字节值（通常 0x00）。 */
     fun brakeDownValue(): Int = getI(K_BRAKE_DOWN, 0)
