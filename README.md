@@ -13,8 +13,35 @@
 - commit 日期为**合成递增日期**（真实日期不可得，快照内时间戳已被打包时间覆盖）
 - commit message 内含快照来源 zip 名
 
-常用操作：
-  git tag -l | tail                # 查看版本标签
-  git log --oneline | head         # 演进历史
-  git diff v3.24.82 v3.24.83       # 对比相邻版本
-  git checkout v3.26.109           # 检出最新版
+## 如何拿到最新版 / 切换版本
+
+**默认 `main` 就是最新版**（v3.26.109，versionCode 1060），clone 后无需操作即可编译。
+
+```bash
+git clone https://github.com/CodeWithQingZ/byd-ble-key.git
+cd byd-ble-key          # 已在 main = 最新版
+```
+
+切换到任意历史版本（每个 tag 都是一套完整、可独立编译的工程）：
+
+```bash
+git tag -l                        # 列出全部 42 个版本
+git checkout v3.26.105            # 切到指定版本（脱离分支的 detached 状态）
+git checkout main                 # 切回最新版
+```
+
+> 切换版本时 Git 会自动增删差异文件（例如 v3.24.82 有 485 个文件、v3.26.109 有 478 个），这是正常的版本演进，不是缺文件。
+
+想在新版本上改代码而不是处于 detached 状态，基于 tag 建分支：
+
+```bash
+git checkout -b my-fix v3.26.109  # 从最新版拉一个自己的分支
+```
+
+## 其他常用操作
+
+```bash
+git log --oneline | head          # 演进历史
+git diff v3.24.82 v3.24.83        # 对比任意两版差异
+git checkout variants             # 查看脱敏/发布变体快照分支
+```
