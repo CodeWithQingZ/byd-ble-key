@@ -266,14 +266,26 @@ object CabinCalib {
 
     /**
      * 从一条原始帧判断后备箱是否打开。
-     * @return true=开 / false=关 / null=这条帧不是标定那条 / 长度不够
+     *
+     * ★★★ 3.26.116 修复（锁车被"后备箱开启中"拦下的真凶）：
+     *   标定位所在的那个字节若为 `0xFF / 0x3F / 0x7F`，是车机**未就绪 / 没上报**的哨兵值
+     *   ——整字节全 1（老钥匙车的 i4 常态就是 FF），标定位必然读到 1，被误判成"后备箱开"，
+     *   于是门控按安全规则拒绝锁车（车没锁上还报警）。
+     *   口径与门位判定 [com.qinl.car.pub.CarStateGate] 一致：哨兵值一律不采信，返回 null
+     *   让调用方保持上一次的有效读数。这一层过滤同时兜住"标定差分时误把高位当后备箱位"的情况——
+     *   只要字节是哨兵值，标得再错也不会误判开。
+     *
+     * @return true=开 / false=关 / null=帧不匹配 / 长度不够 / 字节是未就绪哨兵值
      */
     fun mapTrunkOpen(frameType: Int, pl: ByteArray): Boolean? {
         if (!trunkReady()) return null
         if (frameType != trunkFrameType()) return null
         val i = trunkByteIdx()
         if (i < 0 || i >= pl.size) return null
-        val on = (pl[i].toInt() and trunkBit()) != 0
+        val v = pl[i].toInt() and 0xFF
+        // 0xFF / 0x3F / 0x7F 全 1 或接近全 1 = 未就绪；与门位 noteDoorsBle 同口径，绝不采信
+        if (v == 0xFF || v == 0x3F || v == 0x7F) return null
+        val on = (v and trunkBit()) != 0
         return on == (trunkOpenValue() != 0)
     }
 
