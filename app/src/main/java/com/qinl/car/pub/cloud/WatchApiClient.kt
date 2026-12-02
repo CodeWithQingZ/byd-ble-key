@@ -51,6 +51,14 @@ class WatchApiClient(
         const val P_VEHICLE = "watch/watchApp/login/watchLogin/getVehicleInfo"
         const val P_BLUE = "watch/discern/bluetooth/getWatchBlueInfo"
 
+        /* ★★★ 3.26.119（2026-12-02 用户实证）：车辆位置端点。
+           之前误判"watch 域无位置接口"是只扫了手表 App dex 的结论；主 App
+           `com.byd.aeri.caranywhere` dex 里确有一整组 vehicleInfo/gps 系列端点，
+           按 watch 网关前缀直发 `watch/vehicleInfo/gps/locationRequestService`
+           **实测返回 code=0 + latitude/longitude/gpsTimeStamp**（合肥坐标实证）。
+           inner 只需 vin，纯只读查询（不像 vehicleRealTimeRequest 会触发上报）。 */
+        const val P_GPS_LOCATION = "watch/vehicleInfo/gps/locationRequestService"
+
         /* ★ 3.15.111：watch 域车况 / 云控端点（共 12 端点）。 */
         const val P_RT_REQ = "watch/vehicleInfo/vehicle/vehicleRealTimeRequest"
         const val P_RT_RES = "watch/vehicleInfo/vehicle/vehicleRealTimeResult"
@@ -467,6 +475,12 @@ class WatchApiClient(
     fun statusNow(vin: String): JSONObject {
         requireToken()
         return business(post(P_STATUS_NOW, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
+    }
+
+    /** 车辆位置（只读）：内层仅 vin，返回 latitude/longitude/gpsTimeStamp/onlineStatus。 */
+    fun vehicleLocation(vin: String): JSONObject {
+        requireToken()
+        return business(post(P_GPS_LOCATION, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
     }
 
     /** ③ 唤醒车机（remoteAwakeRequest，内层仅 vin）。 */

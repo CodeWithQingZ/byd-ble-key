@@ -181,6 +181,18 @@ internal object BydCloud {
     const val EP_BTKEY_FAULT = "/discern/bluetooth/blueToothFault"
 
     /**
+     * ★★★ 车辆位置（地理围栏数据源）—— 从官方主 App
+     *   com.byd.aeri.caranywhere v9.13.5 的 classes.dex 静态实证：
+     *   端点 `mobile/park/v1/vehicle/location/get`，挂在账号域
+     *   `dilinksuperappserver-cn.byd.auto`（与本类 DEFAULT_BASE_URL 完全一致）。
+     *   配套类：`com.byd.aeri.icar.evnInterface.ICarLocationInterface.getVehicleLocationV2()`、
+     *   `VehicleLocationTopicObject`、`VEHICLE_LOCATION_NOT_REPORT`（车机未上报）。
+     *   ⚠ DEX 里只暴露了路径，未暴露请求/响应字段名 ⇒ 接入用通用 inner，
+     *     响应原样透传并打字段名日志，实机验证时据此核对真实字段（不猜、不伪造坐标）。
+     */
+    const val EP_VEHICLE_LOCATION = "/mobile/park/v1/vehicle/location/get"
+
+    /**
      * ★ 3.14.90：原厂 fetchViaPostSecure 的**完整端点顺序**（逐字对齐）。
      *   入参一律**纯 inner**（无设备身份体）。
      */

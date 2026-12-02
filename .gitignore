@@ -1,0 +1,23 @@
+# Gradle 构建产物
+.gradle/
+build/
+app/build/
+*/build/
+
+# 本地 SDK 路径（含机器相关信息，不入库）
+local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# 签名密钥 / 敏感文件
+*.jks
+*.keystore
+!debug.keystore.example
+
+# 临时文件
+*.tmp
+*.log
+.DS_Store

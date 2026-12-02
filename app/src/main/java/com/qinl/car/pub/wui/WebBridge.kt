@@ -116,6 +116,18 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             return try { b.push("onAlarm", json); true } catch (_: Throwable) { false }
         }
 
+        /** ★ 2026-12-02：位置调度器从后台（广播/闹钟）推车辆位置给界面。界面不在返回 false，不影响缓存。 */
+        fun pushVehicleLocation(json: String): Boolean {
+            val b = live ?: return false
+            return try { b.push("onVehicleLocation", json); true } catch (_: Throwable) { false }
+        }
+
+        /** ★ 2026-12-02：推围栏快照给界面（刷新「上报·周期」行）。 */
+        fun pushGeoFence(json: String): Boolean {
+            val b = live ?: return false
+            return try { b.push("onGeoFence", json); true } catch (_: Throwable) { false }
+        }
+
         /**
          * ★★★ 3.24.75（用户 2026-11-21 追问）：「**授权账户没有拉到主账户的手机号码的
          *   让你弹出一个主账户手机号码输入框，你为什么没做？**」
@@ -321,6 +333,173 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             JSONObject().put("ok", false)
                 .put("msg", "复制失败（" + (t.message ?: t.javaClass.simpleName) + "）").toString()
         }
+    }
+
+    /**
+     * ★★★ 2026-12-01（用户要求）：双击「钥匙类型」→ 把本机存储的授权 token 复制到剪贴板。
+     * ★★★ 2026-12-02 扩展：把 watch 域完整会话（ble_watch_session）也一并复制——
+     *   沙箱复刻合法 watch 域请求需要 watchImei/sign_token/encry_token/app_channel/
+     *   identifier/identifier_type/objective/vehicle_brand/app_version/soft_type/
+     *   terminal_type/pass_word/support/time_base 全套字段，缺一即服务端判会话失效。
+     *
+     * 复制内容（明文只进系统剪贴板，**不写日志、不回传给前端**）：
+     *   · watch 域会话：ble_watch_session 原始 JSON + 逐字段展开；
+     *   · 云端会话：userId / signToken / encryToken / superId（BydSessionStore）；
+     *   · 蓝牙钥匙：token + 全套 BLE_WATCH_* 凭证（imei/vin/userId/pwd/mac/phone）。
+     * 前端拿到的 msg 是**脱敏**的「已复制 N 项 token」，toast 里绝不带 token 明文。
+     * 走原生 ClipboardManager，理由同 [copyText]（assets 页面是 file://，navigator.clipboard 不可用）。
+     */
+    @JavascriptInterface
+    fun copyLocalToken(): String = try {
+        val lines = mutableListOf<String>()
+        var n = 0
+        // ★ 2026-12-02：watch 域完整会话（沙箱复刻请求的全部字段来源）
+        try {
+            val sess = CredentialManager.get("ble_watch_session", "").trim()
+            if (sess.isNotEmpty()) {
+                lines += "[watch会话-原始JSON]"
+                lines += sess
+                lines += "[watch会话-字段]"
+                val o = org.json.JSONObject(sess)
+                val keys = arrayOf(
+                    "watch_imei", "sign_token", "encry_token", "app_channel",
+                    "identifier", "identifier_type", "objective", "vehicle_brand",
+                    "app_version", "soft_type", "terminal_type", "pass_word",
+                    "support", "time_base", "auto_type", "energy_type",
+                    "tbox_version", "air_type", "plate", "model"
+                )
+                for (k in keys) {
+                    val v = o.optString(k, "")
+                    if (v.isNotEmpty()) { lines += k + "=" + v; n += 1 }
+                }
+            }
+        } catch (_: Throwable) {}
+        try {
+            com.qinl.car.pub.byd.BydSessionStore.load()?.let { s ->
+                lines += "[云端会话]"
+                lines += "userId=" + s.userId
+                lines += "signToken=" + s.signToken
+                lines += "encryToken=" + s.encryToken
+                if (!s.superId.isNullOrEmpty()) lines += "superId=" + s.superId
+                n += 4
+            }
+        } catch (_: Throwable) {}
+        try {
+            val be = CredentialManager.get(CredentialManager.BLE_ENCRY_TOKEN).trim()
+            val bs = CredentialManager.get(CredentialManager.BLE_SIGN_TOKEN).trim()
+            if (be.isNotEmpty() || bs.isNotEmpty()) {
+                lines += "[蓝牙钥匙]"
+                if (be.isNotEmpty()) { lines += "bleEncryToken=" + be; n += 1 }
+                if (bs.isNotEmpty()) { lines += "bleSignToken=" + bs; n += 1 }
+                // ★ 2026-12-02：蓝牙钥匙全套凭证
+                val extra = arrayOf(
+                    "bleWatchImei" to CredentialManager.BLE_WATCH_IMEI,
+                    "bleWatchVin" to CredentialManager.BLE_WATCH_VIN,
+                    "bleWatchUserId" to CredentialManager.BLE_WATCH_USER_ID,
+                    "bleWatchPwd" to CredentialManager.BLE_WATCH_PWD,
+                    "bleWatchMac" to CredentialManager.BLE_WATCH_MAC,
+                    "bleWatchPhone" to CredentialManager.BLE_WATCH_PHONE
+                )
+                for ((label, key) in extra) {
+                    val v = CredentialManager.get(key).trim()
+                    if (v.isNotEmpty()) { lines += label + "=" + v; n += 1 }
+                }
+            }
+        } catch (_: Throwable) {}
+        if (n == 0) {
+            JSONObject().put("ok", false).put("msg", "本机暂无 token，请先扫码授权 / 云端登录").toString()
+        } else {
+            val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            if (cm == null) {
+                JSONObject().put("ok", false).put("msg", "这个系统没有剪贴板服务").toString()
+            } else {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("BYD 本机 token", lines.joinToString("\n")))
+                JSONObject().put("ok", true).put("count", n)
+                    .put("msg", "已复制本机 token（$n 项）到剪贴板").toString()
+            }
+        }
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false)
+            .put("msg", "复制失败（" + (t.message ?: t.javaClass.simpleName) + "）").toString()
+    }
+
+    // ───────── 2026-12-01 车距计算（参考 BYD 主 App calculateTwoPointDistance）─────────
+    // WebView 用空 WebChromeClient，前端 navigator.geolocation 拿不到定位 ⇒ 手机坐标走原生 LocationManager。
+
+    /** 取手机最后一个已知位置（GPS + Network 里时间戳较新者）。无定位权限 / 未开定位返回 null。 */
+    private fun lastPhoneLocation(): android.location.Location? {
+        if (act.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            act.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) return null
+        val lm = act.getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+            ?: return null
+        var best: android.location.Location? = null
+        for (p in arrayOf(android.location.LocationManager.GPS_PROVIDER,
+                          android.location.LocationManager.NETWORK_PROVIDER)) {
+            val loc = try { lm.getLastKnownLocation(p) } catch (_: Throwable) { null } ?: continue
+            if (best == null || loc.time > best.time) best = loc
+        }
+        // ★ v1090：系统定位是 WGS-84，车机/高德/腾讯是 GCJ-02。取数即转，内部一律 GCJ-02。
+        return best?.let { com.qinl.car.pub.GeoCoord.asGcj(it) }
+    }
+
+    /** 手机当前坐标（前端"用手机当前位置设中心"用；替代失效的 navigator.geolocation）。 */
+    @JavascriptInterface
+    fun phoneLocation(): String = try {
+        val loc = lastPhoneLocation()
+        if (loc == null) {
+            JSONObject().put("ok", false).put("msg", "拿不到手机定位：请打开定位开关并授予定位权限").toString()
+        } else {
+            JSONObject().put("ok", true)
+                .put("lat", loc.latitude).put("lng", loc.longitude)
+                .put("time", loc.time).put("provider", loc.provider).toString()
+        }
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false).put("msg", "定位失败（" + (t.message ?: t.javaClass.simpleName) + "）").toString()
+    }
+
+    /**
+     * BYD 同款距离格式化——项目里所有「距离」展示统一走这里，避免各页面规则不一致。
+     * 实证（BYD 主 App resources.arsc 字符串模板）：%dcm / %d米 / %dkm / %,d公里，
+     * 另有「人车距离超出15m」佐证近距离用整数米。依据见 /workspace/BYD主App-车距计算分析.md。
+     *   < 1m      → "XXcm"
+     *   < 1000m   → "XX米"（整数，寻车主场景）
+     *   ≥ 1000m   → "X公里"（整数，BYD 不带小数）
+     */
+    private fun bydDistanceFmt(m: Float): String {
+        val rounded = Math.round(m)
+        return when {
+            m < 1f -> "${Math.round(m * 100)}cm"
+            // 1km 以内显示米；≥1km 显示公里并保留 2 位小数（如 1.37 公里，与腾讯地图口径一致）。
+            rounded < 1000 -> "${rounded}米"
+            else -> String.format(java.util.Locale.CHINA, "%.2f公里", m / 1000f)
+        }
+    }
+
+    /** 车机坐标 → 手机当前位置的球面直线距离（统一走 GeoCoord.distanceM，两端均 GCJ-02）。 */
+    @JavascriptInterface
+    fun carDistance(carLatS: String, carLngS: String): String = try {
+        val carLat = carLatS.toDouble()
+        val carLng = carLngS.toDouble()
+        if (carLat !in -90.0..90.0 || carLng !in -180.0..180.0) {
+            JSONObject().put("ok", false).put("msg", "车机坐标无效").toString()
+        } else {
+            val loc = lastPhoneLocation()
+            if (loc == null) {
+                JSONObject().put("ok", false).put("msg", "拿不到手机定位，无法计算距离").toString()
+            } else {
+                val m = com.qinl.car.pub.GeoCoord.distanceM(carLat, carLng, loc.latitude, loc.longitude)
+                val fmt = bydDistanceFmt(m)
+                AppLog.add("[距离] 车GCJ($carLat,$carLng) → 手机GCJ(${loc.latitude},${loc.longitude})" +
+                    " src=${loc.provider} 定位时刻=${loc.time} 距今=${(System.currentTimeMillis()-loc.time)/1000}s" +
+                    " = ${m}m → $fmt（两端均GCJ-02，与官方/腾讯同口径）")
+                JSONObject().put("ok", true).put("meters", m.toDouble()).put("fmt", fmt)
+                    .put("myLat", loc.latitude).put("myLng", loc.longitude).toString()
+            }
+        }
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false).put("msg", "距离计算失败（" + (t.message ?: t.javaClass.simpleName) + "）").toString()
     }
 
     /**
@@ -2582,6 +2761,93 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }
             out.put("powerType", pt)
             push("onEnergy", out.toString())
+        }
+    }
+
+    // ──────────── 地理围栏（车辆位置 + 围栏抑制，分级短路链第 2 级） ────────────
+
+    /**
+     * ★★★ 车辆位置：账号域 `mobile/park/v1/vehicle/location/get`（图上"车机上报坐标"）。
+     *   异步 + push，绝不阻塞 WebView 的 JS 线程。
+     *   ⚠ DEX 只暴露了端点路径、未暴露响应字段名 ⇒ 这里把**原始字段名**打进日志并
+     *     原样透传给前端（前端做多字段名兼容解析）。实机一测即可据日志核对真实键名。
+     */
+    @JavascriptInterface
+    fun vehicleLocation() {
+        // ★★★ 2026-12-02：手动同步统一走 LocationScheduler（门禁/判挪位/退避/fail-open 一套逻辑）。
+        //   force=true 忽略冷却与"在车边"门禁 —— 用户主动点按钮要看；手动模式保证推回结果，
+        //   不会停在"正在同步…"。调度器内部异步执行并 push onVehicleLocation / onGeoFence。
+        com.qinl.car.pub.LocationScheduler.pull(com.qinl.car.pub.LocationScheduler.R_MANUAL, force = true)
+    }
+
+    /**
+     * 读围栏配置 + 当前状态（同步，零耗时：只读 SharedPreferences）。
+     * ★ 2026-12-02 v1082：进页面读围栏时，先用手机缓存位置按真实距离校正 outside
+     *   （GMS 广播可能没来 / 被吞，导致离车几公里还显示「围栏内」）。校正本身是读缓存
+     *   + 一次球面距离计算，零额外定位；若状态翻转，异步补一次 sync 让采集停/恢复跟上，
+     *   并推一帧围栏快照刷新胶囊。
+     */
+    @JavascriptInterface
+    fun geoFence(): String = try {
+        val flipped = com.qinl.car.pub.GeoFence.reconcileOutsideByDistance(act)
+        if (flipped) {
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    try { com.qinl.car.pub.AutoPause.sync(act, "围栏距离校正") } catch (_: Throwable) {}
+                }
+                push("onGeoFence", com.qinl.car.pub.GeoFence.snapshot(act).toString())
+            }
+        }
+        com.qinl.car.pub.GeoFence.snapshot(act).toString()
+    } catch (t: Throwable) {
+        JSONObject().put("error", t.message ?: "geoFence failed").toString()
+    }
+
+    /**
+     * 写围栏配置（开关 / 半径 / 中心坐标）。前端整表提交。
+     *   改完立即重注册围栏并重新走一次 AutoPause.sync（开关/半径变了判定要跟着变）。
+     */
+    @JavascriptInterface
+    fun geoFenceSet(jsonStr: String): String = try {
+        val o = JSONObject(jsonStr.ifBlank { "{}" })
+        val gf = com.qinl.car.pub.GeoFence
+        if (o.has("on")) gf.setOn(act, o.optBoolean("on", false))
+        if (o.has("radius")) gf.setRadius(act, o.optInt("radius", gf.DEF_RADIUS))
+        if (o.has("lat") && o.has("lng")) {
+            val lat = o.optDouble("lat", Double.NaN)
+            val lng = o.optDouble("lng", Double.NaN)
+            if (!lat.isNaN() && !lng.isNaN()) {
+                val src = o.optString("centerSrc", "car")
+                gf.setCenter(act, lat, lng, o.optLong("locTime", 0L), src)
+                AppLog.add("[围栏] 中心已设 lat=$lat lng=$lng src=$src")
+            }
+        }
+        if (o.has("clear") && o.optBoolean("clear")) gf.clear(act)
+        // 改配置后：重注册围栏 + 重判停采（IO 线程，避免阻塞 JS）
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                if (gf.on(act)) gf.register(act) else gf.unregister(act)
+                // ★ v1085：开关/改配置后先用手机缓存位置按真实距离校正 outside 状态位
+                //   （GMS 注册可能失败、广播不来），让胶囊显示与停采判定都立刻反映真实远近。
+                try { gf.reconcileOutsideByDistance(act) } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.sync(act, "改地理围栏配置") } catch (_: Throwable) {}
+            }
+            push("onGeoFence", gf.snapshot(act).toString())
+        }
+        gf.snapshot(act).toString()
+    } catch (t: Throwable) {
+        JSONObject().put("ok", false).put("msg", "保存失败：" + (t.message ?: t.javaClass.simpleName)).toString()
+    }
+
+    /** 手动重注册围栏（拿到车机坐标后 / GMS 状态变化时）。 */
+    @JavascriptInterface
+    fun geoFenceRegister() {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                if (com.qinl.car.pub.GeoFence.on(act)) com.qinl.car.pub.GeoFence.register(act)
+                else { com.qinl.car.pub.GeoFence.unregister(act); false }
+            }
+            push("onGeoFence", com.qinl.car.pub.GeoFence.snapshot(act).put("registered", ok).toString())
         }
     }
 

@@ -7,7 +7,9 @@ android {
     namespace 'com.qinl.car.pub'
     compileSdk 34
     defaultConfig {
-        applicationId "com.qinl.car.pub"
+        // 共存包：包名加 .fence 后缀，与正式包 com.qinl.car.pub 并存安装、互不覆盖。
+        // namespace 仍是 com.qinl.car.pub（R 类/代码包不变），仅最终安装包名改变。
+        applicationId "com.qinl.car.pub.fence"
         minSdk 25
         targetSdk 34
         // 版本号与交付文件名保持一致：qinl-car-<versionName>-release.apk
@@ -6324,8 +6326,11 @@ android {
              · 前端：场景卡「正在停扫 / 未达门槛」角标改为 3 秒原位刷新（原来只在
                重画时更新一次，之后信号怎么变都不动）。
              · 不动解锁/锁车阈值、控车、蓝牙连接任何逻辑。 */
-        versionCode 1060
-        versionName "3.26.109"
+        // ★ 2026-12-01：本地已装 3.26.115（versionCode≈1066），必须往上提否则
+        //   INSTALL_FAILED_VERSION_DOWNGRADE 拒装。提到 3.26.117 / 1068（留 2 个余量）。
+        // ★ 2026-12-02 v1089：位移触发/1h兜底独立心跳 + 基准点补建 + 停采期跳过拉取 + 周期文案改「位移触发·每小时」
+        versionCode 1091
+        versionName "3.26.140"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {
@@ -6390,6 +6395,10 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+    // ★★★ 地理围栏抑制（分级短路链第 2 级）：GMS 系统级低功耗围栏。
+    //   GMS 不可用时 GeoFence.suppresses() 直接返回 false（跳过该级，用户决策），
+    //   不会因缺这个类而崩 —— 所有 GMS 引用都包在 try/Class.forName 里。
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
 
     // ★ 2026-09-29 全本地化：加密层对拍测试用（只进 test 编译路径，**不打进 APK**）
     testImplementation 'junit:junit:4.13.2'

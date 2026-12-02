@@ -222,12 +222,36 @@ class BleScanService : Service() {
          *   ForegroundServiceStartNotAllowedException，所以 catch 住之后补一颗 1.5 秒的
          *   FGS 闹钟（系统豁免路径）兜底，绝不让「停采」变成「服务随机消失」。
          */
+        /** ★ v1088：停采原因的唯一文案源（通知栏 / 日志 / 界面角标同源）。
+         *   基于 AutoPause.stopReasonCode 的优先级判据（WiFi → 围栏 → 定时 → 充电），
+         *   任何入口进休眠都用它算真实原因，不再用调用方传来的触发线索文案。 */
+        fun pauseWhyText(ctx: Context): String = try {
+            val rt = com.qinl.car.pub.wui.BleRuntime
+            when (com.qinl.car.pub.AutoPause.stopReasonCode(ctx)) {
+                "manual" -> "手动停采"
+                "wifi" -> "连着停采 WiFi（${rt.wifiVerdict}）"
+                "geofence" -> "离开地理围栏"
+                "sched" -> "处于停采时段"
+                "charge" -> "手机正在充电"
+                else -> "自动停采"
+            }
+        } catch (_: Throwable) {
+            "自动停采"
+        }
+
         fun enterIdle(ctx: Context, why: String) {
-            svcIdleReason = why
+            /* ★ v1088（用户「通知栏一直是离开地理围栏」）：why 是调用方的触发线索
+               （GeofenceReceiver 传"离开地理围栏"、WiFi 回调传"WiFi 信号变化"…），
+               不等于「当前真正生效的停采原因」。旧版直接把它写进 svcIdleReason →
+               通知栏被写死成触发线索，哪怕真正停采的是 WiFi/定时/充电，或围栏只是
+               恰好也满足。这里改成用统一判据 stopReasonCode 算真实原因，三处同源。 */
+            val realWhy = pauseWhyText(ctx)
+            AppLog.add("进入休眠（触发=$why）→ 通知栏原因=$realWhy")
+            svcIdleReason = realWhy
             val alive = svcRef != null
             val i = Intent(ctx, BleScanService::class.java)
                 .setAction(ACTION_IDLE_ON)
-                .putExtra("why", why)
+                .putExtra("why", realWhy)
             try {
                 if (alive) {
                     ctx.startService(i)
@@ -3599,18 +3623,9 @@ class BleScanService : Service() {
     //   · 原地唤醒 = 起协程（≈0ms）+ connectGatt（1~2s）+ 认证（1~2s）。
     // ══════════════════════════════════════════════════════════════════════════
 
-    /** 当前这份停采是哪个条件触发的（只用于日志 / 通知，不影响判定）。 */
-    private fun autoPauseWhy(): String = try {
-        val rt = com.qinl.car.pub.wui.BleRuntime
-        when {
-            rt.chargePauseActive(this) && !rt.wifiPauseActive(this) && !rt.schedPauseActive(this) -> "手机正在充电"
-            rt.schedPauseActive(this) -> "处于停采时段"
-            rt.wifiPauseActive(this) -> "连着停采 WiFi（${rt.wifiVerdict}）"
-            else -> "自动停采"
-        }
-    } catch (_: Throwable) {
-        "自动停采"
-    }
+    /** 当前这份停采是哪个条件触发的（只用于日志 / 通知，不影响判定）。
+     *  ★ v1088：统一走伴生对象 [pauseWhyText]，与 enterIdle 静态入口同源。 */
+    private fun autoPauseWhy(): String = pauseWhyText(this)
 
     /**
      * 进入休眠：把「采集」全部停掉，服务与通知保留。

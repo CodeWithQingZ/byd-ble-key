@@ -778,6 +778,12 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         uiResumed = true   // ★ 3.14.152：电池授权页的自动跳转只在前台时执行（见 ensureBatteryWhitelist）
 
+        // ★ 2026-12-02 P2：回到前台，若处于"中间地带"且冷却已过，拉一次车位刷新距离。
+        //   调度器内部 60s 冷却 + WiFi抑制/采到车门禁，不会频繁拉；界面不在不推。
+        try {
+            com.qinl.car.pub.LocationScheduler.pull(com.qinl.car.pub.LocationScheduler.R_FOREGROUND)
+        } catch (_: Throwable) {}
+
         /* ★★★ 3.24.48（用户 2026-11-19「只有 APP 在前台的时候小爱才唤不醒」）：
            界面在前台时，把无障碍那个 1×1 覆盖层摘掉 —— 前台本身就有最高优先级，
            覆盖层在这里没有收益，却可能是干扰系统级语音助手的那一个窗口。 */

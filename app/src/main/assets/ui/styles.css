@@ -3237,3 +3237,8 @@ html[data-theme="light"] .tap-rip{
    那些本来就是合法的两态控件，不属于“一次性动作”。
    结论：**不要做这种“全局兜底”** —— 你永远不知道哪个类名会在哪个页面被当成选中态。
    规则只留在 2984 行那段注释里，代码上不加任何全局覆盖。 */
+
+/* ★★★ 2026-12-01 围栏卡：按钮行 + 半径滑块行 */
+.btn-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.btn-row .btn{flex:1 1 auto;min-width:96px}
+.range-row input[type=range]{accent-color:var(--accent,#4a9eff);cursor:pointer}

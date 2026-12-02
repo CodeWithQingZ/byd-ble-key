@@ -653,6 +653,30 @@ object WatchCloud {
     }
 
     /**
+     * ★★★ 3.26.119（2026-12-02 用户实证）：车辆最后上报位置（watch 域，纯只读）。
+     *   `watch/vehicleInfo/gps/locationRequestService` 内层仅 vin，实测返回
+     *   latitude / longitude / gpsTimeStamp / onlineStatus。不触发车机、不改车状态。
+     *   返回 Map 键名对齐账号域 BydCar.fetchVehicleLocation，便于前端统一解析。
+     */
+    suspend fun gpsLocation(): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val (c, vin, _) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
+        val r = netWrap("车辆位置") { c.vehicleLocation(vin) }
+        val out = LinkedHashMap<String, Any?>()
+        out["vin"] = vin
+        // 真实字段：latitude / longitude / gpsTimeStamp / onlineStatus
+        for (k in listOf("latitude", "longitude", "gpsTimeStamp", "longitude", "onlineStatus")) {
+            val v = r.opt(k)
+            if (v != null && v != JSONObject.NULL) out[k] = v
+        }
+        // 兼容账号域命名：lat/lng
+        if (!out.containsKey("latitude") && r.has("lat")) out["latitude"] = r.opt("lat")
+        if (!out.containsKey("longitude") && r.has("lng")) out["longitude"] = r.opt("lng")
+        AppLog.add("[$TAG] 车辆位置 ▶ ${out.toString().take(200)}")
+        if (out.size <= 1) out["raw"] = r.toString()
+        out
+    }
+
+    /**
      * ★★★ 3.24.53（用户「我是扫码版本，要用扫码打通预约充电」）：**只读探针**。
      *
      * 试 `watch/control/rc/getBookingList`（rc 族已实证存在，列表接口按同族规律补前缀）。

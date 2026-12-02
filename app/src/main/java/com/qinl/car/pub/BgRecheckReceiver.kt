@@ -65,19 +65,22 @@ class BgRecheckReceiver : BroadcastReceiver() {
             //   以前这条日志写的是 `BleRuntime.wifiVerdict` —— 那是 WiFi 的判定文案，
             //   充电场景也参照。于是充电停采在日志里长得和 WiFi 停扫一模一样，
             //   排查时会以为「是 WiFi 复查把它拉起来的」，其实是充电那条。这一句就是那个坑。
+            val geoStop = try { com.qinl.car.pub.GeoFence.suppresses(app) } catch (_: Throwable) { false }
             val reason = when {
                 userOff -> "后台采集总开关关"
+                geoStop && !wifiStop && !chargeStop && !schedStop -> "离开地理围栏"
                 chargeStop && !wifiStop && !schedStop -> "手机正在充电"
                 wifiStop && !chargeStop && !schedStop ->
                     "WiFi「${com.qinl.car.pub.wui.BleRuntime.wifiVerdict}」"
                 else -> buildString {
                     if (wifiStop) append("WiFi「${com.qinl.car.pub.wui.BleRuntime.wifiVerdict}」")
+                    if (geoStop) { if (isNotEmpty()) append(" + "); append("离开地理围栏") }
                     if (chargeStop) { if (isNotEmpty()) append(" + "); append("手机正在充电") }
                     if (schedStop) { if (isNotEmpty()) append(" + "); append("处于停扫时段") }
                 }.ifEmpty { "停采条件" }
             }
 
-            if (userOff || wifiStop || schedStop || chargeStop) {
+            if (userOff || wifiStop || schedStop || chargeStop || geoStop) {
                 // 仍该停：只排下一颗，不进服务
                 AutoPause.bumpRecheckStreak(app)
                 // ★★★ 3.21.32：**只排真正成立的那一颗；不成立的当场撤掉。**
@@ -118,6 +121,12 @@ class BgRecheckReceiver : BroadcastReceiver() {
                     "停扫复核：条件已解除（上次是${if (last.isEmpty()) "未知" else "「$last」"}）→ 恢复后台采集"
                 )
                 AutoPause.sync(app, "复核解除:" + if (last.isEmpty()) "停采条件" else last)
+                // ★ 2026-12-02 P0（用户要求）：WiFi 抑制解除 → 拉一次车机位置，
+                //   恢复采集前刷新车位、校验围栏圆心是否还有效。
+                AppLog.add("[位置] 停扫复核解除→触发车位刷新")
+                try {
+                    com.qinl.car.pub.LocationScheduler.pull(com.qinl.car.pub.LocationScheduler.R_WIFI_RESUME)
+                } catch (_: Throwable) {}
             }
         } catch (t: Throwable) {
             AppLog.add("停扫复核异常：" + (t.message ?: t.javaClass.simpleName))

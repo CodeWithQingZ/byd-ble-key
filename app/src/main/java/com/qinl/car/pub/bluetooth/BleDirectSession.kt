@@ -1114,6 +1114,13 @@ object BleDirectSession {
     @Volatile private var lastCarSeenAt: Long = 0L
     @Volatile private var lastCarSeenRssi: Int = INVALID_RSSI
 
+    /**
+     * ★ 2026-12-02 位置拉取门禁用：距离上次在广播里看到本车过了多久（毫秒）。
+     * 从没扫到过返回 Long.MAX_VALUE。LocationScheduler 用它判"人在车边就不拉云端车位"。
+     */
+    fun carSeenAgoMs(@Suppress("UNUSED_PARAMETER") ctx: android.content.Context? = null): Long =
+        if (lastCarSeenAt > 0L) System.currentTimeMillis() - lastCarSeenAt else Long.MAX_VALUE
+
     /** ★ 3.21.31：连续盲连次数（决定 [blindRetryGapMs] 走到阶梯第几档；连接成功即清零）。 */
     @Volatile private var blindRetryStreak: Int = 0
 

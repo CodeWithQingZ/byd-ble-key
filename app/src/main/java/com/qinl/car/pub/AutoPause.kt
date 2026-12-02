@@ -63,9 +63,23 @@ object AutoPause {
     /**
      * ★ 3.21.15：新增第三条 —— **充电时停采**（开关默认关，开了才生效）。
      *   与 WiFi / 定时完全并列：任一命中就停，条件解除就恢复。
+     *
+     * ★★★ 2026-12-02 v1081 修复「围栏内也没停止重新采集」：
+     *   这里原是**执行层总闸**，却漏了地理围栏一条 —— 而 [BleRuntime.bgPaused]
+     *   （判定层）、[stopReasonCode]（原因显示）、[BgRecheckReceiver]（复核）三处
+     *   都已认得围栏，唯独 sync() 用本函数算 want 时看不到围栏。
+     *   后果：GMS 围栏 EXIT 广播来 → sync() → want=active()=false（WiFi/定时/充电
+     *   都没命中）→ want==had → 直接 return，**服务不 enterIdle**，采集照常跑 ——
+     *   尽管判定层 bgPaused 已返回 true，但采集主循环并不读它，只有 onStartCommand
+     *   才读；正在跑的采集因此永远停不下来。
+     *   WiFi 之所以能停，正是因为它在本函数里 ⇒ sync 会 enterIdle 真正掐断采集。
+     *   补上围栏后，围栏退出 → want=true → enterIdle（停采集协程/扫描/直连），
+     *   围栏 ENTER → want=false → exitIdle 恢复，与 WiFi 同一条执行链。
+     *   顺序与 bgPaused 的分级短路链一致：WiFi → 围栏 → 定时 → 充电。
      */
     fun active(ctx: Context): Boolean =
         com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) ||
+            com.qinl.car.pub.GeoFence.suppresses(ctx) ||
             com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) ||
             com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx)
     /* ★★★ 3.24.72（用户「媒体抑制 不抑制采样 只拦截指令」）：`tempParkMediaActive` /
@@ -101,9 +115,14 @@ object AutoPause {
     fun stopReasonCode(ctx: Context): String = try {
         when {
             com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx) -> "manual"
+            // ★★★ 2026-12-02 v1086：WiFi 停采优先级高于地理围栏。
+            //   短路链（bgPaused / active）本就是 WiFi → 围栏 → 定时 → 充电：
+            //   WiFi 零成本、命中即停、不查围栏。原因显示必须同序，否则
+            //   WiFi + 围栏外同时成立时角标会误报「围栏外停采」而非「WiFi 停采」。
+            com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) -> "wifi"
+            com.qinl.car.pub.GeoFence.suppresses(ctx) -> "geofence"
             com.qinl.car.pub.wui.BleRuntime.schedPauseActive(ctx) -> "sched"
             com.qinl.car.pub.wui.BleRuntime.chargePauseActive(ctx) -> "charge"
-            com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx) -> "wifi"
             else -> ""
         }
     } catch (_: Throwable) { "" }
@@ -137,6 +156,9 @@ object AutoPause {
     } catch (_: Throwable) {
         false
     }
+
+    /** ★ v1087：公开读「当前配置意图是否为自动停采」，供 WiFi 信号变化回调判断"抑制刚解除"。 */
+    fun wasPaused(ctx: Context): Boolean = hadActive(ctx)
 
     private fun putActive(ctx: Context, v: Boolean) {
         try {
