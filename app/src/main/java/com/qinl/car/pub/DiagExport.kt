@@ -662,7 +662,7 @@ object DiagExport {
         sb.appendLine("【锁车联动步骤】（锁车指令必发，下面这些是附加动作）")
         val steps = runCatching { CredentialManager.lockSteps() }.getOrDefault(emptyList())
         sb.appendLine("  · 当前 = ${if (steps.isEmpty()) "只锁车（不做附加动作）" else steps.joinToString(" + ")}")
-        sb.appendLine("      说明：勾了哪几项，每次（蓝牙/云端/小爱任一路）锁车都会顺带做。熄火与“关空调熄火”互斥。")
+        sb.appendLine("      说明：勾了哪几项，每次（蓝牙 / 云端任一路）锁车都会顺带做。熄火与“关空调熄火”互斥。")
         // ★★★ 3.20.39：**实际执行顺序**也打出来 —— 顺序可调后，"勾了什么"已经不足以复盘，
         //   排查「先锁车还是先熄火」必须看这一行（关车窗永远最后）。
         val seq = runCatching { CredentialManager.lockChainOrder() }.getOrDefault(listOf("lock"))

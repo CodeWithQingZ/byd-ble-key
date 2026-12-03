@@ -80,8 +80,11 @@ object TempAwayNotify {
         val m = nm(ctx) ?: return
         val leftMin = ((leftSec.coerceAtLeast(0L) + 59) / 60).toInt()
         val title = if (leftMin > 0) "临时下车中 · 还剩 $leftMin 分钟" else "临时下车中"
-        val body = "车未熄火，已暂停自动上锁与采集（手动进入）。点右侧「结束」即可退出。"
-        val n: Notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
+        /* ★ 3.26.115：文案去掉「车未熄火」「暂停采集」——
+           临停从来不停采集（那条 3.26.70 已删），也从不判断熄火；
+           旧文案会让用户以为省电了，实际没有。 */
+        val body = "已暂停自动锁车（手动进入）。解锁、手动控车都不受影响；点右侧「结束」即可恢复。"
+        val b = NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_w_cover_car)
             .setContentTitle(title)
             .setContentText(body)
@@ -93,7 +96,10 @@ object TempAwayNotify {
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setContentIntent(openApp(ctx))
             .addAction(0, "结束", endIntent(ctx))
-            .build()
+        /* ★ 3.26.115：到点让系统自己收掉 —— 进程若在窗口内被系统杀掉，
+           这条常驻通知不会一直挂着误导用户（每次 show 顺延）。 */
+        if (leftSec > 0L) b.setTimeoutAfter(leftSec * 1000L + 5_000L)
+        val n: Notification = b.build()
         try { m.notify(NOTIF_ID, n) } catch (_: Throwable) {}
     }
 
@@ -110,7 +116,7 @@ object TempAwayNotify {
         dismiss(ctx)
         ensureChannel(ctx)
         val m = nm(ctx) ?: return
-        val body = "已恢复自动上锁与采集（$reason）"
+        val body = "已恢复自动锁车（$reason）"
         val n: Notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_w_cover_car)
             .setContentTitle("临时下车已结束")

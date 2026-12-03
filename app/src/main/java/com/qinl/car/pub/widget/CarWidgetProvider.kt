@@ -1267,9 +1267,17 @@ open class CarWidgetProvider : AppWidgetProvider() {
          *
          * 判据只用车本身的数：`tires` 4 个值。
          *   · 全部缺失（"--"）⇒ 「胎压 --」，**不算异常**（没数不等于坏）；
-         *   · 任一 < 200 或 > 300 kPa ⇒ 「胎压异常」（乘用车冷态正常区间 230~250，
-         *     200/300 是"明显偏低/偏高"的保守边界，不会因为 245/255 这种正常差报红）；
+         *   · 任一 < 200 或 > 350 kPa ⇒ 「胎压异常」；
          *   · 其余 ⇒ 「胎压正常」。
+         *
+         * ★ 3.26.111（群友：「才过 300 就显示胎压异常，SUV 高点很正常」）：
+         *   上限 300 → 350 kPa。轮胎侧壁标注的最大冷态充气压力普遍是 350 kPa（51 PSI），
+         *   冷态 2.5~3.0、夏天热态 3.0~3.3 都是正常范围（实测 305 / 310 的 SUV 不少）。
+         *   下限保持 200（2.0 bar）—— 真亏气要提示。
+         *
+         * ⚠ 口径必须与前端 `assets/ui/app.js` 的 `tire-val.bad` 判定一致
+         *   （3.26.110 只改了前端、漏了这里，桌面卡片还在报红）。
+         *   以后再动胎压判定，**两处一起改**：这里 + app.js 的 `v < 180 || v > 350`。
          *
          * ⚠ 云端 `vehicleRealTimeResult` 里没有"胎压报警"这类布尔字段（只有四个压力值），
          *   所以只能本地判 —— 判据写在这一个函数里，卡片和以后别的地方都用它，不重复实现。
@@ -1283,7 +1291,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 val v = try { arr.optDouble(i, Double.NaN) } catch (_: Throwable) { Double.NaN }
                 if (v.isNaN() || v <= 0.0) continue
                 any = true
-                if (v < 200.0 || v > 300.0) bad = true
+                if (v < 200.0 || v > 350.0) bad = true
             }
             return when {
                 !any -> "胎压 --" to false

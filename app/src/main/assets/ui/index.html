@@ -1275,7 +1275,7 @@
 
                  否则固定回 code=283），夹在中间还会把刚睡下的车又叫醒。
 
-               · 落盘 = CredentialManager.LOCK_ORDER，三条通道同源读：
+               · 落盘 = CredentialManager.LOCK_ORDER，两条通道同源读：
 
                  蓝牙 BleLinkage / 云端 CloudLockChain。 -->
 
@@ -1415,7 +1415,8 @@
           <div class="kv switch-row" id="rowEngineGuard"><span class="kv-k">车辆启动时拦截自动锁车</span>
             <span class="switch" id="swEngineGuard"><i></i></span>
             <span class="qmark" id="qEngineGuard">?</span></div>
-          <div class="hint">车内外拦截：信标判在车内 ⇒ 不自动解锁、不自动锁车。<br>
+          <div class="hint">车内外拦截：信标或蓝牙车况判在车内 ⇒ 不自动解锁、不自动锁车。<br>
+            （车况：踩刹车 = 车内；P/N 挡开着主驾门、或关门后一直没踩刹车 = 车外）<br>
             车辆启动时拦截：车没熄火 ⇒ 不自动锁车（熄火后照常判）。</div>
         </div>
 
@@ -2396,7 +2397,7 @@
 
         <div class="sec-inline fold-head"><span class="set-ttl"><i class="set-ico c-indigo"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.4"/><path d="M9.6 9.6a2.5 2.5 0 114 2c-.9.7-1.6 1.1-1.6 2.2"/><path d="M12 17h.02"/></svg></i>常见问题</span></div>
         <div class="fold-body">
-        <div class="hint">解锁不灵、蓝牙连不上、后台被杀、小爱没反应…… 常见问题都写在这里。<b>内容从服务器取，随时会更新。</b></div>
+        <div class="hint">解锁不灵、蓝牙连不上、后台被杀、控车没反应…… 常见问题都写在这里。<b>内容从服务器取，随时会更新。</b></div>
 
         <button class="btn btn-ghost" id="btnQa" type="button" style="width:100%;margin-top:10px">📖 打开常见问题</button>
 
@@ -2491,7 +2492,7 @@
 
          底部导航**恢复第 4 格 = 账户**（车辆 / 蓝牙 / 行程 / 账户）。
 
-         账户页（#page-account）= 账户（比亚迪账号登录）/ 小爱（小爱卡片）/ 操作日志（控车台账）；
+         账户页（#page-account）= 账户（比亚迪账号登录）/ 操作日志（控车台账）；
 
          「自动化 / 自动控车 / 保活 / 关于」仍收在顶栏 ⚙️（#btnSettings）
 

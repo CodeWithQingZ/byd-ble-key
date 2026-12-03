@@ -55,6 +55,14 @@ object InCarProbe {
     private const val K_TEMP_MIN = "temp_min"
     /** ★ 3.24.19：临时下车是否发通知栏提醒（默认开）。 */
     private const val K_TEMP_NOTIFY = "temp_notify"
+    /**
+     * ★ 3.26.115：临时下车的**截止时刻（壁钟 epoch ms）**。
+     *
+     * 为什么落盘：窗口原来只在内存里，进程被系统收掉就静默消失 ——
+     * 用户设了 60 分钟、走开 20 分钟，车突然自己锁了；通知栏却还挂着「临时下车中」。
+     * 现在开机/进程重建后按壁钟恢复剩余时间；到点才恢复自动锁车。
+     */
+    private const val K_TEMP_UNTIL = "temp_until_wall"
 
     /**
      * 信标数据新鲜期：超过这个时间没再扫到就不算「在车上」。
@@ -256,8 +264,16 @@ object InCarProbe {
             return Math.round(s.toDouble() / vs.size).toInt()
         }
 
+        /** 2 秒窗里还剩几帧；传 now 时顺带把过期帧修剪掉（诊断显示用）。 */
         @Synchronized
-        fun frames(): Int = vs.size
+        fun frames(now: Long = 0L): Int {
+            if (now > 0L) {
+                var i = 0
+                while (i < ts.size && now - ts[i] > BCN_AVG_SPAN_MS) i++
+                if (i > 0) { ts.subList(0, i).clear(); vs.subList(0, i).clear() }
+            }
+            return vs.size
+        }
     }
 
     private val bcnAvgWins = ConcurrentHashMap<String, BcnAvg>()
@@ -276,6 +292,30 @@ object InCarProbe {
     /** 诊断用：这台信标的平均窗里有几帧（0 = 还没推过）。 */
     fun bcnAvgFrames(mac: String): Int =
         try { bcnAvgWins[mac.uppercase()]?.frames() ?: 0 } catch (_: Throwable) { 0 }
+
+    /**
+     * 诊断用：这台信标**当前所有活的广播地址**里，平均窗加起来有几帧。
+     *
+     * ★★★ 3.26.116（现场：`[车外·增强] BYD_BLE5 …… 当前=-61 帧=0`）：
+     *   车机 5 个发射器各自用不同的随机地址（RPA 轮换），绑定只存了其中一路；
+     *   拿绑定 MAC 去数帧 ⇒ 那一路恰好没收到就是一排 0，看着像「一帧没收到」，读数却正常。
+     *   有真身 ⇒ 按真身把活地址的帧数加总；没有真身（ESP32 固定地址）行为与旧版一致。
+     */
+    fun bcnAvgFrames(b: Bcn): Int = try {
+        val ident = identityOf(b)
+        if (ident.isEmpty()) {
+            bcnAvgFrames(b.mac)
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            var n = 0
+            for (d in devs.values) {
+                if (!d.identity.equals(ident, ignoreCase = true)) continue
+                if (now - d.at > BEACON_FRESH_MS) continue
+                n += bcnAvgWins[d.mac.uppercase()]?.frames(now) ?: 0
+            }
+            n
+        }
+    } catch (_: Throwable) { 0 }
 
     private const val K_GATT_NAMES = "bcn_gatt_names"
 
@@ -474,6 +514,39 @@ object InCarProbe {
     /** 临时下车进入日志的限频（3 秒去重）。 */
     private var lastTempLogAt = 0L
 
+    /**
+     * ★ 3.26.115：窗口内的通知刷新节拍（30 秒一次）。
+     *
+     * 原来只在「进入」那一刻算一次剩余分钟，设 60 分钟就一直显示「还剩 60 分钟」。
+     * 这里只刷常驻通知，不碰判定；窗口结束会 removeCallbacks。
+     */
+    private val tempTickHandler: android.os.Handler by lazy {
+        android.os.Handler(android.os.Looper.getMainLooper())
+    }
+    private val tempTick = object : Runnable {
+        override fun run() {
+            val c = appCtx ?: return
+            if (!tempAwayActive()) return
+            if (tempNotifyOn) runCatching { TempAwayNotify.show(c, leftSecNow()) }
+            tempTickHandler.postDelayed(this, 30_000L)
+        }
+    }
+    private fun startTempTick() {
+        runCatching {
+            tempTickHandler.removeCallbacks(tempTick)
+            tempTickHandler.postDelayed(tempTick, 30_000L)
+        }
+    }
+    private fun stopTempTick() {
+        runCatching { tempTickHandler.removeCallbacks(tempTick) }
+    }
+
+    /** 窗口开/关后让桌面卡片立刻跟上（原来只有卡片自己点才重绘）。 */
+    private fun refreshWidget() {
+        val c = appCtx ?: return
+        runCatching { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(c) }
+    }
+
 
     // ───────────────────────────── 初始化 ─────────────────────────────
 
@@ -490,6 +563,24 @@ object InCarProbe {
         beaconRssi = p.getInt(K_BEACON_RSSI, -70).coerceIn(-110, -20)
         tempNotifyOn = p.getBoolean(K_TEMP_NOTIFY, true)
         tempMinutes = p.getInt(K_TEMP_MIN, 10).coerceIn(1, 60)
+        /* ★ 3.26.115：恢复进程重建/重启前的临停窗口（按壁钟算剩余）。
+           只剩不到 1 秒的视为已过期，顺手把落盘键清掉。 */
+        runCatching {
+            val wallUntil = p.getLong(K_TEMP_UNTIL, 0L)
+            if (wallUntil > 0L) {
+                val left = wallUntil - System.currentTimeMillis()
+                if (left > 0L) {
+                    tempUntil = SystemClock.elapsedRealtime() + left
+                    tempBy = "manual"
+                    if (tempNotifyOn) TempAwayNotify.show(c, left / 1000L)
+                    startTempTick()
+                    AppLog.add("临时下车 ▶ 已恢复（进程重建，剩 ${(left / 1000L) / 60} 分钟）")
+                } else {
+                    p.edit().remove(K_TEMP_UNTIL).apply()
+                    TempAwayNotify.dismiss(c)
+                }
+            }
+        }
         bcns = parseBcns(p.getString(K_BEACONS, "") ?: "")
         /* ★ 3.24.83：把 GATT 读到的名字读回内存（列表里直接显示，不依赖广播带名）。 */
         runCatching { loadGattNames() }
@@ -1289,7 +1380,7 @@ object InCarProbe {
                    00:42:49 和 00:43:09 两次启动，仍然 **0 帧回调、0 条命中**。
                    ⇒ 问题不在过滤，在**扫描本身没被投递**。
                    同一个坑 [BleScanService] 在车钥匙广播上早就踩过并且解决了
-                   （见 `BleScanService.kt` 那段注释）：BALANCED 占空比太低
+                   （见 `BleScanService.kt:3973` 那段注释）：BALANCED 占空比太低
                    （扫 2 秒停 3 秒），小米 HyperOS 上再叠一层省电压制，
                    稀疏广播经常一个窗口都撞不上，表现就是"注册成功、零回调"。
                    车钥匙那边最后也是靠 LOW_LATENCY 解决的，信标参照同一结论。
@@ -1899,8 +1990,10 @@ object InCarProbe {
     fun cabinVerdictPriority(): String {
         val b0 = try { beaconVerdict() } catch (_: Throwable) { "" }
         val b = if (b0 == "in" || b0 == "out") b0 else ""
+        /* ★ 3.26.114：用带证据有效期的结论 —— 0x23 断流后不再拿几十秒前的「车内」拦动作
+           （工单 QL-20261130-006：那一帧已经 415 秒）。 */
         val c = try {
-            when (CarStateGate.cabinVerdict()) {
+            when (CarStateGate.cabinVerdictLive()) {
                 1 -> "in"
                 2 -> "out"
                 else -> ""
@@ -1949,7 +2042,7 @@ object InCarProbe {
                     " 当前=" + (r?.toString() ?: "收不到") +
                     " 均值=" + (avg?.toString() ?: "—") +
                     (if (b.mode == "sup") " 门槛=${b.rssi}" else "") +
-                    " 帧=" + bcnAvgFrames(b.mac)
+                    " 帧=" + bcnAvgFrames(b)
             )
         }
         return out
@@ -1991,7 +2084,7 @@ object InCarProbe {
             val nm = h?.let { x -> x.first.name.ifBlank { AppLog.maskId(x.first.mac) } } ?: "信标"
             return "信标判在车内（$nm ${h?.second ?: 0} dBm）"
         }
-        val c = try { CarStateGate.cabinVerdict() } catch (_: Throwable) { 0 }
+        val c = try { CarStateGate.cabinVerdictLive() } catch (_: Throwable) { 0 }
         if (c == 1) {
             if (!CabinPresence.isInterceptOn()) {
                 return "车况帧判在车内（${CarStateGate.cabinWhy}），但「车内外拦截」已关闭 → 不拦任何动作"
@@ -1999,7 +2092,9 @@ object InCarProbe {
             if (b == "out") return "信标判在车外 → 不采用车况帧的车内结论"
             return "车况帧判在车内（${CarStateGate.cabinWhy}）"
         }
-        return ""
+        /* ★ 3.26.114：原始结论还挂着「车内」，但帧早就断了 —— 说明为什么这次没拦。 */
+        val stale = try { CarStateGate.cabinStaleNote() } catch (_: Throwable) { "" }
+        return stale
     }
 
     fun suppressUnlockNow(): Boolean = inCarNow()
@@ -2024,8 +2119,11 @@ object InCarProbe {
             tempBy = ""
             /* ★ 3.24.19：**自然到期**是用户最需要知道的一种结束 ——
                他可能以为"还能再停一会儿"。这里只跑一次（上面已清零）。 */
-            try { AppLog.add("临时下车 ▶ 已到期（自动恢复自动上锁与采集）") } catch (_: Throwable) {}
+            try { prefs?.edit()?.remove(K_TEMP_UNTIL)?.apply() } catch (_: Throwable) {}
+            stopTempTick()
+            try { AppLog.add("临时下车 ▶ 已到期（自动恢复自动锁车）") } catch (_: Throwable) {}
             endTempAwayNotify("已到期")
+            refreshWidget()
             return false
         }
         return true
@@ -2035,24 +2133,31 @@ object InCarProbe {
         val ms = (minutes.coerceIn(1, 60) * 60_000L).coerceAtMost(TEMP_AWAY_MAX_MS)
         tempUntil = SystemClock.elapsedRealtime() + ms
         tempBy = by
+        /* ★ 3.26.115：落盘壁钟截止时刻 —— 进程被收/重启后还能接着算。 */
+        try { prefs?.edit()?.putLong(K_TEMP_UNTIL, System.currentTimeMillis() + ms)?.apply() } catch (_: Throwable) {}
         val now = SystemClock.elapsedRealtime()
         if (now - lastTempLogAt > 3_000L) {
             lastTempLogAt = now
             AppLog.add(
                 "临时下车 ▶ 已进入（$minutes 分钟，手动）" +
-                    "—— 期间只拦自动锁车；每 30 秒核查行驶数据，上车/开走即取消"
+                    "—— 期间只拦自动锁车；上车（自动/手动解锁）即取消，到点自动恢复"
             )
         }
         /* ★ 3.24.19：通知栏 + 自定义提示音（每次进入都响，不看 3 秒日志去重） */
         notifyTempAway(entering = true)
+        startTempTick()
+        refreshWidget()
     }
 
     fun setTempAway(minutes: Int, by: String = "manual"): String {
         if (minutes <= 0) {
             tempUntil = 0L
             tempBy = ""
+            try { prefs?.edit()?.remove(K_TEMP_UNTIL)?.apply() } catch (_: Throwable) {}
+            stopTempTick()
             AppLog.add("临时下车 ▶ 已清除（手动）")
             endTempAwayNotify("手动结束")
+            refreshWidget()
             return "已清除"
         }
         enterTempAway(minutes, by)
@@ -2073,8 +2178,11 @@ object InCarProbe {
         val leftSec = ((tempUntil - SystemClock.elapsedRealtime()) / 1000L).coerceAtLeast(0L)
         tempUntil = 0L
         tempBy = ""
+        try { prefs?.edit()?.remove(K_TEMP_UNTIL)?.apply() } catch (_: Throwable) {}
+        stopTempTick()
         AppLog.add("临时下车 ▶ 已取消（$by，原剩 ${leftSec}s）")
         endTempAwayNotify(by)
+        refreshWidget()
         return true
     }
 
@@ -2088,9 +2196,11 @@ object InCarProbe {
         try { prefs?.edit()?.putBoolean(K_TEMP_NOTIFY, on)?.apply() } catch (_: Throwable) {}
         val c = appCtx ?: return
         if (!on) {
+            stopTempTick()
             TempAwayNotify.dismiss(c)
         } else if (tempAwayActive()) {
             TempAwayNotify.show(c, leftSecNow())
+            startTempTick()
         }
     }
 
@@ -2099,14 +2209,6 @@ object InCarProbe {
         val u = tempUntil
         if (u <= 0L) return 0L
         return ((u - SystemClock.elapsedRealtime()) / 1000L).coerceAtLeast(0L)
-    }
-
-    /** BleScanService 每 30 秒核查时顺带把「还剩 N 分钟」刷新一次。 */
-    fun refreshTempNotify() {
-        val c = appCtx ?: return
-        if (!tempNotifyOn) return
-        if (!tempAwayActive()) { TempAwayNotify.dismiss(c); return }
-        TempAwayNotify.show(c, leftSecNow())
     }
 
     private fun notifyTempAway(entering: Boolean) {

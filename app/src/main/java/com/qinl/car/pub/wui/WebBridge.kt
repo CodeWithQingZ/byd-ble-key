@@ -3756,7 +3756,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   · model = 车况 brief 缓存里的 model（= 车辆列表 modelName 的净化值，账户线）；
             //     brief 还没跑过就回落 CredentialManager("car_model")（扫码线落盘值）；再没有 → 空串。
             //   · year = 车型名里「XXXX款」提取的年份数字。云端**没有**独立年款字段（全库 grep 零命中），
-            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal.kt）；没有 → 空串。
+            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal.kt:673）；没有 → 空串。
             //   ⚠ bleState 心跳每秒都推 —— model/year 按 lastBriefAt 缓存，别每秒重 parse 一遍 114 字段。
             put("brand", com.qinl.car.pub.byd.BrandOverride.brandCn(
                 com.qinl.car.pub.byd.BrandOverride.brandKey)

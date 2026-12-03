@@ -82,20 +82,6 @@ object CarStateGate {
      */
     private val ENGINE_MEMO_MS: Long get() = AdvancedConfig.long("carstate.engineMemoMs")
 
-    /**
-     * ★★★ 3.23.10（用户 2026-11-13）：「**0x3d云端都15秒内**」。
-     *
-     *   「临时下车」判熄火只认 **15 秒内**的结论 —— 0x3D 与云端两路**同一个窗口**。
-     *   理由：这条判据决定"要不要临时豁免自动锁车"，用 15 分钟长记忆等于
-     *   「半小时前车没熄火」也能豁免现在这一趟，风险太大；15 秒足够覆盖
-     *   "人走远、判定刚触发"这个瞬间，超时就走下一条判据（现拉云端 / 媒体蓝牙）。
-     *
-     *   ⚠ 与 [ENGINE_MEMO_MS]（15 分钟）**不是**同一件事：
-     *     · [ENGINE_MEMO_MS] 仍给「启动/熄火自学习复核」用（[engineOffMemo]），要跨整段行程；
-     *     · 本窗口只给「临时下车」用（[engineOffBleMemo] / [engineOffCloudMemo]）。
-     */
-    private val TEMPPARK_FRESH_MS: Long get() = AdvancedConfig.long("carstate.tempparkEngineFreshMs")
-
     @Volatile
     private var briefJson: String = ""
 
@@ -186,11 +172,10 @@ object CarStateGate {
     /**
      * ★★★ 3.16.8（用户 2026-10-16）：「车辆是否已熄火」的**独立记忆**。
      *
-     *   为什么需要它：原话「临时下车勾选后，必须是在**车辆没有熄火**的前提下，才不进行自动锁车；
-     *   如果车辆他自己已经熄火了，这个必须得锁车。」
-     *   ⇒ 锁车豁免要读熄火状态，而它必须在**人已经走远、车况早已停刷**时仍然有效 ——
-     *     20 秒新鲜窗（[FRESH_MS]）根本兜不住，所以照 [trunkOpen] 的办法单独长时间记忆。
-     *   null = 从未上报过；值由 [record] 在车况真带 `engine_on` 时更新。
+     *   用途：现役只有「启动/熄火自学习复核」与 [lastCondAt]（判"有没有新证据"）读它。
+     *   ⚠ 「临时下车」**不读**：那条 3.22.25 起是纯时间窗（[com.qinl.car.pub.InCarProbe.tempAwayActive]），
+     *     与熄火无关 —— 早期版本曾用它判临停豁免，3.26.113 已把那段死代码清掉。
+     *   null = 从未上报过；值由 [record] / [recordBle] 在车况真带 `engine_on` 时更新。
      */
     @Volatile
     private var engineOff: Boolean? = null
@@ -198,28 +183,6 @@ object CarStateGate {
     /** ★ 3.16.8：上面这个读数的时间戳（用于 [engineOffMemo] 判记忆是否过期）。 */
     @Volatile
     private var engineOffAt: Long = 0L
-
-    /* ★★★ 3.23.9（用户 2026-11-13）：「0x3d 数据优先 云端数据次之 最后才是媒体」。
-     *
-     *   熄火结论必须能**分清是谁给的** —— 0x3D 是车机实时帧（车还通电就一直在推），
-     *   云端 brief 是车机推上云的快照（可能落后十几秒、也可能是上一段行程的残值）。
-     *   两笔写进同一个字段的话，后写的会把先写的盖掉，优先级就无从谈起。
-     *   ⇒ 按来源各存一份 + 各带时间戳，判定时按 [engineOffBleMemo] → [engineOffCloudMemo] 取。
-     *
-     *   ⚠ [engineOff] / [engineOffAt] 仍保留 —— 它们是「最近一次任一来源」的影子值，
-     *     只给 [lastCondAt] 这类"有没有新证据"的判断用，不再作为熄火判据本身。
-     */
-    @Volatile
-    private var engineOffBle: Boolean? = null
-
-    @Volatile
-    private var engineOffBleAt: Long = 0L
-
-    @Volatile
-    private var engineOffCloud: Boolean? = null
-
-    @Volatile
-    private var engineOffCloudAt: Long = 0L
 
     /** ★ 3.21.18：旧快照日志去重（同一批只打一行，别刷满诊断包）。 */
     private var lastStaleDropLogAt = 0L
@@ -395,8 +358,6 @@ object CarStateGate {
             // ★ 3.23.9：同时写「云端来源」那一份，供「0x3D 优先」的熄火判据分级使用。
             if (!o.isNull("engine_on")) {
                 val offNow = !o.optBoolean("engine_on")
-                engineOffCloud = offNow
-                engineOffCloudAt = atMs
                 engineOff = offNow
                 engineOffAt = atMs
             }
@@ -434,12 +395,9 @@ object CarStateGate {
             val stalled = runCatching { BtJniUtils.isCarStalled(s) }.getOrNull()
             val gear = s.powerGear.toInt() and 0xFF
 
-            // 独立长记忆：熄火状态（与 record() 同口径，供「临时下车豁免」使用）
-            // ★ 3.23.9：这一笔是 **0x3D 来源**，优先级最高（见 [engineOffBleMemo]）。
+            // 独立长记忆：熄火状态（与 record() 同口径，供自学习复核 / lastCondAt 使用）
             val engineOn = stalled?.let { !it }
             if (engineOn != null) {
-                engineOffBle = !engineOn
-                engineOffBleAt = atMs
                 engineOff = !engineOn
                 engineOffAt = atMs
             }
@@ -515,10 +473,6 @@ object CarStateGate {
         doorBleSrc = ""
         engineOff = null
         engineOffAt = 0L
-        engineOffBle = null
-        engineOffBleAt = 0L
-        engineOffCloud = null
-        engineOffCloudAt = 0L
         asPowerGear = -1
         asStartNewEnergy = -1
         asStartOil = -1
@@ -716,6 +670,54 @@ object CarStateGate {
 
     fun cabinAtMs(): Long = cabinAt
 
+    /* ★★★ 3.26.114（工单 QL-20261130-006「不上锁」）：**给车内外结论加证据有效期**。
+
+       现场（用户包 3.26.112，14:15:10）：
+         · 人已经走远（-78 → -90，持续 5 秒，跨步/曲率全过，日志已打「本要发蓝牙锁车」）；
+         · 最后一刻被 suppressLockNow() 掐掉，理由是「车况帧判在车内（刹车踩下 i6=0xF7）」；
+         · 而那一帧的年龄是 **415 秒** —— 0x23 早就断流了（14:13:47 写帧失败、扫描注册被撤销）。
+
+       根因：`cabinVerdict` 是**锁存**的（3.26.39 粘滞化的设计），所有翻转路径都写在
+       [recordCabin23] 里面 —— 帧一断，状态机就没有任何一次被执行的机会，结论永远冻在
+       最后一次。而 `cabinVerdict()` 自己不带时间，调用方（[InCarProbe.suppressLockNow] /
+       [InCarProbe.suppressUnlockNow]）也无从知道这结论有多旧。
+
+       ⇒ 「帧还在」才认。最后一帧 0x23 超过 [CABIN_EVIDENCE_MS] 没来 ⇒ 当作**判不出**，
+         不再拦锁车 / 解锁。粘滞态本身不动（帧一恢复，旧结论照旧有效），
+         所以 3.26.39「刹车上下踩不要锯齿」的收益不受影响。
+
+       ⚠ 为什么敢在「人在车内」时也作废：走远判锁的前提是信号**持续**低于离开阈值，
+         人在车里手机离车机很近，根本走不到那条线；反之帧断了还硬信「车内」，
+         代价就是 006 这种「人走远了死活不锁」——两害相权，取可信度。
+       ⚠ 60 秒的取法：0x23 正常是按秒推的（变化即推 + 周期推），60 秒一帧都没有 = 链路
+         已经出问题（断连 / 写帧失败 / 车机休眠）。真休眠时人也早走了，正是该让它失效的时刻。 */
+    const val CABIN_EVIDENCE_MS: Long = 60_000L
+
+    /**
+     * 车内外结论（**带证据有效期**）。
+     *
+     * 与 [cabinVerdict] 的唯一差别：最后一帧 0x23 距今超过 [CABIN_EVIDENCE_MS] ⇒ 返回 0（判不出）。
+     * 所有拿结论去**拦动作**的地方都必须用这个，不要用 [cabinVerdict]。
+     */
+    fun cabinVerdictLive(): Int {
+        val v = cabinVerdict
+        if (v == 0) return 0
+        val at = cabinAt
+        if (at <= 0L) return 0
+        if (System.currentTimeMillis() - at > CABIN_EVIDENCE_MS) return 0
+        return v
+    }
+
+    /** 结论因为帧过期被判「不作数」时，给日志一句人话（否则现场只看到「没拦」很懵）。 */
+    fun cabinStaleNote(): String {
+        val at = cabinAt
+        if (at <= 0L) return ""
+        val age = (System.currentTimeMillis() - at) / 1000L
+        if (age <= CABIN_EVIDENCE_MS / 1000L) return ""
+        val what = if (cabinVerdict == 1) "车内" else if (cabinVerdict == 2) "车外" else "未知"
+        return "车况帧已 %d 秒没更新（最后一次判「%s」）→ 结论作废、不参与拦截".format(age, what)
+    }
+
     /** ★ 3.26.39：刹车松开保持粘滞态的降噪日志节流位。 */
     @Volatile private var lastBrakeReleaseLogAt: Long = 0L
 
@@ -812,15 +814,29 @@ object CarStateGate {
                ⇒ 0xFE 不参与刹车判定（未知帧，与 i6=0x00 同处理）；坏标定由
                  [CabinCalib.brakeMask] 的实测未踩集合校验自愈。 */
             val brakeIdle = reasonByte == 0xFE
-            val brake = !brakeIdle && reasonByte != 0x00 &&
+            val brakeRaw = !brakeIdle && reasonByte != 0x00 &&
                 (if (calBrakeMask != 0) (reasonByte and calBrakeMask) == calBrakeDown
                  else (reasonByte and 0x08) == 0)
+            /* ★★★ 3.26.114（工单 QL-20261130-003「开门状况都不能标定」）：
+               **电源没上（i1 ≤ 1 = OFF/ACC）时，这一位不算「刹车踩下」。**
+
+               现场：该车 0x23 只来过 **1 帧**，内容是
+                 `23 01 00 FF 00 00 7E 00 55 55 FF …`（i1=0x01 熄火、i4=0x00 门全关、i6=0x7E）。
+               0x7E 的 bit3=0，按旧规则命中「刹车踩下」⇒ 一帧就把车内外锁死成「车内」，
+               之后 348 秒没有第二帧来纠错 ⇒ 走近解锁被 suppressUnlockNow() 拦、标定页也读不到门位。
+
+               物理约束：熄火锁车状态下人不可能坐在车里踩刹车（踩了车就上电了）。
+               i1=1 时出现的 bit3=0，只可能是「刚醒来未就绪帧」——与 3.26.33 的 i6=0x00
+               同一类问题，这里只是换了字节。
+               ⚠ 只收紧「车内外判据」这一处：**刹车自动上电（[brakePressEdge]）仍用原值**
+                 —— 那条的前提恰恰是「熄火时踩一脚」，不能被这条卡掉。 */
+            val brake = brakeRaw && gear >= 2
             val brakeUnknown = reasonByte == 0x00 || brakeIdle
             /* ★★★ 3.26.48（用户「刹车自动上电」）：**刹车按下沿** —— 上一帧未踩、这一帧踩下
                才触发一次（i6=0x00 未知帧既不构成「踩下」也不构成「松开」，保持原值，
                防刚醒来那串垃圾帧造出假沿）。闸门/去重都在 BrakeStart.onBrakePressed 内。 */
-            val brakePressEdge = brake && !prevBrakeDown
-            prevBrakeDown = if (brakeUnknown) prevBrakeDown else brake
+            val brakePressEdge = brakeRaw && !prevBrakeDown
+            prevBrakeDown = if (brakeUnknown) prevBrakeDown else brakeRaw
             if (brakePressEdge) {
                 try {
                     com.qinl.car.pub.BrakeStart.onBrakePressed(gear, atMs)
@@ -1812,7 +1828,7 @@ object CarStateGate {
     /**
      * ★★★ 3.25.05（用户 2026-11-22「在发送左转的时候 必须要拉一次」）：
      * 通道点亮前的车况复判要用到**车速**，但 [gate] 第一行对 `unlock` 直接 Pass，
-     * 调用方自己拿不到这个判据；而 [engineOffCloud] 是 `!engine_on` ——
+     * 调用方自己拿不到这个判据；而引擎状态归档是 `!engine_on` ——
      * 纯电行驶时 `engine_on` 可能是 false（只有 `power_gear==3`），判不出在跑。
      * ⇒ 单独暴露一个新鲜车速读数，口径与 [gate] 内部完全一致（同一个 briefJson / FRESH_MS）。
      *
@@ -1888,34 +1904,6 @@ object CarStateGate {
         } catch (_: Throwable) {}
     }
 
-    /**
-     * ★★★ 3.23.9（用户 2026-11-13）：「0x3d数据优先」。**0x3D 帧给过的熄火结论**。
-     *
-     *   0x3D 是车机实时帧（车一通电就按秒推），比云端快照真得多 —— 它说没熄火就是没熄火，
-     *   不该再被云端一份可能落后十几秒的快照覆盖。
-     *
-     * ★★★ 3.23.10：「0x3d云端都15秒内」—— 窗口由 15 分钟收紧到 **15 秒**（[TEMPPARK_FRESH_MS]）。
-     *   15 秒内没有新的 0x3D 帧 ⇒ 判不出，交给现拉云端 / 媒体蓝牙兜底。
-     *
-     * @return true = 0x3D 说已熄火 / false = 0x3D 说未熄火 / null = 15 秒内没有 0x3D 结论
-     */
-    fun engineOffBleMemo(): Boolean? {
-        if (engineOffBleAt <= 0L) return null
-        if (System.currentTimeMillis() - engineOffBleAt > TEMPPARK_FRESH_MS) return null
-        return engineOffBle
-    }
-
-    /**
-     * ★★★ 3.23.9：**云端 brief 给过的熄火结论**（0x3D 之后才轮到它）。
-     * ★ 3.23.10：窗口同样收紧到 **15 秒**（[TEMPPARK_FRESH_MS]）。
-     *
-     * @return true = 云端说已熄火 / false = 未熄火 / null = 15 秒内没有云端结论
-     */
-    fun engineOffCloudMemo(): Boolean? {
-        if (engineOffCloudAt <= 0L) return null
-        if (System.currentTimeMillis() - engineOffCloudAt > TEMPPARK_FRESH_MS) return null
-        return engineOffCloud
-    }
 
     /**
      * ★★★ 3.16.8（用户 2026-10-16）：车辆是否**已知处于熄火 / 下电状态**。
@@ -1925,14 +1913,10 @@ object CarStateGate {
      *     不用 20 秒的新鲜窗 —— 要判定的场景恰恰是「人已走远、车况早已停刷」，
      *     20 秒窗必然判不出，「车熄火了就必须锁车」这条需求就落空了。
      *
-     *   用途：`BleScanService` 里「临时下车」的**不锁车豁免**必须先过这一关 ——
-     *   车已熄火 ⇒ 临时下车场景结束 ⇒ 豁免失效、照常锁车。
-     *
-     *   ★ 3.23.9：**按来源分级** —— 0x3D（[engineOffBleMemo]）优先，云端（[engineOffCloudMemo]）次之。
-     *     两笔来源在写入时就分开了，这里只是按优先级取第一个非 null 的。
-     *   ★ 3.23.10：本函数回到**长记忆**（[ENGINE_MEMO_MS] 15 分钟），不再走 15 秒窗口 ——
-     *     它的调用方是「启动/熄火自学习复核」，要跨整段行程判"这一趟动作有没有生效"；
-     *     15 秒窗口会把整段行程的复核全判成"判不出"。15 秒窗口只给临时下车用。
+     *   用途：**「启动/熄火自学习复核」**——要跨整段行程判"这一趟动作有没有生效"，
+     *   所以走长记忆（[ENGINE_MEMO_MS] 15 分钟），不用 20 秒新鲜窗。
+     *   ⚠ 「临时下车」**不读**这个函数：它 3.22.25 起是纯时间窗（[InCarProbe.tempAwayActive]），
+     *     只有「上车（自动/手动解锁命中）」与「到点」会结束它，与熄火无关。
      *
      * @return true = 已熄火 / false = 未熄火（通电中）/ null = 判不出（从未上报或记忆过期）
      */

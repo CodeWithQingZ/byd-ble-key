@@ -198,6 +198,13 @@ object ActionFeedback {
         if (ok && (action == "unlock" || action == "near")) {
             lastUnlockOkAt = System.currentTimeMillis()
         }
+        /* ★★★ 3.26.115：**解锁成功 = 人回到车上 ⇒ 结束「临时下车」**。
+           收敛到这一个出口：首页按钮 / 桌面卡片 / 通知栏 / 云端兜底，任何通道都算
+           （原来只有自动解锁和蓝牙页那条手动路径会取消，主页最常用的解锁反而不取消）。
+           ⚠ 只认 "unlock"：卡片的「走近解锁」开关上报的是 "near_unlock_toggle"，不会误触。 */
+        if (ok && action == "unlock") {
+            try { com.qinl.car.pub.InCarProbe.cancelTempAway("已上车（解锁成功）") } catch (_: Throwable) {}
+        }
         // ★ 3.24.44：锁车成功（任何通道）→ 记时刻，供「媒体断开闸」的场景判据用
         if (ok && (action == "lock" || action == "far")) {
             lastLockOkAt = System.currentTimeMillis()

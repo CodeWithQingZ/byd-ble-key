@@ -28,7 +28,7 @@ internal object BydCar {
         "find" to ("FINDCAR" to "1007"),
         "windows" to ("CLOSEWINDOW" to "1026"),
         // ★★★ 3.16.30 修复：车窗透气（DOWNWINDOW）。
-        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt），
+        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt:61），
         //   账户直连的 BydCar.CMDS 一直漏收 ⇒ 账号模式点「车窗透气」必抛
         //   `unknown_cmd 未知指令：air_vent`（3.16.29 全量日志里 100% 复现，非偶发）。
         //   动作名与 watch 域一致，云端不带 functionNo。
@@ -312,7 +312,7 @@ internal object BydCar {
      *        （`ac_final.py`）补了这三个，实证不但没解决循环，还让整包更容易被拒。
      *     ③ **温度 scale = ℃ - 16**（这个原本就对）。合法区间 **17–33℃** ——
      *        3.21.93 曾按旧注释改成 16–30，与协议常量
-     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt）冲突，
+     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt:80）冲突，
      *        且用户 3.21.87 明确要求过 17–33。3.21.96 统一回 17–33，
      *        三个地方（前端滑条 / Params.from / 这里）不再各说各话。
      */

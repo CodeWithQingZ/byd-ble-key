@@ -3407,6 +3407,11 @@ class BleScanService : Service() {
             val done = try {
                 com.qinl.car.pub.InCarProbe.cancelTempAway("通知栏「结束」")
             } catch (_: Throwable) { false }
+            /* ★ 3.26.115：窗口已经不在（进程被杀后点旧通知）也要把残留通知撤掉，
+               否则点「结束」只打一行日志、通知还挂着，看起来"点了没反应"。 */
+            if (!done) {
+                try { com.qinl.car.pub.TempAwayNotify.dismiss(this) } catch (_: Throwable) {}
+            }
             log(if (done) "临时下车已在通知栏结束" else "通知栏「结束」：临时下车本来就没开")
             return START_STICKY
         }
@@ -7018,7 +7023,7 @@ class BleScanService : Service() {
 
         // ══════════════════════════════════════════════════════════════════
         //  ★★★ 3.15.21（#231）：**阈值方案**（用户「把原来的阈值方案还原」）
-        //   代码还原自 3.15.6 / `_bak_3157_qinl-car-pub/BleScanService.kt`，
+        //   代码还原自 3.15.6 / `_bak_3157_qinl-car-pub/BleScanService.kt:1965-2042`，
         //   逐字搬回，只把「读参数」提到函数开头（与趋势参数并列）。
         // ══════════════════════════════════════════════════════════════════
 
@@ -9231,7 +9236,7 @@ class BleScanService : Service() {
                                     //   ① `lastUnlockOkAt` 已被 `ActionFeedback.report(ok=true)` 记成"刚刚"，
                                     //      ⇒ 紧接着 8 秒的锁车抑制窗白开（车本来就锁着，人再走远也不判锁）；
                                     //   ② `lastReportedState` 已被写成 "near" ⇒ 下次走近被「状态未变」挡下，
-                                    //      等于这次失败还要拖死下一次（`BleScanService.kt`）。
+                                    //      等于这次失败还要拖死下一次（`BleScanService.kt:5014`）。
                                     //   只退这两项：锁车冷却属于另一条链的状态，不碰。
                                     ActionFeedback.clearLastUnlockOk()
                                     rollbackReportedState()
