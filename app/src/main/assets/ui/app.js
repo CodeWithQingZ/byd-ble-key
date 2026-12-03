@@ -3011,6 +3011,443 @@
     syncSw();
   })();
 
+  // ===== 恢复微动（v3.26.98）：开关/方案/通道/门槛/关窗 绑定逻辑 =====
+
+  /* ★★★ 3.20.93（用户：「这几个不应该都是按钮吗？不应该让用户自定义」）：
+     微动解锁 —— 界面上只留一个开关。
+
+     ★★★ 3.24.94（用户 2026-11-22「微动的信号一直要能设置」「这个触发值 就是我们发遥控通道的值」）：
+     真车三份诊断实测：这台车**不发 0x23**，按下把手那一秒车机直接掉链；
+     人贴车边站 40 秒不按则一次不掐。所以唯一能区分“按了”和“走开”的就是
+     **断链前的信号强度** —— 这个门槛必须能改。
+     · 开关   → micro.unlockEnable
+     · 门槛   → micro.rssiMin（-95~-40，超范围一律回落 -55，与原生口径一致）
+     ⚠ 进通道码**不给改**：只发一个固定码（用户 2026-11-22 定案）。
+     回显一律读 _advDumpLast 真值；输入框正在输入时不抢视觉。 */
+  (function initMicroUnlock() {
+    var sw = $('swMicroUnlock');
+    if (!sw) return;
+
+    /* ★★★ 3.25.01（用户 2026-11-22 定案口径）：
+       「打开这个按钮后，手机进入设定的阈值范围后会进入遥控通道。进入后车辆喇叭会响一声。
+         人靠近车辆按微动才会开。」
+       ⇒ 角标只讲这三步，**一个字都不提「自动解锁」** —— 微动开关和「走近自动解锁」是两回事，
+         写混了客户会指到设置页去吵架。
+       代码里的真实时序与此一致：直连 LIVE 稳 1.2s + 熄火已锁 + 信号到门槛 → 进通道（安静，不响）
+         → 人按门把手微动 → 车机掐链 → App 判微动 → 蓝牙 unlock。
+       ★ 3.26.13：以前那声「嘀」其实是左转指令触发的车辆报警，已彻底删除。 */
+    var qM = $('qMicroUnlock');
+    if (qM) qM._tipFn = function () {
+      /* ★ 3.26.40：两方案口径（③已删）；细节见「微动方案」行的角标。
+         ★ 3.26.56：自造明文帧实验作废，方案②恢复左转 0x10 口径。 */
+      return '按你选的微动方案工作：方案①不发任何方向码、车况帧自己变就解锁（车不会响）；方案②连通道后发一帧左转进入遥控待命、按门把手才解锁（熄火态可能报警）。';
+    };
+
+    /* ★★★ 3.25.01（用户 2026-11-22「小标只给这个信号是连接遥控通道的信号」
+       ＋「内部指令名不能让用户看到」）：
+       这个角标**只说信号门槛本身**，一个字都不许出现方向类字眼或内部指令名。
+       用户可以调这个值，所以必须讲清方向性：数值越接近 0 越难连上，越负越容易连上。 */
+    var qR = $('qMicroRssi');
+    if (qR) qR._tipFn = function () {
+      return '手机远离后重新靠近，信号达到这个值才会连上遥控通道。数值越接近 0 越难连上，越负越容易连上。';
+    };
+
+    var elR = $('inMicroRssiMin');      // 微动信号门槛（唯一可改的项）
+    var RSSI_DEF = -55;
+
+    /* ★★★ 3.26.15（用户 2026-11-23「一个车和一个车不一样。微动开关做三个选项」）：
+       3.26.32 收成两个方案；★★★ 3.26.40（用户 2026-11-24）：
+         · **默认方案①**（0x28 被动）—— 界面/前端/原生四处默认全部对齐到 1；
+         · 说明文字收进角标（?），界面不再平铺大段解释；
+         · 切到方案②弹警示二次确认（熄火报警风险只在方案②）；
+         · 修「结束后台重进选定状态反复跳动」：根因是 3 秒轮询用兜底值重画 ——
+           数据未就绪一律不画（保持现状），切换后 3 秒内轮询不抢视觉。 */
+    /* ★ 3.26.40 二次修订（用户「微动方案标签下面这个角标 咋给做成这样了 把他直接删掉吧」）：
+       方案行角标（qMicroMode/MODE_TIP）在 .fld 布局下渲染成孤立椭圆，整条删除。
+       方案语义说明保留在：开关两道警示弹层（MW1/MW2）+ 方案②切换警示弹层（MM2）。 */
+    var MODE_KEY = 'micro.mode';
+    var modeRadios = [];
+    (function () {
+      var box = $('optMicroMode');
+      if (!box) return;
+      modeRadios = [].slice.call(box.querySelectorAll('input[name="microMode"]'));
+    })();
+
+    function modeNow() {
+      var v = advOf(MODE_KEY);
+      if (v == null) return null;          /* 数据未就绪 → 不画，保持当前视觉（防跳动） */
+      v = parseInt(String(v), 10);
+      return (v >= 1 && v <= 2) ? v : 1;   /* 非法值回落方案①（与原生 microMode() 同口径） */
+    }
+
+    function paintMode(v) {
+      modeRadios.forEach(function (r) {
+        var on = String(r.value) === String(v);
+        r.checked = on;
+        var lab = r.parentNode;
+        if (lab) lab.classList.toggle('on', on);
+      });
+    }
+
+    /* 切换后的 3 秒视觉锁：advSet 写入 → 原生回推 _advDumpLast 有延迟，
+       期间轮询 syncMode 若用旧值重画就会「反复跳动」。 */
+    var pendMode = null, pendModeAt = 0;
+
+    function setMode(v) {
+      try { call('advSet', MODE_KEY, String(v)); } catch (e) {}
+      paintMode(v);
+      pendMode = String(v); pendModeAt = Date.now();
+      toast('微动方案：' + (String(v) === '1' ? '① 0x28 被动' : '② 0x10 主动'), 'ok');
+    }
+
+    function syncMode() {
+      var v = modeNow();
+      if (v == null) return;
+      if (pendMode != null) {
+        if (String(v) === pendMode) { pendMode = null; }
+        else if (Date.now() - pendModeAt < 3000) return;   /* 视觉锁期内不抢 */
+        else { pendMode = null; }
+      }
+      paintMode(v);
+      /* ★ 3.26.32：这台车被判定不支持 0x10 ⇒ 微动下面红字 */
+      var bad = $('microTurnBad');
+      if (bad) {
+        var unsup = String(advOf('micro.turnUnsupported') == null ? '0' : advOf('micro.turnUnsupported'));
+        if (unsup === '1') {
+          bad.style.display = 'block';
+          bad.textContent = '⛔ 这台车不支持 0x10（连续两次点亮即被车机掐链）。' +
+            '请用 0x28 方案 —— 本车禁止再发 0x10。已自动切到方案①。';
+        } else {
+          bad.style.display = 'none';
+          bad.textContent = '';
+        }
+      }
+    }
+
+    /* ★★★ 3.26.40：切方案② = 真实车控动作（发 0x10，熄火态可能报警），必须二次确认；
+       取消 = 留在方案①。弹层缺失（旧缓存）时按开关同款兜底哲学：不因 UI 缺失锁死功能。 */
+    modeRadios.forEach(function (r) {
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        haptic('light');
+        if (String(r.value) === '2') {
+          if (!mwOpen('sheetMicroModeWarn')) { setMode('2'); return; }
+          paintMode('1');            /* 视觉先留在方案①，确认后才真正切过去 */
+          return;
+        }
+        setMode('1');
+      });
+    });
+
+    (function bindModeWarn() {
+      var c = $('btnMm2Cancel'), o = $('btnMm2Ok');
+      if (c) c.addEventListener('click', function () {
+        haptic('light');
+        mwClose('sheetMicroModeWarn');
+        paintMode('1');
+      });
+      if (o) o.addEventListener('click', function () {
+        haptic('medium');
+        mwClose('sheetMicroModeWarn');
+        setMode('2');
+      });
+    })();
+
+    /* ★★★ 3.26.63（用户「微动功能再做个两个单选框 云端发送 蓝牙发送 默认蓝牙
+       选哪个就直接用哪个」）：发送通道二选一，写 micro.sendChannel（1=蓝牙 / 2=云端）。
+       只选发送、判定照旧 —— 界面与原生 sendChannel() 同口径（非法值回落 1=蓝牙）。
+       结构照「微动方案」同款（数据未就绪不画 + 3 秒视觉锁防跳动）。 */
+    var CHANNEL_KEY = 'micro.sendChannel';
+    var channelRadios = [];
+    (function () {
+      var box = $('optMicroChannel');
+      if (!box) return;
+      channelRadios = [].slice.call(box.querySelectorAll('input[name="microChannel"]'));
+    })();
+
+    function channelNow() {
+      var v = advOf(CHANNEL_KEY);
+      if (v == null) return null;          /* 数据未就绪 → 不画 */
+      v = parseInt(String(v), 10);
+      return (v === 1 || v === 2) ? v : 1; /* 非法值回落蓝牙（与原生 sendChannel() 同口径） */
+    }
+
+    function paintChannel(v) {
+      channelRadios.forEach(function (r) {
+        var on = String(r.value) === String(v);
+        r.checked = on;
+        var lab = r.parentNode;
+        if (lab) lab.classList.toggle('on', on);
+      });
+    }
+
+    var pendCh = null, pendChAt = 0;
+
+    function setChannel(v) {
+      try { call('advSet', CHANNEL_KEY, String(v)); } catch (e) {}
+      paintChannel(v);
+      pendCh = String(v); pendChAt = Date.now();
+      toast('微动发送通道：' + (String(v) === '2' ? '云端发送（蓝牙一帧不发）' : '蓝牙发送'), 'ok');
+    }
+
+    function syncChannel() {
+      var v = channelNow();
+      if (v == null) return;
+      if (pendCh != null) {
+        if (String(v) === pendCh) { pendCh = null; }
+        else if (Date.now() - pendChAt < 3000) return;   /* 视觉锁期内不抢 */
+        else { pendCh = null; }
+      }
+      paintChannel(v);
+    }
+
+    channelRadios.forEach(function (r) {
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        haptic('light');
+        setChannel(String(r.value));
+      });
+    });
+
+    /* ★★★ 3.24.96：进通道码不再有输入框 —— 只发一个固定码，写死在原生侧。
+       上一版把它做成 14~17 可编辑（含前进/后退）是错的：那两个码会让车真的动。 */
+    function clampRssi(n) { return (n >= -95 && n <= -40) ? n : RSSI_DEF; }
+
+    function advOf(key) {
+      var r = json(_advDumpLast, {}) || {};
+      var v = null;
+      (r.groups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it && it.key === key && it.value != null) v = it.value;
+        });
+      });
+      return v;
+    }
+
+    var pend = null, pendAt = 0;
+
+    function syncSw() {
+      var v = advOf('micro.unlockEnable');
+      if (v == null) return;
+      var want = (String(v) === '1' || String(v).toLowerCase() === 'true');
+      if (pend != null) {
+        if (String(v) === pend) { pend = null; }
+        else if (Date.now() - pendAt < 3000) return;
+        else { pend = null; }
+      }
+      sw.classList.toggle('on', want);
+    }
+
+    /* ★★★ 3.26.00（用户 2026-11-23）：「微动开关默认关闭」+「开启出现醒目的警号确认界面」+「做两次确认框」。
+       ★★★ 3.26.40：文案按两方案口径精简（方案③已删、旧诊断引用过时），
+       语义逐条对应 MicroRemoteGate 现行为：
+         · 「只在车外且熄火时发」→ 方向状态机 + 熄火闸；「启动状态一律不发」→ 启动三源任一启动就拦。
+       ★ 3.26.56：方案②恢复左转 0x10 口径（自造明文帧实验作废）。 */
+    var MW1 = '开启后，App 会按你选的「微动方案」向车辆发蓝牙指令：\n\n' +
+      '· 方案① 0x28 被动：不发任何方向码，等车况帧自己变 → 蓝牙解锁，车不会响；\n' +
+      '· 方案② 0x10 主动：连通道后发一帧左转进入遥控待命，按门把手才解锁。熄火态可能触发车辆报警。\n\n' +
+      '这是真实的车控操作，不是模拟。';
+
+    var MW2 = '再确认一次：\n\n' +
+      '· 方案① 只发蓝牙解锁；\n' +
+      '· 方案② 会先发连接通道和一次左转（熄火态可能触发车辆报警）。\n\n' +
+      '如果不需要这个功能，建议保持关闭 —— 要用的时候再来开，不影响其他任何功能。\n\n' +
+      '确定要开启吗？';
+
+    /* ★★★ 3.26.40：方案②警示弹层文案（熄火报警风险只在方案②）。 */
+    var MM2 = '切到方案②后，App 会在「车外且已熄火」时向车机发一帧左转 0x10，进入遥控待命 —— 之后按门把手才会解锁。\n\n' +
+      '⚠ 熄火状态下按门把手，可能触发车辆报警（车会响）。\n\n' +
+      '· 启动状态一律不发，档位 R / D 一律不发；\n' +
+      '· 连续两次点亮被车机掐链 ⇒ 自动判定本车不支持 0x10，切回方案①并锁定。\n\n' +
+      '确定切到方案②吗？';
+
+    function mwFill() {
+      var a = $('mw1Body'), b = $('mw2Body'), m = $('mm2Body');
+      if (a) a.textContent = MW1;
+      if (b) b.textContent = MW2;
+      if (m) m.textContent = MM2;
+    }
+    mwFill();
+
+    function applyMicro(on) {
+      sw.classList.toggle('on', on);
+      pend = on ? '1' : '0'; pendAt = Date.now();
+      try { call('advSet', 'micro.unlockEnable', on ? '1' : '0'); } catch (e) {}
+      haptic(on ? 'light' : 'medium');
+      toast(on ? ('微动解锁已开启（门槛 ' + (elR ? elR.value : RSSI_DEF) + 'dBm）') : '微动解锁已关闭', 'ok');
+    }
+
+    function mwOpen(id) {
+      var s = $(id);
+      if (!s) return false;
+      s.hidden = false;
+      return true;
+    }
+    function mwClose(id) { var s = $(id); if (s) s.hidden = true; }
+
+    sw.addEventListener('click', function () {
+      var on = !sw.classList.contains('on');
+      /* 关闭：直接执行，不给确认。 */
+      if (!on) { applyMicro(false); return; }
+      /* 开启：1/2 → 2/2 → 真开。
+         弹层缺失（旧 index.html 缓存 / 资源没更新）时**直接开**，不能因为 UI 缺失把功能锁死 ——
+         那种情况用户点开关毫无反应，会被当成 bug。 */
+      if (!mwOpen('sheetMicroWarn1')) { applyMicro(true); return; }
+      haptic('medium');
+    });
+
+    (function bindMwConfirm() {
+      var c1 = $('btnMw1Cancel'), o1 = $('btnMw1Ok');
+      var c2 = $('btnMw2Cancel'), o2 = $('btnMw2Ok');
+      if (c1) c1.addEventListener('click', function () { haptic('light'); mwClose('sheetMicroWarn1'); });
+      if (o1) o1.addEventListener('click', function () {
+        haptic('medium');
+        mwClose('sheetMicroWarn1');
+        if (!mwOpen('sheetMicroWarn2')) { applyMicro(true); return; }
+      });
+      if (c2) c2.addEventListener('click', function () { haptic('light'); mwClose('sheetMicroWarn2'); });
+      if (o2) o2.addEventListener('click', function () {
+        haptic('medium');
+        mwClose('sheetMicroWarn2');
+        applyMicro(true);
+      });
+    })();
+
+    /* ★ 3.24.94：门槛的回显与写入。
+       回显走 _advDumpLast（接口异步回推）；输入框正在输入时不写，
+       避免人家刚敲一半被吹回旧值。 */
+    function syncNum() {
+      if (!elR) return;
+      var r = advOf('micro.rssiMin');
+      if (r != null && document.activeElement !== elR) {
+        var n = parseInt(String(r), 10);
+        if (!isNaN(n)) elR.value = String(clampRssi(n));
+      }
+    }
+
+    var lastR = null;
+
+    function submitRssi() {
+      if (!elR) return;
+      var n = parseInt(String(elR.value).replace(/[^0-9\-]/g, ''), 10);
+      if (isNaN(n)) n = RSSI_DEF;
+      if (n > 0) n = -n;           // 手机数字键盘常常没有负号键：输 60 就当你想填 -60
+      n = clampRssi(n);            // 超范围 ⇒ 回落默认，不让一个手误废掉整条链
+      elR.value = String(n);
+      if (lastR === n) return;     // change + blur 连着触发 → 去重
+      lastR = n;
+      haptic('light');
+      try { call('advSet', 'micro.rssiMin', String(n)); } catch (e) {}
+      toast('微动信号门槛：' + n + ' dBm', 'ok');
+    }
+
+    if (elR) {
+      elR.addEventListener('change', submitRssi);
+      elR.addEventListener('blur', submitRssi);
+      elR.addEventListener('keydown', function (e) { if (e.key === 'Enter') { submitRssi(); elR.blur(); } });
+    }
+
+    setInterval(function () { syncSw(); syncNum(); syncMode(); syncChannel(); }, 3000);
+    syncSw();
+    syncNum();
+    syncMode();
+    syncChannel();
+    try { call('advParams'); } catch (e) {}   // 主动拉一次全量，保证首次回显不空
+  })();
+
+  /* ★★★ 3.20.95（用户 2026-11-04）：「这三个只应该放出来一个 就是云端解锁兜底，
+     做成开关的形式，应该放到自动靠近解锁下面」。
+     · 开 = 自动解锁时蓝牙帧确认没发出去（车没收到）⇒ 立刻云端补发一次
+     · 车机明确拒绝（SessionRevoked）不补发 —— 收到并拒绝 ≠ 没收到
+     · 视觉校准与其它开关同口径：读 _advDumpLast 真值，点完 3 秒内不抢视觉。 */
+  (function initUnlockCloudFb() {
+    var sw = $('swUnlockCloudFb');
+    if (!sw) return;
+
+    function advOf(key) {
+      var r = json(_advDumpLast, {}) || {};
+      var v = null;
+      (r.groups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it && it.key === key && it.value != null) v = it.value;
+        });
+      });
+      return v;
+    }
+
+    var pend = null, pendAt = 0;
+    function syncSw() {
+      var v = advOf('ble.unlockCloudFallback');
+      if (v == null) return;
+      var want = (String(v) === '1' || String(v).toLowerCase() === 'true');
+      if (pend != null) {
+        if (String(v) === pend) { pend = null; }
+        else if (Date.now() - pendAt < 3000) return;
+        else { pend = null; }
+      }
+      sw.classList.toggle('on', want);
+    }
+
+    sw.addEventListener('click', function () {
+      var on = !sw.classList.contains('on');
+      sw.classList.toggle('on', on);
+      pend = on ? '1' : '0'; pendAt = Date.now();
+      try { call('advSet', 'ble.unlockCloudFallback', on ? '1' : '0'); } catch (e) {}
+      haptic(on ? 'light' : 'medium');
+      toast(on ? '云端解锁兜底已开启' : '云端解锁兜底已关闭', 'ok');
+    });
+
+    setInterval(syncSw, 3000);
+    syncSw();
+  })();
+
+  /* ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
+     微动直锁成功后是否补发关车窗 —— 用户可选。默认开 = 保持 3.26.31 行为；
+     关掉就只锁车、不动车窗（雨天留缝 / 车里有人时用）。 */
+  (function initMicroWinClose() {
+    var sw = $('swMicroWinClose');
+    if (!sw) return;
+    var qW = $('qMicroWinClose');
+    if (qW) qW._tipFn = function () {
+      return '微动直锁成功后，等蓝牙链路重新认证稳定（约 1.5 秒），再补一帧关车窗。默认开。关掉后锁车照常、车窗不动 —— 雨天想留缝或车里还有人时用。';
+    };
+
+    function advOf(key) {
+      var r = json(_advDumpLast, {}) || {};
+      var v = null;
+      (r.groups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it && it.key === key && it.value != null) v = it.value;
+        });
+      });
+      return v;
+    }
+
+    var pend = null, pendAt = 0;
+    function syncSw() {
+      var raw = advOf('micro.winClose');
+      var want = (raw == null) ? true : (String(raw) === '1' || String(raw).toLowerCase() === 'true');
+      if (pend != null) {
+        if (String(raw) === pend) { pend = null; }
+        else if (Date.now() - pendAt < 3000) return;
+        else { pend = null; }
+      }
+      sw.classList.toggle('on', want);
+    }
+
+    sw.addEventListener('click', function () {
+      var on = !sw.classList.contains('on');
+      sw.classList.toggle('on', on);
+      pend = on ? '1' : '0'; pendAt = Date.now();
+      try { call('advSet', 'micro.winClose', on ? '1' : '0'); } catch (e) {}
+      haptic(on ? 'light' : 'medium');
+      toast(on ? '锁车后自动关车窗已开启' : '锁车后自动关车窗已关闭', 'ok');
+    });
+
+    setInterval(syncSw, 3000);
+    syncSw();
+  })();
+
   /* ★ 3.26.70：initBtSup（媒体抑制两颗选择按钮 + 绑定/清除车机蓝牙）整块删除。 */
 
   /* ★ 用户 2026-10-26：「这个二选一不要做成选择框，做成单选按钮」——

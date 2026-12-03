@@ -794,6 +794,7 @@ class BleScanService : Service() {
         //     · 【方案 B】重建后 [REBUILD_SILENT_MS] 内**只喂状态机、不执行自动控车**。
         const val KEY_PROX_STATE = "ble_prox_state"           // 持久化的靠近状态名（NEAR/FAR）
         const val KEY_PROX_STATE_AT = "ble_prox_state_at"     // 该状态的落盘时刻
+        const val KEY_NEAR_PROOF_AT = "ble_near_proof_at"     // 恢复微动：微动按压(人在车边)的时刻
         /** 恢复上限：状态保存超过这么久（服务停机太久）⇒ 视为失效，重置为 UNKNOWN。 */
         const val PROX_STATE_RESTORE_MAX_MS = 10 * 60 * 1000L
 
@@ -1167,6 +1168,9 @@ class BleScanService : Service() {
          */
         @Volatile private var nearLineAt: Long = 0L
 
+        /** 恢复微动：微动按压归位 FAR→NEAR 的时刻，用于「刚解锁」抑制窗。 */
+        @Volatile private var microFlipAt: Long = 0L
+
         /**
          * ★ 3.26.93：锁车方向的「刚解锁」抑制。
          *
@@ -1174,7 +1178,8 @@ class BleScanService : Service() {
          * 只拦锁车方向的建窗/断联判锁，不影响解锁与手动操作。
          */
         private fun lockSuppressedAfterUnlock(now: Long): Boolean {
-            return now - ActionFeedback.lastUnlockOkAt < UNLOCK_LOCK_SUPPRESS_MS
+            return now - ActionFeedback.lastUnlockOkAt < UNLOCK_LOCK_SUPPRESS_MS ||
+                   microFlipAt > 0L && now - microFlipAt < UNLOCK_LOCK_SUPPRESS_MS
         }
 
         /** ★ 3.24.39：被「近侧前提」拦下的日志限频（30s 一条，防刷屏）。 */
@@ -2900,6 +2905,27 @@ class BleScanService : Service() {
         // ★★★ 3.16.x（用户定案「托管扫描」）：登记当前实例 —— 托管扫描结果经
         //   [onOffloadScanResults] 直接投喂给活着的实例（不再每次拉起服务）。
         svcRef = this
+        // ===== 恢复微动：注入执行器 Sink + 启动状态机 + 读回位置前提（v3.26.98）=====
+        try {
+            com.qinl.car.pub.MicroRemoteGate.sink =
+                object : com.qinl.car.pub.MicroRemoteGate.Sink {
+                    override fun onMicroUnlock(src: String) {
+                        handler.post { microRemoteUnlock(src) }
+                    }
+                    override fun onMicroBleNow(src: String) {
+                        microRemoteBleUnlock()
+                    }
+                    override fun onMicroCloudNow(action: String, src: String) {
+                        handler.post { microRemoteCloud(action, src) }
+                    }
+                    override fun onMicroNearProof(src: String, unlockDir: Boolean) {
+                        this@BleScanService.onMicroNearProof(src, unlockDir)
+                    }
+                    /* onBrakePowerNow 由 BrakeStart.sink 独占，这里留默认空实现，避免重复上电。 */
+                }
+            startMicroRemoteLoop()
+            restoreNearProof()
+        } catch (_: Throwable) {}
         /* ★★★ 3.26.99：微动整体删除，刹车自动上电独立成 [BrakeStart]。 */
         try {
             com.qinl.car.pub.BrakeStart.sink = object : com.qinl.car.pub.BrakeStart.Sink {
@@ -8510,7 +8536,521 @@ class BleScanService : Service() {
      *   时间戳只在**真的动过**（Inner 返回 true）时才记 —— 被车内判定 / 静默期 / 媒体抑制
      *   挡回去的那些，不占窗口，免得"该解的时候被自己的限流挡住"。
      */
-    private fun autoAction(action: String): Boolean {
+    // ===== 恢复微动：位置前提 nearProof（从 v3.26.98 移植） =====
+    private fun onMicroNearProof(src: String, unlockDir: Boolean) {
+        val now = System.currentTimeMillis()
+        val prev = nearLineAt
+        nearLineAt = now
+        try { statePrefs.edit().putLong(KEY_NEAR_PROOF_AT, now).apply() } catch (_: Throwable) {}
+        /* ★★★ 3.26.93（工单 QL-20261127-007「微动解锁，方案2，云端，远离不锁车」）：
+           **解锁方向：把卡在 FAR 的状态归位成 NEAR。**
+
+           现场：判定态分布 `NEAR 4 / FAR 102`，全程 FAR。3.26.60 只补了 [nearLineAt]
+           （位置前提），但建远离确认窗的外层条件还有 `currentState != State.FAR`
+           ⇒ 前提成立也不会建窗 ⇒ 人走远永远不锁车。
+
+           微动按压是**物理动作**证据（车机报告门把手被按下），比 RSSI 可靠 ——
+           人此刻必然在车边，此时还挂着 FAR 就是错判，必须纠正。
+
+           三条边界（缺一条都会引入新问题）：
+             · 只翻 FAR→NEAR。UNKNOWN 本来就不挡建窗，不动；已是 NEAR 不动。
+             · **不写 [relocatedNearAt]** —— unlockFresh 里有一条
+               「relocatedNearAt 120 秒内」恒真，写了会让同一份按压证据在 2 分钟内
+               再补判一次解锁（重复开门）。
+             · **[nearRearmed] = false** —— 这次「走近」已由微动动作本身体现，
+               不许 0x23 的同一帧再触发一次自动解锁；人真离开会跌破离开阈值重新武装。
+
+           不会「解了又锁」：解锁成功 → [UNLOCK_LOCK_SUPPRESS_MS] 8 秒不建窗（已有），
+           之后还要过链路沉淀 4 秒 + 方向闸 + 平滑 + 5 秒持续确认，才可能锁车；
+           中途开门上车由锁车布防的门位等待接管（3.26.91）。 */
+        var flipped = false
+        if (unlockDir && currentState == State.FAR) {
+            currentState = State.NEAR
+            proximityState = "靠近"
+            nearRearmed = false
+            flipped = true
+            /* ★ 3.26.93：归位后 NEAR 会立刻满足断联判锁的前置 —— 而微动按压的常态
+               就是车机掐链无帧。用按压时刻起算 8 秒抑制锁车，盖住「云端回包未归」的空窗。 */
+            microFlipAt = now
+            try { persistProximityState() } catch (_: Throwable) {}
+        }
+        /* 限频 30s：一次按压可能同时走 0x23 / 断链 两条路径，日志不必刷两遍。 */
+        if (prev <= 0L || now - prev > 30_000L || flipped) {
+            log("[靠近前提] ✓ 微动按压（$src）→ 记一次「人在车边」，锁车位置前提已成立" +
+                (if (flipped) "；状态 FAR→NEAR 归位（否则远离确认窗永远不建）" else "") +
+                "（3.26.60/3.26.93）")
+        }
+    }
+
+    /**
+     * ★★★ 3.26.60：服务重建后把「微动按压」的位置前提读回来。
+     *
+     * 不读回的话：微动解锁 → 服务被看门狗/系统拉起 → [nearLineAt] 归零 → 人走开仍不锁车。
+     * 过期（> [LOCK_NEAR_PREREQ_MS]）的证据不采信，与 [restoreProximityState] 的年龄口径一致。
+     */
+    private fun restoreNearProof() {
+        try {
+            val at = statePrefs.getLong(KEY_NEAR_PROOF_AT, 0L)
+            if (at <= 0L) return
+            val age = System.currentTimeMillis() - at
+            if (age < 0L || age > LOCK_NEAR_PREREQ_MS) {
+                log("锁车位置前提未恢复（微动按压保存于 ${age / 1000}s 前，超过 ${LOCK_NEAR_PREREQ_MS / 60_000} 分钟）")
+                return
+            }
+            if (at > nearLineAt) nearLineAt = at
+            log("锁车位置前提已恢复：${age / 1000}s 前微动按压过（人在车边）→ 走远可以正常建远离确认窗")
+        } catch (_: Throwable) {}
+    }
+
+    // ===== 恢复微动功能：遥控通道执行器（从 v3.26.98 移植） =====
+
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.24.90：遥控通道微动（0x23 + status=19）—— 执行侧
+    //
+    //   判定与状态机都在 [com.qinl.car.pub.MicroRemoteGate]，这里只负责把
+    //   它吐出来的动作真的发出去。三条指令是白名单，见 MicroRemoteGate 类注释。
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** 状态机节拍。500ms 与判定栅格同拍，对 8 秒去重 / 120 秒静默的精度绰绰有余。 */
+    private val MICRO_REMOTE_TICK_MS = 500L
+
+    @Volatile private var microRemoteLoopOn = false
+
+    private val microRemoteTicker = object : Runnable {
+        override fun run() {
+            if (!microRemoteLoopOn) return
+            try {
+                when (com.qinl.car.pub.MicroRemoteGate.tick()) {
+                    com.qinl.car.pub.MicroRemoteGate.Act.LIGHT -> microRemoteLight()
+                    com.qinl.car.pub.MicroRemoteGate.Act.LIGHT_FORCE -> microRemoteLight(true)
+                    com.qinl.car.pub.MicroRemoteGate.Act.EXIT -> microRemoteExit()
+                    com.qinl.car.pub.MicroRemoteGate.Act.BLE_UNLOCK -> microRemoteBleUnlock()
+                    com.qinl.car.pub.MicroRemoteGate.Act.WINDOW_CLOSE -> microRemoteWindowClose()
+                    else -> {}
+                }
+            } catch (t: Throwable) {
+                log("[微动·遥控] 状态机异常：${t.javaClass.simpleName} ${t.message}")
+            }
+            handler.postDelayed(this, MICRO_REMOTE_TICK_MS)
+        }
+    }
+
+    private fun startMicroRemoteLoop() {
+        if (microRemoteLoopOn) return
+        /* ★ 服务重建时先把上一轮的「通道已点亮」清掉 —— 那个状态是绑在**上一条连接**上的，
+           进程被杀没走 onDestroy 时会残留成 true ⇒ 新连接永远不重发 0x10，微动静默失效。 */
+        try { com.qinl.car.pub.MicroRemoteGate.reset() } catch (_: Throwable) {}
+        microRemoteLoopOn = true
+        handler.postDelayed(microRemoteTicker, MICRO_REMOTE_TICK_MS)
+        log("微动·遥控通道：状态机已启动（${MICRO_REMOTE_TICK_MS}ms 一拍）")
+    }
+
+    /**
+     * 点亮遥控通道：**只发一次左转 0x10**。
+     *
+     * 单发一次方向码车不会动 —— 遥控行驶是「按住才走」，按下即松开等于没按。
+     * 失败由状态机 3 秒后重试，不会连发。
+     */
+    /** 默认点亮码 0x10（左转）。这个值没有任何编辑入口 —— 见下面 [microLightCode]。 */
+    private val MIC_LIGHT_CODE_DEF = 0x10
+
+    /**
+     * ★★★ 3.24.96（用户 2026-11-22「只放一个左转」）：**只发左转 0x10，绝不换码。**
+     *
+     * 上一版读了 `micro.lightCode`（允许 14~17），等于把前进 0x0E / 后退 0x0F
+     * 也放给用户选 —— 那两个码会让车真的动。现在：
+     *   · 不读任何配置；
+     *   · SO 取到左转码就用，取不到就用 0x10；
+     *   · **SO 返回的不是 0x10 则直接放弃点亮（返回 0）** —— 宁可微动不工作，
+     *     也不能因为一个错码把车开出去。
+     */
+    private fun microLightCode(): Int {
+        val so = try {
+            com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.getCtrlCodeAutoTurnLeft()
+        } catch (_: Throwable) {
+            0
+        }
+        return when (so) {
+            0 -> MIC_LIGHT_CODE_DEF          // SO 没给，用实测值
+            MIC_LIGHT_CODE_DEF -> so         // 正常
+            else -> 0                        // 不是左转 ⇒ 不发
+        }
+    }
+
+    /** 方向码的人话名（日志用）。只会出现 0x10。 */
+    private fun microLightName(c: Int): String =
+        if (c == 0x10) "左转 0x10" else "0x%02X".format(c)
+
+    /**
+     * ★★★ 3.26.32（用户 2026-11-24「**不用发 0x40，直接发 0x10**」「**删除所有 0x40**」）：
+     * 点亮 = **只发一帧左转 0x10**。
+     *
+     * 实证（`_083319`）：
+     *   · 08:29:46 发过 0x10 → 08:31:07 按把手，车机当场在 0x23 里报「微动=01」；
+     *   · 08:31:13 只发了 0x40（0x10 被 30 秒闸跳过）→ 之后整整两分钟**零微动上报**。
+     *   ⇒ 让车机进遥控等待态的是 0x10，0x40 只是个多余的帧。
+     *
+     * @param force true = 车内→车外 + 已熄火那一次（锁车用），不再复判启动/档位，
+     *              只保留「熄火」这一条硬前提（由状态机在排队时判过，这里再兜一次）。
+     */
+    /* ★★★ 3.26.56（用户 2026-11-25「回退到没有改动0x10的版本 就是发空帧这个方案作废了」）：
+       3.26.54 把点亮帧换成自造明文 12B 的实验**作废回退** —— 双端实测（diag-082846
+       空帧 14 发 0 回执 0 反应；鸿蒙对照同样静默丢弃）证明车机根本不收明文裸帧，
+       方案二等于空转。点亮帧恢复 3.26.52 口径：**so 出码 0x10 → 密封 20B**。
+       代价照旧：熄火态发密封 0x10 = 车机真执行左转 → 报警（双闪+鸣笛一声），
+       这就是「通道点亮成功」的物理回执，二次确认警示继续保留。 */
+    private fun microRemoteLight(force: Boolean = false) {
+        val t0 = System.currentTimeMillis()
+        CoroutineScope(Dispatchers.IO).launch {
+            /* 最后一刻复判：非强制路径按状态机的统一口径再判一次（启动/档位/行驶）。 */
+            if (!force) {
+                val gateNow = try {
+                    com.qinl.car.pub.MicroRemoteGate.dirGateReason()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (gateNow != null) {
+                    handler.post {
+                        com.qinl.car.pub.MicroRemoteGate.markLightResult(false)
+                        log("[微动·遥控] ⏸ $gateNow → 放弃发 0x10（未发任何帧）")
+                    }
+                    return@launch
+                }
+            } else {
+                /* 强制那一帧也不能在「启动」时落地 —— 用户「启动状态一律拦截 0x10，不管车内外」。 */
+                val powered = try {
+                    com.qinl.car.pub.CarStateGate.poweredFresh(15_000L)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (powered != false) {
+                    handler.post {
+                        com.qinl.car.pub.MicroRemoteGate.markLightResult(false)
+                        log("[微动·遥控] ⏸ 车外锁车那一帧没发：熄火已不成立（" +
+                            com.qinl.car.pub.CarStateGate.powerWhy + "）")
+                    }
+                    return@launch
+                }
+            }
+            /* ★ 3.26.56：点亮帧恢复密封 0x10（so 出码）；自造明文帧实测车机静默丢弃，作废。 */
+            val code = microLightCode()
+            var ok = false
+            if (code > 0) {
+                ok = try {
+                    com.qinl.car.pub.bluetooth.BleDirectSession
+                        .sendCommandNoWait(code, 200L, confirm = false).isSuccess
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            val cost = System.currentTimeMillis() - t0
+            handler.post {
+                com.qinl.car.pub.MicroRemoteGate.markLightResult(ok)
+                val tag = if (force) "车外锁车" else "点亮"
+                log(
+                    "[微动·遥控] %s：%s %s（共 %dms）".format(
+                        tag,
+                        if (code <= 0) "✗ 方向码=0（so 没给）" else microLightName(code),
+                        if (ok) "已写入" else "写失败",
+                        cost
+                    )
+                )
+                if (ok) microRemoteAskCondition()
+            }
+        }
+    }
+
+    /**
+     * ★★★ 3.25.05（用户 2026-11-22「**为什么要用 0x3D？我都说了老钥匙它不支持 0x3D。
+     * 他那个车辆通讯中是有车况的呀**」）：
+     * **点亮后主动问一次车况 —— 老钥匙不主动推，但会答查询。**
+     *
+     * 以前的错：整条微动链只盯着车机「主动推」的 0x3D，老钥匙一次都不推 ⇒ 判据永远空着
+     * ⇒ 只能盲发方向码，行驶中就是一轮轮报警。用户指出的这条路一直躺着没用：
+     * 原厂 so 的 `createVehicleStatusInquiryFrame` 能造查询帧，车机回的正是
+     * `CarConditionStatus`（`onCarCondition` 那条现成通路直接吃）。
+     *
+     * 只在**老钥匙**上发（[com.qinl.car.pub.bluetooth.BleDirectSession.isLegacyKeyNow]）：
+     * DK / 手表域会话里混用 so 查询帧会把会话作废（3.20.33 PLATE_0004 实证）。
+     *
+     * 两拍（600ms / 1.8s）：第一拍赶在通道刚建立，第二拍兜第一次丢帧；
+     * 查询帧只有一帧 20B，不存在刷屏。答回来的 0x3D 进 `MicroRemoteGate.onCarCondition`，
+     * 判到「已上电」立刻退通道 + 退避。
+     *
+     * ★★★ 3.25.06 补充（用户「连接遥控通道……车辆通讯中是有车况的」）：
+     *   这条 BLE 查询是**兜底**，不是主路径。真正的主路径是 0x40 拉起的 RPA TCP 通道，
+     *   车机在那条链路上推 `0x27 / 0x28 / 0x36 / 0x37`（`AutoTcpStates`）。
+     *   本版先把这四种帧**原样打进诊断包**（见 BleDirectSession.onNotify 的核对点），
+     *   字段含义等真车确认后再接判据 —— 绝不编。
+     */
+    private fun microRemoteAskCondition() {
+        val legacy = try {
+            com.qinl.car.pub.bluetooth.BleDirectSession.isLegacyKeyNow()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!legacy) {
+            log("[微动·遥控] 新钥匙（DK）→ 不发车况查询（会作废手表域会话，3.20.33）")
+            return
+        }
+        handler.postDelayed({
+            try {
+                com.qinl.car.pub.bluetooth.BleDirectSession.queryCarConditionNow("微动进通道")
+            } catch (_: Throwable) {}
+        }, 600L)
+        handler.postDelayed({
+            try {
+                com.qinl.car.pub.bluetooth.BleDirectSession.queryCarConditionNow("微动进通道·补")
+            } catch (_: Throwable) {}
+        }, 1_800L)
+    }
+
+    /**
+     * 退出遥控通道（0x43）。解锁发出后收尾。
+     * 失败由状态机 600ms 后重试，60 秒发不出去就放弃（避免永久占着一条待办）。
+     */
+    private fun microRemoteExit() {
+        val code = try {
+            com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.getCtrlCodeTcpExit()
+        } catch (t: Throwable) {
+            log("[微动·遥控] 退出通道码取不到（${t.javaClass.simpleName}）")
+            com.qinl.car.pub.MicroRemoteGate.markExitResult(false)
+            return
+        }
+        if (code <= 0) {
+            com.qinl.car.pub.MicroRemoteGate.markExitResult(false)
+            return
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            val ok = try {
+                com.qinl.car.pub.bluetooth.BleDirectSession
+                    .sendCommandNoWait(code, 160L, confirm = false).isSuccess
+            } catch (_: Throwable) {
+                false
+            }
+            handler.post {
+                com.qinl.car.pub.MicroRemoteGate.markExitResult(ok)
+                if (ok) log("[微动·遥控] ✓ 已退出遥控通道（0x%02X）".format(code))
+                else log("[微动·遥控] 退出写失败 → 600ms 后重试")
+            }
+        }
+    }
+
+    /**
+     * 微动确认 → **云端解锁**（主路径）。
+     *
+     * 为什么不发蓝牙 0x05：车机按微动后 1 秒内必踢 BLE（status=19），
+     * 等重新认证再发就太慢（实测 3 秒起，撞上握手要 52 秒）。云端与 BLE 状态无关。
+     */
+    /**
+     * ★★★ 3.26.63：微动云端发送（发送通道=云端）—— 按方向发 unlock/lock。
+     * 由 [microRemoteUnlock]（旧回调，恒 unlock）与本版新增 [MicroRemoteGate.Sink.onMicroCloudNow] 调用。
+     * CloudCmdQueue 直发不经 autoAction/CarActionRunner，台账/示波器竖线/音效在这里补齐。
+     */
+    private fun microRemoteCloud(action: String, src: String) {
+        val act = if (action == "lock") "lock" else "unlock"
+        val actCn = if (act == "lock") "云端锁车" else "云端解锁"
+        val failCn = if (act == "lock") "云端锁车失败" else "云端解锁失败"
+        log("[微动·遥控] $actCn 下发中…（$src）")
+        /* ★★★ 3.24.92（用户 2026-11-22）：「**微动触发的，控制日志却没有显示，示波器也没有显示。
+           这个也不对，这个应该要显示的**」。
+           微动走的是 CloudCmdQueue 直发，不经过 autoAction / CarActionRunner ——
+           那条路上的「[控制] 台账」和示波器竖线都在这儿缺席了。
+           ⇒ 竖线打在**按下那一刻**（t0，波形上正好是微动那一下），但只有云端真回成功才画；
+             台账同理只记真结果，失败也记（失败是用户要知道的事实）。
+           ⚠ 微动是用户显式动作，不受「走近自动解锁」开关约束，所以这里直接 scopeAddTrigger。 */
+        val t0 = System.currentTimeMillis()
+        val phoneSt = try { CmdLogStore.phoneState(this) } catch (_: Throwable) { "" }
+        val rssiAt = rssiForLog()
+        CloudCmdQueue.submit(act, emptyMap(), object : CloudCmdQueue.Callback {
+            override fun onQueued(id: Int, ahead: Int) {
+                if (ahead > 0) log("[微动·遥控] $actCn 排队（前面 $ahead 条）")
+            }
+
+            override fun onRunning(id: Int) {}
+
+            override fun onDone(
+                id: Int, ok: Boolean, note: String, detail: String,
+                cancelled: Boolean, costMs: Long
+            ) {
+                val d = when {
+                    cancelled -> CloudCmdQueue.CANCEL_TEXT
+                    detail.isNotBlank() -> detail
+                    note.isNotBlank() -> note
+                    ok -> "已下发"
+                    else -> "未执行"
+                }
+                log("[微动·遥控] ${if (ok) "✓ $actCn" else "✗ $failCn"}：$d（${costMs}ms）")
+                val good = ok && !cancelled
+                if (good) {
+                    try { scopeAddTrigger(t0, act) } catch (_: Throwable) {}
+                }
+                /* 控制台账：微动云端发送（触发来源写清「微动·把手」，不能混成「自动·走近」）。 */
+                try {
+                    CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
+                        ts = System.currentTimeMillis(), action = act,
+                        cn = ActionFeedback.cn(act), via = "云端", ok = good,
+                        uncertain = false,
+                        detail = if (good) "微动发送：$d" else "微动发送失败：$d",
+                        costMs = if (costMs > 0) costMs else System.currentTimeMillis() - t0,
+                        trigger = "微动·把手", rssi = rssiAt, phone = phoneSt))
+                } catch (_: Throwable) {}
+                try {
+                    ActionFeedback.autoResult(
+                        this@BleScanService, act, ok,
+                        if (ok) "微动发送 · $d" else "微动发送失败 · $d",
+                        sound = true,
+                    )
+                } catch (_: Throwable) {}
+            }
+        })
+    }
+
+    /** ★ 3.26.16 遗留回调（恒 unlock）：现在只是 [microRemoteCloud] 的退化调用。 */
+    private fun microRemoteUnlock(src: String) {
+        microRemoteCloud("unlock", src)
+    }
+
+    /**
+     * ★★★ 3.26.30（用户「微动锁车指令不要用联动锁，用泊车锁或者遥控锁」）：
+     * **微动的上锁 = 单帧直锁**，不碰「熄火→关窗→锁车」联动链。
+     *
+     * 用的是 so 的 `getCtrlCodeLock()`（本车实测 0x07），一帧写完就算，
+     * 不等待、不串行、不熄火、不关窗 —— 就是遥控器上那颗锁车键。
+     */
+    private suspend fun microDirectLock(why: String): Boolean {
+        val code = try {
+            com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.getCtrlCodeLock()
+        } catch (t: Throwable) {
+            log("[微动·遥控] 锁车码取不到（${t.javaClass.simpleName}）")
+            0
+        }
+        if (code <= 0) {
+            log("[微动·遥控] ✗ 锁车码=0（so 没给）→ 直锁失败")
+            return false
+        }
+        val r = try {
+            com.qinl.car.pub.bluetooth.BleDirectSession
+                .sendCommandNoWait(code, 220L, confirm = true)
+        } catch (t: Throwable) {
+            log("[微动·遥控] ✗ 直锁写帧异常：${t.javaClass.simpleName} ${t.message}")
+            return false
+        }
+        val ok = r.isSuccess
+        val d = if (ok) "直锁 0x%02X 已写入（不走联动）".format(code and 0xFF)
+        else "直锁 0x%02X 写失败".format(code and 0xFF)
+        log("[微动·遥控] ${if (ok) "✓" else "✗"} $d｜$why")
+        try {
+            CmdLogStore.add(this, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = "lock",
+                cn = ActionFeedback.cn("lock"), via = "蓝牙", ok = ok,
+                uncertain = false, detail = "微动直锁：$d",
+                costMs = 0L, trigger = "微动·直锁", rssi = rssiForLog(),
+                phone = try { CmdLogStore.phoneState(this) } catch (_: Throwable) { "" }))
+        } catch (_: Throwable) {}
+        try {
+            ActionFeedback.autoResult(this, "lock", ok, "微动直锁 · $d", sound = true)
+        } catch (_: Throwable) {}
+        /* ★ 3.26.31：锁车不联动关窗，改成「等认证稳定后补一帧关窗」。 */
+        if (ok) {
+            try { com.qinl.car.pub.MicroRemoteGate.requestWindowCloseAfterLock() } catch (_: Throwable) {}
+        }
+        return ok
+    }
+
+    /**
+     * ★★★ 3.26.31（用户「如果微动发的锁车指令 直发锁车 等认证稳定后补发关窗」）：
+     * 补发一帧关窗（`getCtrlCodeRiseAutoWindow`，本车实测 0x0C）。
+     *
+     * 触发时机由 [com.qinl.car.pub.MicroRemoteGate.tick] 把关：直锁满 1.5 秒、
+     * 且链路已回到 LIVE 稳定 1.2 秒才返回 `Act.WINDOW_CLOSE` —— 车机常把
+     * 紧跟在锁车后面的那一帧丢掉，所以不能贴着发。
+     */
+    private fun microRemoteWindowClose() {
+        CoroutineScope(Dispatchers.IO).launch {
+            val code = try {
+                com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.getCtrlCodeRiseAutoWindow()
+            } catch (t: Throwable) {
+                log("[微动·遥控] 关窗码取不到（${t.javaClass.simpleName}）")
+                0
+            }
+            var ok = false
+            if (code > 0) {
+                ok = try {
+                    com.qinl.car.pub.bluetooth.BleDirectSession
+                        .sendCommandNoWait(code, 200L, confirm = false).isSuccess
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            handler.post {
+                log(
+                    if (code <= 0) "[微动·遥控] ✗ 补发关窗跳过：关窗码=0（so 没给）"
+                    else "[微动·遥控] ${if (ok) "✓" else "✗"} 直锁后补发关窗 0x%02X %s"
+                        .format(code and 0xFF, if (ok) "已写入" else "写失败")
+                )
+                com.qinl.car.pub.MicroRemoteGate.markWindowCloseResult(ok)
+            }
+        }
+    }
+
+    /**
+     * 蓝牙补发解锁 —— 云端没授权时的兜底：等重连 LIVE 后用蓝牙 0x05 补。
+     *
+     * 走 [autoAction] 而不是裸 `sendCommandNoWait(0x05)`，是为了保留它那套
+     * 结果反馈 / 控制台账 / 智能跳过（车已经是解锁态就不重复发）。
+     */
+    private fun microRemoteBleUnlock() {
+        /* ★★★ 3.26.27（用户「微动开关要判断门锁 锁着开 开着锁」）：
+           动作在 [MicroRemoteGate.beginBleUnlock] 里就定好了（DK 读 0x32 新鲜锁态，
+           3.26.39 起老钥匙读方向状态机），这里只负责发。 */
+        val act = try { com.qinl.car.pub.MicroRemoteGate.pendingBleAction() } catch (_: Throwable) { "unlock" }
+        val why = try { com.qinl.car.pub.MicroRemoteGate.lastActionWhy } catch (_: Throwable) { "" }
+        val actCn = if (act == "lock") "上锁" else "解锁"
+        /* ★★★ 3.26.43（用户「锁车解锁。不要发云端兜底。不要发云端都点。第一次卡到间隔没发出去。
+           重新连接后，立马发。」）：
+           **云端兜底整条删掉（3.26.42 的那一发也不发了）—— 微动上锁/解锁只走蓝牙。**
+           现场（diag-20261124-213336，PLATE_0003）暴露的两件事：
+             ① 微动直锁撞上「通道被上一帧占着」5 连拒（write=false 1/5~5/5）→ 判失败 →
+                云端 lock 补一发 + 蓝牙 3s 重试**两路并行**——用户明确不要云端这条路；
+             ② 真实时序：掐链(status=19)与 0x23 微动位几乎同一拍出现，帧写不出去是链路
+                正在死，不是动作被判错。
+           新口径：写失败 = 只排蓝牙重试（[MicroRemoteGate.markBleUnlockResult] 置
+           bleRetryAt）；**链路一回到 LIVE，tick 立即清掉 3s 等待、下一拍（≤500ms）就重发**
+           —— 不等固定间隔、绝不发云端。3s 数值保留为「链路一直回不来」时的兜底拍，
+           让超时放弃（BLE_UNLOCK_GIVEUP_MS）仍有机会走到。 */
+        log("[微动·遥控] 蓝牙${actCn}下发（$why；走活连接优先）")
+        val t0 = System.currentTimeMillis()
+        CoroutineScope(Dispatchers.IO).launch {
+            val ok = try {
+                /* ★★★ 3.26.30（用户「**微动锁车指令不要用联动锁，用泊车锁或者遥控锁**」）：
+                   上锁走**单帧直锁**（`getCtrlCodeLock`），绝不进 autoAction 的
+                   联动链（熄火→关窗→锁车）—— 人就在车边按了一下把手，
+                   不该顺带把车熄火、把窗全升上去。解锁仍然是 0x05 单帧。 */
+                if (act == "lock") microDirectLock(why) else autoAction("unlock", fromMicro = true)
+            } catch (t: Throwable) {
+                log("[微动·遥控] 蓝牙${actCn}异常：${t.javaClass.simpleName} ${t.message}")
+                false
+            }
+            if (!ok) {
+                /* ★ 3.26.43：不发云端。重试由状态机排（markBleUnlockResult 已置 bleRetryAt），
+                   链路回到 LIVE 那一拍 tick 会立即清等待重发（见 MicroRemoteGate.tick）。 */
+                log("[微动·遥控] 蓝牙没发成（耗时 ${System.currentTimeMillis() - t0}ms）→ 不发云端，链路回来立即重发")
+            }
+            handler.post {
+                /* ★ 3.24.92：示波器竖线补上 —— 台账由 autoAction 那条链写（trigger=微动·把手），
+                   但竖线只在本文件的自动判定点打，微动这条不会经过它们。 */
+                if (ok) { try { scopeAddTrigger(t0, if (act == "lock") "lock" else "unlock") } catch (_: Throwable) {} }
+                com.qinl.car.pub.MicroRemoteGate.markBleUnlockResult(ok)
+            }
+        }
+    }
+
+    private fun autoAction(action: String, fromMicro: Boolean = false): Boolean {
+        /* ★ 恢复微动（从 v3.26.98）：微动是人为动作，跳过自动链路的 3 个时间闸
+           （跳变冷却 / 锁后冷静期 / 硬限流）—— 与上游口径一致。 */
+        if (fromMicro) return autoActionInner(action)
         /* ★ 3.26.97（QL-20261127-011）：每次重新判定「这次 false 是不是熄火闸造成的」，
            避免上一轮的值串到别的闸（限流 / 跳变冷却 / 车况门控）头上。 */
         lockBlockedByEngine = false
@@ -11042,6 +11582,9 @@ class BleScanService : Service() {
     override fun onDestroy() {
         isRunning = false
         try { com.qinl.car.pub.BrakeStart.sink = null } catch (_: Throwable) {}
+        // 恢复微动：停状态机 ticker + 清 sink（v3.26.98）
+        try { microRemoteLoopOn = false; handler.removeCallbacks(microRemoteTicker) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.MicroRemoteGate.sink = null } catch (_: Throwable) {}
         /* ★★★ 3.23.47：服务被回收 / 被 stop 时也留一份现场。
            ⚠ 这里分不清"系统回收"与"用户主动停"，所以只写原因不做判断 ——
              下次启动看到「服务 onDestroy」就知道是这条路径，结合前后日志能分辨。 */

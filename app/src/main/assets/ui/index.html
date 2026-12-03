@@ -1112,6 +1112,62 @@
                  · 开一个，原生自动关掉另一个（BleRuntime.setUnlockStart / setDoorStart）；
                  · 发什么（上电 0x02 / 开空调 0x03）和走哪条（蓝牙车况 / 云端车况）
                    完全用下面那两行，不另立一套配置。 -->
+          <!-- ===== 恢复微动（v3.26.98）：微动解锁设置组 ===== -->
+          <div class="bgstop">
+            <div class="bgstop-t">微动解锁</div>
+            <div class="kv switch-row"><span class="kv-k">按门把手 / 后备箱微动自动解锁</span>
+
+              <span class="switch" id="swMicroUnlock"><i></i></span>
+              <span class="qmark" id="qMicroUnlock">?</span></div>
+
+            <!-- ★★★ 3.26.32（用户「方案只保留 0x10 和 0x28，其余删除，前端显示也删除」）：
+                 只留两个方案。原来那个「③ 官方 12B 应答」整条删掉。
+                 ★★★ 3.26.40（用户 2026-11-24）：默认方案一；切到方案②时弹警示二次确认
+                 （风险只在方案②）。说明角标试过一版（qMicroMode），.fld 布局下渲染成
+                 孤立椭圆，用户定案直接删除——方案说明只保留弹层与警示文案。
+                 ★ 3.26.56：方案②恢复「0x10 主动」（自造明文帧实验作废回退）。 -->
+            <div class="fld"><span>微动方案</span>
+              <div class="opt-row" id="optMicroMode">
+                <label class="opt on"><input type="radio" name="microMode" value="1" checked>① 0x28 被动</label>
+                <label class="opt"><input type="radio" name="microMode" value="2">② 0x10 主动</label>
+              </div>
+            </div>
+
+            <!-- ★★★ 3.26.32：这台车被判定「不支持 0x10」时在这里出红字（Linux 端写 micro.turnUnsupported） -->
+            <div id="microTurnBad" style="display:none;color:#FF5A5A;font-size:12px;
+                 line-height:1.5;padding:6px 0 2px;font-weight:bold"></div>
+
+            <!-- ★★★ 3.26.63（用户「微动功能再做个两个单选框 云端发送 蓝牙发送 默认蓝牙
+                 选哪个就直接用哪个」）：解锁指令的发送通道二选一，只选发送、判定照旧。
+                 默认蓝牙（原行为）；选云端 = 微动确认后按方向直接走云端指令，蓝牙一帧不发
+                 —— 避免蓝牙断连/写帧慢时用户站在车边罚站。 -->
+            <div class="fld"><span>发送通道</span>
+              <div class="opt-row" id="optMicroChannel">
+                <label class="opt on"><input type="radio" name="microChannel" value="1" checked>蓝牙发送</label>
+                <label class="opt"><input type="radio" name="microChannel" value="2">云端发送</label>
+              </div>
+            </div>
+
+            <!-- ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
+                 微动直锁成功后是否补发关车窗 —— 用户可选，默认开（保持 3.26.31 行为） -->
+            <div class="kv switch-row"><span class="kv-k">微动锁车后自动关车窗</span>
+
+              <span class="switch" id="swMicroWinClose"><i></i></span>
+              <span class="qmark" id="qMicroWinClose">?</span></div>
+
+            <div class="kv">
+
+              <span class="kv-k">微动信号门槛</span>
+
+              <input class="tune-input" id="inMicroRssiMin" type="number" inputmode="numeric"
+                     min="-95" max="-40" step="1" value="-55">
+              <span class="unit" style="display:inline-flex;align-items:center">dBm
+                <span class="qmark" id="qMicroRssi">?</span></span>
+
+            </div>
+
+          </div>
+
           <!-- ★★★ 3.26.48（用户 2026-11-24「下面是自动上电，然后是三个选项：
                拉门上电 解锁上电 刹车上电」）：上电三开关独立成组。
                · 拉门/解锁仍是**二选一**（互斥由原生 setUnlockStart / setDoorStart 保证），

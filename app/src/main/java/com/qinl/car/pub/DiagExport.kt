@@ -344,6 +344,7 @@ object DiagExport {
             item("信标逐台证据", if (ls.isEmpty()) "（无信标在采样）" else ls.joinToString("\n"))
         }
         runCatching {
+            runCatching { item("微动闸门", com.qinl.car.pub.MicroRemoteGate.stateLine()) }
             item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
                 "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
         }

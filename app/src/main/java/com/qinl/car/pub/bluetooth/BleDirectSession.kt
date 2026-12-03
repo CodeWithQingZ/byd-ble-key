@@ -4263,6 +4263,16 @@ object BleDirectSession {
                     val wasLive = phase == Phase.LIVE
                     authOkInConn = false
                     setPhase(Phase.WAIT_RETRY)
+                    // 恢复微动（v3.26.98）：把这次断开交给微动判定（0x23 + 掐链 = 微动）。
+                    // 必须在 setPhase 之后、lastRssiBeforeDrop 更新之后。
+                    try {
+                        com.qinl.car.pub.MicroRemoteGate.onDrop(
+                            status = status,
+                            wasLive = wasLive,
+                            rssiBeforeDrop = lastRssiBeforeDrop,
+                            selfClosed = selfClosed,
+                        )
+                    } catch (_: Throwable) {}
                     // ★★★ 3.20.46（用户 2026-10-29「按你的思路改，不能影响主连接通道」）——
                     //   **断开后不再销毁 GATT 对象，改为保留给 autoConnect 托管自愈。**
                     //
@@ -5036,6 +5046,10 @@ object BleDirectSession {
         }
 
         // ② LIVE 阶段：按 native 判响应类型
+        // 恢复微动（v3.26.98）：在原始字节上找 A5 5A 23（微动事件帧），只记时刻不动作。
+        if (hasMicroEventHead(data)) {
+            com.qinl.car.pub.MicroRemoteGate.noteFrame23()
+        }
         for (pl in payloads) {
             val type = try { BtJniUtils.parseRespTypeCodeResult(pl).toInt() and 0xFF } catch (_: Throwable) { -1 }
             /* ★★★ 3.25.06（用户「连接遥控通道……车辆通讯中是有车况的」）：
@@ -5112,6 +5126,16 @@ object BleDirectSession {
                 }
             }
         }
+    }
+
+    /** 恢复微动（v3.26.98）：原始字节里是否有 0x23 微动事件帧头 A5 5A 23。 */
+    private fun hasMicroEventHead(b: ByteArray): Boolean {
+        var i = 0
+        while (i + 2 < b.size) {
+            if (b[i] == 0xA5.toByte() && b[i + 1] == 0x5A.toByte() && b[i + 2] == 0x23.toByte()) return true
+            i++
+        }
+        return false
     }
 
     private fun onCtrlReply(pl: ByteArray) {
@@ -5486,6 +5510,8 @@ object BleDirectSession {
         //   —— 现在只更新锁位记忆，两条来源一视同仁。
         val vehRaw = if (pl.size > 13) pl[13].toInt() and 0xFF else -1
         try { com.qinl.car.pub.LockStateMemo.noteCondition(st, now, vehRaw) } catch (_: Throwable) {}
+        // 恢复微动（v3.26.98）：车况帧喂微动状态机（提前退通道用）。
+        try { com.qinl.car.pub.MicroRemoteGate.onCarCondition(st, now) } catch (_: Throwable) {}
         /* ★★★ 3.25.05（用户 2026-11-22「进入遥控通道后 是返回车辆的启动状态了呀。
            这个直接能作为判决的呀」）：
            逐帧复核后的准确口径：**0x3D 不是遥控通道的回执，也不保证会来。**
@@ -6819,6 +6845,12 @@ object BleDirectSession {
                 /* ★ 3.26.64：0x28 的 mCarDoorState 就是车门位图（历史包 门=00 全关 /
                    门=01 主驾开 / 门=3F 未就绪）—— 以前只打日志，没进车况。 */
                 try { CarStateGate.noteDoorsBle(st.mCarDoorState.toInt() and 0xFF, "0x28", now) } catch (_: Throwable) {}
+                // 恢复微动（v3.26.98）：0x28 从「未就绪」跳到真实值 = 车被碰醒 → 微动方案1判据。
+                try {
+                    val notReady = (st.mNewEnergyAutoStartState.toInt() and 0xFF) == 0xFF ||
+                        (st.mGearState.toInt() and 0xFF) == 0xFF
+                    com.qinl.car.pub.MicroRemoteGate.onFrame28(notReady, now)
+                } catch (_: Throwable) {}
             }
             0x36 -> {
                 /* ★★★ 3.26.22（官方 9.18.1 报告 §1.5A）：**0x36 是位域打包，不是一字节一字段。**
