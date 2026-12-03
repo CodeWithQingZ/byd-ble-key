@@ -2650,6 +2650,40 @@
 
 </div>
 
+<!-- ★★★ 3.26.00：微动解锁开启两道确认 + 3.26.40 方案②警示（从 v3.26.98 恢复） -->
+<div class="sheet" id="sheetMicroWarn1" hidden>
+  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 开启前请先读完（1/2）</div>
+    <div class="sheet-sub" id="mw1Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMw1Cancel">取消</button>
+      <button class="btn btn-danger" id="btnMw1Ok">我已读完，继续</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet" id="sheetMicroWarn2" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 最后确认（2/2）</div>
+    <div class="sheet-sub" id="mw2Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMw2Cancel">取消</button>
+      <button class="btn btn-danger" id="btnMw2Ok">确认开启微动解锁</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet" id="sheetMicroModeWarn" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 切到方案② 0x10 主动前请确认</div>
+    <div class="sheet-sub" id="mm2Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMm2Cancel">取消，留在方案①</button>
+      <button class="btn btn-danger" id="btnMm2Ok">确认用方案②</button>
+    </div>
+  </div>
+</div>
+
 <!-- ★★★ 3.21.79：通用确认弹窗（WebChromeClient 是空实现，window.confirm 在部分 ROM 上不弹 ——
      项目铁律：破坏性操作一律用这里的 sheet 弹窗确认，点两次那种只适合列表内的小删除）。 -->
 <div class="sheet" id="sheetConfirm" hidden>
