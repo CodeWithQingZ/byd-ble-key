@@ -3355,51 +3355,6 @@
     try { call('advParams'); } catch (e) {}   // 主动拉一次全量，保证首次回显不空
   })();
 
-  /* ★★★ 3.20.95（用户 2026-11-04）：「这三个只应该放出来一个 就是云端解锁兜底，
-     做成开关的形式，应该放到自动靠近解锁下面」。
-     · 开 = 自动解锁时蓝牙帧确认没发出去（车没收到）⇒ 立刻云端补发一次
-     · 车机明确拒绝（SessionRevoked）不补发 —— 收到并拒绝 ≠ 没收到
-     · 视觉校准与其它开关同口径：读 _advDumpLast 真值，点完 3 秒内不抢视觉。 */
-  (function initUnlockCloudFb() {
-    var sw = $('swUnlockCloudFb');
-    if (!sw) return;
-
-    function advOf(key) {
-      var r = json(_advDumpLast, {}) || {};
-      var v = null;
-      (r.groups || []).forEach(function (g) {
-        (g.items || []).forEach(function (it) {
-          if (it && it.key === key && it.value != null) v = it.value;
-        });
-      });
-      return v;
-    }
-
-    var pend = null, pendAt = 0;
-    function syncSw() {
-      var v = advOf('ble.unlockCloudFallback');
-      if (v == null) return;
-      var want = (String(v) === '1' || String(v).toLowerCase() === 'true');
-      if (pend != null) {
-        if (String(v) === pend) { pend = null; }
-        else if (Date.now() - pendAt < 3000) return;
-        else { pend = null; }
-      }
-      sw.classList.toggle('on', want);
-    }
-
-    sw.addEventListener('click', function () {
-      var on = !sw.classList.contains('on');
-      sw.classList.toggle('on', on);
-      pend = on ? '1' : '0'; pendAt = Date.now();
-      try { call('advSet', 'ble.unlockCloudFallback', on ? '1' : '0'); } catch (e) {}
-      haptic(on ? 'light' : 'medium');
-      toast(on ? '云端解锁兜底已开启' : '云端解锁兜底已关闭', 'ok');
-    });
-
-    setInterval(syncSw, 3000);
-    syncSw();
-  })();
 
   /* ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
      微动直锁成功后是否补发关车窗 —— 用户可选。默认开 = 保持 3.26.31 行为；
