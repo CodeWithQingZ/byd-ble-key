@@ -6329,8 +6329,10 @@ android {
         // ★ 2026-12-01：本地已装 3.26.115（versionCode≈1066），必须往上提否则
         //   INSTALL_FAILED_VERSION_DOWNGRADE 拒装。提到 3.26.117 / 1068（留 2 个余量）。
         // ★ 2026-12-02 v1089：位移触发/1h兜底独立心跳 + 基准点补建 + 停采期跳过拉取 + 周期文案改「位移触发·每小时」
-        versionCode 1091
-        versionName "3.26.140"
+        // ★ 2026-12-03 v1092：状态订阅默认关闭（回到 06 纯被动 0x3D）——订阅帧在本车触发 0x60 拒绝→重认证风暴，
+        //   且 0x23 车况帧喂「车况判车内」会抑制走近解锁（电梯出来堵墙罚站）。加迁移清老 prefs 里的旧开关值。
+        versionCode 1092
+        versionName "3.26.141"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {
