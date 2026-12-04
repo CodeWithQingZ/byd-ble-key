@@ -5,6 +5,8 @@ import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CredentialManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -268,6 +270,24 @@ object WatchCloud {
     @Volatile private var lastSerial: String = ""
     @Volatile private var lastSerialAt: Long = 0L
 
+    /* ★★★ 3.26.141+（诊断「车况拉取失败-20261204-075848」code=29 定案）：
+       扫码线 brief() 之前**没有串行锁**，桌面小组件刷新 + 界面刷新 + 位置联动
+       多路并发触发 vehicleRealTimeRequest —— 云端对一辆车只保留「当前那次触发」，
+       后一次把前一次的 requestSerial 顶掉，前一次拿作废的号去取 ⇒ 恒回 code=29。
+       诊断实证：07:57~07:58 每 5~10s 一个新 request，失败/成功交错（谁最后触发谁拿到数据）。
+       账户线 BydLocal.brief() 早有 realtimeGate 串行锁，一次 29 都没出 —— 照搬同一套。
+
+       ① realtimeGate：整个「唤醒→触发→轮询→空调」流程独占，任何时刻只跑一路。
+       ② 短缓存：仅对**无新鲜度要求**的调用（minTimeMs<=0，如小组件/界面展示刷新）
+         生效，CACHE_MS 内直接复用上一份成功结果，削掉密集重复触发；
+         传了 minTimeMs>0 的（锁车复核 / awaitState / 后备箱 120s 闸）**绕过缓存**，
+         强制走真实拉取，判定准确性一点不降。 */
+    private val realtimeGate = Mutex()
+    // 10s：覆盖诊断里 5~10s 间隔的展示型密集轮询；判定类（minTimeMs>0）不吃缓存不受影响。
+    private const val BRIEF_CACHE_MS = 10_000L
+    @Volatile private var briefCacheAt: Long = 0L
+    @Volatile private var briefCache: Map<String, Any?>? = null
+
     /** applicationContext（WatchChan.init 要用）。扫码成功 / watchKeyRefresh / doStatusWatch 时 attach。 */
     @Volatile private var appCtx: Context? = null
 
@@ -414,6 +434,17 @@ object WatchCloud {
         minTimeMs: Long = 0L,
         pollMax: Int = RT_POLL,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
+      realtimeGate.withLock {
+        // 短缓存：只服务无新鲜度要求的展示型调用（小组件/界面刷新）。
+        // 传了 minTimeMs>0 的（锁车复核 / awaitState / 后备箱 120s 闸）一律绕过，
+        // 保证判定拿到的永远是「本次触发之后」的真数据。
+        if (minTimeMs <= 0L) {
+            val cached = briefCache
+            if (cached != null && System.currentTimeMillis() - briefCacheAt < BRIEF_CACHE_MS) {
+                AppLog.add("[$TAG] 车况走 ${BRIEF_CACHE_MS / 1000}s 缓存（${(System.currentTimeMillis() - briefCacheAt)}ms 前）→ 跳过触发，避免并发顶号")
+                return@withLock cached
+            }
+        }
         val (c, vin, vb) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
         val version = c.appVersion ?: WatchApiClient.WATCH_APP_VERSION
         val maxPoll = pollMax.coerceAtLeast(1)
@@ -511,7 +542,15 @@ object WatchCloud {
             raw[k] = data.opt(k)
         }
         AppLog.add("[$TAG] 车况 OK：${raw.size} 字段 serial=${serial.take(8)}… hvac=${hvacMap?.size ?: 0} 字段")
-        com.qinl.car.pub.byd.BydLocal.toAppBrief(raw, hvacMap)
+        val result = com.qinl.car.pub.byd.BydLocal.toAppBrief(raw, hvacMap)
+        // 任何一次成功拉取都刷新缓存（含判定类调用），让随后的展示型调用复用这份真数据，
+        // 把短时间内的多路请求合并成一次触发。判定类调用自己不吃缓存（见函数头），不受影响。
+        if (result.isNotEmpty()) {
+            briefCache = result
+            briefCacheAt = System.currentTimeMillis()
+        }
+        result
+      }
     }
 
     /**
