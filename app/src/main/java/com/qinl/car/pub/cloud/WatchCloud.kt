@@ -278,12 +278,12 @@ object WatchCloud {
        账户线 BydLocal.brief() 早有 realtimeGate 串行锁，一次 29 都没出 —— 照搬同一套。
 
        ① realtimeGate：整个「唤醒→触发→轮询→空调」流程独占，任何时刻只跑一路。
-       ② 短缓存：仅对**无新鲜度要求**的调用（minTimeMs<=0，如小组件/界面展示刷新）
-         生效，CACHE_MS 内直接复用上一份成功结果，削掉密集重复触发；
-         传了 minTimeMs>0 的（锁车复核 / awaitState / 后备箱 120s 闸）**绕过缓存**，
-         强制走真实拉取，判定准确性一点不降。 */
+       ② 短缓存：**仅无参展示型调用**（!force && minTimeMs<=0，界面/小组件定时刷新）
+         读写 —— CACHE_MS 内复用、成功才写入，削掉密集重复触发；
+         判定型（force=true 或 minTimeMs>0：锁车复核 / awaitState / 微动 / 后备箱闸 /
+         操作后校正…）走独立真值通道：**既不读缓存也不写缓存**，不同参数的调用彻底隔离。 */
     private val realtimeGate = Mutex()
-    // 10s：覆盖诊断里 5~10s 间隔的展示型密集轮询；判定类（minTimeMs>0）不吃缓存不受影响。
+    // 10s：覆盖诊断里 5~10s 间隔的展示型密集轮询；判定类不吃不写缓存，不受影响。
     private const val BRIEF_CACHE_MS = 10_000L
     @Volatile private var briefCacheAt: Long = 0L
     @Volatile private var briefCache: Map<String, Any?>? = null
@@ -436,13 +436,13 @@ object WatchCloud {
         force: Boolean = false,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
       realtimeGate.withLock {
-        // 短缓存只服务「中间展示型」调用（界面/小组件定时刷新）：一串密集请求里，
-        // 首拉写缓存、窗口内后续复用 —— 中间那些重复拉取本就没意义。
-        // 「最后一次」的真值由两类调用强制真拉、绕过缓存：
-        //   ① force=true（操作后卡片校正 / 微动判定 / 小组件手动刷新 / 云控核实…）
-        //   ② minTimeMs>0（锁车复核 / awaitState / 后备箱 120s 闸）
-        // 判定拿到的永远是「本次触发之后」的真数据，不吃旧快照。
-        if (!force && minTimeMs <= 0L) {
+        /* ★ 不同参数的调用彻底分开：缓存通道只给「无参展示型」（界面/小组件定时刷新），
+           一串密集请求里首拉写缓存、窗口内复用 —— 中间那些重复拉取本就没意义。
+           判定型（force=true 或 minTimeMs>0：锁车复核 / 微动判定 / 操作后校正 /
+           awaitState / 云控核实…）走独立真值通道：既不读缓存，拉取成功后也不写缓存。
+           两类参数互不污染 —— 展示型永远只读自己那份，判定型永远拿本次触发的真数据。 */
+        val displayOnly = !force && minTimeMs <= 0L
+        if (displayOnly) {
             val cached = briefCache
             if (cached != null && System.currentTimeMillis() - briefCacheAt < BRIEF_CACHE_MS) {
                 AppLog.add("[$TAG] 车况走 ${BRIEF_CACHE_MS / 1000}s 缓存（${(System.currentTimeMillis() - briefCacheAt)}ms 前）→ 跳过触发，避免并发顶号")
@@ -547,9 +547,9 @@ object WatchCloud {
         }
         AppLog.add("[$TAG] 车况 OK：${raw.size} 字段 serial=${serial.take(8)}… hvac=${hvacMap?.size ?: 0} 字段")
         val result = com.qinl.car.pub.byd.BydLocal.toAppBrief(raw, hvacMap)
-        // 任何一次成功拉取都刷新缓存（含判定类调用），让随后的展示型调用复用这份真数据，
-        // 把短时间内的多路请求合并成一次触发。判定类调用自己不吃缓存（见函数头），不受影响。
-        if (result.isNotEmpty()) {
+        // 只有展示型（无参）调用写缓存；判定型（force/minTimeMs>0）拉到的真值
+        // 留在自己这次调用里返回，不写进展示缓存池 —— 不同参数的调用彻底隔离。
+        if (displayOnly && result.isNotEmpty()) {
             briefCache = result
             briefCacheAt = System.currentTimeMillis()
         }
