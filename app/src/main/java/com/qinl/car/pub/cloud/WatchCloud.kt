@@ -492,11 +492,37 @@ object WatchCloud {
          */
         var data: JSONObject? = null
         var staleDropped = 0
+        var code29Dropped = 0
         for (i in 0 until maxPoll) {
-            val r = netWrap("车况轮询") {
-                c.vehicleRealTimeResult(
-                    vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
-                )
+            /* ★★★ 3.26.141+（诊断「还有29-20261204-082926」）：**code=29 要重试，不能整个 brief 失败**。
+               冷启动后车机刚被唤醒还没推新快照，云端对这个 serial 回 `29 暂无车况数据`；
+               旧逻辑 netWrap 里 `if (e is WatchApiError) throw e` 直接冒泡出 brief —— 轮询一轮都没走完
+               就失败（08:29:03 报错），而 5 秒后另一次调用就能拿到（08:29:08 成功）。
+               29 与 `time==0` 是同一类「车机还没推上来」，这里就地换成新串号重触发再等一轮。
+               只吞 29；9002/9003 登录失效、224 拒绝等其它 WatchApiError 照旧上抛。 */
+            val r = try {
+                netWrap("车况轮询") {
+                    c.vehicleRealTimeResult(
+                        vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
+                    )
+                }
+            } catch (e: WatchApiError) {
+                if (e.message?.startsWith("code=29") == true) {
+                    code29Dropped++
+                    AppLog.add(
+                        "[$TAG] 车况第 ${i + 1}/$maxPoll 次：云端回 29（车机还没推新快照）" +
+                            "→ 换新串号重触发再等一轮（本次已重试 $code29Dropped 次）"
+                    )
+                    val s3 = try {
+                        netWrap("29后重触发") {
+                            c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+                        }.optString("requestSerial", "")
+                    } catch (_: Throwable) { "" }
+                    if (s3.isNotEmpty()) { serial = s3; rememberSerial(s3) }
+                    if (i < maxPoll - 1) delay(RT_GAP_MS)
+                    continue
+                }
+                throw e   // 其它业务错误（登录失效/拒绝等）照旧上抛
             }
             val tRaw = r.opt("time")
             val tv = (tRaw as? Number)?.toLong()
@@ -524,8 +550,11 @@ object WatchCloud {
             data = r; break
         }
         if (data == null) throw WatchApiError(
-            if (staleDropped > 0) "车况全是陈旧快照（丢弃 $staleDropped 次，车机还没推新数据上来）"
-            else "车况轮询超时（车机未上报，请稍后重试）"
+            when {
+                code29Dropped > 0 -> "车机还没推新快照（云端回 29，已重试 $code29Dropped 次仍未拿到）"
+                staleDropped > 0 -> "车况全是陈旧快照（丢弃 $staleDropped 次，车机还没推新数据上来）"
+                else -> "车况轮询超时（车机未上报，请稍后重试）"
+            }
         )
 
         // ③ 空调/座舱快照（对齐账户线 fetchHvac：realtime 不推空调，必须单独拉）。
