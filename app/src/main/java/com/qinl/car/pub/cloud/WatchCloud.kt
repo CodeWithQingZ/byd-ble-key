@@ -433,12 +433,16 @@ object WatchCloud {
     suspend fun brief(
         minTimeMs: Long = 0L,
         pollMax: Int = RT_POLL,
+        force: Boolean = false,
     ): Map<String, Any?> = withContext(Dispatchers.IO) {
       realtimeGate.withLock {
-        // 短缓存：只服务无新鲜度要求的展示型调用（小组件/界面刷新）。
-        // 传了 minTimeMs>0 的（锁车复核 / awaitState / 后备箱 120s 闸）一律绕过，
-        // 保证判定拿到的永远是「本次触发之后」的真数据。
-        if (minTimeMs <= 0L) {
+        // 短缓存只服务「中间展示型」调用（界面/小组件定时刷新）：一串密集请求里，
+        // 首拉写缓存、窗口内后续复用 —— 中间那些重复拉取本就没意义。
+        // 「最后一次」的真值由两类调用强制真拉、绕过缓存：
+        //   ① force=true（操作后卡片校正 / 微动判定 / 小组件手动刷新 / 云控核实…）
+        //   ② minTimeMs>0（锁车复核 / awaitState / 后备箱 120s 闸）
+        // 判定拿到的永远是「本次触发之后」的真数据，不吃旧快照。
+        if (!force && minTimeMs <= 0L) {
             val cached = briefCache
             if (cached != null && System.currentTimeMillis() - briefCacheAt < BRIEF_CACHE_MS) {
                 AppLog.add("[$TAG] 车况走 ${BRIEF_CACHE_MS / 1000}s 缓存（${(System.currentTimeMillis() - briefCacheAt)}ms 前）→ 跳过触发，避免并发顶号")

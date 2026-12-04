@@ -769,7 +769,8 @@ object CarActionRunner {
         scope.launch {
             try {
                 val fresh = withTimeoutOrNull(8_000L) {
-                    com.qinl.car.pub.cloud.WatchCloud.brief()
+                    // 判定型：操作刚做完，必须拿本次触发后的真值，不能吃展示型短缓存
+                    com.qinl.car.pub.cloud.WatchCloud.brief(force = true)
                 } ?: return@launch
                 if (fresh.isEmpty() || fresh["stale"] == true) return@launch
                 // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）

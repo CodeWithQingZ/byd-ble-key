@@ -66,10 +66,12 @@ object CloudRoute {
     /**
      * 拉一份车况。产出与 [BydLocal.toAppBrief] 同构，界面零改动。
      *
-     * @param force 仅账号线有意义（跳过 8 秒刷新地板）；扫码线忽略。
+     * @param force 账号线跳过 8 秒刷新地板；扫码线 3.26.141+ 同样透传，强制真拉、绕过短缓存
+     *              （小组件手动刷新 / 云控落地核实 / WiFi 重连补锁等需要终态真值的场景）。
+     *              不传（默认 false）的展示型调用在扫码线会吃 10s 短缓存。
      */
     suspend fun brief(force: Boolean = false): Map<String, Any?> =
-        if (hasAccount()) BydLocal.brief(force) else WatchCloud.brief()
+        if (hasAccount()) BydLocal.brief(force) else WatchCloud.brief(force = force)
 
     /** 下发一条云端指令。两条线的 `command` 签名一致（name + args）。 */
     suspend fun command(action: String, args: Map<String, String>): Map<String, Any?> =

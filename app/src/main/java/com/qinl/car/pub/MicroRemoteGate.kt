@@ -2307,7 +2307,8 @@ object MicroRemoteGate {
             var ok = false
             try {
                 val fresh = kotlinx.coroutines.withTimeoutOrNull(PULL_TIMEOUT_MS) {
-                    com.qinl.car.pub.cloud.WatchCloud.brief()
+                    // 判定型：微动要判此刻的车速/锁态/熄火，必须真值，不能吃展示型短缓存
+                    com.qinl.car.pub.cloud.WatchCloud.brief(force = true)
                 }
                 note = when {
                     fresh == null ->
