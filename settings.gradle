@@ -1,14 +1,23 @@
 pluginManagement {
+    // ★ 彻底移除 google() —— 它默认指向 dl.google.com，本机握手失败。
+    //   AGP / sdklib 等原本走 google() 的依赖，统一改由阿里云 google 镜像提供。
     repositories {
-        google()
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        maven { url 'https://mirrors.tencent.com/nexus/repository/gradle-plugins/' }
         mavenCentral()
         gradlePluginPortal()
     }
 }
 dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    // ★ 同样彻底移除 google()，全部走国内镜像。
     repositories {
-        google()
+        maven { url uri('/tmp/localmaven') }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        maven { url 'https://mirrors.tencent.com/nexus/repository/maven-public/' }
         mavenCentral()
     }
 }

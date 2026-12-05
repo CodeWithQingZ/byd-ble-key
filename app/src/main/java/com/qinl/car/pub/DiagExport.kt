@@ -208,6 +208,15 @@ object DiagExport {
         }
         sb.appendLine("导出时间 ：$ts")
         sb.appendLine("App 版本 ：${AppLog.appVersion}")
+        /* ★★★ 2026-12-05（用户要求）：包版本 / 是否支持 GMS 这类**静态环境信息**，
+           放导出头部一次说清，不再塞进每 5min 一次的高频流水日志里（那些只留核心事件）。 */
+        val vc = runCatching {
+            @Suppress("DEPRECATION")
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionCode
+        }.getOrDefault(-1)
+        sb.appendLine("包名     ：${ctx.packageName}")
+        sb.appendLine("versionCode ：$vc")
+        sb.appendLine("GMS 服务 ：${if (GeoFence.gmsAvailable(ctx)) "可用（系统级围栏生效）" else "不可用（围栏走手机定位距离判定）"}")
         sb.appendLine("Android  ：${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）")
         sb.appendLine("机型     ：${AppLog.deviceModel()}")
         sb.appendLine("车牌     ：${carPlate()}")

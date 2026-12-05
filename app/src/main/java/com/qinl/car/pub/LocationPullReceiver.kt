@@ -43,6 +43,16 @@ class LocationPullReceiver : BroadcastReceiver() {
         } catch (t: Throwable) {
             AppLog.add("[位置] 5min心跳异常：" + (t.message ?: t.javaClass.simpleName))
         } finally {
+            // ★★★ 2026-12-05：心跳读手机缓存位置，仅当位置实质移动（≥15m）才推界面重算
+            //   「与车的距离」卡片 —— 人没动/定位缓存没刷新时文案本就不会变，不推，省一次
+            //   跨桥 + 无意义重绘。命中时前端 carDistance 复用同一份缓存位置，口径一致、
+            //   零额外拉取。界面不在前台时 push 静默落空，无副作用。
+            try {
+                if (GeoFence.phoneMovedForCard(app) &&
+                    com.qinl.car.pub.wui.WebBridge.pushDistTick()) {
+                    AppLog.add("[位置] 5min心跳 → 人已移动，推界面重算「与车的距离」")
+                }
+            } catch (_: Throwable) {}
             // 链式自维持：无论本次判定结果如何，都排下一颗（幂等覆盖）。
             schedule(app)
         }

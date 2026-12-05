@@ -229,9 +229,16 @@ object WatchCloud {
         }.toString()
     }
 
-    /** 车况结果轮询：最多 6 轮 × 1.2s（官方同参；车把数推上云要 3~6 秒）。 */
+    /** 车况结果轮询：最多 6 轮 × 1.2s 起（官方同参；车把数推上云要 3~6 秒）。 */
     private const val RT_POLL = 6
     private const val RT_GAP_MS = 1200L
+
+    /* ★★★ 3.26.141+（按手表 App 原生方式改写）：车况没就绪时**指数退避**，不是固定间隔猛打。
+       手表 dex 实证 `ExponentialBackoffRetryPolicy` + `DELAY_MILLIS_100/200/300/1000/2000`：
+       车机推数要 3~6 秒，第 1 次 1.2s 太早，越往后间隔越大，命中车机真正推上来的那一刻。
+       1.2s → 2.4s → 4.8s（封顶 4.8s），6 轮累计约 18s，覆盖诊断里的冷启动首拉窗口。 */
+    private fun rtBackoff(i: Int): Long =
+        (RT_GAP_MS shl i.coerceAtMost(2)).coerceAtMost(4 * RT_GAP_MS)
 
     /* ★ 3.26.46（用户定案「每次拉云端数据都需要拉到及时的。不管是任何状态
        拉云端数据都需要唤醒车机」）：**每次 brief() 都先唤醒车机再触发轮询。**
@@ -490,16 +497,20 @@ object WatchCloud {
          *
          *   ⚠ 默认 `minTimeMs = 0` ⇒ 老调用方行为完全不变（不启用闸门）。
          */
+        /* ★★★ 3.26.141+（按手表 App 原生方式改写，替换旧的「换串号猛打」）：
+           手表 dex 与账户线 BydCar 的共同经验——**serial 是「同一次触发」的关联键，
+           中途换号云端当新请求，依旧查无结果**。车机没推新快照的三种表现：
+             · 云端回 code=29（暂无车况数据）
+             · time==0（车机从没推过 / 这一串号还没上报）
+             · time 早于 minTimeMs（推上来的是旧快照）
+           三者本质是同一件事「车机还没把新数推上来」⇒ **保持同 serial、指数退避再等**，
+           不再每次换号重触发（那正是密集 29 的放大器，且请求数不降）。
+           只吞这三类；9002/9003 登录失效、224 拒绝等其它 WatchApiError 照旧上抛。 */
         var data: JSONObject? = null
-        var staleDropped = 0
-        var code29Dropped = 0
+        var notReady = 0
+        var code29 = 0
+        var stale = 0
         for (i in 0 until maxPoll) {
-            /* ★★★ 3.26.141+（诊断「还有29-20261204-082926」）：**code=29 要重试，不能整个 brief 失败**。
-               冷启动后车机刚被唤醒还没推新快照，云端对这个 serial 回 `29 暂无车况数据`；
-               旧逻辑 netWrap 里 `if (e is WatchApiError) throw e` 直接冒泡出 brief —— 轮询一轮都没走完
-               就失败（08:29:03 报错），而 5 秒后另一次调用就能拿到（08:29:08 成功）。
-               29 与 `time==0` 是同一类「车机还没推上来」，这里就地换成新串号重触发再等一轮。
-               只吞 29；9002/9003 登录失效、224 拒绝等其它 WatchApiError 照旧上抛。 */
             val r = try {
                 netWrap("车况轮询") {
                     c.vehicleRealTimeResult(
@@ -508,18 +519,12 @@ object WatchCloud {
                 }
             } catch (e: WatchApiError) {
                 if (e.message?.startsWith("code=29") == true) {
-                    code29Dropped++
+                    code29++; notReady++
                     AppLog.add(
                         "[$TAG] 车况第 ${i + 1}/$maxPoll 次：云端回 29（车机还没推新快照）" +
-                            "→ 换新串号重触发再等一轮（本次已重试 $code29Dropped 次）"
+                            "→ 同串号退避 ${rtBackoff(i)}ms 再等（29×$code29）"
                     )
-                    val s3 = try {
-                        netWrap("29后重触发") {
-                            c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
-                        }.optString("requestSerial", "")
-                    } catch (_: Throwable) { "" }
-                    if (s3.isNotEmpty()) { serial = s3; rememberSerial(s3) }
-                    if (i < maxPoll - 1) delay(RT_GAP_MS)
+                    if (i < maxPoll - 1) delay(rtBackoff(i))
                     continue
                 }
                 throw e   // 其它业务错误（登录失效/拒绝等）照旧上抛
@@ -528,32 +533,76 @@ object WatchCloud {
             val tv = (tRaw as? Number)?.toLong()
                 ?: tRaw?.toString()?.trim()?.toLongOrNull() ?: 0L
             if (tv == 0L) {
-                if (i < maxPoll - 1) delay(RT_GAP_MS)
+                notReady++
+                AppLog.add("[$TAG] 车况第 ${i + 1}/$maxPoll 次：time==0（车机还没推）→ 同串号退避 ${rtBackoff(i)}ms")
+                if (i < maxPoll - 1) delay(rtBackoff(i))
                 continue
             }
             if (minTimeMs > 0L && tv * 1000L < minTimeMs) {
-                staleDropped++
+                stale++; notReady++
                 AppLog.add(
                     "[$TAG] 车况第 ${i + 1}/$maxPoll 次：快照 time=$tv 早于要求 " +
                         "${minTimeMs / 1000}（滞后 ${(System.currentTimeMillis() - tv * 1000L) / 1000}s）" +
-                        "→ 陈旧，丢弃并换新串号重触发"
+                        "→ 陈旧，同串号退避 ${rtBackoff(i)}ms 等新快照"
                 )
-                val s2 = try {
-                    netWrap("车况重触发") {
-                        c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
-                    }.optString("requestSerial", "")
-                } catch (_: Throwable) { "" }
-                if (s2.isNotEmpty()) { serial = s2; rememberSerial(s2) }
-                if (i < maxPoll - 1) delay(RT_GAP_MS)
+                if (i < maxPoll - 1) delay(rtBackoff(i))
                 continue
             }
             data = r; break
         }
+
+        /* 兜底（唯一的「重新触发」机会，对齐账户线「唤醒后再取」）：
+           整轮 maxPoll 次同串号退避都没拿到新快照 ⇒ 说明这个串号车机确实没推上来，
+           此时才唤醒车机 + 换一个新串号再取一轮。一轮里最多 1 次重触发，不再逐次换号。 */
+        if (data == null && notReady > 0) {
+            AppLog.add(
+                "[$TAG] 首轮 $maxPoll 次同串号都没拿到新快照（29×$code29 / 陈旧×$stale）" +
+                    "→ 唤醒车机 + 换新串号重取一轮（兜底，仅此一次）"
+            )
+            try { netWrap("兜底唤醒") { c.remoteAwake(vin) } } catch (e: Throwable) {
+                AppLog.add("[$TAG] 兜底唤醒没成（不影响重取）：${e.message}")
+            }
+            delay(AWAKE_SETTLE_MS)
+            val s2 = try {
+                netWrap("兜底重触发") {
+                    c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+                }.optString("requestSerial", "")
+            } catch (_: Throwable) { "" }
+            if (s2.isNotEmpty()) { serial = s2; rememberSerial(s2) }
+            for (j in 0 until maxPoll) {
+                val r2 = try {
+                    netWrap("兜底轮询") {
+                        c.vehicleRealTimeResult(
+                            vin, vb.energyType, vb.tboxVersion, serial, version, c.support ?: ""
+                        )
+                    }
+                } catch (e: WatchApiError) {
+                    if (e.message?.startsWith("code=29") == true) {
+                        if (j < maxPoll - 1) delay(rtBackoff(j))
+                        continue
+                    }
+                    throw e
+                }
+                val t2 = (r2.opt("time") as? Number)?.toLong()
+                    ?: r2.opt("time")?.toString()?.trim()?.toLongOrNull() ?: 0L
+                if (t2 == 0L || (minTimeMs > 0L && t2 * 1000L < minTimeMs)) {
+                    if (j < maxPoll - 1) delay(rtBackoff(j))
+                    continue
+                }
+                data = r2
+                break
+            }
+        }
+        /* ★★★ 3.26.141+（借鉴「看得懂的失败提示」）：这串 message 会一路冒泡到前端
+           toast「车况刷新失败：…」，所以必须说人话 + 给可操作建议，不再用
+           「云端回 29 / 同串号退避」这类内部黑话。诊断排障靠上面逐条 AppLog，
+           不靠这句 toast。等待口径按本实现的退避≈18s + 兜底重取一轮，不是固定 7s。 */
         if (data == null) throw WatchApiError(
             when {
-                code29Dropped > 0 -> "车机还没推新快照（云端回 29，已重试 $code29Dropped 次仍未拿到）"
-                staleDropped > 0 -> "车况全是陈旧快照（丢弃 $staleDropped 次，车机还没推新数据上来）"
-                else -> "车况轮询超时（车机未上报，请稍后重试）"
+                code29 > 0 || stale > 0 ->
+                    "车辆当前离线或处于休眠：云端暂无车况数据（已尝试唤醒，等待约 20 秒仍未上报）。" +
+                        "把车开到有信号的地方、或上电一次唤醒后再试；若官方 App 也刷不出来，就是车端没联网。"
+                else -> "车况刷新超时（车机未上报，请稍后重试）"
             }
         )
 

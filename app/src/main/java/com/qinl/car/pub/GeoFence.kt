@@ -199,8 +199,13 @@ object GeoFence {
         // 手机位移（当前 ↔ 上次拉取时的基准点）
         val movedM = GeoCoord.distanceM(baseLat, baseLng, loc.latitude, loc.longitude)
         val need = movedM > threshold
-        AppLog.add("[位置] 位移核对：手机位移${movedM.toInt()}m 阈值${threshold.toInt()}m" +
-            "(车距${toCarM.toInt()}m×0.5,下限${MIN_DISPLACE_M.toInt()}m) → ${if (need) "拉取" else "不拉"}")
+        /* ★★★ 2026-12-05：5min 心跳每拍都走这里 —— 旧版「不拉」也记一条详细流水
+           （位移/阈值/车距/下限），一天 288 条全是同一句，淹掉真正有用的事件。
+           现在只在「要拉取」时打一行核心；「不拉」是常态，静默。位移/阈值的细节
+           导诊断时由现场快照统一补，不必刷流水。 */
+        if (need) {
+            AppLog.add("[位置] 位移触发：手机移动${movedM.toInt()}m 超阈值${threshold.toInt()}m → 拉车位")
+        }
         return if (need) LocationScheduler.R_DISPLACEMENT else ""
     }
 
@@ -211,8 +216,12 @@ object GeoFence {
      *   其余定时逻辑不重要）。文案按用户要求不含「兜底」二字：有 GMS 显示「位移触发·每小时」，
      *   无 GMS 显示「本地2min」。
      */
-    fun fetchIntervalTxt(ctx: Context): String =
-        if (gmsAvailable(ctx)) "位移触发·每小时" else "本地2min"
+    // ★ 这行说的是「车机坐标多久拉一次」（displacementPullReason → LocationPullReceiver 心跳），
+    //   不是「围栏怎么判定」——判定方式在胶囊那行显示，两者别混。
+    // ★★★ 2026-12-05 修正：实际机制是 v1088 定案的「位移触发 + 1h 兜底」，靠系统
+    //   getLastKnownLocation 算位移，与 GMS 无关 —— 旧版无 GMS 显示「本地2min」是遗漏
+    //   （那个 2min 定时轮询早已取消）。统一显示同一套；按用户要求文案不含「兜底」二字。
+    fun fetchIntervalTxt(ctx: Context): String = "位移触发·每小时"
 
     /** 车是否挪位：新坐标与缓存中心的球面距离 > 50m。常用于拉取后决定是否重注册圆心。 */
     fun carMoved(ctx: Context, lat: Double, lng: Double, thresholdM: Float = 50f): Boolean {
@@ -250,7 +259,8 @@ object GeoFence {
      * @return 状态位是否翻转（调用方据此决定是否触发 AutoPause.sync）
      */
     fun reconcileOutsideByDistance(ctx: Context): Boolean {
-        if (!on(ctx) || !gmsAvailable(ctx)) return false
+        // ★★★ 3.26.141+：状态位校正同样不依赖 GMS（无 GMS 靠距离校正 outside 位）
+        if (!on(ctx)) return false
         val c = center(ctx) ?: return false
         val loc = try {
             if (androidx.core.content.ContextCompat.checkSelfPermission(
@@ -273,10 +283,14 @@ object GeoFence {
         // 定位过旧不动：旧位置可能把人误判到围栏外
         if (System.currentTimeMillis() - loc.time > 15 * 60_000L) return false
         val old = outside(ctx)
-        // 采到车（近区）：RSSI 是真相，强制在围栏内
+        // 采到车（近区）或直连 LIVE：人就在车边，RSSI/连接态是真相，强制在围栏内
+        //   ★ 2026-12-05：补 isLive() —— 直连已认证但恰好这一拍没扫到广播帧时，
+        //     也别把状态位校正成「围栏外」（否则卡片文案与「不抑制」自相矛盾）。
         val seenAgo = try { com.qinl.car.pub.bluetooth.BleDirectSession.carSeenAgoMs(ctx) }
                        catch (_: Throwable) { Long.MAX_VALUE }
-        if (seenAgo in 0..120_000L) {
+        val live = try { com.qinl.car.pub.bluetooth.BleDirectSession.isLive() }
+                   catch (_: Throwable) { false }
+        if (live || seenAgo in 0..120_000L) {
             if (old) { setOutside(ctx, false); return true }
             return false
         }
@@ -315,14 +329,39 @@ object GeoFence {
     fun locationType(ctx: Context): Pair<String, String> {
         val gms = gmsAvailable(ctx)
         if (gms) return "gms" to "GMS"
+        /* ★★★ 3.26.141+：无 GMS 也能用距离判定 —— 有中心 + 定位权限就显示「距离判定」，
+           不再误导成「无 GMS·跳过」。无中心仍跳过该级（fail-open）。 */
+        if (on(ctx) && center(ctx) != null) {
+            val fine = androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx, android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            val coarse = androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx, android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (fine || coarse) return "distance" to "距离判定"
+        }
         if (centerSrc(ctx) == "phone") return "phone" to "手机定位兜底"
         return "none" to "无 GMS · 跳过"
     }
 
     /**
+     * 直连链路是否证明「人就在车边」——LIVE（已认证可发帧）或 120s 内采到本车。
+     * 供 [suppresses] 短路围栏整级用。读内存状态，零成本。
+     * 用 isLive() 而非 isConnected()：AUTHING/DISCOVERING 还没认证成功，
+     * 那种"半连"状态不足以推翻围栏的省电判断；LIVE 才是真正在通讯。
+     * carSeenAgoMs 补的是「直连还没建起来、但广播已扫到车」的窗口（与距离判定同口径）。
+     */
+    private fun directLinkActive(ctx: Context): Boolean = try {
+        val live = com.qinl.car.pub.bluetooth.BleDirectSession.isLive()
+        val seenAgo = com.qinl.car.pub.bluetooth.BleDirectSession.carSeenAgoMs(ctx)
+        live || seenAgo in 0..120_000L
+    } catch (_: Throwable) { false }
+
+    /**
      * ★ 第 2 级抑制判定（供 [BleRuntime.bgPaused] / [AutoPause.active] 调用）。
-     *   规则：开关开 + 有中心坐标 + GMS 可用 + 当前在围栏外 ⇒ 抑制。
-     *   GMS 不可用 ⇒ 恒 false（跳过该级，用户决策）。
+     *   规则：开关开 + 有中心坐标 + 当前在围栏外 ⇒ 抑制。
+     *   GMS 不可用 ⇒ 距离判定兜底（2026-12-05 起无 GMS 也走距离判定）。
+     *   ★★★ 2026-12-05：直连 LIVE / 120s 内采到车 ⇒ 整级不抑制（人就在车边，见 [directLinkActive]）。
      *
      * ★★★ 2026-12-02 v1085 修复「围栏外开关围栏，采集一直不停」：
      *   旧版这里**只读 [outside] 状态位**，而状态位只靠 GMS 广播写 —— 现场诊断证实
@@ -337,12 +376,34 @@ object GeoFence {
         // ★★★ v1086：WiFi 停采零成本、优先级最高 —— 命中即停，围栏整级不参与
         //   （连手机缓存距离都不去算）。确保任何调用点 WiFi 都压过围栏，原因不串台。
         if (com.qinl.car.pub.wui.BleRuntime.wifiPauseActive(ctx)) return false
+        /* ★★★ 2026-12-05（用户定案：蓝牙已直连就别用围栏抑制采集）：
+           围栏抑制的本意是「人走远了、车不在射频范围、没必要再扫 BLE」—— 省电。
+           但直连会话 LIVE（已认证）或 120s 内采到本车，恰恰证明人就在车边/车里
+           （典型场景：坐进车里准备开车）。此时手机定位缓存往往还是「上次下车的位置」，
+           按它算出的「围栏外」是过期误判；真按这个误判停采，会把正在跑的直连掐掉、
+           走近解锁/控车全断 —— 与围栏初衷完全相反。
+           ⇒ 直连活着时围栏整级不抑制（连 GMS 状态位那条快速通道也一并压过），
+             等直连真的断了、且 120s 内没再采到车，围栏才重新生效。
+           口径与 [distanceOutside] 里「采到车强制围栏内」的 120s 保护一致；
+           读内存状态，零成本、零射频。 */
+        if (directLinkActive(ctx)) return false
         if (!on(ctx)) return false
         if (center(ctx) == null) return false
-        if (!gmsAvailable(ctx)) return false
+        /* ★★★ 3.26.141+ 调试：WiFi 命中时围栏整级不参与（短路链第1级）。诊断若见
+           「WiFi停采」远多于「围栏判定」，说明人一直在 WiFi 区，围栏没机会表现——
+           这是设计，不是 bug。此条日志由 distanceOutside 30s 节流承担，这里不重复刷屏。 */
+        /* ★★★ 3.26.141+（诊断「地理围栏不工作-20261205」：无 GMS 小米机）：
+           旧版这里 `if (!gmsAvailable) return false`，把整级围栏跳过了 —— 即便手机定位
+           正常、距离算得出来也不抑制。用户「距离都有为什么不工作」说得对：距离判定
+           只用 getLastKnownLocation + 球面计算，根本不需要 GMS；GMS 只是「事件驱动注册」
+           那层（省电），不是判定本身。现在去掉 GMS 门槛：
+             · GMS 广播写过的状态位（事件驱动，最及时）—— 仍可用；
+             · 无 GMS / 广播没来 / 注册失败 —— 走距离兜底（TTL 节流 + fail-open）。
+           两条路任一命中即抑制。安全网全在 distanceOutside() 里（无权限/定位过旧/
+           采到车都不抑制），8s TTL 控耗电，故放开 GMS 门槛不会误停采、不会费电。 */
         // 快速通道：GMS 广播写过的状态位（事件驱动，最及时）
-        if (outside(ctx)) return true
-        // 兜底：GMS 广播没来/注册失败时，用手机缓存位置实时判真实距离（TTL 节流）
+        if (gmsAvailable(ctx) && outside(ctx)) return true
+        // 兜底：手机缓存位置实时判真实距离（无 GMS 也走这条）
         return distanceOutside(ctx)
     }
 
@@ -350,6 +411,28 @@ object GeoFence {
     private const val DIST_TTL_MS = 8_000L
     @Volatile private var distCheckAt = 0L
     @Volatile private var distCheckOut = false
+
+    /* ★★★ 2026-12-05：卡片距离「没变化不推送」的位移检测。
+       5min 心跳每次读手机缓存位置，和上次推卡片时的位置比一比 —— 位移不足阈值
+       （卡片显示精度 0.01km，15m 内文案基本不变）就不推刷新信号，省一次跨桥 +
+       避免无意义重绘。定位缓存没刷新（人没动/没新定位）时连续几次都不推，正合诉求。 */
+    private const val DIST_PUSH_MIN_MOVE_M = 15f
+    @Volatile private var lastDistPushLat = Double.NaN
+    @Volatile private var lastDistPushLng = Double.NaN
+
+    /** 手机自上次推卡片距离后是否实质移动。无定位返回 false（不推，fail-open）。首次返回 true 建基准。 */
+    fun phoneMovedForCard(ctx: Context): Boolean {
+        val loc = lastPhoneLocation(ctx) ?: return false
+        val moved = if (lastDistPushLat.isNaN()) Float.MAX_VALUE
+                    else GeoCoord.distanceM(lastDistPushLat, lastDistPushLng, loc.latitude, loc.longitude)
+        if (moved < DIST_PUSH_MIN_MOVE_M) return false
+        lastDistPushLat = loc.latitude
+        lastDistPushLng = loc.longitude
+        return true
+    }
+    // 调试日志节流：同一判定 30s 记一条，方便诊断包定位「围栏为何没停采」，又不会刷屏。
+    @Volatile private var lastFenceDiagAt = 0L
+    private const val FENCE_DIAG_MS = 30_000L
 
     /**
      * 用手机最后已知位置 ↔ 围栏中心算球面距离，判是否越界（纯判定，不写状态位）。
@@ -360,29 +443,59 @@ object GeoFence {
         val now = System.currentTimeMillis()
         if (now - distCheckAt < DIST_TTL_MS) return distCheckOut
         distCheckAt = now
-        val r = try {
-            if (!on(ctx) || !gmsAvailable(ctx)) {
-                false
+        var r = false
+        // ★★★ 3.26.141+ 调试日志：把「GMS 状态 + 每个判据 + 最终结论」写进诊断包，
+        //   解决用户「确认有没有 gms / 为什么没停采」——旧诊断根本不导出围栏字段，
+        //   只能蒙着眼猜。这里 30s 节流，只在实际计算的一拍记，不刷屏。
+        val gms = gmsAvailable(ctx)
+        var why = ""
+        try {
+            /* ★★★ 3.26.141+：距离判定不依赖 GMS —— 纯手机缓存位置 + 球面计算。
+               旧版 `!gmsAvailable` 让无 GMS 设备恒 false，围栏级等于不存在。现放开。 */
+            if (!on(ctx)) {
+                why = "开关关"
             } else {
                 val c = center(ctx)
                 val loc = if (c != null) lastPhoneLocation(ctx) else null
                 when {
-                    c == null || loc == null -> false           // 无中心/无定位，fail-open
-                    now - loc.time > 15 * 60_000L -> false      // 定位过旧，fail-open
+                    c == null -> { why = "无中心坐标"; }
+                    loc == null -> { why = "无手机定位(无权限/无缓存)" }
+                    now - loc.time > 15 * 60_000L -> {
+                        why = "手机定位过旧(${(now - loc.time) / 60_000L}min>15min)"
+                    }
                     else -> {
-                        // 采到车（近区）：RSSI 是真相，强制围栏内
+                        // 采到车（近区）或直连 LIVE：人就在车边，强制围栏内（不抑制）
                         val seenAgo = try { com.qinl.car.pub.bluetooth.BleDirectSession.carSeenAgoMs(ctx) }
                                        catch (_: Throwable) { Long.MAX_VALUE }
-                        if (seenAgo in 0..120_000L) {
-                            false
+                        val live = try { com.qinl.car.pub.bluetooth.BleDirectSession.isLive() }
+                                   catch (_: Throwable) { false }
+                        if (live || seenAgo in 0..120_000L) {
+                            why = if (live) "直连LIVE(人在车边,强制围栏内)"
+                                  else "${seenAgo / 1000}s前采到车(近区,强制围栏内)"
                         } else {
-                            GeoCoord.distanceM(c.first, c.second, loc.latitude, loc.longitude) > radius(ctx).toFloat()
+                            val dist = GeoCoord.distanceM(c.first, c.second, loc.latitude, loc.longitude)
+                            val rad = radius(ctx).toFloat()
+                            r = dist > rad
+                            why = "车(${String.format("%.5f", c.first)},${String.format("%.5f", c.second)})" +
+                                "↔手机(${String.format("%.5f", loc.latitude)},${String.format("%.5f", loc.longitude)})" +
+                                "= ${dist.toInt()}m / 半径${rad.toInt()}m" +
+                                " / src=${loc.provider} 定位${(now - loc.time) / 1000}s前" +
+                                " → ${if (r) "围栏外·停采" else "围栏内·不停采"}"
                         }
                     }
                 }
             }
-        } catch (_: Throwable) { false }
+        } catch (t: Throwable) {
+            why = "判定异常(${t.message ?: t.javaClass.simpleName})"
+        }
         distCheckOut = r
+        // 30s 节流日志：把结论落进诊断，供「围栏没工作」排障。
+        val d = now - lastFenceDiagAt
+        if (d >= FENCE_DIAG_MS) {
+            lastFenceDiagAt = now
+            AppLog.add("[围栏判定] GMS=${if (gms) "有" else "无"} 开关=${if (on(ctx)) "开" else "关"}" +
+                " 状态位outside=${outside(ctx)} 直连活跃=${directLinkActive(ctx)} → $why")
+        }
         return r
     }
 
@@ -446,6 +559,9 @@ object GeoFence {
         val seenAgo = try { com.qinl.car.pub.bluetooth.BleDirectSession.carSeenAgoMs(ctx) } catch (_: Throwable) { Long.MAX_VALUE }
         put("carSeenAgoMs", seenAgo)
         put("collecting", seenAgo in 0..120_000L)
+        // ★ 2026-12-05：直连活跃时围栏不抑制——供诊断/前端核对「为何围栏没停采」。
+        put("directLinkActive", directLinkActive(ctx))
+        put("directLive", try { com.qinl.car.pub.bluetooth.BleDirectSession.isLive() } catch (_: Throwable) { false })
     }
 
     // ────────────────────────── GMS 围栏注册 ──────────────────────────

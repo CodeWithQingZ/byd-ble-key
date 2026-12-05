@@ -142,7 +142,9 @@ object LocationScheduler {
                     val registered = withContext(Dispatchers.IO) { GeoFence.register(ctx) }
                     AppLog.add("[位置] 车位挪动 → 重设中心+重注册圆心(${if (registered) "成功" else "失败"}) 原因=$reason")
                 } else {
-                    AppLog.add("[位置] 车位挪动 → 重设中心（围栏未启用/无GMS，无需注册）原因=$reason")
+                    // ★ 3.26.141+：无 GMS 不是「围栏跳过」——中心已更新，距离判定照常生效，
+                    //   只是不需要向 GMS 注册圆心（那层只为事件驱动省电）。日志说清楚免得误判。
+                    AppLog.add("[位置] 车位挪动 → 重设中心（${if (!GeoFence.on(ctx)) "围栏未启用" else "无GMS·走距离判定"}，无需GMS注册）原因=$reason")
                 }
             }
             // ★ v1088：定时翻倍退避已取消，只留「位移触发 + 1h 兜底」。

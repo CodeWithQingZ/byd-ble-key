@@ -129,6 +129,18 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
 
         /**
+         * ★★★ 2026-12-05：5min 位置心跳算完新距离后，通知界面重算「与车的距离」卡片。
+         *   心跳每次都读手机缓存位置（位移判定内部已算过 toCarM），但旧逻辑只用它判位移、
+         *   命中才拉车位 —— 卡片距离停在进页面那一刻，人走远了也不动。这里推一个信号，
+         *   前端收到后调 carDistance(gLoc) 用最新手机缓存位置重算，口径与手动点击完全一致，
+         *   不触发任何额外云端拉取（零耗电）。界面不在则静默落空，下次进页面照常重算。
+         */
+        fun pushDistTick(): Boolean {
+            val b = live ?: return false
+            return try { b.push("onDistTick", "{}"); true } catch (_: Throwable) { false }
+        }
+
+        /**
          * ★★★ 3.24.75（用户 2026-11-21 追问）：「**授权账户没有拉到主账户的手机号码的
          *   让你弹出一个主账户手机号码输入框，你为什么没做？**」
          *

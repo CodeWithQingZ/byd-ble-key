@@ -10595,17 +10595,22 @@
       var ltEl = el('tagGeoLocType');
       if (ltEl) {
         var name = o.locTypeName || (o.gms ? 'GMS' : '定位 --');
+        var typ = o.locType || (o.gms ? 'gms' : 'none');
         var txt;
         if (!o.on) txt = '未启用';
         else if (!o.hasCenter) txt = '未设中心';
-        else if (!o.gms) txt = '无GMS·跳过';
+        /* ★★★ 3.26.141+：修前端硬编码 bug —— 旧版这里 `else if(!o.gms) txt='无GMS·跳过'`
+           完全不读原生给的 locType/locTypeName，导致无 GMS 但已切到距离判定时胶囊仍谎报
+           「跳过」，用户据此以为围栏没工作。现在按原生判据走：
+             · gms / distance / phone 三种定位类型都显示围栏内/外；
+             · 只有真正 none（无中心或定位权限）才显示「跳过」。 */
+        else if (typ === 'none') txt = '无GMS·跳过';
         else txt = (o.outside ? '围栏外' : '围栏内') + '·' + name;
         ltEl.textContent = txt;
-        var typ = o.locType || (o.gms ? 'gms' : 'none');
         var bad = !!o.suppressing;
         ltEl.className = 'chan-tag ' + (bad ? '' : (typ === 'gms' ? 'ble' : 'ghost'));
         ltEl.title = '围栏状态：' + txt + '｜定位类型：' + name +
-          '（GMS=系统级低功耗围栏；无 GMS 自动跳过该级）';
+          '（GMS=系统级低功耗围栏；distance=手机定位距离判定，无 GMS 也能停采）';
       }
       // 隐藏的旧状态角标（保留占位，前端不再显示）
       var tag = el('tagGeoState');
@@ -10707,6 +10712,10 @@
       if (!gLoc) { setTxt('kvLocDist', '--'); return; }
       var r = json(call('carDistance', String(gLoc.lat), String(gLoc.lng)), null);
       if (r && r.ok) {
+        /* ★ 2026-12-05：心跳推来的重算若文案没变（人没动/精度内），不写 DOM ——
+           配合 native 侧位移检测，双保险避免每 5min 无意义刷新。手动点击仍照常重算。 */
+        var distEl = el('kvLocDist');
+        if (!force && distEl && distEl.textContent === r.fmt) return;
         setTxt('kvLocDist', r.fmt);
         var row = el('rowLocDist');
         if (row) row.title = '手机到车机的球面直线距离（BYD 同款）· 精确 ' + Math.round(r.meters) + ' 米 · 点击重算';
@@ -10799,6 +10808,13 @@
     window.Q.onGeoFence = function (s) {
       try { geoPaint(s); }
       catch (e) { call('jsLog', '[围栏] 渲染失败：' + (e && e.message ? e.message : e)); }
+    };
+    /* ★★★ 2026-12-05：5min 位置心跳算完新距离后推来的信号 —— 用最新手机缓存位置
+       重算「与车的距离」卡片，口径与手动点击完全一致（carDistance → 读缓存，零额外耗电）。
+       gLoc 为空（还没拉到车位）时 calcDist 自己会显示 '--'，不报错。 */
+    window.Q.onDistTick = function () {
+      try { calcDist(); }
+      catch (e) { call('jsLog', '[距离] 心跳刷新失败：' + (e && e.message ? e.message : e)); }
     };
     bind();
   })();
