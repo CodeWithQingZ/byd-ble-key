@@ -1557,6 +1557,22 @@
              ·「把抑制标签最下面的显示取消」⇒ 原「现在」（#bgSigLine）整卡删除 ——
                 抑制状态在示波器顶部「连接」那一格已经写着（stopReason 角标）。 -->
 
+        <!-- ★★★ 2026-12-02：地理围栏卡（从 d1a3eb4 补回）—— 抑制页最下面。
+             车辆位置卡删除；「重新同步车辆位置」按钮并入本卡（拿车机坐标设中心，失败可降级手机）。 -->
+        <div class="card">
+          <div class="sec-inline">地理围栏<span class="chan-tag ble" id="tagGeoLocType" title="当前围栏使用的定位类型">围栏内·GMS</span><span class="chan-tag ghost" id="tagGeoState" style="display:none">未启用</span></div>
+          <div class="kv switch-row" id="rowGeoOn"><span class="kv-k">离车远就停采，回到附近自动恢复</span>
+            <span class="switch" id="swGeoOn"><i></i></span>
+            <span class="qmark" id="qGeoOn">?</span></div>
+          <div class="kv"><span class="kv-k">围栏半径（米）</span><span class="kv-v"><input class="tune-input" type="number" id="kvGeoRadius" min="50" max="10000" step="50" value="200"><span class="qmark" id="qGeoRadius">?</span></span></div>
+          <div class="kv" id="rowLocDist" title="点击重新计算手机到车机的直线距离"><span class="kv-k">与车的距离</span><span class="kv-v" id="kvLocDist">--</span></div>
+          <div class="kv"><span class="kv-k">上报 · 周期</span><span class="kv-v" id="kvLocMeta">--</span></div>
+          <div class="btn-row" style="margin-top:10px">
+            <button class="btn btn-primary" id="btnGeoSyncCar">重新同步车辆位置</button>
+          </div>
+          <div class="hint" id="geoHint">离车超过半径即暂停 BLE 采集（省电）：连着停采 WiFi 时不查围栏；围栏拦住就不采集。</div>
+        </div>
+
       </div>
 
       <!-- ═══════════════ 临停（独立标签页，3.26.99 前叫「磁力」）═══════════════ -->

@@ -618,7 +618,17 @@
          ——「示波器不收」。整卡一律常驻展开，不再按标签折叠。 */
       /* ★ 3.21.79：抑制标签平铺了原 bgstop 子页的五张卡（WiFi/定时/充电/车机蓝牙/现在），
          切进来就拉一次场景数据 —— 不再依赖"先点过打开设置"那条旧链路。 */
-      if (name === 'misc') { try { bgLoad(); } catch (e) {} }
+      if (name === 'misc') {
+        try { bgLoad(); } catch (e) {}
+        /* ★★★ 2026-12-02：围栏卡并入「抑制」页 → 切进来读一次围栏配置 + 首次拉车位。 */
+        try { if (typeof geoLoad === 'function') geoLoad(); } catch (e) {}
+        try {
+          if (!window.__geoAutoPulled) {
+            window.__geoAutoPulled = true;
+            call('vehicleLocation');
+          }
+        } catch (e) {}
+      }
       /* ★★★ 3.23.10：「车内判定」页签已删除，信标/临停两张卡留在本页。
          进本页 = 1 秒轮询；切走停掉（省电）。
          ★ 3.23.11：信标已独立成页，进「信标」同样要跑这一套；临时下车搬到「离开锁车」。 */
@@ -7027,6 +7037,9 @@
   })();
 
   window.Q = {
+    /* ★★★ 2026-12-01：车辆位置 / 地理围栏 回填回调（initGeoFenceUI IIFE 内会覆盖为真实实现）。 */
+    onVehicleLocation: function (s) { try { if (typeof locPaint === 'function') locPaint(s); } catch (e) {} },
+    onGeoFence: function (s) { try { if (typeof geoPaint === 'function') geoPaint(s); } catch (e) {} },
     /* ★ 3.24.75：车机明确拒号（code=40）→ 原生推这里，弹「补填车主手机号」。
        这是「授权账户拿不到主账户手机号」唯一可靠的可观测判据（见 openLegacyPhoneSheet 注释）。 */
     onLegacyPhoneNeed: function (s) { try { showLegacyPhoneNeed(s); } catch (e) {} },
@@ -10711,6 +10724,268 @@
         if (sp.parentNode) sp.parentNode.removeChild(sp);
       }, 520);
     }, { passive: true });
+  })();
+
+
+  /* ══════════════════════════════════════════════════════════════
+     ★★★ 2026-12-01 地理围栏（分级短路链第 2 级）
+     数据源：车机上报坐标 = 账号域 mobile/park/v1/vehicle/location/get；
+             拿不到时可退化用手机当前位置作围栏中心。
+     原生桥：call('vehicleLocation') / call('geoFence') / call('geoFenceSet',json)
+             / call('geoFenceRegister')；回填走 window.Q.onVehicleLocation / onGeoFence。
+     ══════════════════════════════════════════════════════════════ */
+  (function initGeoFenceUI() {
+    var gLast = null;       // 最近一次围栏快照
+    var gLoc = null;        // 最近一次车辆位置 {lat,lng,time,...}
+    var gSyncPending = false; // 点了「重新同步车辆位置」→ 车机坐标回来后自动设为围栏中心
+
+    function el(id) { return document.getElementById(id); }
+    function setTxt(id, v) { var e = el(id); if (e) e.textContent = v; }
+
+    /* 读围栏配置 + 状态（进页 / 改动后） */
+    function geoLoad() {
+      var s = call('geoFence');
+      var o = json(s, null);
+      if (o) geoPaint(JSON.stringify(o));
+    }
+
+    /* 渲染围栏卡 */
+    function geoPaint(s) {
+      var o = json(s, null);
+      if (!o || o.error) return;
+      gLast = o;
+      // 开关
+      var sw = el('swGeoOn');
+      if (sw) sw.classList.toggle('on', !!o.on);
+      // 半径（2026-12-02 改成输入框）
+      var rg = el('kvGeoRadius');
+      if (rg && document.activeElement !== rg) rg.value = o.radius || 200;
+      /* ★★★ 2026-12-02 照目标图：右上合并成一个胶囊「围栏内·GMS」，随状态变文案/颜色 */
+      var ltEl = el('tagGeoLocType');
+      if (ltEl) {
+        var name = o.locTypeName || (o.gms ? 'GMS' : '定位 --');
+        var typ = o.locType || (o.gms ? 'gms' : 'none');
+        var txt;
+        if (!o.on) txt = '未启用';
+        else if (!o.hasCenter) txt = '未设中心';
+        /* ★★★ 3.26.141+：修前端硬编码 bug —— 旧版这里 `else if(!o.gms) txt='无GMS·跳过'`
+           完全不读原生给的 locType/locTypeName，导致无 GMS 但已切到距离判定时胶囊仍谎报
+           「跳过」，用户据此以为围栏没工作。现在按原生判据走：
+             · gms / distance / phone 三种定位类型都显示围栏内/外；
+             · 只有真正 none（无中心或定位权限）才显示「跳过」。 */
+        else if (typ === 'none') txt = '无GMS·跳过';
+        else txt = (o.outside ? '围栏外' : '围栏内') + '·' + name;
+        ltEl.textContent = txt;
+        var bad = !!o.suppressing;
+        ltEl.className = 'chan-tag ' + (bad ? '' : (typ === 'gms' ? 'ble' : 'ghost'));
+        ltEl.title = '围栏状态：' + txt + '｜定位类型：' + name +
+          '（GMS=系统级低功耗围栏；distance=手机定位距离判定，无 GMS 也能停采）';
+      }
+      // 隐藏的旧状态角标（保留占位，前端不再显示）
+      var tag = el('tagGeoState');
+      if (tag) tag.textContent = o.suppressing ? '抑制中' : (o.on ? '已启用' : '未启用');
+      /* ★★★ 2026-12-02「上报 · 周期」合并行：上报时间取车机 gpsTimeStamp，周期取档位文案 */
+      paintMeta();
+    }
+
+    /* 渲染「上报 · 周期」行（locTime=车机上报时刻；fetchIntervalTxt=周期档位） */
+    function paintMeta() {
+      var t = (gLast && gLast.locTime) ? fmtTime(gLast.locTime) : '--';
+      var p = (gLast && gLast.fetchIntervalTxt) ? gLast.fetchIntervalTxt : '--';
+      setTxt('kvLocMeta', t + ' · ' + p);
+    }
+
+    /* 渲染车辆位置（2026-12-02 照图精简：不再有独立车辆位置/上报时间行，合并进距离+上报周期行） */
+    function locPaint(s) {
+      var o = json(s, null);
+      if (!o) return;
+      if (!o.ok) {
+        // ★ 2026-12-02 v1084：切 tab 的自动拉取若失败（token 未就绪 / 云端无返回），
+        //   重置会话标志，下次再切到围栏 tab 时重试，真正保证「第一次能获取到」。
+        window.__geoAutoPulled = false;
+        setTxt('kvLocDist', '--');
+        var h = el('geoHint');
+        if (h) h.textContent = (o.msg || '取不到车机位置') +
+          (o.reason ? '（' + o.reason + '）' : '') + '。';
+        // 失败也刷新一次围栏快照（周期可能因失败退避变了）
+        setTimeout(geoLoad, 200);
+        return;
+      }
+      var d = o.data || {};
+      // 经纬度：常见的几种键名全试一遍
+      var lat = pickNum(d, ['latitude','lat','gpsLatitude','gpsLat','locLat','x']);
+      var lng = pickNum(d, ['longitude','lng','lon','gpsLongitude','gpsLng','locLng','y']);
+      // 嵌套结构（如 respondData / vehicleLocation / location 子对象）
+      if ((lat==null||lng==null)) {
+        var nests = ['respondData','vehicleLocation','location','data','body','result'];
+        for (var i=0;i<nests.length;i++) {
+          var sub = d[nests[i]];
+          if (sub && typeof sub==='object') {
+            var a = pickNum(sub, ['latitude','lat','gpsLatitude','gpsLat','locLat']);
+            var b = pickNum(sub, ['longitude','lng','lon','gpsLongitude','gpsLng','locLng']);
+            if (a!=null) lat=a; if (b!=null) lng=b;
+          }
+        }
+      }
+      if (lat!=null && lng!=null) {
+        gLoc = { lat: lat, lng: lng, time: pickTime(d) };
+        /* ★ 2026-12-02：从「重新同步车辆位置」进来 → 拿到车机坐标即设围栏中心（原生调度器已做，这里兜底） */
+        if (gSyncPending) { gSyncPending = false; useCenter(lat, lng, gLoc.time, '车机坐标'); }
+        setTxt('kvLocDist', '距离计算中…');
+        var h = el('geoHint');
+        if (h) h.textContent = '✅ 已定位车机 ' + lat.toFixed(5) + ', ' + lng.toFixed(5) +
+          '（车机上报，官方 App 同款接口）。';
+        calcDist();
+      } else {
+        setTxt('kvLocDist', '--');
+        var h2 = el('geoHint');
+        if (h2) h2.textContent = '云端有返回，但字段名与本版解析不一致，请导出诊断日志。';
+      }
+    }
+
+    function pickNum(o, keys) {
+      for (var i=0;i<keys.length;i++) {
+        var v = o[keys[i]];
+        if (v==null) continue;
+        var n = typeof v==='number' ? v : parseFloat(v);
+        if (!isNaN(n) && Math.abs(n) <= 180) return n;
+      }
+      return null;
+    }
+    function pickTime(o) {
+      var keys=['gpsTimeStamp','reportTime','locationTime','gpsTime','locTime','timeStamp','timestamp','updateTime','time'];
+      for (var i=0;i<keys.length;i++) {
+        var v=o[keys[i]]; if (v==null) continue;
+        var n = typeof v==='number'?v:parseFloat(v);
+        if (!isNaN(n)) return n>1e12?n:(n>1e9?n*1000:n);
+        if (typeof v==='string' && v.length>=10) return v;
+      }
+      return 0;
+    }
+    function fmtTime(t) {
+      if (!t) return '';
+      try {
+        var d = typeof t==='number' ? new Date(t) : new Date(t);
+        if (isNaN(d.getTime())) return String(t);
+        var p=function(x){return x<10?'0'+x:''+x;};
+        return (d.getMonth()+1)+'/'+d.getDate()+' '+p(d.getHours())+':'+p(d.getMinutes());
+      } catch(e){ return ''; }
+    }
+
+    /* ★★★ 2026-12-02 车距计算：始终显示真实计算的距离。
+       走原生 call('carDistance') → Location.distanceBetween（BYD 寻车同款）。
+       只读手机最后已知位置（getLastKnownLocation 读缓存），不主动定位、零额外耗电，
+       所以不再用「WiFi抑制中 / 采集中」等占位文案挡住真实数字——有车位就如实算、如实显示。
+       点击距离行仍可立即重算。 */
+    function calcDist(force) {
+      if (!gLoc) { setTxt('kvLocDist', '--'); return; }
+      var r = json(call('carDistance', String(gLoc.lat), String(gLoc.lng)), null);
+      if (r && r.ok) {
+        /* ★ 2026-12-05：心跳推来的重算若文案没变（人没动/精度内），不写 DOM ——
+           配合 native 侧位移检测，双保险避免每 5min 无意义刷新。手动点击仍照常重算。 */
+        var distEl = el('kvLocDist');
+        if (!force && distEl && distEl.textContent === r.fmt) return;
+        setTxt('kvLocDist', r.fmt);
+        var row = el('rowLocDist');
+        if (row) row.title = '手机到车机的球面直线距离（BYD 同款）· 精确 ' + Math.round(r.meters) + ' 米 · 点击重算';
+      } else {
+        setTxt('kvLocDist', (r && r.msg) || '无法计算，请检查定位权限');
+      }
+    }
+
+    /* 把 lat/lng 落盘为中心（车机 or 手机）并注册围栏 */
+    function useCenter(lat, lng, time, src) {
+      var o = { on: true, lat: lat, lng: lng, locTime: time||0,
+                centerSrc: (src === '手机位置' ? 'phone' : 'car'),
+                radius: (gLast && gLast.radius) || 200 };
+      call('geoFenceSet', JSON.stringify(o));
+      toast && toast('已用' + src + '设为围栏中心');
+      setTimeout(geoLoad, 400);
+    }
+
+    function bind() {
+      // ★ 2026-12-02「重新同步车辆位置」：拿车机坐标 → 自动设为围栏中心（locPaint 里落地）
+      var bSync = el('btnGeoSyncCar');
+      if (bSync) bSync.addEventListener('click', function () {
+        var h = el('geoHint'); if (h) h.textContent = '正在从云端同步车辆位置…';
+        gSyncPending = true;
+        call('vehicleLocation');
+        setTimeout(function () { if (gSyncPending) { gSyncPending = false; if (h) h.textContent = '车机坐标未取到，请用「用手机当前位置设中心」降级。'; } }, 6000);
+      });
+      // 刷新车机位置（旧入口，元素已删；保留兼容）
+      var b1 = el('btnLocRefresh');
+      if (b1) b1.addEventListener('click', function () {
+        var h = el('locHint'); if (h) h.textContent='正在从云端取车机位置…';
+        call('vehicleLocation');
+      });
+      // 与车的距离：点击无条件重算（§4.1 手动优先）
+      var rd = el('rowLocDist');
+      if (rd) rd.addEventListener('click', function () {
+        if (!gLoc) { toast && toast('请先同步车辆位置'); return; }
+        calcDist(true);
+      });
+      // 车机坐标设为围栏中心
+      var b2 = el('btnLocUseAsCenter');
+      if (b2) b2.addEventListener('click', function () {
+        if (!gLoc) { toast && toast('请先刷新位置'); return; }
+        useCenter(gLoc.lat, gLoc.lng, gLoc.time, '车机坐标');
+      });
+      // ★ 2026-12-02：照目标图删掉「用手机位置设中心 / 清除围栏」两个按钮。
+      //   降级入口改为：同步车辆位置拿不到时，用户可在系统设置开定位权限后重试。
+      // 开关
+      var sw = el('swGeoOn');
+      if (sw) sw.addEventListener('click', function () {
+        var on = !sw.classList.contains('on');
+        sw.classList.toggle('on', on);
+        call('geoFenceSet', JSON.stringify({ on: on }));
+        setTimeout(geoLoad, 400);
+      });
+      // 问号
+      var q = el('qGeoOn');
+      if (q) q.addEventListener('click', function () {
+        toast && toast('离车超半径就暂停采集：连着停采 WiFi 时不查围栏，围栏拦住就不采集，省电。');
+      });
+      // 半径输入框（2026-12-02 照图改成数字框）：失焦/回车落盘
+      var rg = el('kvGeoRadius');
+      if (rg && rg.tagName === 'INPUT') {
+        rg.addEventListener('change', function () {
+          var v = parseInt(rg.value, 10);
+          if (isNaN(v)) { rg.value = (gLast && gLast.radius) || 200; return; }
+          call('geoFenceSet', JSON.stringify({ radius: v }));
+          setTimeout(geoLoad, 400);
+        });
+      }
+      // 半径问号
+      var qr = el('qGeoRadius');
+      if (qr) qr.addEventListener('click', function () {
+        toast && toast('离车超过这个半径就暂停采集：半径越大越省电，但靠近时要走进更大范围才恢复。');
+      });
+    }
+
+    // 暴露给 show() 调用
+    window.geoLoad = geoLoad;
+    /* ★★★ 2026-12-02 修复「定位还是失败」：坐标原生拿到了、push 了，界面却不动。
+       根因：全局 window.Q.onVehicleLocation（约 6487 行）调用的 locPaint / geoPaint
+       是本 IIFE 的私有函数，全局作用域访问不到 → ReferenceError 被 catch(e){} 静默吞掉。
+       这里用本 IIFE 内的真实函数覆盖那两个占位回调（闭包可见 locPaint/geoPaint），
+       并把异常写进运行日志，杜绝再次静默失败。 */
+    window.Q = window.Q || {};
+    window.Q.onVehicleLocation = function (s) {
+      try { locPaint(s); }
+      catch (e) { call('jsLog', '[位置] 渲染失败：' + (e && e.message ? e.message : e)); }
+    };
+    window.Q.onGeoFence = function (s) {
+      try { geoPaint(s); }
+      catch (e) { call('jsLog', '[围栏] 渲染失败：' + (e && e.message ? e.message : e)); }
+    };
+    /* ★★★ 2026-12-05：5min 位置心跳算完新距离后推来的信号 —— 用最新手机缓存位置
+       重算「与车的距离」卡片，口径与手动点击完全一致（carDistance → 读缓存，零额外耗电）。
+       gLoc 为空（还没拉到车位）时 calcDist 自己会显示 '--'，不报错。 */
+    window.Q.onDistTick = function () {
+      try { calcDist(); }
+      catch (e) { call('jsLog', '[距离] 心跳刷新失败：' + (e && e.message ? e.message : e)); }
+    };
+    bind();
   })();
 
 })();
