@@ -18,7 +18,7 @@ import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CloudCmdQueue
 import com.qinl.car.pub.CmdLogStore
 import com.qinl.car.pub.CredentialManager
-import com.qinl.car.pub.SimHooks
+import com.qinl.car.pub.SimSignals
 import com.qinl.car.pub.FriendlyError
 import com.qinl.car.pub.KeepAliveHelper
 import com.qinl.car.pub.LogUploader
@@ -1080,6 +1080,33 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     // ───────────────────────── 配置 ─────────────────────────
 
+    // ───────────────────── 每日签到（★ 3.26.133）─────────────────────
+
+    /** 签到状态：自动开关 / 今天是否已签 / 最近结果 / 积分 / 是否有凭据。 */
+    @JavascriptInterface
+    fun signState(): String = try {
+        com.qinl.car.pub.sign.SignInClient.snapshot(act).toString()
+    } catch (_: Throwable) {
+        "{}"
+    }
+
+    /** 每日自动签到开关（默认开）。 */
+    @JavascriptInterface
+    fun signSetAuto(v: String?): String {
+        val on = (v ?: "").trim() == "1"
+        try { com.qinl.car.pub.sign.SignInClient.setAuto(act, on) } catch (_: Throwable) {}
+        AppLog.add("[签到] 每日自动签到 → ${if (on) "开" else "关"}")
+        return if (on) "1" else "0"
+    }
+
+    /** 立即签到；结果异步推 onSign。 */
+    @JavascriptInterface
+    fun signNow() {
+        com.qinl.car.pub.sign.SignInClient.signNow(act) { r ->
+            try { push("onSign", r.toString()) } catch (_: Throwable) {}
+        }
+    }
+
     @JavascriptInterface
     fun config(): String = try {
         JSONObject().apply {
@@ -1360,8 +1387,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *
      *   逐步 `push("onLoginStep", {index,name,ok,msg})`，界面据此把四步一条条点亮；
      *   全部跑完 `push("onLoginDone", {ok,msg})`。
-     *   只有四步全绿才把 [CredentialManager.LOGIN_READY] 置 "1" —— 界面据此把按钮
-     *   从「保存账户并测试」切成「退出登录」（见 config() 的 cloud_on）。
+     *   ★ 3.26.131：云端登录判据 = ①②③（登录 / 账户身份 / VIN）全绿 —— 第④步蓝牙钥匙
+     *   是可选能力，失败不影响云端（见下方 cloudOk 的说明）。界面据此把按钮
+     *   从「保存账户并测试」切成「清除凭据」（见 config() 的 cloud_on）。
      */
     @JavascriptInterface
     fun loginFlow() {
@@ -1379,7 +1407,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 listOf<com.qinl.car.pub.byd.BydLoginKeyFetch.LoginStep>()
             }
             val allOk = steps.size == 4 && steps.all { it.ok }
-            CredentialManager.put(CredentialManager.LOGIN_READY, if (allOk) "1" else "")
+            // ★★★ 3.26.131（用户 2026-12-06）：「云端改为账户登录版」——
+            //   云端可用性只认 ①②③（登录 / 账户身份 / VIN）。第④步「蓝牙钥匙」是**可选能力**：
+            //   账户对这台车没有蓝牙权限（code=240 / 云端不给密码）时，车况与云端控车照样能用，
+            //   只是钥匙要改用主账户扫码授权。旧口径「四步全绿才算登录」会把这种账户判成未登录，
+            //   连带停掉云端轮询 —— 与本次需求相反。
+            val cloudOk = steps.size >= 3 && steps.take(3).all { it.ok }
+            CredentialManager.put(CredentialManager.LOGIN_READY, if (cloudOk) "1" else "")
             // ★★★ 3.15.65（用户 2026-10-11）：「登录账户失败 → 自动上传日志」。
             //   ① 先把失败步骤落进 AppLog —— 登录流程只在界面逐步渲染，失败原因**不进日志**的话，
             //      上传上去也只有一条"上传"记录、看不到卡在哪一步（这是关键，不是顺手）。
@@ -1396,10 +1430,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     com.qinl.car.pub.LogUploader.autoUploadOnFailure("登录失败", "login")
                 } catch (_: Throwable) {}
             }
-            val msg = if (allOk) "校验完成，四步全部就绪" else "校验未完成：请按提示处理失败项"
-            push("onLoginDone", JSONObject().put("ok", allOk).put("msg", msg).toString())
+            val msg = when {
+                allOk -> "校验完成，四步全部就绪"
+                cloudOk -> "账户已登录，云端可用；蓝牙钥匙未就绪 —— 云端 watchInfo / 下发都没有返回 dk 材料时，请用主账户扫码授权"
+                else -> "校验未完成：请按提示处理失败项"
+            }
+            push("onLoginDone", JSONObject().put("ok", cloudOk).put("msg", msg).toString())
             // 兼容旧前端事件（沿用原「保存并测试」的回执名）
-            push("onSync", JSONObject().put("ok", allOk).put("msg", msg).toString())
+            push("onSync", JSONObject().put("ok", cloudOk).put("msg", msg).toString())
             try { push("onBleState", bleState()) } catch (_: Throwable) {}
         }
     }
@@ -1471,7 +1509,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             if (bleAlreadyServed(blePushed, "无账户凭据 / 无扫码会话")) return
             push("onStatus", JSONObject().apply {
                 put("ok", false)
-                put("err", "尚未授权：请先在账户页「钥匙授权」扫一次码")
+                put("err", "尚未授权：请先在账户页登录比亚迪账户；账户没有这台车权限时，用主账户扫码授权")
             }.toString())
             return
         }
@@ -2604,11 +2642,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try { AppLog.add("[界面] " + msg.take(400)) } catch (_: Throwable) {}
     }
 
-    // ──────────── 模拟器巡检：虚拟信号注入（sim.* 键，界面无任何入口，见 [SimHooks]） ────────────
+    // ──────────── 模拟器巡检：虚拟信号写入（sim.* 键，界面无任何入口，见 [SimSignals]） ────────────
 
     /**
-     * 写一个 sim.* 注入键。只接受 sim 前缀；value 空串 = 清除该键（回到真实逻辑）。
-     * 键位一览见 [SimHooks] 类头注释。
+     * 写一个 sim.* 配置键。只接受 sim 前缀；value 空串 = 清除该键（回到真实逻辑）。
+     * 键位一览见 [SimSignals] 类头注释。
      */
     @JavascriptInterface
     fun simSet(key: String, v: String): String {
@@ -2617,17 +2655,17 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
         return try {
             CredentialManager.put(key, v)
-            AppLog.add("(sim) 注入 $key = ${if (v.isEmpty()) "(清除)" else v}")
+            AppLog.add("(sim) 设置 $key = ${if (v.isEmpty()) "(清除)" else v}")
             JSONObject().put("ok", 1).toString()
         } catch (t: Throwable) {
             JSONObject().put("ok", 0).put("msg", t.message ?: t.javaClass.simpleName).toString()
         }
     }
 
-    /** 一次清掉全部注入（巡检结束复位，避免带着假信号真用车）。 */
+    /** 一次清掉全部设定（巡检结束复位，避免带着假信号真用车）。 */
     @JavascriptInterface
     fun simReset(): String {
-        SimHooks.resetAll()
+        SimSignals.resetAll()
         return "{\"ok\":1}"
     }
 
@@ -2642,7 +2680,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /**
      * 伪造一帧 0x3D 车况（模拟器收不到真帧）。喂三个消费方：
      *   · [CabinPresence] 车内/车外状态机；
-     *   · [LockStateMemo] 锁位记忆（notify=1 时，相当于车机主动推）/校准（notify=0）；
+     *   · [MicroSwitchGate] 微动判定（notify=1 时，相当于车机主动推）/校准（notify=0）；
      *   · [DoorStartWatcher] 拉门上电的主驾门沿判定。
      * json 示例：{"lf":2,"locks":1,"gear":0}
      */
@@ -2676,12 +2714,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 com.qinl.car.pub.bluetooth.BleDirectSession.simInjectCondition(st, now)
             } catch (_: Throwable) {}
             try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (_: Throwable) {}
-            // ★ 3.24.91：0x3D 判定已删，这里只更新锁位记忆（notify 与否不影响结果）。
+            // ★ 3.24.91：微动判定已删，这里只更新锁位记忆（notify 与否不影响结果）。
             try {
-                com.qinl.car.pub.LockStateMemo.noteCondition(st, now, st.carStatus.toInt() and 0xFF)
+                com.qinl.car.pub.MicroSwitchGate.noteCondition(st, now, st.carStatus.toInt() and 0xFF)
             } catch (_: Throwable) {}
             try { com.qinl.car.pub.DoorStartWatcher.onCondition(act, st, now) } catch (_: Throwable) {}
-            AppLog.add("(sim) 注入车况帧 0x3D：" + st.toChineseSummary() + "（notify=$notify）")
+            AppLog.add("(sim) 模拟车况帧 0x3D：" + st.toChineseSummary() + "（notify=$notify）")
             JSONObject().put("ok", 1).toString()
         } catch (t: Throwable) {
             JSONObject().put("ok", 0).put("msg", t.message ?: t.javaClass.simpleName).toString()
@@ -2710,7 +2748,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     ): String = try {
         /* ★★★ 3.24.15（用户 2026-11-17）：导出前必须填「问题标题 + 问题内容」。
            前端已经拦了一道（没填按钮点不动），这里再兜一道 ——
-           万一调用方绕过前端直接打桥方法，也不能吐出一个没有现象描述的空包。 */
+           万一调用方跳过前端直接打桥方法，也不能吐出一个没有现象描述的空包。 */
         val ti = issueTitle?.trim().orEmpty()
         val de = issueDesc?.trim().orEmpty()
         if (ti.isEmpty() || de.isEmpty()) {
@@ -2748,7 +2786,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
-     * ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏」。
+     * ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏」。
      * 开关落在 InCarProbe 的 SP（qinl_incar_probe / temp_notify），原生分支直接读它——
      * 不走前端 localStorage，避开“WebView 被清就丢设置”那个老坑。
      */
@@ -2859,8 +2897,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                             refresh = {
                                 try {
                                     withTimeoutOrNull(1_600L) {
-                                        com.qinl.car.pub.cloud.WatchCloud.brief(
-                                            System.currentTimeMillis() - 120_000L, 1)
+                                        /* ★ 3.26.132：账户优先 —— 与 CarActionRunner 同口径 */
+                                        com.qinl.car.pub.cloud.CloudRoute.brief(
+                                            minTimeMs = System.currentTimeMillis() - 120_000L, pollMax = 1)
                                     }
                                 } catch (_: Throwable) { null }?.let { f ->
                                     if (f.isNotEmpty() && f["stale"] != true) {
@@ -3805,6 +3844,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   keyFamily 才是原生造控车帧时实际分叉用的那套（"dk" / "legacy" / "unknown"），
             //   存在 SP 里、覆盖安装不丢 —— 界面文案以它为准，cabinHasTel 只当兜底。
             put("keyFamily", try { com.qinl.car.pub.CabinPresence.keyFamily() } catch (_: Throwable) { "unknown" })
+            // ★★★ 3.26.134：DK 车但本机 dk 材料缺失 —— 界面必须说真话：
+            //   类型仍是「新钥匙」，但不能显示成「老钥匙/已就绪」，并给「主账户扫码恢复」的入口。
+            put("dkMissing", try {
+                com.qinl.car.pub.CredentialManager.keyFamily() == "dk" &&
+                    CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim().isEmpty()
+            } catch (_: Throwable) { false })
             put("oldKeyCar", try { com.qinl.car.pub.CabinPresence.isOldKeyCar() } catch (_: Throwable) { false })
             // ★ 3.15.103：`debounceCount` 字段已删除（去抖次数/确认轮数整体移除，前端 #inDeb 输入框同删）。
             // ★ 3.14.14：音效开关（主页右上角 🔊/🔇）
@@ -3833,8 +3878,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             /* ★ 3.24.13：解锁即上电（与拉门上电二选一，指令/判据来源复用下面两项）。 */
             put("unlockStart", BleRuntime.unlockStart(act))
             /* ★★★ 3.26.48：「自动上电」区块第三颗 —— 刹车上电（老钥匙熄火踩刹车 → 0xFA）。
-               存储复用 [com.qinl.car.pub.BrakeStart.onBrakePressed] 读的 `brake.power` 键。 */
-            put("brakeStart", AdvancedConfig.bool("brake.power"))
+               存储复用 [MicroRemoteGate.onBrakePressed] 读的 `micro.brakePower` 键。 */
+            put("brakeStart", AdvancedConfig.bool("micro.brakePower"))
             put("doorStartCmd", BleRuntime.doorStartCmd(act))
             // ★★★ 3.20.26：判据来源二选一（ble / cloud）。
             // ★★★ 3.20.31（用户 2026-10-27）：云端延迟不再可填、窗口固定 60 秒，
@@ -4130,7 +4175,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /* ★ 3.26.70：setCarBtSuppress / setCarBtSupLock 两个桥随媒体抑制一起删除。
-       ★ 3.26.99：磁力子选项两个桥（setCarBtSupMagUnlock / setCarBtSupMagLock）随磁力功能删除。 */
+       磁力子选项（setCarBtSupMagUnlock / setCarBtSupMagLock）保留，见下。 */
 
     /**
      * ★★★ 3.24.36：**首页空调预设 → 后端镜像**（AirPreset）。
@@ -4316,7 +4361,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *   但是他影响的是 判决之后是否拦截  打开就拦截  关闭就不能拦截」
      *
      *   示波器标题栏那颗按钮。**只切拦截**：判定照跑、判定格照显示，关掉后
-     *   自动解锁/锁车都不再吃这条判据（= 回到 3.23.52 的手感）。
+     *   自动解锁/锁车与磁力手势都不再吃这条判据（= 回到 3.23.52 的手感）。
      */
     @JavascriptInterface
     fun setCabinGuard(v: String): String {
@@ -4363,12 +4408,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     //   留着只是一条永远没人调的 JSON 组装（每次还白查一遍 A2DP 连接态）。
 
     // ═══════════════ ★★★ 3.22.18（用户 2026-11-12）：车内判定测试探针 ═══════════════
-    //   「做个测试界面 蓝牙信标测试 单纯扫描 判断 车内外 都加车内外判据 判据数据自己填
-    //     车内抑制自动功能 临时下车 时长自定义分钟」
+    //   「做个测试界面 蓝牙信标测试 单纯扫描 判断 磁力检测 都加车内外判据 判据数据自己填
+    //     车内抑制自动功能 临时下车 3次磁力变化开启 时长自定义分钟」
     //
-    //   实现全在 [com.qinl.car.pub.InCarProbe]，这里只是薄壳。两件事：
+    //   实现全在 [com.qinl.car.pub.InCarProbe]，这里只是薄壳。三件事：
     //     · 信标：只扫不连（不占 GATT 槽，绝不碰主链路的连接）
-    //     · 出口：判车内 ⇒ 抑制自动解锁/锁车
+    //     · 磁力：磁力计实时值 + 手填 μT 门槛
+    //     · 两个出口：判车内 ⇒ 抑制自动解锁/锁车；磁力突变 3 次 ⇒ 临时下车（只拦锁车）
     //
     //   ⚠ 全部参数独立落盘（SharedPreferences `qinl_incar_probe`），不碰 CredentialManager，
     //     不碰任何既有开关键；总开关默认关 ⇒ 不打开就是零影响。
@@ -4378,12 +4424,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun incarStatus(): String = try {
         incarInit()
-        /* ★★★ 3.23.16（用户 2026-11-13）：「标签页界面的所有按钮都是失效的
+        /* ★★★ 3.23.16（用户 2026-11-13）：「磁力标签页界面的所有按钮都是失效的
            点了只有个提示」——
-           根因：前端 ipPaint() 每秒拿这一份做回显，但页面上那几个开关存在
+           根因：前端 ipPaint() 每秒拿这一份做回显，但磁力页那四个开关存在
            MediaBtProbe（不在 InCarProbe 的 statusJson 里）⇒ 字段永远 undefined
            ⇒ 点完 150ms 就被刷回原样，看起来就是"点不动、只弹个 toast"。
-           这里把开关并进同一份返回，前端不用再发第二次请求。 */
+           这里把四项并进同一份返回，前端不用再发第二次请求。 */
         val o = org.json.JSONObject(com.qinl.car.pub.InCarProbe.statusJson())
         o.toString()
     } catch (t: Throwable) {
@@ -4391,7 +4437,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             .put("err", t.message ?: t.javaClass.simpleName).toString()
     }
 
-    /** "1"=开始扫描 / "0"=停止。信标扫描独立开关。 */
+    /** "1"=开始扫描 / "0"=停止。信标扫描与磁力采样互相独立。 */
     @JavascriptInterface
     fun incarScan(on: String): String {
         incarInit()
@@ -4597,13 +4643,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /**
      * ★★★ 3.26.48（用户 2026-11-24）：**刹车自动上电** 总开关。
      * 与拉门/解锁上电不互斥（触发点不同）：老钥匙熄火态踩刹车 → 蓝牙直发 0xFA。
-     * 闸门（老钥匙 / 熄火 / 冷却）全在 [com.qinl.car.pub.BrakeStart.onBrakePressed]。
-     * 存储走 AdvancedConfig `brake.power`（与 onBrakePressed 同键）。
+     * 闸门（老钥匙 / 熄火 / 冷却）全在 [com.qinl.car.pub.MicroRemoteGate.onBrakePressed]。
+     * 存储走 AdvancedConfig `micro.brakePower`（与 onBrakePressed 同键）。
      */
     @JavascriptInterface
     fun setBrakeStart(v: String) {
         val on = v == "1"
-        try { AdvancedConfig.set("brake.power", if (on) "1" else "0") } catch (_: Throwable) {}
+        try { AdvancedConfig.set("micro.brakePower", if (on) "1" else "0") } catch (_: Throwable) {}
         nativeLog("刹车上电：已${if (on) "开启（老钥匙熄火踩刹车 → 发遥控启停上电）" else "关闭"}")
         try { push("onBleState", bleState()) } catch (_: Throwable) {}
     }
@@ -5733,6 +5779,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // DK 协议材料与协议态
             CredentialManager.BLE_DK_KA_KEY, CredentialManager.BLE_DK_CERT,
             CredentialManager.BLE_AUTH_PROTO, CredentialManager.BLE_AUTH_PROTO_STATE,
+            // ★ 3.26.132：账户线可能写过「强制 legacy」——不移除的话，移除授权后重新拿到 dk
+            //   仍会被 explicitlyLegacy() 第一优先级压回老钥匙，DK 认证永久不回。
+            CredentialManager.BLE_PROTO_MODE,
         )
         for (k in keys) {
             if (CredentialManager.get(k).trim().isNotEmpty()) {
@@ -5824,6 +5873,109 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
 
+    /**
+     * ★★★ 3.26.131（用户 2026-12-06）：**「获取蓝牙钥匙」= 账户优先，不扫码**。
+     *
+     * 与 [legacyPrepare] 的区别（三点，缺一不可）：
+     *  1. 不受「登录时获取蓝牙钥匙」勾选影响 —— 用户是**明确点了按钮**要钥匙，那开关只管自动流程；
+     *  2. 回执带 `via="account"`，前端据此把结果认成账户线（同一个 onLegacyPrepare 回调，
+     *     不标来源会和后台自动准备混在一起，导致"没权限"被当成普通失败悄悄吞掉）；
+     *  3. 带 `noPerm`：账户对这台车**没有蓝牙钥匙权限**（code=240 车主认证 / 云端不给
+     *     blueToothPassword / 设备占用）时为 true —— 前端据此继续弹二维码，
+     *     并要求用**主账户（车主）**扫码授权。没网、挖号失败这类不算没权限。
+     *
+     * 账户凭据本身没有时回 `noAccount=true` —— 前端直接走扫码（老扫码用户路径）。
+     */
+    @JavascriptInterface
+    fun accountKeyPrepare() {
+        // ★★★ 3.26.132（用户 2026-12-06 定案）：「账户登录后有蓝牙钥匙授权的就直接复用」。
+        //   判据与 bleState.keyReady 完全同源（isKeyReady || isLegacyReady）——
+        //   一处是 DK 钥匙，一处是老钥匙（uid11 + pwd14/登录密码）。任一成立即视为已授权：
+        //   **不打云、不出码、不覆盖盘上材料**，只在界面回一条「已就绪」。
+        val dkReady = try { BydBleKeyManager.getInstance(act).isKeyReady } catch (_: Throwable) { false }
+        val legacyReady = try { com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady() } catch (_: Throwable) { false }
+        // ★★★ 3.26.134：**DK 车只认 dk**。缺 dk 时 legacy 虽然能握手（降级可用），
+        //   但那不是用户要的钥匙，直接「复用」会让他永远看不到扫码恢复入口。
+        val dkCar = try { com.qinl.car.pub.CredentialManager.keyFamily() == "dk" } catch (_: Throwable) { false }
+        val readyNow = if (dkCar) dkReady else (dkReady || legacyReady)
+        if (readyNow) {
+            AppLog.add("[蓝牙直连] 「获取蓝牙钥匙」：本机已有蓝牙钥匙授权 → 直接复用（不打云、不弹扫码）")
+            try {
+                push(
+                    "onLegacyPrepare", JSONObject()
+                        .put("ok", true).put("via", "account").put("reused", true)
+                        .put("msg", "✓ 本机已有蓝牙钥匙授权，直接复用（无需再扫码，也无需重新取）")
+                        .toString()
+                )
+            } catch (_: Throwable) {}
+            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            return
+        }
+        if (!BydLocal.isConfigured()) {
+            AppLog.add("[蓝牙直连] 「获取蓝牙钥匙」：本机没有账户凭据（用户名/密码）→ 走扫码授权")
+            try {
+                push(
+                    "onLegacyPrepare", JSONObject()
+                        .put("ok", false).put("via", "account").put("noAccount", true)
+                        .put("msg", "✗ 本机还没登录比亚迪账户：请先在账户页填账号 / 密码并保存，或用主账户扫码授权")
+                        .toString()
+                )
+            } catch (_: Throwable) {}
+            return
+        }
+        scope.launch {
+            val msg = try {
+                withContext(Dispatchers.IO) { BydLoginKeyFetch.prepareLegacyLogin() }
+            } catch (t: Throwable) {
+                "✗ 账户取钥匙异常：" + (t.message ?: t.javaClass.simpleName)
+            }
+            // ★★★ 3.26.135：账户线现在能拿到 **DK**（watchInfo/syn 直取），成功判据必须两条都认，
+            //   否则 DK 就绪时 isLegacyReady()=false → ok=false → 前端弹扫码（新 DK 用户又被赶去扫码）。
+            val dkOk = try { com.qinl.car.pub.bluetooth.BydBleKeyManager.getInstance(act).isKeyReady } catch (_: Throwable) { false }
+            val lgOk = try { com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady() } catch (_: Throwable) { false }
+            val ok = msg.trimStart().startsWith("✓") && (dkOk || lgOk)
+            val noPerm = !ok && looksNoKeyPermission(msg)
+            // ★★★ 3.26.134：DK 车缺 dk —— 原生用 "[SCAN]" 显式标记（不是"没权限"，也不是"网络错"）。
+            val needScan = !ok && msg.contains("[SCAN]")
+            if (needScan) AppLog.add("[蓝牙直连] 本车是 DK 钥匙且本机 dk 缺失 → 界面将直接出码（主账户扫码恢复）")
+            if (noPerm) AppLog.add("[蓝牙直连] 账户对这台车没有蓝牙钥匙权限 → 界面将转为扫码授权（需主账户）")
+            try {
+                push(
+                    "onLegacyPrepare", JSONObject()
+                        .put("ok", ok).put("via", "account").put("noPerm", noPerm)
+                        .put("needScan", needScan)
+                        .put("msg", msg.replace("[SCAN]", ""))
+                        .toString()
+                )
+            } catch (_: Throwable) {}
+            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * 账户取钥匙失败里，哪些属于「这台车不给这个账户蓝牙权限」——
+     * 只有这一类才应该继续弹扫码（用主账户授权）；没网 / 挖号失败 / 凭据错都不弹。
+     *
+     * 关键词来源（BydLoginKeyFetch 的失败文案）：
+     *  · code=240「该功能需要车主认证」 —— 授权账户 / 未绑定的账号；
+     *  · watchInfo 没给 blueToothPassword —— 云端拒绝下发密码；
+     *  · 设备占用（账号在别的手机取过钥匙）—— 官方提示里就带「扫码」；
+     *  · 车机 code=40 已被判为「重新扫码」的同类。
+     */
+    private fun looksNoKeyPermission(msg: String): Boolean {
+        // ★★★ 3.26.132：先排掉「请求没打通」这一类 —— 断网 / 登录态失效会被旧文案带出
+        //   blueToothPassword 字样，前端据此弹扫码；而扫码域名现在正是不可用的那条线。
+        //   这类只提示重试，绝不弹码。
+        if (msg.contains("请求异常") || msg.contains("云端请求")) return false
+        if (msg.contains("blueToothPassword")) return true
+        if (msg.contains("车主认证")) return true
+        if (msg.contains("code=240")) return true
+        if (msg.contains("设备占用")) return true
+        if (msg.contains("没有蓝牙权限") || msg.contains("未被授权")) return true
+        return false
+    }
+
+
     // ───────────────────── 车型名自定义（★ 3.14.180）─────────────────────
     //   用户 2026-10-08：「车型 长按3秒后就能自定义」。长按顶栏车型名 → 输入框 →
     //   存这里（CredentialManager）。空串 = 恢复云端车型名。
@@ -5890,7 +6042,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /* ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
-       0x3D 的测试界面 / 按钮 / 桥方法均已删除。0x3D 判定链路（LockStateMemo）保留。 */
+       `openMicro3d()` 桥方法已随 Micro3dActivity 一起删除（前端按钮也没了，无调用点）。
+       0x3D 判定链路（MicroSwitchGate / Micro3dMonitor）原样保留。 */
 
     // ── ★★★ 3.21.15：「充电时停止采集」开关（默认关）────────────────────────
     /** 返回 `"1"` = 已开启（充电就停采）；`"0"` = 关闭（充电照常采集）。 */

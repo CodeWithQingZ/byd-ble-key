@@ -9,7 +9,7 @@ import android.content.Intent
 import androidx.core.app.NotificationCompat
 
 /**
- * ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏和自定义音效」。
+ * ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
  *
  * 为什么需要：临时下车进入后**车没熄火、人就在车边**，但手机进入停采（不自动上锁）。
  * 这是个"看不见的状态" —— 用户走开两步回头发现车没锁，或者反过来一直以为已经走了。
@@ -48,7 +48,7 @@ object TempAwayNotify {
             if (m.getNotificationChannel(CHANNEL_ID) != null) return
             m.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "临时下车", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "进入「临时下车」时的状态提示"
+                    description = "磁力碰一下进入「临时下车」时的状态提示"
                     setShowBadge(false)
                     enableVibration(false)
                     setSound(null, null)

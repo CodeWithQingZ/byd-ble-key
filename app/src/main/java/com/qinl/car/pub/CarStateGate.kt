@@ -187,10 +187,10 @@ object CarStateGate {
     /** ★ 3.21.18：旧快照日志去重（同一批只打一行，别刷满诊断包）。 */
     private var lastStaleDropLogAt = 0L
 
-    /* ★★★ 3.23.34（用户 2026-11-13 22:02，diag-20261113-220330「手势没反应」）：
+    /* ★★★ 3.23.34（用户 2026-11-13 22:02，diag-20261113-220330「磁力没反应」）：
      *
-     * 现场：22:02:01 / 22:02:05 / 22:02:19 / 22:03:22 四次门把手操作，**全部**倒在
-     *   「自动动作 → 跳过：解锁/上锁都开着，但车锁状态未知（等一帧 0x3D 再试）」
+     * 现场：22:02:01 / 22:02:05 / 22:02:19 / 22:03:22 四次碰磁铁，**全部**倒在
+     *   「磁力手势 → 跳过：解锁/上锁都开着，但车锁状态未知（等一帧 0x3D 再试）」
      *
      * 三级来源一个都没值，原因是两条独立的路同时断开：
      *   · 云端：22:01:57 明明取到了 106 字段、锁是全 2（已锁），但紧接着
@@ -221,8 +221,14 @@ object CarStateGate {
         val changed = lockMemo == null || lockMemo != v
         lockMemo = v
         lockMemoAt = if (atMs > 0L) atMs else System.currentTimeMillis()
+        /* ★★★ 3.26.39（用户老钥匙微动方向状态机）：**任意途径检测到门锁**
+           ⇒ 下次微动 = 解锁方向。锁态来源：云端 brief 的 locked（noteLock 的唯一调用方
+           就是云端/蓝牙 brief 落库）。仅老钥匙方向状态机消费。 */
+        if (v) {
+            try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockedSeen() } catch (_: Throwable) {}
+        }
         /* 只在「第一次 / 值变了 / 隔了 5 分钟」时记一行 —— 这条是 3.23.34 那次
-           「手势没反应」唯一缺的证据：锁位到底有没有学到、值是多少。 */
+           「磁力没反应」唯一缺的证据：锁位到底有没有学到、值是多少。 */
         val now = System.currentTimeMillis()
         if (changed || now - lastLockLogAt > 5 * 60_000L) {
             lastLockLogAt = now
@@ -236,7 +242,7 @@ object CarStateGate {
     /**
      * 锁位 —— **不吃 [record] 的新鲜度闸门**，只吃 [maxAgeMs] 的绝对时效。
      *
-     * 给 `LockStateMemo.lockedFreshNow()` 的第三来源用：自动动作必须先知道"现在锁没锁"
+     * 给 `MicroSwitchGate.lockedNow()` 的第三来源用：磁力手势必须先知道"现在锁没锁"
      * 才能定方向（锁着→解锁、开着→上锁），而车机不推帧、云端快照又可能整份被判过期。
      *
      * @return true = 已锁；false = 未锁；null = 从没有过读数 / 超出时效
@@ -476,6 +482,7 @@ object CarStateGate {
         asPowerGear = -1
         asStartNewEnergy = -1
         asStartOil = -1
+        asSmallSwitch = -1
         asAt = 0L
         asCount = 0
         asLastType = 0
@@ -492,7 +499,7 @@ object CarStateGate {
         这两个帧是**订阅**来的（认证后主动下发，车机按 interval 连推），
         与 0x3D 的「状态变化触发」是两回事：
           · 14:12:40 熄火推 0x3D，下一次 14:25:10 —— 中间 12.5 分钟一条没有；
-          · 订阅帧则是每 2 秒一条，档位 / 启动态 全在里面。
+          · 订阅帧则是每 2 秒一条，档位 / 启动态 / 微动全在里面。
         它们能补上「车静置时没有车况」这个洞，也就是「罚站」的根。
 
        ## 为什么先独立存、不并进 briefJson
@@ -515,6 +522,10 @@ object CarStateGate {
     /** 最近一帧状态帧的「燃油启动态」。 */
     @Volatile
     private var asStartOil: Int = -1
+
+    /** 最近一帧状态帧的微动开关按下态（-1 = 未上报）。 */
+    @Volatile
+    private var asSmallSwitch: Int = -1
 
     /** 最近一帧状态帧的时刻。 */
     @Volatile
@@ -545,14 +556,17 @@ object CarStateGate {
             val gear: Int
             val startNe: Int
             val startOil: Int
+            val micro: Int
             if (a != null) {
                 gear = a.mPowerGear.toInt() and 0xFF
                 startNe = a.mNewEnergyAutoStartState.toInt() and 0xFF
                 startOil = a.mOilAutoStartState.toInt() and 0xFF
+                micro = a.mSmallSwitchState.toInt() and 0xFF
             } else if (b != null) {
                 gear = b.mPowerGear.toInt() and 0xFF
                 startNe = b.mNewEnergyAutoStartState.toInt() and 0xFF
                 startOil = b.mOilAutoStartState.toInt() and 0xFF
+                micro = b.mSmallSwitchState.toInt() and 0xFF
             } else {
                 return
             }
@@ -560,6 +574,7 @@ object CarStateGate {
             if (gear in 1..9) asPowerGear = gear
             if (startNe != 0xFF) asStartNewEnergy = startNe
             if (startOil != 0xFF) asStartOil = startOil
+            if (micro != 0xFF) asSmallSwitch = micro
             asAt = atMs
             asLastType = type
             asCount++
@@ -655,7 +670,7 @@ object CarStateGate {
     private var cabinAt: Long = 0L
 
     /* ★★★ 3.26.32（用户「车况内转外 且车辆熄火 发一次0x10 这个是锁车用的」）：
-       每次结论翻转打一个序号 —— 车内判定链按序号判断「有没有发生一次 车内→车外」，
+       每次结论翻转打一个序号 —— 微动链按序号判断「有没有发生一次 车内→车外」，
        比每拍轮询结论可靠：两拍之间翻两次也不会漏。 */
     @Volatile var cabinFlipSeq: Long = 0L
         private set
@@ -799,7 +814,7 @@ object CarStateGate {
                现场：车在无信号处放了半小时，靠近重连，车机刚醒的前 159 条 0x23 全是
                `23 01 00 00 00 00 00 00`（i6=0x00）—— 所有位全 0 = 未就绪的默认值。
                旧规则「bit3=0 ⇒ 刹车踩下」被它命中 ⇒ 一连上就锁存「车内」⇒
-               抑制闸拦死整条通道（不发 0x10），10:17:56 走近的自动解锁也被拦。
+               抑制闸拦死整条微动链（不发 0x10），10:17:56 走近的自动解锁也被拦。
                真正的踩下值实测只有 0xF7（其它位有 1）；正常未踩 0xFF/0x3E/0x3A/0x3C。
                ⇒ **刹车踩下必须同时满足：bit3=0 且 i6 != 0x00。** */
             /* ★★★ 3.26.106（工单 QL-20261127-022「走近不解锁」）：
@@ -839,7 +854,7 @@ object CarStateGate {
             prevBrakeDown = if (brakeUnknown) prevBrakeDown else brakeRaw
             if (brakePressEdge) {
                 try {
-                    com.qinl.car.pub.BrakeStart.onBrakePressed(gear, atMs)
+                    com.qinl.car.pub.MicroRemoteGate.onBrakePressed(gear, atMs)
                 } catch (_: Throwable) {}
             }
             /* ★★★ 3.26.32（用户「P 挡 + 主驾门开 ⇒ 车外」）：
@@ -892,7 +907,8 @@ object CarStateGate {
                下次走近开车门会被当成「下车」，顺带发一次锁车用的 0x10（`_225152` 22:50:21 实证）。
                只清 1→2（不从 0 强判 —— 「不知道」不该被猜成车外）；
                刹车踩下 / 上电硬沿成立时不参与（那两条是更强的「人在车里」证据）。
-               ⚠ 故意**不推进 cabinFlipSeq**：车本来就锁着，不需要再发一次方向帧。 */
+               ⚠ 故意**不推进 cabinFlipSeq**：车本来就锁着，不需要再发一次锁车帧，
+                 MicroRemoteGate 的「车内→车外发 0x10」不该被这条清场规则触发。 */
             val lockedNow = try { lockedFresh(15_000L) } catch (_: Throwable) { null }
             val clearedByLock = cabinVerdict == 1 && lockedNow == true &&
                 !driverDoorOpen && gear <= 1 && !brake && !powerInEvidence
@@ -976,6 +992,15 @@ object CarStateGate {
             cabinFlipTo = next
             cabinFlipAt = atMs
             AppLog.add("[车内外] " + (if (next == 1) "车内" else "车外") + " ← " + why)
+            /* ★★★ 3.26.39（用户老钥匙微动方向状态机）：**车内 → 车外 且 已熄火**
+               ⇒ 下次微动 = 锁车方向（「人刚下车按把手是想锁车」）。
+               熄火判据 = 电源挡位 i1 == 1（OFF，3.26.33 同款口径）。
+               仅老钥匙方向状态机消费（MicroRemoteGate 内部再判 keyFamily）。 */
+            if (next == 2 && cabinFlipFrom == 1) {
+                try {
+                    if (pow23 == 1) com.qinl.car.pub.MicroRemoteGate.onLegacyCabinExitOff()
+                } catch (_: Throwable) {}
+            }
         } catch (_: Throwable) {
         }
     }
@@ -1029,7 +1054,7 @@ object CarStateGate {
 
        ## 口径（宁可直接放行，不可误挡）
        只在**明确看到**行驶时返回 true；0x23 超过 15 秒没来 / 字段是 0xFF 一律算未知。
-       这与 3.26.14「先取消通道所有前置条件」不冲突：只加这一条用户点名要的，
+       这与 3.26.14「先取消微动所有前置条件」不冲突：只加这一条用户点名要的，
        车速/熄火/锁位仍然不参与。
        ══════════════════════════════════════════════════════════════════════ */
 
@@ -1167,7 +1192,7 @@ object CarStateGate {
     @Volatile private var lockLiveAt: Long = 0L
     private var lockLiveLogged = false
 
-    /** 0x32 锁态入车况（同时喂锁位长记忆，供自动动作判方向）。 */
+    /** 0x32 锁态入车况（同时喂锁位长记忆，供磁力手势判方向）。 */
     fun onLockFrame(locked: Boolean, atMs: Long) {
         try {
             lockLive = locked
@@ -1391,11 +1416,18 @@ object CarStateGate {
         return if (asPowerGear in 1..9) asPowerGear else null
     }
 
+    /** 新鲜微动按下值（默认 15 秒窗）。null = 判不出。 */
+    fun autoSmallSwitchFresh(maxAgeMs: Long = FRESH_MS): Int? {
+        if (asAt <= 0L) return null
+        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        return if (asSmallSwitch >= 0) asSmallSwitch else null
+    }
+
     /**
      * ★★★ 3.26.09：**「车没启动 ⇒ 必然静止」的实时判据**（0x28 / 0x23 状态帧自带，不碰云端）。
      *
      * 现场（diag 11-23 17:46）：车机 2Hz 连推 0x28，帧里 `新能源启动=0 燃油启动=0`，
-     * 而通道闸门却连续三次去拉云端、三次都因快照过期被丢弃，白白等了 6 秒。
+     * 而微动闸门却连续三次去拉云端、三次都因快照过期被丢弃，白白等了 6 秒。
      * ⇒ 只要状态帧新鲜且两个启动态都是 0，就能直接判「熄火 + 车速 0」，云拉可以整段跳过。
      *
      * @param maxAgeMs 新鲜窗。默认 5 秒 —— 0x28 是 2Hz，5 秒没帧说明订阅已经断了，
@@ -1418,7 +1450,8 @@ object CarStateGate {
         return "状态帧=${if (asLastType == 0x23) "0x23" else "0x28"}×$asCount" +
             "（${age}ms 前）｜档位=${if (asPowerGear in 1..9) asPowerGear.toString() else "—"}" +
             "｜启动[新能源=${if (asStartNewEnergy >= 0) asStartNewEnergy.toString() else "—"}" +
-            " 燃油=${if (asStartOil >= 0) asStartOil.toString() else "—"}]"
+            " 燃油=${if (asStartOil >= 0) asStartOil.toString() else "—"}]" +
+            "｜微动=${if (asSmallSwitch >= 0) asSmallSwitch.toString() else "—"}"
     }
 
     /** 后备箱是否**已知且仍在有效记忆窗口内**开启（null = 判不出 / 过期）。 */
@@ -1587,9 +1620,9 @@ object CarStateGate {
     /**
      * ★ 3.23.41（用户 2026-11-14）：**四门里已知开着的门数**（null = 判不出 / 记忆过期）。
      *
-     * 给锁车方向的车况复判用。现场（diag-20261114-001102）00:10:06）：
-     *   用户 00:09:48 手动解锁 → 00:10:04 拉开左前门（LF=2）进车 → 00:10:06 手还在把手上
-     *   ⇒ 门把手动作命中 ⇒ 「车未锁」分支 ⇒ 发了一条自动锁车。
+     * 给「磁力把手·锁车」用。现场（diag-20261114-001102）00:10:06）：
+     *   用户 00:09:48 微动解锁 → 00:10:04 拉开左前门（LF=2）进车 → 00:10:06 手还在把手上
+     *   ⇒ 磁力增量 163μT 命中 ⇒ 「车未锁」分支 ⇒ 发了一条自动锁车。
      *   当时那个分支**根本不看门的状态**，只靠下游「车况门控」拦 ——
      *   拦得住动作，拦不住那条日志。现在提到源头。
      */
@@ -1605,6 +1638,18 @@ object CarStateGate {
         val n = doorOpenFreshN() ?: return null
         return n > 0
     }
+
+    /**
+     * ★★★ 3.26.122：**门位这一维此刻没有任何可信读数**（蓝牙没帧 + 云端离线/没上报/已过期）。
+     *
+     * 用途：自动离开锁车时，「判不出」在门控里等于**放行** —— 车照锁，但门可能正开着。
+     * 这时候必须盲布防一次，等门真关好再补锁；否则双源同时失效（蓝牙没认证 + TBOX 离线）
+     * 就会出现「门开着、App 一声不吭、也没人布防」。
+     *
+     * ⚠ 只认「读不到」：读到「关」不算。门位有值但值是关的，说明有数据源在报，
+     *   不重复布防（那种情况锁车本来就会成功，布防只会白耗云端请求）。
+     */
+    fun doorStateUnknown(): Boolean = doorOpenFreshN() == null
 
     /** [awaitDoorsClosed] 的结果。 */
     enum class DoorWait {
@@ -1664,6 +1709,23 @@ object CarStateGate {
          *   链路还在推 ⇒ 不拉云端，省掉每轮 1.6 秒的网络等待。
          */
         linkAlive: () -> Boolean = { false },
+        /**
+         * ★★★ 3.26.122：**四门必须「读到过关」才允许补发**（盲布防用）。
+         *
+         *   false（旧行为）：`doorUsable=false`（这车从没报过门）时按「这一维不存在」放行 ——
+         *   适合「车本来就锁得上、只是顺手再确认一下」的场景。
+         *   true：门位一次都没读到也算「没关好」，继续等。盲布防（锁车时门位判不出）必须这样：
+         *   否则第一轮就会因为 `!doorUsable` 直接判 CLOSED，10 秒后补发一把必然被车机拒掉的锁车，
+         *   然后 60 秒内不再布防 —— 比不布防还糟。
+         */
+        requireDoorKnown: Boolean = false,
+        /**
+         * ★★★ 3.26.122：**布防提前收工**（每轮开头判一次）。
+         *
+         * 盲布防会被「锁车其实已经成功、只是门位读不到」的场景触发 —— 那种情况没必要
+         * 空转满 3 分钟（3 分钟 ≈ 18 轮云端刷新）。蓝牙/云端任一确认锁成功就立刻退出。
+         */
+        shouldStop: () -> Boolean = { false },
     ): DoorWait {
         val step = stepMs.coerceAtLeast(500L)
         var elapsed = 0L
@@ -1684,6 +1746,12 @@ object CarStateGate {
             }
             elapsed += waited
             round++
+            if (shouldStop()) {
+                /* 走 CLOSED：调用方用**实时锁位帧**复核「已锁就不补发」，不认 lastLockOkAt
+                   （那个时刻在锁车帧发出时就写，549 现场证明「受理 ≠ 落锁」）。 */
+                AppLog.add("[车门验证] ✓ 第 ${round} 轮（${elapsed / 1000}s）：实时帧已确认上锁 → 布防提前收工")
+                return DoorWait.CLOSED
+            }
             if (forceLock()) {
                 AppLog.add("[车门验证] ⚡ 第 ${round} 轮（${elapsed / 1000}s）：信号已丢失 ≥2 秒 → 不再等门状态，直接上锁")
                 return DoorWait.FORCE_LOCK
@@ -1722,8 +1790,12 @@ object CarStateGate {
                 "车门=${when (doorOpen) { true -> "开着"; false -> "已关"; else -> if (doorUsable) "判不出" else "这车不报" }}" +
                 " 后备箱=${when (trunkOpen) { true -> "开着"; false -> "已关"; else -> if (trunkUsable) "判不出" else "没标定/不报" }}")
             /* ★ 3.26.91：判不出且**没有数据源**的维度不参与放行判定。
-               标定过的后备箱仍严格等它关好；没标定也不报的，不能永远挡住锁车。 */
-            if ((doorOpen == false || !doorUsable) && (trunkOpen == false || !trunkUsable)) {
+               标定过的后备箱仍严格等它关好；没标定也不报的，不能永远挡住锁车。
+               ★ 3.26.122：[requireDoorKnown]=true 时四门反过来 —— 没数据源 = 没确认关好，
+               继续等（盲布防的兜底，理由见参数注释）。 */
+            val doorClosedOk = if (requireDoorKnown) doorOpen == false
+                               else (doorOpen == false || !doorUsable)
+            if (doorClosedOk && (trunkOpen == false || !trunkUsable)) {
                 /* ★ 用户口径（3.26.91 改成 3 秒）：关好之后再看一会儿 —— 人可能只是把门带上又走回来。
                    这 3 秒同样小步走：门又被拉开就立刻放弃，别等满再锁。 */
                 if (afterClosedMs > 0L) {
@@ -1827,8 +1899,8 @@ object CarStateGate {
 
     /**
      * ★★★ 3.25.05（用户 2026-11-22「在发送左转的时候 必须要拉一次」）：
-     * 通道点亮前的车况复判要用到**车速**，但 [gate] 第一行对 `unlock` 直接 Pass，
-     * 调用方自己拿不到这个判据；而引擎状态归档是 `!engine_on` ——
+     * 微动链点亮前的车况复判要用到**车速**，但 [gate] 第一行对 `unlock` 直接 Pass，
+     * 微动链自己拿不到这个判据；而 [engineOffCloud] 是 `!engine_on` ——
      * 纯电行驶时 `engine_on` 可能是 false（只有 `power_gear==3`），判不出在跑。
      * ⇒ 单独暴露一个新鲜车速读数，口径与 [gate] 内部完全一致（同一个 briefJson / FRESH_MS）。
      *
@@ -1925,6 +1997,14 @@ object CarStateGate {
         if (System.currentTimeMillis() - engineOffAt > ENGINE_MEMO_MS) return null
         return engineOff
     }
+
+    /* ★★ 3.26.130（微动回归版）：微动链（[MicroRemoteGate]）的熄火前置判据沿用 98 版的
+       两个入口名，供调用点保持可读。3.26.99 起云端与蓝牙已共用 `engineOff/engineOffAt`
+       这一份结论（两个 record 入口都写它，最后写入者生效），所以这里统一转给
+       [engineOffMemo]，不再维护两套互相打脸的副本。 */
+    fun engineOffBleMemo(): Boolean? = engineOffMemo()
+
+    fun engineOffCloudMemo(): Boolean? = engineOffMemo()
 
     /**
      * ★ 3.23.5：车况**最后一次真刷新**的时刻（brief 或熄火记忆，取较新的那个）。
@@ -2042,6 +2122,7 @@ object CarStateGate {
              · 它拦的都是「人已经在车边、想解锁/开空调」的时刻 —— 误拦一次体感就是"点了没反应"。
            ⇒ 现在远程控制不再看车速。真正的安全边界仍在：
              · 锁车看车门/后备箱是否关好（上方门控）；
+             · 微动通道看 0x28 未启动 / 电源挡位 / 熄火记忆（MicroRemoteGate.stateBlockReason）；
              · 车机侧对行驶中的遥控本身也会拒绝（这是车自己的硬保护，App 拦不拦都改不了它）。 */
 
         // ② / ③ 「已达成跳过」**已按用户 2026-10-17 指令取消**：

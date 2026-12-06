@@ -312,8 +312,8 @@ object DiagExport {
      * 导出那一刻的**活对象状态**一次性摊平。
      *
      * 全部走现成只读出口 —— 与车内车外测试页（InCarTestActivity.buildSnapshot）同一套
-     * 读法，零新逻辑：InCarProbe（车内外判定/信标逐台）、CarStateGate（0x23）、
-     * CloudRoute（云端通道）、MediaBtProbe（媒体抑制）、
+     * 读法，零新逻辑：InCarProbe（车内外判定/信标逐台/磁力）、CarStateGate（0x23）、
+     * MicroRemoteGate（微动闸门）、CloudRoute（云端通道）、MediaBtProbe（媒体抑制）、
      * BleDirectSession.phase（直连状态）。每项独立 runCatching：坏一个不拖全包。
      */
     private fun snapshotText(ctx: Context): String {
@@ -343,6 +343,7 @@ object DiagExport {
             val ls = InCarProbe.beaconEvidenceLines()
             item("信标逐台证据", if (ls.isEmpty()) "（无信标在采样）" else ls.joinToString("\n"))
         }
+        runCatching { item("微动闸门", MicroRemoteGate.stateLine()) }
         runCatching {
             item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
                 "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
@@ -387,15 +388,16 @@ object DiagExport {
      *
      * ① **关键行索引**：含 失败/异常/超时/断开/未回执 的行单独拎出来（最近 80 条）
      *    —— 大多数问题到这里就能定位；
-     * ② **按主题分段**：一行按关键词归入第一个命中的主题（控车动作/车内外判定/
+     * ② **按主题分段**：一行按关键词归入第一个命中的主题（控车动作/微动/车内外判定/
      *    蓝牙直连/云端账号/保活守护），段内保持时间序，每段最多 500 行（超出截断注明）。
      *    完整混流流水原样保留在第五节，分错不丢信息。
      */
     private val LOG_SECTIONS: List<Pair<String, List<String>>> = listOf(
         "控车动作（锁车/解锁/熄火/上电/空调/关窗…）" to
             listOf("锁车", "解锁", "熄火", "上电", "关窗", "后备箱", "空调", "寻车", "鸣笛", "闪灯"),
-        "车内外判定（信标/靠近/远离/标定）" to
-            listOf("信标", "靠近", "远离", "车内", "车外", "标定", "口袋", "增强", "示波器", "判定"),
+        "微动" to listOf("微动"),
+        "车内外判定（信标/磁力/靠近/远离/标定）" to
+            listOf("信标", "靠近", "远离", "磁力", "车内", "车外", "标定", "口袋", "增强", "示波器", "判定"),
         "蓝牙直连（连接/断开/认证/写帧）" to
             listOf("直连", "GATT", "连接", "断开", "认证", "发现服务", "MTU", "写帧", "读探针", "status"),
         "云端·账号·车况（扫码/登录/车况查询）" to
@@ -656,6 +658,35 @@ object DiagExport {
             if (lines.isNotEmpty()) {
                 sb.appendLine()
                 lines.forEach { sb.appendLine(it) }
+            }
+        }
+        sb.appendLine()
+        /* ★★★ 3.26.122（工单「左前门开着走远，App 没提示也没锁」）：
+           **门态数据源（标定）** —— 门控/布防到底有没有原料。
+
+           以前诊断包只有「被动帧台账」，能看到车机推了哪些帧，但看不到
+           「后备箱位标定过没有」。而这台车后备箱位不在协议固定字段里，
+           未标定 = 这一维不存在（锁车不拦、布防不等）。
+           结果每次都要反问用户「标定页量过没」，一份包答不了。 */
+        sb.appendLine("【门态数据源（标定）】（门控/布防有没有原料）")
+        runCatching {
+            val mask = CabinCalib.doorAllMask()
+            row("四门位图掩码",
+                if (mask == 0) "未标定（按低 4 位 bit0~3 = 四门）" else "0x%02X（本车标定值）".format(mask),
+                "0x23 第 5 字节（i4）/ 0x28 的 mCarDoorState 按这个掩码数「几扇门开着」。未标定用协议默认的低 4 位。")
+            val cal = CabinCalib.trunkCalibText()
+            if (cal.isNotEmpty()) {
+                val at = CabinCalib.trunkAt()
+                val whenTxt = if (at > 0L)
+                    SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(at))
+                else "时间未知"
+                row("后备箱位（蓝牙）", "已标定：$cal（$whenTxt）",
+                    "0x23/0x32/0x36 里这一位 = 后备箱开合。标定过才参与锁车门控与布防等待。")
+            } else {
+                row("后备箱位（蓝牙）",
+                    "未标定 → 这一维没有数据源",
+                    "蓝牙帧里后备箱位不是协议固定字段，必须在标定页用「开箱前后逐位差分」量出来。" +
+                        "未标定 = 锁车不因后备箱拦、布防也不等后备箱；此时只剩云端 trunkLid 一路（车机离线就没有）。")
             }
         }
         sb.appendLine()

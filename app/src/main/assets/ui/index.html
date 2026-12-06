@@ -831,9 +831,15 @@
                  连接格的问号留在「已直连」右侧（点开仍是状态解释），不单独占一行。 -->
           <div class="scope-live-item"><span class="scope-live-hd"><span class="scope-live-v" id="scopeConn">--</span><span class="qmark" id="qConn">?</span></span></div>
 
-          <!-- ★★★ 3.23.24（用户 2026-11-13）：「单纯显示蓝牙信号值，单独显示，还是以前那种」
-               ⇒ 单行居中：数值 16px + 单位 11px，值+单位用 .sig-v-wrap 包成一行。
-               （3.26.99：磁力两行网格那套随磁力功能删除。） -->
+          <!-- ★★★ 3.23.24（用户 2026-11-13）：「使用磁力的时候，信号只显示这里数值没有左对齐，
+               数值和单位之间空出来一点，然后单位也左对齐。当用户没有选择磁力的时候，
+               跟之前的版本单纯显示蓝牙信号值一模一样，单独显示，还是以前那种」
+               ⇒ 两种形态彻底分开，不是一套排版硬改字号：
+                 · 磁力关：**旧版原样**——「信号」在上、`-50 dBm` 在下，整格居中，16px；
+                 · 磁力开：3 列 × 2 行的网格（标签 / 数值 / 单位），两行共享列宽
+                   ⇒ 数值左对齐、单位左对齐、数值与单位之间留 5px。
+                 值+单位用 .sig-v-wrap 包着：磁力关时它是一行（值 大 + 单位 小），
+                 磁力开时 `display:contents` 炸开，六件直接参与网格对齐。 -->
           <div class="scope-live-item" id="scopeSigCell">
             <span class="sig-v-wrap"><span class="sig-v accent" id="scopeRssi">--</span><span class="sig-u" id="scopeRssiU">dBm</span></span>
           </div>
@@ -936,10 +942,10 @@
 
               <div class="hint">进入阈值 = 自动解锁的信号门槛（默认 -70）；离开阈值 = 自动锁车的门槛（默认 -80，比进入低 10dB 防抖）。也可直接在波形上长按<B>绿线 / 橙线</B>拖动设定。</div>
 
-              <!-- ★★★ 3.23.13（用户 2026-11-13）：「阈值标定这个玩意现在有什么用？
+              <!-- ★★★ 3.23.13（用户 2026-11-13）：「磁力阈值标定这个玩意现在有什么用？
                    你为什么要在我的信号调节栏放个这玩意儿？」
                    ⇒ 这块「阈值标定」（在解锁位置采样 / 在锁车位置采样 / 应用建议 / 清除记录）
-                     **整块删除**。它是无线路由式的 RSSI 两点采样标定；
+                     **整块删除**。它跟磁力没有一点关系，是无线路由式的 RSSI 两点采样标定；
                      阈值本身上面两个输入框能直接填、也能在波形上拖线，多这一套只是占屏。
                    ⇒ 3.23.50 起后端 RssiCalib.kt 与 WebBridge 的 calib* 方法也已一并删除。 -->
 
@@ -1077,6 +1083,68 @@
                `inpBgWifi` / `inpBgSched` 仍留作**数据载体**（hidden）：loadConfig 回填、
                change → saveConfig 两条老路一字不改，只是不再让人对着输入框打字。 -->
 
+          <!-- ★★★ 3.20.93（用户：「这几个不应该都是按钮吗？不应该让用户自定义」）：
+               微动/后备箱按压解锁只给**一个开关**，数字项不常驻。
+               ★★★ 3.24.91（用户 2026-11-22「微动 0x3d 删 没用了 / 信号必须＞-85」）：
+               判定换成「车机主动掐链 + 掐链前收到微动事件」，门槛写死 -85dBm，
+               所以下面的说明整段重写 —— 旧文案「车已上锁 + 成对推两条 0x3D」已经不存在了。 -->
+          <div class="bgstop">
+
+            <div class="bgstop-t">微动解锁</div>
+
+            <div class="kv switch-row"><span class="kv-k">按门把手 / 后备箱微动自动解锁</span>
+
+              <span class="switch" id="swMicroUnlock"><i></i></span>
+              <span class="qmark" id="qMicroUnlock">?</span></div>
+
+            <!-- ★★★ 3.26.32（用户「方案只保留 0x10 和 0x28，其余删除，前端显示也删除」）：
+                 只留两个方案。原来那个「③ 官方 12B 应答」整条删掉。
+                 ★★★ 3.26.40（用户 2026-11-24）：默认方案一；切到方案②时弹警示二次确认
+                 （风险只在方案②）。说明角标试过一版（qMicroMode），.fld 布局下渲染成
+                 孤立椭圆，用户定案直接删除——方案说明只保留弹层与警示文案。
+                 ★ 3.26.56：方案②恢复「0x10 主动」（自造明文帧实验作废回退）。 -->
+            <div class="fld"><span>微动方案</span>
+              <div class="opt-row" id="optMicroMode">
+                <label class="opt on"><input type="radio" name="microMode" value="1" checked>① 0x28 被动</label>
+                <label class="opt"><input type="radio" name="microMode" value="2">② 0x10 主动</label>
+              </div>
+            </div>
+
+            <!-- ★★★ 3.26.32：这台车被判定「不支持 0x10」时在这里出红字（Linux 端写 micro.turnUnsupported） -->
+            <div id="microTurnBad" style="display:none;color:#FF5A5A;font-size:12px;
+                 line-height:1.5;padding:6px 0 2px;font-weight:bold"></div>
+
+            <!-- ★★★ 3.26.63（用户「微动功能再做个两个单选框 云端发送 蓝牙发送 默认蓝牙
+                 选哪个就直接用哪个」）：解锁指令的发送通道二选一，只选发送、判定照旧。
+                 默认蓝牙（原行为）；选云端 = 微动确认后按方向直接走云端指令，蓝牙一帧不发
+                 —— 避免蓝牙断连/写帧慢时用户站在车边罚站。 -->
+            <div class="fld"><span>发送通道</span>
+              <div class="opt-row" id="optMicroChannel">
+                <label class="opt on"><input type="radio" name="microChannel" value="1" checked>蓝牙发送</label>
+                <label class="opt"><input type="radio" name="microChannel" value="2">云端发送</label>
+              </div>
+            </div>
+
+            <!-- ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
+                 微动直锁成功后是否补发关车窗 —— 用户可选，默认开（保持 3.26.31 行为） -->
+            <div class="kv switch-row"><span class="kv-k">微动锁车后自动关车窗</span>
+
+              <span class="switch" id="swMicroWinClose"><i></i></span>
+              <span class="qmark" id="qMicroWinClose">?</span></div>
+
+            <div class="kv">
+
+              <span class="kv-k">微动信号门槛</span>
+
+              <input class="tune-input" id="inMicroRssiMin" type="number" inputmode="numeric"
+                     min="-95" max="-40" step="1" value="-55">
+              <span class="unit" style="display:inline-flex;align-items:center">dBm
+                <span class="qmark" id="qMicroRssi">?</span></span>
+
+            </div>
+
+          </div>
+
           <!-- ★★★ 3.21.24（用户 2026-11-04）：「这些锁车和解锁的选项应该放在锁车和上锁的页面里面，
                不应该出现在调节示波器里面」。
                解锁方向的可调参数从「波形调整」搬到这里 —— 数据源仍是同一份 TUNE_ITEMS，
@@ -1111,11 +1179,11 @@
                  · 发什么（上电 0x02 / 开空调 0x03）和走哪条（蓝牙车况 / 云端车况）
                    完全用下面那两行，不另立一套配置。 -->
           <!-- ★★★ 3.26.48（用户 2026-11-24「下面是自动上电，然后是三个选项：
-               拉门上电 解锁上电 刹车上电」）：上电三开关独立成组。
+               拉门上电 解锁上电 刹车上电」）：上电三开关独立成组、与微动隔开。
                · 拉门/解锁仍是**二选一**（互斥由原生 setUnlockStart / setDoorStart 保证），
                  共用「拉门后发送 / 判据来源」两行配置；
                · 刹车上电是**第三条独立触发**（老钥匙熄火踩刹车 → 上电），
-                 与前两颗可并存、不共享配置（闸门在 BrakeStart.onBrakePressed）。
+                 与前两颗可并存、不共享配置（闸门在 MicroRemoteGate.onBrakePressed）。
                ★ 3.26.49（用户「三个上电统一云端上电」）：三颗开关的上电动作
                  全部走云端通道（判据不变：拉门沿 / 解锁后延时 / 熄火踩刹车沿）。 -->
           <div class="sec-inline" style="margin-top:14px">自动上电</div>
@@ -1175,7 +1243,7 @@
                （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
 
           <div class="hint" id="doorStartHint" data-keep style="display:none">
-            解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
+            只认 App 内解锁（手动点解锁或走近自动解锁）后拉主驾门；解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
           </div>
 
           </div>
@@ -1394,9 +1462,9 @@
       <div id="bleTabMisc" style="display:none">
 
         <!-- ★★★ 3.23.18（用户 2026-11-13）：「你看这个媒体抑制和 WiFi 界面的标签是不是重叠的？
-             我上次让你改，你为什么不改？」
+             我上次让你改，你为什么不改？」+「我有没有说把磁力相关的设置全放到磁力里面，
              你留个这干什么吃的吗？」
-             ⇒ 3.23.11 删旧块时多留了一层**没有标题的空 .card**，把「车机蓝牙/媒体抑制」
+             ⇒ 3.23.11 删磁力块时多留了一层**没有标题的空 .card**，把「车机蓝牙/媒体抑制」
                和「WiFi 停采」套进了同一个外框 —— 两个标题挤在一起、边框重叠，
                那层空壳就是用户说的「留个这干什么吃的」。现在拆成两张平级卡。 -->
         <!-- ★★★ 3.22.16（用户 2026-11-11）：「别再区分了 取消所有相关的区分 包括界面 用户以前的配置
@@ -1474,17 +1542,17 @@
 
         <!-- ═══════════════════════════════════════════════════════════════════
              ★★★ 3.23.10（用户 2026-11-13）：
-               「判断车内外标签整体移动到抑制标签 默认关闭 自学习稳态
+               「磁力判断车内外标签整体移动到抑制标签 默认关闭 磁力自学习稳态
                 没信号且没有抑制实时学习车外 拉门进入3秒学习车内 动态学习 不使用历史数值
                 不再开放自定义 通过瞬间变化 大于或小于30 判断车内外 不再显示专业数据」
-               「临时下车和信标做到媒体抑制下方 临时下车开启自定义 默认1000 取消累计值显示
+               「临时下车和信标做到媒体抑制下方 临时下车开启磁力自定义 默认1000 取消累计值显示
                 信标开启多信标功能 可单独选车内和车外 每一个信标信号值自定义 每个都可选抑制或增强」
              ═══════════════════════════════════════════════════════════════════ -->
 
         <!-- ★★★ 3.23.11（用户 2026-11-13）：
              ·「临时下车 文字说明，你做成角标 放到自动锁车里面 自定义内容压缩 它只能占用一行
                 不显示瞬间值」⇒ 临时下车卡整体搬到「离开锁车」页（#bleTabFar），
-                说明压成角标，参数压成一行，瞬时值行删除；
+                说明压成角标，参数压成一行，瞬时磁力行删除；
              ·「把信标单独拎出来做一个标签栏 放在抑制标签栏后边」⇒ 信标卡整体搬到 #bleTabBcn；
              ·「把抑制标签最下面的显示取消」⇒ 原「现在」（#bgSigLine）整卡删除 ——
                 抑制状态在示波器顶部「连接」那一格已经写着（stopReason 角标）。 -->
@@ -1517,7 +1585,7 @@
             <span class="unit">分</span>
           </div>
 
-          <!-- ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏和自定义音效」。
+          <!-- ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
                通知与音效互相独立：通知管"看得见"，音效管"听得见"，各有一个开关/入口。 -->
           <div class="kv switch-row"><span class="kv-k">通知栏提醒</span>
             <span class="switch on" id="swTempNotify"><i></i></span></div>
@@ -1720,7 +1788,7 @@
 
           <div class="en-bars" id="enTrend"><span class="empty">正在查询…</span></div>
 
-          <div class="hint" id="enHint" data-keep="1">进本页时自动查询（<b>扫码授权即可，本机不需要账户</b>）</div>
+          <div class="hint" id="enHint" data-keep="1">进本页时自动查询（<b>账户登录即可；账户没有权限时用主账户扫码授权</b>）</div>
 
         </div>
 
@@ -1746,65 +1814,20 @@
 
       <div class="card">
 
-        <div class="sec-inline">钥匙授权<span class="chan-tag" id="tagKeyAuth">扫码即用</span></div>
+        <div class="sec-inline">账户登录<span class="chan-tag" id="tagKeyAuth">未登录</span></div>
 
+        <!-- ★★★ 3.26.133（用户 2026-12-06）：「账户界面不应该优先显示登录吗？旁边留一个扫码登录就行了。」
+             账户登录是主通道（账户线云端正常）；扫码只是账户没有蓝牙权限时的备用入口，
+             不再是和账户平级的另一张卡。蓝牙钥匙状态并进本卡下半段，不再单独拆一块。 -->
         <div class="hint" style="margin-bottom:8px">
-
-          用「比亚迪官方 App」扫一次码即完成授权，不需要账号密码 —— 蓝牙控车钥匙直接到手，
-
-          云端车况与云端控车同时打通。
-
+          云端全部走<b>账户登录</b>：登录后车况、云端控车、蓝牙钥匙、每日签到都用这个账户，<b>不需要扫码</b>。
+          <br>只有这个账户对这台车<b>没有蓝牙钥匙权限</b>（不是车主 / 未被授权）时，才需要用<b>主账户（车主）</b>扫码授权 —— 点右下角「扫码登录」。
         </div>
-
-        <div class="kv"><span class="kv-k">本机钥匙</span><span class="kv-v" id="bleKeyReady">--</span></div>
-
-        <!-- ★ 3.23.63（用户「覆盖安装的新老用户到底怎么区分」）：
-             把判据直接摊在界面上，别再让用户猜。值来自原生 keyFamily（SP 持久化，
-             覆盖安装不丢）：DK 新钥匙 / 老钥匙 / 未授权（还没扫过码）。 -->
-        <div class="kv"><span class="kv-k">钥匙类型</span><span class="kv-v" id="kvKeyFamily" style="margin-left:auto">--</span><span class="qmark" id="qKeyFamily">?</span></div>
-
-        <div class="kv"><span class="kv-k">当前车机</span><span class="kv-v" id="carBound">未绑定</span></div>
-
-        <!-- ★ 3.21.80（用户「把扫码按钮和解除授权放一排 长度比例2:1」）：
-             移除授权从授权弹窗挪到这里与扫码并排（2:1），红钮仍带二次确认弹窗。 -->
-        <div class="ble-actions" style="margin-top:10px;display:flex;gap:8px;align-items:stretch">
-
-          <button class="btn btn-primary" id="btnKeySync" style="flex:2;min-width:0">🔑 扫码授权钥匙</button>
-
-          <button class="btn btn-danger" id="btnWqRemove" style="flex:1;min-width:0;padding-left:4px;padding-right:4px">移除授权</button>
-
-        </div>
-
-        <!-- ★★★ 3.24.36（用户）：纯云端指令总开关 —— 默认关。开启后所有控车指令（含自动功能）
-             全部走云端下发，一个蓝牙帧都不发。单独的自动解锁/锁车纯云端开关在
-             「蓝牙 → 走近解锁 / 离开锁车」页里。 -->
-        <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">纯云端指令</span>
-
-            <span class="switch" id="swPureCloud"><i></i></span></div>
-
-        <div class="hint" id="pureCloudHint">
-          <b>开</b> = 所有控车指令全部走云端（含走近解锁、离开锁车、拉门上电等自动功能），不再尝试蓝牙直连。默认关。
-
-        </div>
-
-        <!-- ★★★ 3.15.110（用户要求「登录界面隐藏所有关于账户的登录入口」）：
-
-             比亚迪账号/密码/控制 PIN/保存按钮/四步登录/云直连状态全部收进下面的隐藏容器 ——
-
-             代码整段保留（登录直连是扫码打不开时的备援取钥匙通道，删码不如藏码）；
-
-             需要恢复显示时，删掉 acctLoginBox 上的 hidden 属性即可。 -->
-
-        <div id="acctLoginBox" hidden>
 
         <div class="kv" id="cfgCloud"><span class="kv-k">比亚迪云</span><span class="kv-v">--</span></div>
         <div class="kv" id="cfgQueue"><span class="kv-k">控车队列</span><span class="kv-v">--</span></div>
 
         <label class="fld"><span>比亚迪账号</span><input id="cfUser" placeholder="手机号 / 邮箱" autocomplete="off"></label>
-
-        <!-- ★★★ 3.15.34（用户 2026-10-10）：「比亚迪登录密码也增加小眼睛」。
-
-             密码看不见 ⇒ 输错也无从发现。复用 3.14.184 给控制 PIN 做的那套 .pinbox/.pin-eye。 -->
 
         <label class="fld"><span>比亚迪密码</span>
 
@@ -1818,18 +1841,6 @@
 
         </label>
 
-        <!-- ★★★ 3.14.184（2026-10-08 查证「官方同 PIN 能过、我们回 code=16」）：
-
-             ① 去掉 `inputmode="numeric"` —— 部分国产输入法在该提示下会**强制数字键盘并过滤非数字**，
-
-                用户的 PIN 若含字母就直接输不进去/被吞；
-
-             ② 加「显示/隐藏」眼睛：PIN 是密码框，用户看不到自己输了什么、输错也无从发现。
-
-                （全角数字这类"看着一样、md5 不同"的输入，只有让他自己看一眼才能立刻发现。）
-
-             ⚠ 用 div/i 而不是 span：`.fld span` 有固定 80px 宽，会把这个小控件撑坏。 -->
-
         <label class="fld"><span>控制 PIN</span>
 
           <div class="pinbox">
@@ -1842,67 +1853,74 @@
 
         </label>
 
-        <!-- ★ 3.14.72：车辆 VIN 输入框**整体删除** —— 登录后云端随「车辆列表」自动下发，
-
-             不该让用户去抄 17 位车架号。VIN 由 BydLocal 在首次云会话时自动取回并加密落盘。 -->
-
-
-        <!-- ★★★ 3.15.31（用户 2026-10-10）：「取消登录这个按钮。保存账户并测试这个按钮
-
-             点完确认登录完成之后，把它显示成退出登录不就好了吗？」
-
-             ⇒ 只留**一颗** #btnSaveCfg，文案/职责由 JS 按登录态切换（见 app.js setAcctBtn）：
-
-                未登录 = 「保存账户并测试」；已登录 = 「退出登录」。并排的 #btnLogout 已删除。
-
-             （退出态走原生 logoutAccount：只清账号凭据，**蓝牙钥匙保留**，退出后照样蓝牙控车。
-
-              3.15.14 起的"退出账户"按钮、3.15.28 的两按钮布局，均随本次单按钮化一并作废。） -->
-
-        <!-- ★★★ 2026-10-12（用户要求）：登录时是否**自动获取蓝牙钥匙**。
-
-             默认勾选 ⇒ 与旧版一致（登录后自动取钥匙，四步全绿）；
-
-             取消勾选 ⇒ 只登录账户（前三步），蓝牙钥匙改到「蓝牙」页点「扫码授权钥匙」获取。
-
-             勾选态随 saveConfig 落盘（原生 login_get_ble_key），登录流程第④步据此决定是否取钥匙。 -->
-
         <label class="hint" style="display:flex;align-items:center;gap:8px;margin:8px 0;cursor:pointer">
 
           <input type="checkbox" id="cfGetKey" checked style="width:auto;flex:none;margin:0">
 
-          <span>登录时获取蓝牙钥匙（不勾选则只登录账户，钥匙用「扫码授权钥匙」获取）</span>
+          <span>登录时自动获取蓝牙钥匙（账户没有这台车权限时会提示用主账户扫码）</span>
 
         </label>
 
-        <div class="cfg-actions">
+        <div class="cfg-actions" style="display:flex;gap:8px;align-items:stretch">
 
-          <button class="btn btn-primary" id="btnSaveCfg">保存账户并测试</button>
+          <button class="btn btn-primary" id="btnSaveCfg" style="flex:2;min-width:0">保存账户并测试</button>
+
+          <button class="btn btn-ghost" id="btnKeySync" style="flex:1;min-width:0">扫码登录</button>
 
         </div>
 
         <div class="hint" id="cfgHint" data-keep="1"></div>
 
-        <!-- ★★★ 2026-10-11（用户规格）：点「登录」后四步逐条点亮 —— 用户能看见登录走到哪一步：
-
-             ① 登录（账号/密码/控制密码）② 账户身份（主账户/授权账户）③ 车辆 VIN ④ 蓝牙钥匙。
-
-             四步全绿后，上面的按钮才从「保存账户并测试」变成「退出登录」。 -->
-
         <div id="loginSteps" data-keep-tree style="display:none;margin-top:6px"></div>
 
-        <!-- ★★★ 3.14.177（用户 2026-10-08：「诊断 车况获取不到点他 这个按钮取消，
+        <div class="sec-inline" style="margin-top:14px">本机蓝牙钥匙<span class="chan-tag ghost" id="tagKeySrc">--</span></div>
 
-             相关代码已删除。」）：整块诊断按钮 + 结果回填逻辑**全部删除**。
+        <div class="kv"><span class="kv-k">本机钥匙</span><span class="kv-v" id="bleKeyReady">--</span></div>
 
-             ★ 3.21.76 起失效的旧说法：这里原本写「车况取不到已由『日志自动上传』覆盖」——
-             那条链路已经整条停掉（日志只存内存、不上传）。现在用户遇到问题，
-             走设置页「导出诊断包」，自己把包发出来。 -->
+        <div class="kv"><span class="kv-k">钥匙类型</span><span class="kv-v" id="kvKeyFamily" style="margin-left:auto">--</span><span class="qmark" id="qKeyFamily">?</span></div>
 
+        <div class="kv"><span class="kv-k">当前车机</span><span class="kv-v" id="carBound">未绑定</span></div>
+
+        <div class="ble-actions" style="margin-top:10px;display:flex;gap:8px;align-items:stretch">
+
+          <button class="btn btn-ghost" id="btnKeyFetch" style="flex:2;min-width:0">获取蓝牙钥匙</button>
+
+          <button class="btn btn-danger" id="btnWqRemove" style="flex:1;min-width:0;padding-left:4px;padding-right:4px">移除授权</button>
+
+        </div>
+
+        <div class="hint" id="keyAuthHint" data-keep="1" style="margin-top:6px"></div>
+
+        <div class="kv switch-row" style="margin-top:10px"><span class="kv-k">纯云端指令</span><span class="switch" id="swPureCloud"><i></i></span></div>
+
+        <div class="hint" id="pureCloudHint">
+          <b>开</b> = 所有控车指令全部走云端（含走近解锁、离开锁车、拉门上电等自动功能），不再尝试蓝牙直连。默认关。
         </div>
 
       </div>
 
+
+
+
+      <!-- ★★★ 3.26.133（用户 2026-12-06）：「把自动签到我们之前做没做完的自动签到的也放进去」：
+           签到接口走 app 域信封（与手表扫码同一套报文），凭据用**账户登录的 encryToken / signToken**，
+           VIN 用账户登录后云端下发的那个 —— 不需要再扫码一次。
+           每天第一次心跳自动签一次（默认开），也可以手动「立即签到」。 -->
+      <div class="card">
+
+        <div class="sec-inline">每日签到<span class="chan-tag ghost" id="signTag">--</span></div>
+
+        <div class="kv"><span class="kv-k">可用积分</span><span class="kv-v" id="signPoints">--</span></div>
+
+        <div class="kv"><span class="kv-k">今日签到</span><span class="kv-v" id="signToday">--</span></div>
+
+        <div class="kv switch-row"><span class="kv-k">每日自动签到</span><span class="switch" id="swSignAuto"><i></i></span></div>
+
+        <div class="hint" id="signHint">登录账户后，每天第一次心跳自动签到一次；也可以手动点「立即签到」。</div>
+
+        <div class="cfg-actions"><button class="btn btn-primary" id="btnSignNow">立即签到</button></div>
+
+      </div>
 
 
 
@@ -2543,7 +2561,7 @@
 
     <div class="wq-steps" id="wqSteps">
 
-      <div class="wq-step"><i>1</i><span>手机上打开 <b>比亚迪官方 App</b></span></div>
+      <div class="wq-step"><i>1</i><span>手机上打开 <b>比亚迪官方 App</b>（必须是<b>主账户 / 车主</b>登录）</span></div>
 
       <div class="wq-step"><i>2</i><span>用「扫一扫」扫上面这张码</span></div>
 
@@ -2574,6 +2592,48 @@
 
   </div>
 
+</div>
+
+<!-- ★★★ 3.26.00（用户 2026-11-23）：微动解锁 **默认关**，开启必须走两道确认。
+     为什么两道：这一条链会真的往车上发遥控指令（点亮通道那一下是方向码），
+     车会「嘀」一声。一道确认用户是"点过去"的，两道才能让人真读一遍代价。
+     为什么措辞这么重：3.24.93~3.25.09 这一段发出去的包，微动行为和界面提示对不上，
+     现场已经出过「行驶中弹遥控驾驶暂停使用」和「车自己响一声」。这个功能必须被当成
+     一个需要明确知情的车控动作，而不是一个顺手打开的开关。 -->
+<div class="sheet" id="sheetMicroWarn1" hidden>
+  <div class="sheet-card" style="max-height:92vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 开启前请先读完（1/2）</div>
+    <div class="sheet-sub" id="mw1Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMw1Cancel">取消</button>
+      <button class="btn btn-danger" id="btnMw1Ok">我已读完，继续</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet" id="sheetMicroWarn2" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 最后确认（2/2）</div>
+    <div class="sheet-sub" id="mw2Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMw2Cancel">取消</button>
+      <button class="btn btn-danger" id="btnMw2Ok">确认开启微动解锁</button>
+    </div>
+  </div>
+</div>
+
+<!-- ★★★ 3.26.40（用户 2026-11-24）：切到方案②（0x10 主动）时弹警示二次确认 ——
+     「熄火态可能触发车辆报警」这个风险只存在于方案②，方案①不弹。取消 = 留在方案①。
+     ★ 3.26.56：方案②恢复 0x10 口径。 -->
+<div class="sheet" id="sheetMicroModeWarn" hidden>
+  <div class="sheet-card" style="max-height:88vh;overflow-y:auto">
+    <div class="sheet-title">⚠️ 切到方案② 0x10 主动前请确认</div>
+    <div class="sheet-sub" id="mm2Body" style="min-height:0;white-space:pre-line"></div>
+    <div class="sheet-actions">
+      <button class="btn btn-ghost" id="btnMm2Cancel">取消，留在方案①</button>
+      <button class="btn btn-danger" id="btnMm2Ok">确认用方案②</button>
+    </div>
+  </div>
 </div>
 
 <!-- ★★★ 3.21.79：通用确认弹窗（WebChromeClient 是空实现，window.confirm 在部分 ROM 上不弹 ——

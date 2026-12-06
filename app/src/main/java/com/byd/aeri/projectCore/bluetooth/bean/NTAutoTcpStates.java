@@ -11,10 +11,10 @@ package com.byd.aeri.projectCore.bluetooth.bean;
  * <pre>
  *   p[1]  电源档位        p[2]  新能源启动态      p[3]  燃油启动态
  *   p[4]  车门位          p[5]  tcpMode          p[6]  tcpState
- *   p[11] 档位            p[14] 小开关状态（smallSwitchState）
+ *   p[11] 档位            p[14] 微动开关（smallSwitchState）
  * </pre>
  *
- * <p>⚠ 0x28 里**没有锁位**。锁位仍归 0x3D / 0x32 / {@code CarStateGate.lockedMemo}，
+ * <p>⚠ 0x28 里**没有锁位**。锁位仍归 0x3D / 0x32 / {@code MicroSwitchGate.lockedMemo}，
  * 别在这里找。
  */
 public class NTAutoTcpStates {
@@ -42,7 +42,7 @@ public class NTAutoTcpStates {
             + " 新能源启动=" + (mNewEnergyAutoStartState & 0xFF)
             + " 燃油启动=" + (mOilAutoStartState & 0xFF)
             + " 门=" + h(mCarDoorState)
-            + " smallSwitch=" + h(mSmallSwitchState)
+            + " 微动=" + h(mSmallSwitchState)
             + " tcp[mode=" + h(mTcpMode) + " state=" + h(mTcpState)
             + " type=" + h(mTcpType) + " pause=" + h(mTcpPauseReason)
             + " term=" + h(mTcpTerminatedReason) + "]"

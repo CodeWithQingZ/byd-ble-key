@@ -109,7 +109,7 @@ object PassiveFrameBook {
      * ★ 3.26.92：**最近 [ms] 毫秒内出现过**的类型。
      *
      * 标定页采基准时用它判断「本车常推的帧到齐没有」——
-     * 用 [types] 会把只在手动操作那一瞬间才推的类型也算进来，永远等不齐；
+     * 用 [types] 会把只在按微动 / 开后备箱那一瞬间才推的类型也算进来，永远等不齐；
      * 只看最近活跃的，才既保证基准完整、又不会被偶发帧卡住。
      */
     fun typesWithin(ms: Long, now: Long = System.currentTimeMillis()): IntArray {

@@ -552,9 +552,25 @@ object WatchQrService {
             dk, c.encryToken, c.signToken, keyNo,
             mac.ifEmpty { null }, vin.ifEmpty { null }, c.identifier, c.watchImei
         )
+        // ★★★ 3.26.134：学到车本身的钥匙类别（只升不降）——账户线/界面据此不再把 DK 车说成老钥匙。
+        if (fam.isNotEmpty()) CredentialManager.learnCarFamily(fam)
+        else if (dk.isNotEmpty()) CredentialManager.learnCarFamily("dk")
         // ★ 3.14.2：标记钥匙来源 = 本机扫码授权（界面「来源」一栏据此显示）。
         CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "扫码授权")
         if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd.trim())
+
+        // ★★★ 3.26.132：拿到真实 dk ⇒ **解除账户线此前写下的「强制 legacy」**。
+        //   账户取钥匙在「本机无扫码 dk」时会写 BLE_PROTO_MODE="legacy"；之后用户再来扫码，
+        //   本文件原本一个字都不碰它 ⇒ explicitlyLegacy() 第一优先级仍命中 legacy ⇒
+        //   DK 车被拉去走老钥匙握手（车机被 setBluetoothVersion(1) 带进 legacy 态，
+        //   2bd8 认证帧永久不回，只能再重扫）。现在扫码一旦落 dk，立刻把强制值清成 auto。
+        if (dk.isNotEmpty()) {
+            val mode = CredentialManager.get(CredentialManager.BLE_PROTO_MODE, "").trim()
+            if (mode.equals("legacy", ignoreCase = true)) {
+                CredentialManager.put(CredentialManager.BLE_PROTO_MODE, "")
+                AppLog.add("[扫码] ✓ 已解除账户线写下的「强制 legacy」协议开关（本机拿到真实 dk，按车端协议族走 DK 认证）")
+            }
+        }
 
         // ★★★ 3.16.18（用户 2026-10-16「老钥匙能不能直接复制 3.15.83 那条路」）：
         //   **扫码线也落 uid11** —— 这是老钥匙认证真正的命门。

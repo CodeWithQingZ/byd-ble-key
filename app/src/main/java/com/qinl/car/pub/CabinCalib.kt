@@ -4,16 +4,16 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * ★★★ 3.26.69：**车况标定**（本地学习，只存本机，不上传）。
+ * ★★★ 3.26.69：**车况标定 / 微动标定**（本地学习，只存本机，不上传）。
  *
  * ## 为什么要有它
  * 0x23 / 0x28 / 0x32 / 0x36 的位定义来自协议文档 + 三台车实测，但每台车的固件分支
  * （域控 / 非域控 / 老钥匙）可能不同。判据把 bit 号写死，一旦某台车不是这个位，
- * 现象就是「车内外永远判错」「锁态永远判错」，而日志里看不出来是映射错了。
+ * 现象就是「车内外永远判错」「微动永远抓不到」，而日志里看不出来是映射错了。
  * 标定把这台车自己的位量出来存下来，判据优先用标定值；没标定就保持原硬编码口径。
  *
  * ## 边界（必须说清，避免把标定当万能）
- * · 标定只能修正**映射**：哪个 bit 是刹车、哪个 bit 是主驾门、锁态取值是多少；
+ * · 标定只能修正**映射**：哪个 bit 是刹车、哪个 bit 是主驾门、微动按下值是多少；
  * · 标定不能创造**不存在的数据**：老钥匙链路没有锁态和车窗，标定一百遍也没有。
  */
 object CabinCalib {
@@ -24,6 +24,9 @@ object CabinCalib {
     private const val K_DOOR_MASK = "cabin.doorMask"
     private const val K_DOOR_ALL = "door.allMask"
     private const val K_CABIN_AT = "cabin.at"
+    private const val K_MICRO_VALUE = "micro.value"
+    private const val K_MICRO_SRC = "micro.src"
+    private const val K_MICRO_AT = "micro.at"
     private const val K_LOCK_LOCKED = "lock.lockedValue"
     private const val K_LOCK_UNLOCKED = "lock.unlockedValue"
     private const val K_LOCK_AT = "lock.at"
@@ -164,6 +167,37 @@ object CabinCalib {
     }
 
     // ══════════════════════════════════════════════════════════════════
+    // 微动标定
+    // ══════════════════════════════════════════════════════════════════
+
+    /** 标定出的「按下值」；-1 = 未标定（走官方 getSmallSwitchPressed）。 */
+    fun microValue(): Int = getI(K_MICRO_VALUE, -1)
+
+    /** 这个按下值是从哪条通道量出来的（人话，日志/界面用）。 */
+    fun microSrc(): String = getS(K_MICRO_SRC)
+
+    fun microAt(): Long = getL(K_MICRO_AT, 0L)
+
+    fun saveMicro(value: Int, src: String) {
+        if (value < 0) return
+        try {
+            sp?.edit()
+                ?.putInt(K_MICRO_VALUE, value)
+                ?.putString(K_MICRO_SRC, src)
+                ?.putLong(K_MICRO_AT, System.currentTimeMillis())
+                ?.apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun clearMicro() {
+        try {
+            sp?.edit()?.remove(K_MICRO_VALUE)?.remove(K_MICRO_SRC)?.remove(K_MICRO_AT)?.apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
     // 0x32 锁态标定
     // ══════════════════════════════════════════════════════════════════
 
@@ -241,6 +275,16 @@ object CabinCalib {
 
     fun trunkReady(): Boolean =
         trunkFrameType() != 0 && trunkByteIdx() >= 0 && trunkBit() != 0
+
+    /**
+     * ★ 3.26.122：诊断包用的一行标定描述（帧号 / 字节 / 位 / 打开值）。
+     * 未标定返回空串，调用方自己写「未标定」。
+     */
+    fun trunkCalibText(): String {
+        if (!trunkReady()) return ""
+        return "帧 0x%02X · 第 %d 字节 · bit 0x%02X · 打开值=%d".format(
+            trunkFrameType(), trunkByteIdx(), trunkBit(), trunkOpenValue())
+    }
 
     /**
      * 存「后备箱打开」时的帧位置。

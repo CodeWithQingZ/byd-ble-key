@@ -33,6 +33,7 @@ import java.util.concurrent.Executors
  * · 档位：0x32 p[10] / 0x36 p[2]（1P / 2R / 3N / 4D 是协议默认，不是每台车都一样）
  * · 上电：0x23 i1 的熄火值 / 上电值（默认 0=OFF 1=ACC 2=ON 3=START，判据 `>=2`）
  * · 车门、后备箱、刹车（车内外）、锁态 —— 前一版已有
+ * · 微动：明确不标（用户要求）
  * · 钥匙位 / 方向位域：语义未验证，标了也没有消费方，不做
  *
  * ## 用法
@@ -61,7 +62,9 @@ class SubTestActivity : Activity() {
         var door28 = -1
         var reason = -1
         var power = -1
+        /** ★ 3.26.109：0x32 第 7 字节原值（排障面板直接显示，不做语义映射）。 */
         var p7 = -1
+        var micro = -1
         var lock = -1
         var gear = -1
         var gear36 = -1
@@ -519,7 +522,7 @@ class SubTestActivity : Activity() {
                         live.power = pl[1].toInt() and 0xFF
                         live.door = pl[4].toInt() and 0xFF
                         live.reason = pl[6].toInt() and 0xFF
-                        live.p7 = pl[7].toInt() and 0xFF
+                        live.micro = pl[7].toInt() and 0xFF
                         live.at23 = ts
                         live.n23++
                         if (!ready) {
@@ -530,6 +533,7 @@ class SubTestActivity : Activity() {
                 }
                 0x32 -> {
                     if (pl.size > 2) live.lock = pl[2].toInt() and 0xFF
+                    if (pl.size > 7) live.p7 = pl[7].toInt() and 0xFF
                     if (pl.size > 10) live.gear = pl[10].toInt() and 0xFF
                     live.at32 = ts
                     live.n32++
@@ -550,7 +554,7 @@ class SubTestActivity : Activity() {
                 else -> {}
             }
             /* ★ 3.26.92：**不再只留三条**。
-               车机主动推的类型远不止 0x23/0x32/0x36（实测有 0x25、0x27 车身状态、
+               车机主动推的类型远不止 0x23/0x32/0x36（实测有 0x25 微动、0x27 车身状态、
                0x37 等），旧写法把它们全丢了，于是「后备箱在哪条帧哪一位」只能靠猜。
                现在只要收到就留最后一帧 —— 后备箱差分（diffAll）自动遍历全部类型 × 全部字节。
                上限 32 类 / 64 字节，约 2KB；不订阅任何东西，只是把已经在收的帧存下来。 */
@@ -1113,7 +1117,7 @@ class SubTestActivity : Activity() {
                 val dm = try { CabinCalib.doorAllMask().let { if (it != 0) it else 0x0F } } catch (_: Throwable) { 0x0F }
                 if ((d and dm) != 0) return Res(false, "还有车门开着，把四个门全关好再点。")
                 /* ★ 3.26.92：本车常推的帧到齐了没有 —— 基准缺一条，开后备箱后那条就永远比不了。
-                   只看最近 30 秒活跃的类型：偶发帧不算，
+                   只看最近 30 秒活跃的类型：只在按微动那一瞬间才推的偶发帧不算，
                    否则永远等不齐。少一条就提示再点一次（车全关着，重复采基准是安全的）。 */
                 val missing = try {
                     val active = PassiveFrameBook.typesWithin(30_000L)

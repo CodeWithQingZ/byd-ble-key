@@ -878,7 +878,7 @@ html[data-theme="light"] .tl2-val.now{background:rgba(0,0,0,.04);color:var(--mut
    不支持 @property 的旧 WebView 会忽略这行，最多退化成无过渡，不影响功能。 */
 @property --ble-sweep{syntax:'<angle>';inherits:true;initial-value:0deg}
 .ble-ring{
-  /* ★ 3.14.21 用户要求：环色**随信号强度变化**，由 JS 按 RSSI 注入这三个变量：
+  /* ★ 3.14.21 用户要求：环色**随信号强度变化**，由 JS 按 RSSI 写入这三个变量：
        -100(最弱/红) → -30(最强/绿)，色相 0→145 线性映射。
      这里给一组「满格绿」默认值兜底，避免变量未定义时渲染色块；
      未连上时不给 .on，仍是灰环。 */
@@ -1343,7 +1343,7 @@ html[data-theme="light"] .toast{background:rgba(255,255,255,.97)}
 }
 
 /* ── 3.14.40 蓝牙角标（用户：蓝牙连接时每个控制卡片右上角显示蓝牙角标）──
-   节点由 app.js 启动时注入（.grid4 .ctl 8 个按钮 + .ac-card 空调卡片），
+   节点由 app.js 启动时写入（.grid4 .ctl 8 个按钮 + .ac-card 空调卡片），
    显隐由 <body> 上的 .ble-on 驱动（renderBle 按 st.connected 切换）。
    · 平时 opacity:0 + 缩小到 0.6 —— 不占视觉，也不影响布局；
    · 蓝牙连上 → 一齐浮现（蓝底蓝牙符），断开 → 一齐熄灭；
@@ -3104,7 +3104,7 @@ html[data-theme="light"] .nav-slider {
 
 /* ★★★ 3.23.22（用户 2026-11-13）：「你看看输入框、角标、选择框，布局乱不乱？
    你就不能把他们统一对齐吗？一会一个在左，一会一个在右」
-   —— 上一版只给"被 JS 改造过"的行加了 .qrow，而「临时下车」这些
+   —— 上一版只给"被 JS 改造过"的行加了 .qrow，而 `磁力判据`「临时下车」这些
    **问号是手写在 HTML 里**的行没有 .qrow，仍是 `justify-content:space-between`
    ⇒ 三个元素被均分到行的三段：标签左、开关正中、问号右。这就是"一会左一会右"的现场。
    现在不再依赖任何类名，三条规则一次管死：
@@ -3158,6 +3158,21 @@ html[data-theme="light"] .nav-slider {
 }
 #scopeSigCell .sig-v.accent{color:var(--accent)}
 #scopeSigCell .sig-u{font-size:11px;font-weight:600;color:var(--sub);white-space:nowrap}
+/* 磁力关：磁力那两件根本不出现 */
+
+/* 磁力开：两行「数值 + 单位」共用列宽 ⇒ 数值左对齐、单位左对齐、中间留 5px */
+#scopeSigCell.has-mag{
+  display:grid;grid-template-columns:auto auto;
+  grid-template-rows:1fr 1fr;
+  gap:0;column-gap:5px;row-gap:2px;
+  align-items:center;justify-items:start;align-content:center;
+  justify-content:center;
+  padding:9px 6px;
+}
+#scopeSigCell.has-mag .sig-v-wrap{display:contents}
+#scopeSigCell.has-mag .sig-v{font-size:13px;text-align:left}
+#scopeSigCell.has-mag .sig-u{font-size:9.5px}
+
 /* ★★★ 3.23.15：容器的标题行接角标（口袋遮挡 / 锁车报警 / 各分节）——
    标题靠左、问号贴最右，跟其它行同一条竖线。 */
 .qhost{display:flex;align-items:center;justify-content:space-between;gap:6px}

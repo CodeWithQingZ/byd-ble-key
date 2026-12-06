@@ -21,9 +21,12 @@ import com.qinl.car.pub.byd.BydLocal
  *   · 锁车复核、关窗 283 等待全部抛 `NotConfigured`，一律走 catch 的 false 分支；
  *   · 检查更新直接 return。
  *
- * 用户 2026-11-12 定案：「账户登录这条线以后也不会走」——扫码是唯一入口。
- * 所以本文件不是"再加一层封装"，而是把散落的判据**收成一个**，
- * 以后任何地方要问"云端能用吗 / 走哪条"，只能问 [ready] 和 [label]。
+ * ★★★ 3.26.131（用户 2026-12-06）**优先级反转**：「把云端改成账户登录版本 ——
+ * 账户登录这边云端服务器是好的，手表（扫码）这边的服务器有问题」。
+ * 之前的「账户线以后也不会走」是 2026-11-12 的旧口径，作废。
+ * 现在：**有账户就走账户**（车况 / 云端控车 / 蓝牙钥匙都走账户直连），
+ * 扫码（watch 域）只在两处用：①账户对这台车没有蓝牙钥匙权限时的授权兜底；
+ * ②本机根本没有账户凭据的老扫码用户。判据仍是本文件的 [ready] / [label]。
  *
  * ## 铁律
  *
@@ -31,7 +34,7 @@ import com.qinl.car.pub.byd.BydLocal
  *    （有用户名没密码也返回 true，实际必失败）。要问就 `CloudRoute.ready()`。
  * 2. 扫码判据用 [WatchCloud.hasSession]（严格版：验 `sign_token` + `encry_token` 都在），
  *    **不用** `WatchQrService.hasSession()`（宽松版：key 非空即 true，会话作废也照样 true）。
- * 3. 通道优先级：有账号走账号（老用户兼容），否则走扫码。
+ * 3. 通道优先级：**有账户走账户**；没有账户才走扫码（见 3.26.131 说明）。
  */
 object CloudRoute {
 
@@ -66,10 +69,25 @@ object CloudRoute {
     /**
      * 拉一份车况。产出与 [BydLocal.toAppBrief] 同构，界面零改动。
      *
-     * @param force 仅账号线有意义（跳过 8 秒刷新地板）；扫码线忽略。
+     * @param force     仅账号线有意义（跳过 8 秒刷新地板）；扫码线忽略。
+     * @param minTimeMs 仅扫码线有意义（要求快照晚于该时刻，锁车复核用）。
+     *                  账号线需要「这一刻的真值」时请显式传 `force = true` —— 不要把
+     *                  minTimeMs 当 force 用：门控验证窗每 2 秒一轮，account 线若每轮都
+     *                  真触发就是 30 秒内十几次云端往返，必撞 code=224。
+     * @param pollMax   仅扫码线有意义（本次最多查几轮）；账号线由 BydLocal 内部节流决定。
+     *
+     * ★★★ 3.26.132：**车况一律走这里**。之前 `BleScanService` / `CarActionRunner` /
+     * `WebBridge` / `MicroRemoteGate` 共有 5 处直接 `WatchCloud.brief()` —— 账户登录
+     * 用户没有扫码会话，这些路径恒失败：后备箱门位空、锁车复核无云端、临时下车不豁免。
+     * 账户登录是现在的主线，这些地方必须按 CloudRoute 自选通道。
      */
-    suspend fun brief(force: Boolean = false): Map<String, Any?> =
-        if (hasAccount()) BydLocal.brief(force) else WatchCloud.brief()
+    suspend fun brief(
+        force: Boolean = false,
+        minTimeMs: Long = 0L,
+        pollMax: Int = 6,
+    ): Map<String, Any?> =
+        if (hasAccount()) BydLocal.brief(force)
+        else WatchCloud.brief(minTimeMs, pollMax)
 
     /** 下发一条云端指令。两条线的 `command` 签名一致（name + args）。 */
     suspend fun command(action: String, args: Map<String, String>): Map<String, Any?> =

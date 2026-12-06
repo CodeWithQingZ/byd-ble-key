@@ -10,7 +10,7 @@ import com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils
 import com.byd.aeri.projectCore.bluetooth.bean.RandomExchangeCmdResultResp
 import com.byd.ble.channel.CarConditionStatus
 import com.qinl.car.pub.CredentialManager
-import com.qinl.car.pub.SimHooks
+import com.qinl.car.pub.SimSignals
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -676,12 +676,12 @@ class BydBleSignClient private constructor(private val context: Context) {
         awaitAuth: Boolean = false,
     ): Result<String> {
         val tag = "[签名] cmd=0x%02x".format(cmdCode and 0xFF)
-        /* ★★★ sim 虚拟写帧（模拟器巡检专用，见 [SimHooks]）：自动解锁主链非 LIVE 时
+        /* ★★★ sim 虚拟写帧（模拟器巡检专用，见 [SimSignals]）：自动解锁主链非 LIVE 时
            走的就是本方法，模拟器上长连接起不来 ⇒ 必须在 ensureStarted 之前拦截伪造。 */
         run {
-            val fo = SimHooks.frameOk()
+            val fo = SimSignals.frameOk()
             if (fo != 0) {
-                val d = SimHooks.frameDelayMs()
+                val d = SimSignals.frameDelayMs()
                 if (d > 0) kotlinx.coroutines.delay(d)
                 com.qinl.car.pub.AppLog.add("$tag (sim) 模拟签名指令 → " + if (fo == 1) "成功" else "失败")
                 return if (fo == 1) Result.success("已发出（sim·不等回执）")

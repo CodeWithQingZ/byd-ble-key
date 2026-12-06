@@ -227,8 +227,12 @@ object WatchCloud {
         }.toString()
     }
 
-    /** 车况结果轮询：最多 6 轮 × 1.2s（官方同参；车把数推上云要 3~6 秒）。 */
-    private const val RT_POLL = 6
+    /** 车况结果轮询：最多 4 轮 × 1.2s（官方同参；车把数推上云要 3~6 秒）。
+     *  ★ 3.26.119 实测 12-04 全天 809 次成功：1 轮 49.4%、2 轮 47.0%、3 轮 1.6%、
+     *  4 轮 0.4%，累计 98.4%；5~6 轮零样本。6 → 4 不损失覆盖，但让「车机真离线」
+     *  的失败提前 2.4 秒结束（29 改为继续轮询后，离线车要走满窗口才报错）。
+     *  ⚠ pollMax 由调用方传入时以调用方为准（1.6s 超时那几处仍只取 1 次）。 */
+    private const val RT_POLL = 4
     private const val RT_GAP_MS = 1200L
 
     /* ★ 3.26.46（用户定案「每次拉云端数据都需要拉到及时的。不管是任何状态
@@ -261,12 +265,6 @@ object WatchCloud {
      * 但轮询启动本来就有延迟；给 3 轮足够覆盖「用户手比程序快」，再晚就是门本来就开着。
      */
     private const val FIRST_GRACE_POLLS = 3
-
-    /** 串号有效期（内存持有；过期后下次云控自动重新触发车况取新串号）。 */
-    private const val SERIAL_TTL_MS = 10 * 60 * 1000L
-
-    @Volatile private var lastSerial: String = ""
-    @Volatile private var lastSerialAt: Long = 0L
 
     /** applicationContext（WatchChan.init 要用）。扫码成功 / watchKeyRefresh / doStatusWatch 时 attach。 */
     @Volatile private var appCtx: Context? = null
@@ -435,7 +433,6 @@ object WatchCloud {
             }
         }.optString("requestSerial", "")
         if (serial.isEmpty()) throw WatchApiError("云端没回车况串号（requestSerial）")
-        rememberSerial(serial)
 
         /* ② 轮询：time==0/null = 车机还没把数推上来（等 1.2s 再问）
          *
@@ -457,6 +454,7 @@ object WatchCloud {
          */
         var data: JSONObject? = null
         var staleDropped = 0
+        var okTv = 0L
         for (i in 0 until maxPoll) {
             val r = netWrap("车况轮询") {
                 c.vehicleRealTimeResult(
@@ -482,16 +480,22 @@ object WatchCloud {
                         c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
                     }.optString("requestSerial", "")
                 } catch (_: Throwable) { "" }
-                if (s2.isNotEmpty()) { serial = s2; rememberSerial(s2) }
+                if (s2.isNotEmpty()) { serial = s2 }
                 if (i < maxPoll - 1) delay(RT_GAP_MS)
                 continue
             }
+            okTv = tv
             data = r; break
         }
         if (data == null) throw WatchApiError(
             if (staleDropped > 0) "车况全是陈旧快照（丢弃 $staleDropped 次，车机还没推新数据上来）"
             else "车况轮询超时（车机未上报，请稍后重试）"
         )
+
+        /* ★ 3.26.121：把「快照 time」与「本机收到它的时刻」的差记下来。
+           这个差 = 车机上报延迟 + 云端链路 + 两侧时钟偏差；积累几天就能把
+           BleScanService 里那个猜的 1 秒容差换成实测值。 */
+        ClockSkew.note(okTv, System.currentTimeMillis())
 
         // ③ 空调/座舱快照（对齐账户线 fetchHvac：realtime 不推空调，必须单独拉）。
         //    失败不阻断主体车况（hvac=null → 空调组显示「未上报」，不编数据）。
@@ -510,7 +514,7 @@ object WatchCloud {
             val k = it.next()
             raw[k] = data.opt(k)
         }
-        AppLog.add("[$TAG] 车况 OK：${raw.size} 字段 serial=${serial.take(8)}… hvac=${hvacMap?.size ?: 0} 字段")
+        AppLog.add("[$TAG] 车况 OK：${raw.size} 字段 serial=${serial.take(8)}… time=$okTv hvac=${hvacMap?.size ?: 0} 字段")
         com.qinl.car.pub.byd.BydLocal.toAppBrief(raw, hvacMap)
     }
 
@@ -1104,12 +1108,14 @@ object WatchCloud {
                 throw WatchApiError("授权记录里没有云控口令（passWord）—— 请重新扫码授权一次")
             }
 
-            // 串号：10 分钟内的复用；否则先触发一次车况拿新串号（官方同逻辑：
-            //   没有新鲜 vehicleRealTime 串号，remoteControl 会被云端拒）。
-            val serial = freshSerial()
-                ?: netWrap("车况触发") {
-                    c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
-                }.optString("requestSerial", "").also { rememberSerial(it) }
+            /* ★★★ 3.26.121（用户 2026-12-05）：**串号一次性，不许复用**。
+               旧实现把串号存 10 分钟，云控时优先复用 —— 复用的串号对应的是
+               「它被触发那一刻」的那份快照，云端早就不再有新变化推上来，
+               remoteControl 拿它下发等于拿旧状态去控车。
+               现在每次云控前都重新触发一次，取到结果就作废。 */
+            val serial = netWrap("车况触发") {
+                c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
+            }.optString("requestSerial", "")
             if (serial.isEmpty()) throw WatchApiError("拿不到车况串号（requestSerial），无法云控")
 
             // 唤醒车机（失败不阻断 —— 车可能醒着）
@@ -1202,17 +1208,39 @@ object WatchCloud {
     private fun unsupportedText(action: String): String =
         "「$action」没有对应的云端指令名，请反馈给开发者"
 
-    private fun freshSerial(): String? {
-        val s = lastSerial
-        if (s.isEmpty()) return null
-        if (System.currentTimeMillis() - lastSerialAt > SERIAL_TTL_MS) return null
-        return s
-    }
+    /**
+     * ★★★ 3.26.121：**实测**「云端快照 time」与本机收到它的时刻差。
+     *
+     * 为什么要有它：锁车复核判「这份快照是不是锁车之后产生的」时，拿本地 `logTs`
+     * 跟云端 `time` 比 —— 但两者时钟不同源（`BleScanService.RECHECK_CLOCK_SLACK_MS`
+     * 的注释自己写着「云端有校时 offset」），而那个 1 秒容差从来没被实测过。
+     *
+     * 这个差值 = 车机上报延迟 + 云端链路 + 两侧时钟偏差：
+     *   · 正常 3~8 秒（正数）⇒ 容差够用，只是数据新鲜度差；
+     *   · 出现**负数**（云端 time 比本机还晚）⇒ 云端/车机时钟超前手机，
+     *     `time * 1000 < minTimeMs` 会把「锁后的新快照」误判成旧的，必须放大容差。
+     *
+     * 节流 60 秒一行，只在 time>0 的合格快照上记（29 的旧快照也走这里，
+     * 正好能看出 29 带回来的数据到底落后多少）。
+     */
+    private object ClockSkew {
+        @Volatile private var minOff = Long.MAX_VALUE
+        @Volatile private var maxOff = Long.MIN_VALUE
+        @Volatile private var lastLogAt = 0L
 
-    private fun rememberSerial(s: String) {
-        if (s.isNotEmpty()) {
-            lastSerial = s
-            lastSerialAt = System.currentTimeMillis()
+        fun note(timeSec: Long, nowMs: Long) {
+            val tvMs = timeSec * 1000L
+            if (tvMs <= 0L) return
+            val off = nowMs - tvMs
+            if (off < minOff) minOff = off
+            if (off > maxOff) maxOff = off
+            if (nowMs - lastLogAt < 60_000L) return
+            lastLogAt = nowMs
+            val warn = if (minOff < -1_000L) "  ⚠ 出现负值 ⇒ 云端时钟超前手机，1s 容差不够" else ""
+            AppLog.add(
+                "[$TAG] 时钟偏差实测：收到快照时 time 已过去 ${off / 1000}s" +
+                    "（本进程最小 ${minOff / 1000}s / 最大 ${maxOff / 1000}s）$warn"
+            )
         }
     }
 

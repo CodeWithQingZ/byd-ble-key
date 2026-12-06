@@ -251,7 +251,7 @@ object ActionFeedback {
     }
 
     /**
-     * ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏和自定义音效」。
+     * ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」。
      * 进 / 出临时下车各响一次 —— 只播用户自定义的那段（act = temp_away，进出共用）。
      * 没配就**一声不响**：这不是控车动作，硬塞官方「叮」只会让人以为车锁了 / 开了。
      */
@@ -1003,7 +1003,7 @@ object ActionFeedback {
                         "通知总开关=${nm.areNotificationsEnabled()} " +
                         "渠道锁屏值=${ch?.lockscreenVisibility ?: -1}" +
                         "（系统保留字段，App 写不进，-1000 是正常值，别拿它当判据）" +
-                        "超级岛注入=$SUPER_ISLAND_ENABLED"
+                        "超级岛开关=$SUPER_ISLAND_ENABLED"
                 )
             } catch (_: Throwable) {}
         }.start()

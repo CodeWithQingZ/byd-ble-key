@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * ## 之前为什么不动
  *   `BleDirectSession.onCarCondition` 收到 0x3D 后**只写内存**（`latestBriefJson` /
- *   `CarStateGate.recordBle`），一行显示层刷新都没有。真正的推送全挂在
+ *   `CarStateGate.recordBle` / `Micro3dMonitor`），一行显示层刷新都没有。真正的推送全挂在
  *   `WebBridge.doStatus()` 里，而 `doStatus` 由 WebView 的 `setInterval` 驱动 ——
  *   **WebView 一进后台/息屏，定时器被系统挂起，整条链路就停了**。
  *   而靠近解锁、锁车这些场景恰恰都发生在息屏状态 ⇒ 数据实时到了，界面和卡片却一直是旧的。

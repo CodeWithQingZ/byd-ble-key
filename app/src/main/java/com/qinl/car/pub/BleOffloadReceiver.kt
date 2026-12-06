@@ -62,7 +62,9 @@ class BleOffloadReceiver : BroadcastReceiver() {
             val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
                 .format(java.util.Date())
             AppLog.add("[$ts] ⚠ 托管扫描收到广播但无结果（累计 ${emptyHits} 次）" +
-                " → 结果 extras 被剥离：PendingIntent 必须是 MUTABLE")
+                " → 结果 extras 是空的。本版 PendingIntent 已经是 MUTABLE（3.16.58 修过），" +
+                "所以这不是旧那个 flags bug，而是本机系统/ROM 在 send() 时仍剥离了扫描结果" +
+                "（进程内扫描仍在跑，托管这一路当它不存在，别再按 IMMUTABLE 排查）")
         }
     }
 }

@@ -460,7 +460,47 @@ class WatchApiClient(
             "vin" to vin, "energyType" to energyType, "tboxVersion" to tboxVersion,
             "requestSerial" to requestSerial, "version" to version, "support" to support
         )
-        return business(post(P_RT_RES, loginBody(inner)), encryToken!!)
+        val raw = post(P_RT_RES, loginBody(inner))
+        /* ★★★ 3.26.121（2026-12-05）：29 的**响应体**必须读，不能直接当空。
+           用户假设（很可能成立）：云端保存的是「车况最后一次变化」的快照 ——
+           车机每变一次就推一次，没有新变化时回 code=29 + 那一份快照。
+           如果 29 的 respondData 真带着数据且 time 晚于锁车时刻，那它就是当前真值，
+           直接能判锁，不用干等车机下次上报（本次实测要 12 秒）。
+
+           旧实现（3.26.119）在 business() 里 code!=0 就抛异常，respondData
+           连解密都没做 —— 「29 有没有数据」这个问题从来没被看过一眼。
+
+           现在的分层：
+             · 29 + 能解出 time>0 的数据  → 原样返回，交给上层 [WatchCloud.brief]
+               的新鲜度闸（time 早于 minTimeMs 一律丢弃）判，绝不误用旧快照；
+             · 29 + 没有 respondData / 解不出 → 回 time=0，维持「继续轮询」。 */
+        val res29 = unwrap(raw)
+        if ((res29.opt("code")?.toString() ?: "") == "29") {
+            val rd = firstStr(res29, listOf("respondData"))
+            val snap = if (rd.isNullOrEmpty()) null else try {
+                safeJson(WatchCipher.aes256CbcDecryptBase64Key(rd, encryToken!!))
+            } catch (t: Throwable) {
+                com.qinl.car.pub.AppLog.add("[WatchApi] code=29 带 respondData 但解密失败：${t.message}")
+                null
+            }
+            val t = snap?.optLong("time", 0L) ?: 0L
+            return if (snap != null && t > 0L) {
+                com.qinl.car.pub.AppLog.add(
+                    "[WatchApi] code=29 **带快照**：time=$t 字段=${snap.length()} " +
+                        "（新鲜度交上层闸门判，不会被当新数据误用）"
+                )
+                snap
+            } else {
+                com.qinl.car.pub.AppLog.add(
+                    if (rd.isNullOrEmpty())
+                        "[WatchApi] code=29 且**无 respondData** → 服务端确实没给数据，继续轮询"
+                    else
+                        "[WatchApi] code=29 带 respondData 但内容无 time（${snap?.length() ?: 0} 字段）→ 继续轮询"
+                )
+                JSONObject().put("time", 0)
+            }
+        }
+        return business(raw, encryToken!!)
     }
 
     /** ⑥ 空调/座舱快照（getStatusNow）。 */

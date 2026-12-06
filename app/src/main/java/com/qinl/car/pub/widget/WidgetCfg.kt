@@ -200,14 +200,19 @@ object WidgetCfg {
         //   （同一份 BleRuntime prefs），在卡片上也能直接翻，不用进 App。
         BtnDef("near_unlock_toggle", "走近解锁", R.drawable.ic_w_near, Kind.TOGGLE, "near_unlock_toggle",
             R.drawable.ic_w_near_off),
-        // ★★★ 3.24.02（用户 2026-11-16）：「临时下车的开关做到桌面卡片，点击开启就保持 10 分钟；
-        //   如果已经是手动开启状态，显示关闭按钮，点击后关闭」。
+        // ★★★ 3.23.10（用户 2026-11-13）：「磁力上锁这个标签删除 代码也删除」
+        //   ⇒ 当时桌面卡片这一格整条移除（开关本身在 App 「抑制」页里），
+        //   动作 id "temp_park_toggle" 保留在 CarActionRunner 里做兼容提示。
         //
-        //   ⇒ 这一格**重新回到卡片**，动作名用 `temp_away_toggle`，
+        // ★★★ 3.24.02（用户 2026-11-16）：「磁力临时下车的开关做到桌面卡片，点击开启就保持 10 分钟，
+        //   取消原则和磁力触碰一样；如果已经是手动开启或此磁力开启状态，显示关闭按钮，点击后关闭」。
+        //
+        //   ⇒ 这一格**重新回到卡片**，但换了动作名（`temp_away_toggle`），
         //     与老的空壳 `temp_park_toggle` 彻底分开：老配置点下去仍是「已移除」提示，
         //     新配置点下去是真正的临停开关，不会互相干扰。
         //   ⇒ 文案/图标随状态翻转：窗口内 → 「关闭」+ 带圈图标（点了就取消）。
-        //     判断依据是 [com.qinl.car.pub.InCarProbe.tempAwayActive]。
+        //     判断依据是 [com.qinl.car.pub.InCarProbe.tempAwayActive]，
+        //     磁力触发与手动开启**共用同一个窗口**，所以磁力碰出来的也显示「关闭」。
         BtnDef("temp_park", "临时下车", R.drawable.ic_w_temp, Kind.TOGGLE, "temp_away_toggle",
             R.drawable.ic_w_temp_close),
         // ★ 客户需求（2026-10-29）：「智能上电加卡片里」—— 翻「拉门自动上电」开关（不是发 0x02）。
@@ -233,7 +238,7 @@ object WidgetCfg {
            · **充电暂停** —— BleRuntime.setChargePauseOn，同样是本机开关；
            · **蓝牙抑制两颗**（不解锁 / 不锁车）—— 抑制页那两颗，
              以前只敢放在 App 里，其实都是"翻一个 prefs 值"的开关，卡片上一样安全。
-           （3.26.99：解锁抑制 / 上锁抑制 / 磁力相关四格整体删除，卡片只留上面这些。）
+           （3.26.99：磁力解锁 / 磁力上锁 / 磁力抑制两颗随磁力功能整体删除。）
 
            ⚠ 名字都压到 5 个字以内：卡片按钮是 4 列等分（≈74dp/列），
              8.5sp 下大概只放得下 5~6 个汉字，超了就被 ellipsize 截成「不自动解…」。

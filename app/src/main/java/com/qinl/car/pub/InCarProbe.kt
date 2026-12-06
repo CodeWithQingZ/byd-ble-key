@@ -17,11 +17,11 @@ import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * ★★★ 3.22.18（用户 2026-11-12）「做个测试界面 蓝牙信标测试 单纯扫描 判断 车内外
- *   都加车内外判据 判据数据自己填 车内抑制自动功能 临时下车 时长自定义分钟」
+ * ★★★ 3.22.18（用户 2026-11-12）「做个测试界面 蓝牙信标测试 单纯扫描 判断 磁力检测
+ *   都加车内外判据 判据数据自己填 车内抑制自动功能 临时下车 3次磁力变化开启 时长自定义分钟」
  *
  * 这是一个**纯测试探针**：只做探测与判定，不参与车控、不改任何既有链路。
- * 目的是先量出「信标 RSSI」到底能不能把车内/车外分开，
+ * 目的是先量出「信标 RSSI」和「磁场强度」到底能不能把车内/车外分开，
  * 数据够了再决定要不要把它接进正式判据。
  *
  * ★★★ 3.26.99（用户 2026-11-27「删除磁力所有相关代码」）：磁力采样/判据/手势/
@@ -84,9 +84,30 @@ object InCarProbe {
      *
      * 为什么敢放宽到 8 秒：boost 只服务「解锁」方向，判据是趋势不是瞬时值，
      * 8 秒前的 -45 和现在的 -45 在物理上是同一个位置（人不可能 8 秒走 10 米再回来）。
-     * ⚠ 车内抑制那条（[bcnHits]）仍然吃 3 秒 —— 那条要快，慢了会误判人在车里。
+     * ⚠ 车内抑制那条（[bcnHits]）见 [BCN_JUDGE_FRESH_MS]，3.26.120 起也放宽到 8 秒。
      */
     private const val BCN_OUT_FRESH_MS = 8_000L
+
+    /**
+     * ★★★ 3.26.120（QL-20261205-001「坐在车内有信标，但频繁锁车解锁」）：
+     *   **车内抑制判据：3 秒内正常判；3~8 秒的陈旧帧必须比门槛更强才认。**
+     *
+     * 现场实证：信标 sunjing-U8 正常广播，但手机的信标扫描会间歇性零投递
+     * （App 自己的日志：「217s 没有收到广播」「90 秒零回调」）。3 秒窗口一旦落进
+     * 空档就判不出车内 → 自动锁车。现场 13:10:25~13:14:22 连拦 14 次，
+     * 13:14:39 / 13:16:08 / 13:17:37 / 13:19:14 漏拦 4 次。
+     *
+     * ⚠ 不能简单把窗口拉到 8 秒就完事：人下车走远后，陈旧帧还是 -55，
+     *   8 秒内继续判「车内」⇒ 锁车被推迟 8 秒，人已经走到蓝牙断开的位置。
+     *
+     * ⇒ 分级：新鲜帧（≤3 秒）按用户门槛判；陈旧帧（3~8 秒）**要求再强 5dB**。
+     *   物理依据：人在车内时读数通常在 -45 ~ -62，衰减 5dB 仍过线；
+     *   人一旦下车走远，读数必然掉到门槛（-70）以下，陈旧与否都判不出 ⇒ 不延迟锁车。
+     */
+    private const val BCN_JUDGE_FRESH_MS = 8_000L
+
+    /** 陈旧帧（超过 [BEACON_FRESH_MS]）判车内必须在门槛之上再强这么多 dB。 */
+    private const val BCN_STALE_MARGIN_DB = 5
     /**
      * ★★★ 3.23.81 起**已废弃，不再参与任何判定**。
      *
@@ -770,7 +791,7 @@ object InCarProbe {
         d.size >= 23 && d[0] == 0x02.toByte() && d[1] == 0x15.toByte()
 
     /* ══════════════════════════════════════════════════════════════════════
-       ★★★ 3.23.28（用户 2026-11-13：「信标 都是失效的 请排查 仔细排查
+       ★★★ 3.23.28（用户 2026-11-13：「磁力和信标 都是失效的 请排查 仔细排查
           这个问题已经修了好几次了」）
 
        **信标失效的结构性原因，一共有两条，缺一条都白搭：**
@@ -974,7 +995,7 @@ object InCarProbe {
     /** 后台信标扫描的回调（与手动扫描分开：同一个 callback 对象两次 startScan 会被系统判重）。 */
     private val bgScanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            /* 任意一包都算"扫描活着"（用于 90 秒零回调看门狗 + 心跳计数）。 */
+            /* 任意一包都算"扫描活着"（用于零回调看门狗 + 心跳计数）。 */
             bgLastAt = SystemClock.elapsedRealtime()
             bgFrames += 1
             /* ★★★ 3.24.88：零回调计数**必须在这一刻清**，不能放在 [startBgScan] 里。
@@ -1146,7 +1167,7 @@ object InCarProbe {
             (carSignalFresh() || justMoved || bcnRecent || keepByBoost)
         if (need) {
             /* ★ 3.23.28：看门狗 —— 部分 ROM 会静默掐掉扫描（既不回调、也不回 onScanFailed），
-               `bgScanning` 会永远停在 true。90 秒一帧都没有就重建一次（含刚启动那 90 秒）。 */
+               `bgScanning` 会永远停在 true。15 秒一帧都没有就重建一次（3.26.120 起；原 90 秒，见下方 1249 行）。 */
             if (bgScanning) {
                 val now = SystemClock.elapsedRealtime()
                 /* ★ 3.23.80：60 秒心跳 —— 前两版排查都卡在"日志只写已启动、不写收到多少"，
@@ -1225,7 +1246,15 @@ object InCarProbe {
                     }
                 }
                 val last = maxOf(bgLastAt, bgStartedAt)
-                if (last > 0L && now - last > 90_000L) {
+                /* ★★★ 3.26.120（QL-20261205-001）：**死线 90 秒 → 15 秒。**
+                   现场 diag-20261205-132543：13:14:23 起信标扫描进入「注册在、零投递」，
+                   直到 13:15:28 才被事件触发重建 —— 中间 65 秒。
+                   13:14:39、13:16:08、13:17:37、13:19:14 四次自动锁车全部落在这种窗口里：
+                   判据拿不到帧 ⇒ 判不出车内 ⇒ 锁车。
+                   信标广播间隔 100~500ms，全量扫之下附近任何设备都会刷 bgLastAt，
+                   15 秒一帧都没有只可能是注册被系统掐了，没必要干等 90 秒。
+                   重建节流仍是 20 秒一次（下面 bgLastZeroGiveUpAt），配额可忽略。 */
+                if (last > 0L && now - last > 15_000L) {
                     /* ★ 3.23.79：注意这里只可能因为"扫描被系统掐了"触发 ——
                        全量扫之后，附近任何设备的广播都会刷 bgLastAt，
                        90 秒一帧都没有基本等于扫描真的死了。
@@ -1242,7 +1271,7 @@ object InCarProbe {
                         bgLastZeroGiveUpAt = now
                         bgZeroRounds += 1
                         AppLog.add(
-                            "信标后台扫描 ▶ 90 秒零回调（第 ${bgZeroRounds} 次）→ 立即重建（20 秒最快一拍）"
+                            "信标后台扫描 ▶ 15 秒零回调（第 ${bgZeroRounds} 次）→ 立即重建（20 秒最快一拍）"
                         )
                         stopBgScan("看门狗重建")
                         startBgScan(force = keepByBoost)
@@ -1752,6 +1781,36 @@ object InCarProbe {
         return best
     }
 
+    /**
+     * ★ 3.26.120：判据用的「读数 + 这一帧有多旧」。
+     *
+     * [rssiOf] 只回强度，判不出「这帧是刚到的还是 7 秒前的陈货」——
+     * 而车内抑制现在要按帧龄分级（陈旧帧要求更强），所以必须把 age 一起带出来。
+     * identity 非空时跨地址取**最强那一路**的帧龄（和 [rssiOf] 同口径）。
+     */
+    private fun rssiAgeOf(b: Bcn, freshMs: Long): Pair<Int, Long>? {
+        val now = SystemClock.elapsedRealtime()
+        val ident = identityOf(b)
+        if (ident.isEmpty()) {
+            val d = devs[b.mac.uppercase()] ?: return null
+            val age = now - d.at
+            if (age > freshMs) return null
+            return (bcnAvgOf(d.mac, now) ?: d.rssi) to age
+        }
+        var best: Int? = null
+        var bestAt = 0L
+        for (d in devs.values) {
+            if (!d.identity.equals(ident, ignoreCase = true)) continue
+            val age = now - d.at
+            if (age > freshMs) continue
+            val v = bcnAvgOf(d.mac, now) ?: d.rssi
+            val cur = best
+            if (cur == null || v > cur) { best = v; bestAt = d.at }
+        }
+        val bb = best ?: return null
+        return bb to (now - bestAt)
+    }
+
     /** 该真身当前**活着**的广播地址（界面显示「地址已轮换到 …」用；没有返回空串）。 */
     private fun liveMacOf(identity: String): String {
         if (identity.isEmpty()) return ""
@@ -1789,8 +1848,12 @@ object InCarProbe {
         val out = ArrayList<Pair<Bcn, Int>>()
         for (b in bcns) {
             if (b.mode == "boost") continue
-            val r = rssiOf(b) ?: continue
-            if (r >= b.rssi) out.add(b to r)
+            /* ★ 3.26.120：分级口径 —— 新鲜帧按门槛判；陈旧帧（3~8s）要求更强度。
+               见 [BCN_JUDGE_FRESH_MS] / [BCN_STALE_MARGIN_DB]。 */
+            val hit = rssiAgeOf(b, BCN_JUDGE_FRESH_MS) ?: continue
+            val r = hit.first
+            val need = if (hit.second > BEACON_FRESH_MS) b.rssi - BCN_STALE_MARGIN_DB else b.rssi
+            if (r >= need) out.add(b to r)
         }
         out.sortByDescending { it.second }
         return out
@@ -2025,10 +2088,15 @@ object InCarProbe {
      */
     fun beaconEvidenceLines(): List<String> {
         if (bcns.isEmpty()) return listOf("信标：未配置（判据只剩 0x23 车况帧一路）")
-        val now = System.currentTimeMillis()
+        /* ★ 3.26.120：这里原来是 System.currentTimeMillis()，而 devs.at / BcnAvg.ts
+           全是 SystemClock.elapsedRealtime() —— 两个基准差 50 多年，
+           `now - ts > 8000` 恒成立 ⇒ 「均值」永远显示「—」，诊断里看不出真实读数。
+           现场排查 QL-20261205-001 时就被这行误导过一次。 */
+        val now = SystemClock.elapsedRealtime()
         val out = ArrayList<String>(bcns.size)
         for (b in bcns) {
-            val r = rssiOf(b)
+            /* 显示判据真正用的那个读数（8 秒新鲜期），不是界面展示口径。 */
+            val r = rssiOf(b, BCN_JUDGE_FRESH_MS)
             val avg = try { bcnAvgOf(b.mac, now) } catch (_: Throwable) { null }
             val roleTag = when {
                 b.mode == "boost" -> "车外·增强"
@@ -2057,8 +2125,8 @@ object InCarProbe {
      * 磁力判据 3.23.55 删除，磁力采样 3.26.99 删除。
      */
     fun inCarNow(): Boolean {
-        /* ★ sim 虚拟信号（模拟器巡检专用，默认 -1 不干预，见 [SimHooks]）。 */
-        when (SimHooks.inCarNow()) {
+        /* ★ sim 虚拟信号（模拟器巡检专用，默认 -1 不干预，见 [SimSignals]）。 */
+        when (SimSignals.inCarNow()) {
             1 -> return true
             0 -> return false
         }
@@ -2107,8 +2175,8 @@ object InCarProbe {
     // ───────────────────────────── 临时下车 ─────────────────────────────
 
     fun tempAwayActive(): Boolean {
-        /* ★ sim 虚拟信号（临时下车窗口，默认 -1 不干预，见 [SimHooks]）。 */
-        when (SimHooks.tempAway()) {
+        /* ★ sim 虚拟信号（临时下车窗口，默认 -1 不干预，见 [SimSignals]）。 */
+        when (SimSignals.tempAway()) {
             1 -> return true
             0 -> return false
         }

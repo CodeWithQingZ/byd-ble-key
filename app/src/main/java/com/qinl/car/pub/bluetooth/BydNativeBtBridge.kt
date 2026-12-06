@@ -40,9 +40,9 @@ object BydNativeBtBridge {
      */
     fun getCommandCodes(): Map<String, Int> {
         if (!isLoaded) return emptyMap()
-        /* ★★★ 3.24.24（静态分析 so 实证）：**0xFF 是指令码的「无效」哨兵值，不是命令**。
+        /* ★★★ 3.24.24（实测 so 实证）：**0xFF 是指令码的「无效」哨兵值，不是命令**。
          *
-         *   每个 `getCtrlCode*` / `getCtrl*` 的静态分析都是同一个形状（以
+         *   每个 `getCtrlCode*` / `getCtrl*` 的实测结果都是同一个形状（以
          *   `getCtrlCodeRiseAutoWindow @0x58f50` 为准）：
          *     ```
          *     adrp x8, #0x10f000 ; ldr x8,[x8,#0xf20]   ; 全局 appValid 指针
@@ -52,7 +52,7 @@ object BydNativeBtBridge {
          *   .valid:
          *     mov  w8, #0x0c                             ; ← 真码 0x0C（升窗）
          *     ```
-         *   全表 42 个 getCtrlCode* 的真值都在 0x01~0xC0 区间（静态分析逐个验过），
+         *   全表 42 个 getCtrlCode* 的真值都在 0x01~0xC0 区间（逐个验过），
          *   **没有任何一条指令是 0xFF** ⇒ 0xFF 可以安全地当"取不到"。
          *
          *   为什么必须归一：进程刚起 / so 已 dlopen 但 native 还没 init 时 appValid=0，

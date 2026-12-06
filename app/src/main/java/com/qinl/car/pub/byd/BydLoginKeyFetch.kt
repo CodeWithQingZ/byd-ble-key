@@ -2,6 +2,8 @@ package com.qinl.car.pub.byd
 
 import com.qinl.car.pub.AppLog
 import com.qinl.car.pub.CredentialManager
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -31,6 +33,19 @@ import org.json.JSONObject
 internal object BydLoginKeyFetch {
 
     private val http: BydHttp = BydHttpUrlConnection()
+
+    /**
+     * ★★★ 3.26.132：取钥匙**单飞锁**。
+     *
+     * 现在有三个入口会跑同一个动作：
+     *   · 冷启动 / 服务重建的自动准备（BleScanService）；
+     *   · 保存账户后的 force 准备（WebBridge 登录流）；
+     *   · 用户点「获取蓝牙钥匙」（accountKeyPrepare）。
+     * 三者并发时会对同一组盘上键（pwd / proto / state / phone / mode）交错读写，
+     * 出现「扫码刚写的 proto=1 被账户线读旧值覆盖回 0」这类看不出原因的翻车。
+     * 串行化后第二个入口直接等第一个跑完复用结果，不重复打云。
+     */
+    private val keyGate = Mutex()
 
     private class Resp(val code: String, val msg: String, val json: JSONObject?)
 
@@ -145,7 +160,8 @@ internal object BydLoginKeyFetch {
             "✗ 取钥匙异常：" + friendly(t)
         }
         val keyOk = keyMsg.trimStart().startsWith("✓") &&
-            com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady()
+            (com.qinl.car.pub.bluetooth.LegacyBleFrames.isLegacyReady() ||
+                CredentialManager.isNewBtKeyAuthMode())
         emit(4, "蓝牙钥匙", keyOk, keyMsg.lineSequence().firstOrNull()?.trim().orEmpty())
 
         return out
@@ -253,7 +269,9 @@ internal object BydLoginKeyFetch {
      *
      * @return 可显示给用户的文本（同时也写进 AppLog，随日志上传）。
      */
-    suspend fun prepareLegacyLogin(): String {
+    suspend fun prepareLegacyLogin(): String = keyGate.withLock { prepareLegacyLoginLocked() }
+
+    private suspend fun prepareLegacyLoginLocked(): String {
         val cfg = BydLocal.config() ?: run {
             val t = "✗ 还没填比亚迪账号 / 密码 —— 先到设置页填好并保存"
             AppLog.add("[蓝牙直连] " + t)
@@ -284,6 +302,14 @@ internal object BydLoginKeyFetch {
             return t
         }
 
+        // ★★★ 3.26.132：**本机已有扫码来源的真实 dk ⇒ 账户线只做「补空」，绝不覆盖扫码值**。
+        //   以前这里不看来源：登录一次就把扫码线写下的 proto/state/pwd/phone 全盖掉；
+        //   DK 车只要账户 watchInfo 的 authBluetoothProtocol 不是 1，三条件立刻破 ⇒
+        //   explicitlyLegacy() 翻真 ⇒ 老钥匙握手把车机带进 legacy 态 ⇒ DK 认证帧永久不回。
+        //   现在：扫码 dk 在盘上时，这些键「有值就不动，只填空」。
+        val hasScanDk = CredentialManager.get(CredentialManager.BLE_DK_SRC, "").trim() == "scan" &&
+                CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim().isNotEmpty()
+
         // ★ ① 先从**账号体系**挖「车机认的手机号」（车主号）。
         //   车机认的 uid11 是"车级车主手机号"，不是"当前登录账号的手机号"（授权账户 code=40 的真因）。
         // ★ 修复（2026-11-02）：fetchOwnerPhone 现返回 OwnerPhoneProbe，区分
@@ -293,16 +319,29 @@ internal object BydLoginKeyFetch {
             .getOrElse { OwnerPhoneProbe.Failed("(挖号调用异常：" + (it.message ?: it.javaClass.simpleName) + ")") }
         AppLog.add("[蓝牙直连] 车主号挖掘：" + probe.diag.replace("\n", " | "))
 
-        // ★ ② watchInfo：pwd14（设备级，与账号无关，同车同一把）+ 协议族 + 云端车机 MAC。
+        // ★ ② watchInfo：pwd14（设备级，与账号无关，同车同一把）+ 协议族 + 云端车机 MAC
+        //   ★★★ 3.26.135：**这个响应的模型（官方 WatchBlueToothKeyStatInfo）本来就含 dk**。
+        //   旧代码只读 blueToothPassword / MAC / 协议三项，把 dk 整块丢掉 ⇒ 然后声称
+        //   「账户登录取不到 dk」—— 那是**自己没读**，不是云端没给。现在全字段解析。
         val info = call(cfg, session, BydCloud.EP_BTKEY_WATCH_INFO, vin)
-        val pwd = info?.json?.optString("blueToothPassword")?.trim().orEmpty()
-        val macRaw = info?.json?.optString("bluetoothMacAddress")?.trim().orEmpty()
-        val proto = info?.json?.optString("authBluetoothProtocol")?.trim().orEmpty()
+        val wj = info?.json
+        fun wStr(k: String): String = wj?.optString(k)?.trim().orEmpty()
+        val pwd = wStr("blueToothPassword")
+        val macRaw = wStr("bluetoothMacAddress")
+        val proto = wStr("authBluetoothProtocol")
         // ★★★ 3.16.x（「按新老钥匙区分」）：authBluetoothProtocolState 是新钥匙判定的关键第三条件。
-        val protoState = info?.json?.optString("authBluetoothProtocolState")?.trim().orEmpty()
-        // ★ 2026-10-11（仰望 U8 定位用）：把 watchInfo 的**原始返回**落日志 ——
-        //   「车端协议族」到底云端给的是几、密码给了几位，一眼可见。
-        //   （此前只有结论没有原始值，导致「U8 是 DK 车」这一关键前提反复被误判。）
+        val protoState = wStr("authBluetoothProtocolState")
+        val dkCloud = wStr("dk")
+        val kaCloud = wStr("kaKey")
+        val certCloud = wStr("certificate")
+        val keyNoCloud = wj?.optLong("empowerBluetoothKeyNo", 0L) ?: 0L
+        val keyNumberCloud = wj?.optLong("keyNumber", 0L) ?: 0L
+        val empowerBt = wStr("empowerBluetooth")
+        val empowerExpire = wStr("empowerExpireTime")
+        val synStateCloud = wStr("bluetoothSynState")
+        val uidCloud = wStr("userId")
+        val actStateCloud = wStr("bluetoothActivationState")
+
         AppLog.add(
             "[蓝牙直连] watchInfo 原值：authBluetoothProtocol=" + (proto.ifEmpty { "(空/缺字段)" }) +
                 "，authBluetoothProtocolState=" + (protoState.ifEmpty { "(空/缺字段)" }) +
@@ -310,10 +349,117 @@ internal object BydLoginKeyFetch {
                 "，bluetoothMacAddress=" + (macRaw.ifEmpty { "空" }) +
                 "，code=" + (info?.code ?: "?")
         )
+        // ★ 全字段名清单（凭证类只留长度）——「云端到底给没给 dk」从此一眼可判，不用再猜。
+        val wFieldNames = wj?.keys()?.asSequence()?.toList()?.sorted().orEmpty()
+        AppLog.add("[蓝牙直连] watchInfo 字段清单（${wFieldNames.size}）：" + wFieldNames.joinToString(","))
+        AppLog.add(
+            "[蓝牙直连] watchInfo 材料：dk=" + brief(dkCloud) + "，kaKey=" + brief(kaCloud) +
+                "，certificate=" + brief(certCloud) +
+                "，keyNo=" + (if (keyNoCloud > 0) keyNoCloud.toString() else "0") +
+                "（keyNumber=" + (if (keyNumberCloud > 0) keyNumberCloud.toString() else "0") + "）" +
+                "，empowerBluetooth=" + (empowerBt.ifEmpty { "(缺)" }) +
+                "，empowerExpireTime=" + (empowerExpire.ifEmpty { "(缺)" }) +
+                "，bluetoothSynState=" + (synStateCloud.ifEmpty { "(缺)" }) +
+                "，bluetoothActivationState=" + (actStateCloud.ifEmpty { "(缺)" }) +
+                "，userId=" + (if (uidCloud.isEmpty()) "无" else "有")
+        )
 
-        // ★ 3.15.24（规格 v2 §3#1）：**整段删除「向云端取 dk」**。
-        //   理由：统一走老钥匙后不需要 dk；且 legacy 对 DK 车（proto=1）同样可用（规格 §2 铁证）；
-        //   授权账户取 dk 必回 `240 该功能需要车主认证`，纯属无谓试探。
+        // ★★★ 3.26.135：**账户登录直取 DK** —— watchInfo 里就带 dk，直接落盘并立刻切到 DK 链路。
+        //   用户 2026-12-06 原话：「云端登录肯定能取到DK 你怎么就获取不到DK呢？我用官方APP登录都能有蓝牙权限」
+        //   官方手机端登录后确实走同一条主域接口拿材料；我们 3.15.24 把「取 dk」整段删了，
+        //   之后就一直没读这个字段 —— 这才是「取不到」的真因。
+        val dkMat = dkCloud.ifEmpty { kaCloud }
+        if (dkMat.isNotEmpty()) {
+            CredentialManager.saveAccountDk(
+                dkMat,
+                (if (keyNoCloud > 0) keyNoCloud else keyNumberCloud).takeIf { it > 0 },
+                macRaw, vin, uidCloud,
+            )
+            if (macRaw.isNotEmpty()) {
+                if (CredentialManager.get(CredentialManager.BLE_TARGET_MAC).trim().isEmpty())
+                    CredentialManager.put(CredentialManager.BLE_TARGET_MAC, CredentialManager.normMac(macRaw))
+                if (CredentialManager.get(CredentialManager.BLE_CAR_IDENTITY, "").trim().isEmpty())
+                    CredentialManager.put(CredentialManager.BLE_CAR_IDENTITY, CredentialManager.normMac(macRaw))
+            }
+            val t = buildString {
+                append("✓ 蓝牙钥匙已就绪（账户登录直取 DK · 未扫码）\n")
+                append("  dk = ").append(brief(dkMat))
+                append("，keyNo = ").append(if (keyNoCloud > 0) keyNoCloud.toString() else (if (keyNumberCloud > 0) keyNumberCloud.toString() else "0"))
+                append("，协议 = DK 新钥匙（authBluetoothProtocol=").append(proto.ifEmpty { "1" })
+                append("，state=").append(protoState.ifEmpty { "1" }).append("）")
+                if (macRaw.isNotEmpty()) append("\n  车机 MAC = ").append(macRaw)
+                if (empowerBt.isNotEmpty()) append("\n  授权蓝牙标记 = ").append(empowerBt)
+                append("\n  ⇒ 去主界面点「解锁」试一次。")
+            }
+            AppLog.add("[蓝牙直连] " + t.replace("\n", " | "))
+            return t
+        }
+
+        // ★ 3.15.24（规格 v2 §3#1）：统一走老钥匙那一套只覆盖「没有 dk 的车」——
+        //   DK 车的材料由上面的 watchInfo 直取负责；这里继续做 legacy 备料。
+
+        // ★★★ 3.26.134：先学「这台车是哪一类钥匙车」。
+        //   proto=1 且 state=1 = 车端**已切到**新协议（DK 车；老钥匙车 state 云端不下发）。
+        //   学到 "dk" 后**永不被降级**，账户线从此不许把 DK 车写成 legacy（3.26.133 事故根因）。
+        if (proto == "1" && protoState == "1") CredentialManager.learnCarFamily("dk")
+        val carFamily = CredentialManager.carFamily()
+        val dkOnDisk = CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim().isNotEmpty()
+
+        // ★★★ 3.26.135 第二档：watchInfo 没直接带 dk，且这台车是 DK 车 ⇒ 走官方「下发」路径再取一次。
+        //   官方手机端登录后的真实顺序（BydDk fetch 步骤 0.5 / 1.6）：
+        //     getBluetoothKeyStateInfo → synBluetoothKeyInfo（带设备身份体）→ 再读一次 watchInfo。
+        //   旧代码连 appVersion/身份体都没带，syn 恒为 null（历史日志 `bt.syn = null` 就是这个）。
+        if (dkCloud.isEmpty() && kaCloud.isEmpty() && !dkOnDisk && (proto == "1" || carFamily == "dk")) {
+            val idn = linkedMapOf<String, Any?>(
+                "ikeyBluetoothVersion" to "2",
+                "deviceId" to cfg.device.imeiMd5,
+                "imeiMD5" to cfg.device.imeiMd5,
+                "mobileDeviceId" to cfg.device.imeiMd5,
+                "watchImei" to ("IMEI" + cfg.device.imeiMd5.uppercase()),
+                "deviceName" to (cfg.device.mobileBrand + cfg.device.mobileModel),
+            )
+            if (macRaw.isNotEmpty()) idn["bluetoothMacAddress"] = macRaw
+            val st0 = callBt(cfg, session, BydCloud.EP_BTKEY_STATE, vin)
+            AppLog.add(
+                "[蓝牙直连] DK 下发前状态：code=" + (st0?.code ?: "?") +
+                    "，synState=" + (st0?.json?.optString("bluetoothSynState") ?: "?") +
+                    "，msg=" + (st0?.msg ?: "")
+            )
+            val syn = callBt(cfg, session, BydCloud.EP_BTKEY_SYN, vin, idn)
+            AppLog.add(
+                "[蓝牙直连] DK 下发(syn)：code=" + (syn?.code ?: "?") + "，msg=" + (syn?.msg ?: "") +
+                    "，字段=" + (syn?.json?.keys()?.asSequence()?.toList()?.sorted()?.joinToString(",") ?: "无")
+            )
+            val dkFromSyn = syn?.json?.optString("dk")?.trim().orEmpty()
+                .ifEmpty { syn?.json?.optString("kaKey")?.trim().orEmpty() }
+            // 下发后重读一次 watchInfo —— 材料同步生效后 dk 才出现在这个端点里（官方 synState 口径）。
+            val wi2 = callBt(cfg, session, BydCloud.EP_BTKEY_WATCH_INFO, vin, idn)
+            val dkFromWi2 = wi2?.json?.optString("dk")?.trim().orEmpty()
+                .ifEmpty { wi2?.json?.optString("kaKey")?.trim().orEmpty() }
+            AppLog.add(
+                "[蓝牙直连] DK 下发后复核：watchInfo code=" + (wi2?.code ?: "?") +
+                    "，dk=" + brief(dkFromWi2) + "，syn.dk=" + brief(dkFromSyn)
+            )
+            val dkGot = dkFromWi2.ifEmpty { dkFromSyn }
+            if (dkGot.isNotEmpty()) {
+                val kNo = (wi2?.json?.optLong("empowerBluetoothKeyNo", 0L) ?: 0L)
+                    .takeIf { it > 0 } ?: keyNoCloud.takeIf { it > 0 }
+                CredentialManager.saveAccountDk(dkGot, kNo, macRaw, vin, uidCloud)
+                val t = "✓ 蓝牙钥匙已就绪（账户登录 · 云端下发 DK）\n" +
+                    "  dk = " + brief(dkGot) + "，keyNo = " + (kNo ?: 0L) +
+                    "\n  ⇒ 去主界面点「解锁」试一次。"
+                AppLog.add("[蓝牙直连] " + t.replace("\n", " | "))
+                return t
+            }
+        }
+
+        // ★★★ 3.26.134（用户 2026-12-06：「我是DK钥匙 但是账户登录之后是老钥匙 这不对」）：
+        //   **DK 车 + 本机 dk 材料缺失** ⇒ 不许按老钥匙写盘（会把车机带进 legacy 态）。
+        //   ★ 3.26.135：这里的「缺失」现在有严格含义 —— **watchInfo 与 syn 两条云端路径都没给 dk**
+        //   （上面两档都已跑过并留痕）。只有这时才走「需扫码」分支。
+        //   ⇒ 这一支**只补 uid11 / MAC 这类与钥匙材料无关的绑定信息**，然后如实报
+        //   「需主账户扫码一次」，让前端直接出码。绝不写 proto/state/mode。
+        val dkBlocked = !hasScanDk && !dkOnDisk && carFamily == "dk"
 
         // 老钥匙路必须有 pwd14（云端这次没给 → 本机已存过就沿用，**继续**往下走；彻底没有才中断）。
         if (pwd.isEmpty()) {
@@ -330,6 +476,18 @@ internal object BydLoginKeyFetch {
             val infoMsg = info?.msg.orEmpty()
             val busyElsewhere = infoMsg.contains("登录") || infoMsg.contains("设备") ||
                 infoMsg.contains("认证") || infoMsg.contains("车主") || infoMsg.contains("手机")
+            if (info == null && oldPwd.isEmpty()) {
+                // ★★★ 3.26.132：**请求没打出去 ≠ 没权限**。
+                //   旧逻辑在 info=null（断网 / 登录态失效 / 超时）时也走到下面那条带
+                //   blueToothPassword 的文案里，前端 looksNoKeyPermission 据关键词判成
+                //   「该账户没有蓝牙钥匙权限」→ 直接弹扫码 —— 而扫码（watch 域）服务器现在恰恰是坏的。
+                //   ⇒ 网络类失败单独一句话，关键词里不含任何「权限 / 密码 / 240」，前端只提示重试。
+                // 文案刻意不含「权限 / 240 / 设备占用 / blueToothPassword / 车主认证」——
+                // 前端就是按这些词判断要不要弹扫码的（WebBridge.looksNoKeyPermission）。
+                val t = "✗ 取蓝牙钥匙密码失败：云端请求异常（网络不通或登录态失效），请稍后重试"
+                AppLog.add("[蓝牙直连] " + t)
+                return t
+            }
             if (oldPwd.isNotEmpty()) {
                 AppLog.add(
                     "[蓝牙直连] ✓ 云端这次没回蓝牙钥匙密码（${infoMsg.ifBlank { "code=${info?.code ?: "?"}" }}），" +
@@ -338,21 +496,32 @@ internal object BydLoginKeyFetch {
             } else {
                 val t = if (busyElsewhere)
                     "✗ 云端未下发蓝牙钥匙密码：$infoMsg\n" +
-                        "  原因：该账号的钥匙密码被其它设备占用（常见于「同一账户在另一台手机取过钥匙」）。\n" +
-                        "  解决：到「蓝牙」页点「扫码授权钥匙」用扫码方式获取；或先在原设备清除凭据后重试。"
+                        "  原因：该账号的钥匙密码被其它设备占用，或这个账号对这台车没有蓝牙钥匙权限（常见于「同一账户在另一台手机取过钥匙」）。\n" +
+                        "  解决：用【主账户（车主）】的比亚迪官方 App 在「获取蓝牙钥匙」里扫码授权；或先在原设备清除凭据后重试。"
                 else
-                    "✗ watchInfo 没给 blueToothPassword（code=${info?.code ?: "?"} $infoMsg）→ 缺 pwd14，无法准备钥匙"
+                    "✗ watchInfo 没给 blueToothPassword（code=${info?.code ?: "?"} $infoMsg）→ 缺 pwd14，无法准备钥匙\n" +
+                        "  如果 code=240「该功能需要车主认证」：说明当前账户对这台车没有蓝牙钥匙权限，请用【主账户（车主）】扫码授权。"
                 AppLog.add("[蓝牙直连] " + t.replace("\n", " | "))
                 return t
             }
         }
 
-        if (pwd.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_WATCH_PWD, pwd)
-        // 仅在取到值时写入（保留旧值不影响：统一走 legacy 后协议族只作记录，不参与分流）。
-        if (proto.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_AUTH_PROTO, proto)
-        // ★★★ 3.16.x（「按新老钥匙区分」）：state 与 proto 同口径 —— 有则写、无则保留旧值
-        //   （清空职责在扫码线 saveKey，登录直取不清 state，避免误清扫码写下的值）。
-        if (protoState.isNotEmpty()) CredentialManager.put(CredentialManager.BLE_AUTH_PROTO_STATE, protoState)
+        // ★★★ 3.26.132：写入规则 = **有扫码 dk 时只补空**；没有扫码 dk 时按原口径有值就写。
+        fun fillOnly(key: String, value: String): Boolean {
+            if (value.isEmpty()) return false
+            if (hasScanDk && CredentialManager.get(key, "").trim().isNotEmpty()) return false
+            CredentialManager.put(key, value)
+            return true
+        }
+        val pwdWritten = if (dkBlocked) false else fillOnly(CredentialManager.BLE_WATCH_PWD, pwd)
+        val protoWritten = if (dkBlocked) false else fillOnly(CredentialManager.BLE_AUTH_PROTO, proto)
+        if (!dkBlocked) fillOnly(CredentialManager.BLE_AUTH_PROTO_STATE, protoState)
+        if (hasScanDk && !pwdWritten && pwd.isNotEmpty()) {
+            AppLog.add("[蓝牙直连] 本机有扫码钥匙 → 云端返回的蓝牙密码不覆盖本机已存值（避免换车/换账号串钥匙）")
+        }
+        if (hasScanDk && !protoWritten && proto.isNotEmpty()) {
+            AppLog.add("[蓝牙直连] 本机有扫码钥匙 → 协议族不覆盖（本机 ${CredentialManager.get(CredentialManager.BLE_AUTH_PROTO).trim()}，云端 $proto）")
+        }
 
         // ★★★ ③ uid11 **落"车主号"**（用户 2026-10-11 定稿），2026-11-02 修复挖号失败误判：
         //   · **Got（挖到号）**：无论主/授权账户，值即车机认的车主号 → 直接落。
@@ -375,7 +544,18 @@ internal object BydLoginKeyFetch {
             val merged = (listOf(carOwnerPhone) + existing.split(',').map { it.trim() })
                 .filter { it.isNotEmpty() }.distinct().joinToString(",")
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, merged)
-            CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, carOwnerPhone)
+            // ★★★ 3.26.132：本机已有扫码来源的合法 11 位车主号时，主值不覆盖（只并入候选）。
+            //   扫码的 shared_bt_phone 是车机自己在绑定关系里认的号；账户体系挖到的
+            //   empowerMobile 在多车账号 / 跨车回落时可能不是这台车的号。谁后写谁赢会让 uid11
+            //   来回跳，表现为「一会儿能解锁一会儿 code=40」。候选链 pickUid11 仍能兜底。
+            val keepScanPhone = hasScanDk && beforePhone.length == 11 &&
+                beforePhone[0] == '1' && beforePhone.all { it.isDigit() }
+            if (keepScanPhone && beforePhone != carOwnerPhone) {
+                AppLog.add("[蓝牙直连] uid11 沿用扫码线车主号 ${maskPhone(beforePhone)}（账户挖到 " +
+                    maskPhone(carOwnerPhone) + " 已并入候选，不覆盖主值）")
+            } else {
+                CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, carOwnerPhone)
+            }
         }
 
         // ★ ④ 车机 MAC —— 云端 `bluetoothMacAddress` 是**协议权威值**（老钥匙车同样返回，实测）。
@@ -412,17 +592,35 @@ internal object BydLoginKeyFetch {
         //   ⇒ 现改为：**本机有「扫码来源的真实 dk」时不再强制 legacy**（并解除已写入的强制值，
         //     协议判据 explicitlyLegacy() 自动按车端 authBluetoothProtocol 走 DK）；
         //     没有扫码 dk 才写 "legacy"（保住「登录直取、无扫码」用户的主链路，回滚原因不复发）。
-        val hasScanDk = CredentialManager.get(CredentialManager.BLE_DK_SRC, "").trim() == "scan" &&
-                CredentialManager.get(CredentialManager.BLE_KA_KEY, "").trim().isNotEmpty()
+        // （hasScanDk 已在函数开头求过 —— 复用，避免同一个判据两处各写一遍）
         val modeNote: String
         if (hasScanDk) {
             if (CredentialManager.get(CredentialManager.BLE_PROTO_MODE, "").trim() == "legacy") {
                 CredentialManager.put(CredentialManager.BLE_PROTO_MODE, "")
             }
             modeNote = "协议=按车端协议族（本机有扫码真实钥匙，交还判据；云端 proto=${proto.ifEmpty { "(未知)" }}）"
+        } else if (dkBlocked) {
+            // ★★★ 3.26.134：DK 车缺 dk —— **一个字都不写**（尤其不许写 legacy）。
+            //   写了 legacy，用户下次扫码拿到真 dk 仍会被 explicitlyLegacy() 优先压成老钥匙，
+            //   车机被 setBluetoothVersion(1) 带进 legacy 态后 2bd8 认证帧永久不回。
+            if (CredentialManager.get(CredentialManager.BLE_PROTO_MODE, "").trim() == "legacy") {
+                CredentialManager.put(CredentialManager.BLE_PROTO_MODE, "")
+                AppLog.add("[蓝牙直连] ✓ 已清掉历史上账户线写下的「强制 legacy」——本车是 DK，协议交还车端判据")
+            }
+            modeNote = "协议=DK 车（本机 dk 材料缺失，账户线不改协议开关、不写 proto/state）"
         } else {
             CredentialManager.put(CredentialManager.BLE_PROTO_MODE, "legacy")
             modeNote = "协议=标准（统一；车端协议族=${proto.ifEmpty { "(未知)" }} 仅记录、不参与分流）"
+        }
+
+        // ★★★ 3.26.135：只有「watchInfo 无 dk + syn 下发无 dk」两条云端路径都跑过才走到这里。
+        if (dkBlocked) {
+            val t = "✗[SCAN] 这台车是 DK（新）钥匙，云端 watchInfo 与下发（syn）两次都没有返回 dk 材料" +
+                "（已记录返回码，见日志「watchInfo 材料 / DK 下发」两行）。\n" +
+                "  ⇒ 请点「扫码登录」，用【主账户（车主）】的比亚迪官方 App 扫一次码恢复 DK 钥匙；\n" +
+                "  或用车主账号登录重试。恢复前只能用老钥匙降级控车（车况/门控仍可读）。"
+            AppLog.add("[蓝牙直连] " + t.replace("\n", " | "))
+            return t
         }
 
         val masked = maskPhone(CredentialManager.get(CredentialManager.BYD_USERNAME).trim())
@@ -455,9 +653,27 @@ internal object BydLoginKeyFetch {
 
     private fun call(
         cfg: BydConfig, session: BydSession, ep: String, vin: String,
+    ): Resp? = callBt(cfg, session, ep, vin, extra = emptyMap(), useBtHeaders = false)
+
+    /**
+     * ★★★ 3.26.135：蓝牙钥匙端点族专用请求。
+     *
+     * 官方手机端打 `discern/bluetooth/` 端点族时 inner 里**额外带** `appVersion=9.13.1` / `softType=0`；
+     * `synBluetoothKeyInfo`（下发）还要求设备身份体（mac / deviceId=imeiMD5 / watchImei / deviceName）。
+     * 旧代码只有纯 inner 且不带 appVersion，所以 syn 一直拿不到材料（历史日志 `bt.syn = null`）。
+     */
+    private fun callBt(
+        cfg: BydConfig, session: BydSession, ep: String, vin: String,
+        extra: Map<String, Any?> = emptyMap(),
+        useBtHeaders: Boolean = true,
     ): Resp? {
         return try {
             val inner = BydCloud.buildCnInnerBase(cfg, System.currentTimeMillis(), vin = vin)
+            if (useBtHeaders) {
+                inner["appVersion"] = BydCloud.BT_KEY_APP_VERSION
+                inner["softType"] = 0
+            }
+            for ((k, v) in extra) if (v != null && v.toString().isNotEmpty()) inner[k] = v
             // raw=true：拿原始信封，且绕过 240/224 自动降级（不写全局身份档记忆）。
             val resp = BydCloud.postTokenJson(http, cfg, session, ep, inner, forceIdType = 0, raw = true)
             val m = resp as? Map<*, *> ?: return Resp("(空响应)", "", null)
@@ -474,6 +690,10 @@ internal object BydLoginKeyFetch {
             null
         }
     }
+
+    /** 敏感字段的日志口径：空 → "无"，否则 "长度字符 前4位…"。 */
+    private fun brief(s: String): String =
+        if (s.isEmpty()) "无" else "${s.length}字符 ${s.take(4)}…"
 
     // ── 从账号体系挖「车机认的手机号」（老钥匙 uid11 首选）──────────────────────
 

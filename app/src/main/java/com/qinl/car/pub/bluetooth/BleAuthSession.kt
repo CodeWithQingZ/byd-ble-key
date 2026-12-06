@@ -87,7 +87,7 @@ class BleAuthSession(
     private val onResult: (ok: Boolean, detail: String) -> Unit,
 ) {
     private companion object {
-        /* ★★★ 3.26.26（用户 2026-11-24「再看一下原厂开关实现方案 老钥匙和dk的认证思路
+        /* ★★★ 3.26.26（用户 2026-11-24「再看一下原厂微动开关实现方案 老钥匙和dk的认证思路
            检查我们为什么慢？」）：**把固定延时压到原厂水平。**
 
            原厂链路的节奏（实测口径，逐条对齐）：

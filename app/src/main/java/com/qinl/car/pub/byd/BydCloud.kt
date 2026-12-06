@@ -591,6 +591,7 @@ internal object BydCloud {
         val idtUsed = when {
             forceIdType != null -> forceIdType
             controlPath -> null
+            preferIdentifierType1 -> 1
             preferIdentifierType2 -> 2
             else -> null
         }
@@ -678,6 +679,25 @@ internal object BydCloud {
                 response = retryResponse
                 code = retryCode
             }
+
+            // ★★★ 3.26.134（用户 2026-12-06 diag-20261206-121405 定案）：
+            //   授权账号车况 **240 → idt=2 → 247「非法用户请求」**，而同一次会话的控车
+            //   `idt=2` 回 code=0 —— 说明 2 这个身份本身是通的，是**这个端点不接受 idt=2**。
+            //   历史实测（2026-09-14 perm_probe，同一被授权账号）idt=1 与 idt=2 都回过 code=0，
+            //   所以 240 的第二档改试 **idt=1**（只试一次；控车链路不动，它已经通）。
+            if (!retryOk && !controlPath && idtUsed != 1 && retryCode in setOf("247", "240", "224")) {
+                AppLog.add("[云] ↻ idt=2 被拒（code=$retryCode）→ 再试 identifierType=1")
+                val p1 = buildCnTokenOuterEnvelope(config, session, inner, nowMs, 1, serviceTimeMs)
+                val r1 = postSecure(http, config, endpoint, p1.first)
+                val c1 = BydJson.str(r1, "code")
+                tr("   idt=1 重试响应：code=$c1 msg=${BydJson.str(r1, "message")}")
+                AppLog.add("[云] ↻ idt=1 重发结果：code=$c1 msg=" +
+                    BydJson.str(r1, "message").ifEmpty { "(无)" })
+                if (c1 == "0" || c1 in SECURITY_NOTIFY_CODES) {
+                    setIdt1Preference(true)
+                    pair = p1; response = r1; code = c1
+                }
+            }
         }
 
         if (code != "0" && code !in SECURITY_NOTIFY_CODES) {
@@ -714,6 +734,17 @@ internal object BydCloud {
                 "$endpoint 失败：code=$code message=${msg.ifEmpty { "云端未给 message" }}"
             )
         }
+
+        /* ★★★ 3.26.140（QL-20261206-005，用户报「显示账户登录失效，实际云账户在线，云控可用」）：
+         *
+         *   「云端登录已失效」红条（WebBridge.cloudLoginState → WatchCloud.loginLostJson）
+         *   只在两处被登记（WatchApiClient 收到 9002/9003），也**只在扫码线**的两次成功响应里被清。
+         *   3.26.131 起云端主线换成账户线（CloudRoute 有账户就走 BydLocal）⇒ 扫码线只要
+         *   在任一残留调用里登记过一次，账户线此后成功一百次也清不掉，红条常驻到进程被杀。
+         *
+         *   账号线拿到 code=0 = 云端此刻确实是通的，这是最硬的证据 ⇒ 清一次。
+         *   clearLoginLost 内部只在"有过提示"时才动，不会每次成功都刷日志。 */
+        try { com.qinl.car.pub.cloud.WatchCloud.clearLoginLost() } catch (_: Throwable) {}
 
         // ★★★ 3.14.81（用户 2026-10-01：「后台强行结束一次之后它显示的是已登录，
         //   但是他们没有下发成功」）—— 根因就在这里。
@@ -858,6 +889,11 @@ internal object BydCloud {
     var preferIdentifierType2: Boolean = false
         private set
 
+    /** ★★★ 3.26.134：本账号车况要用 identifierType=1（240 的第二档）。见 [CredentialManager.BYD_IDT1]。 */
+    @Volatile
+    var preferIdentifierType1: Boolean = false
+        private set
+
     /** 账号级记忆是否已从磁盘读过（一次性，读回后置位）。 */
     @Volatile
     private var accountStateLoaded = false
@@ -871,11 +907,29 @@ internal object BydCloud {
         if (accountStateLoaded) return
         accountStateLoaded = true
         try {
+            preferIdentifierType1 =
+                com.qinl.car.pub.CredentialManager.get(com.qinl.car.pub.CredentialManager.BYD_IDT1)
+                    .trim() == "1"
             preferIdentifierType2 =
                 com.qinl.car.pub.CredentialManager.get(com.qinl.car.pub.CredentialManager.BYD_IDT2)
                     .trim() == "1"
         } catch (_: Throwable) {
+            preferIdentifierType1 = false
             preferIdentifierType2 = false
+        }
+    }
+
+    /** ★ 3.26.134：记住/忘记「本账号车况走 idt=1」。与 idt2 互斥。 */
+    private fun setIdt1Preference(v: Boolean) {
+        preferIdentifierType1 = v
+        if (v) setIdt2Preference(false)
+        accountStateLoaded = true
+        try {
+            com.qinl.car.pub.CredentialManager.put(
+                com.qinl.car.pub.CredentialManager.BYD_IDT1, if (v) "1" else ""
+            )
+        } catch (t: Throwable) {
+            AppLog.add("⚠ idt1 记忆落盘异常：" + t.javaClass.simpleName)
         }
     }
 
@@ -911,6 +965,7 @@ internal object BydCloud {
     /** 登出 / 换账号时清掉账号级记忆（内存 + 磁盘一起清）。 */
     fun resetAccountScopedState() {
         setIdt2Preference(false)
+        setIdt1Preference(false)
         // ★ 3.15.14（品牌通道自适应）：品牌覆盖也要清 —— 它是**上一账号 / 上一辆车**带来的，
         //   留着会让新账号第一次登录就带着别人的品牌（见 [BrandOverride]）。
         BrandOverride.reset()

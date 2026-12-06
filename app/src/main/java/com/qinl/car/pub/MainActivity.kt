@@ -265,7 +265,7 @@ class MainActivity : AppCompatActivity() {
         val b = WebBridge(this, web)
         bridge = b
         web.addJavascriptInterface(b, "AndroidBridge")
-        AppLog.add("启动②：原生桥已注入")
+        AppLog.add("启动②：原生桥已就绪")
 
         pageLoadStartAt = System.currentTimeMillis()
         web.loadUrl("file:///android_asset/ui/index.html")
@@ -849,7 +849,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 if (intent?.getBooleanExtra("openUpdate", false) == true) {
                     intent.removeExtra("openUpdate")   // 只处理一次，别在后续 onResume 里重复弹
-                    AppLog.add("从更新通知进入 → 立即检查更新（绕过 24 小时节流）")
+                    AppLog.add("从更新通知进入 → 立即检查更新（跳过 24 小时节流）")
                     bridge?.checkUpdateNow()
                 } else {
                     bridge?.autoCheckUpdate()

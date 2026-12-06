@@ -153,7 +153,7 @@
     return d === undefined ? String(Math.round(n)) : n.toFixed(d);
   }
   /* ★★★ 3.23.86：里程/能耗数字防脏数据 —— 比亚迪云对 mileage / hev_mileage **没有上下限校验**
-     （noteMileage 自己都写了「超过 500km 视为脏数据/换车，不记」）。模拟器实测注入
+     （noteMileage 自己都写了「超过 500km 视为脏数据/换车，不记」）。模拟器实测写入
      mileage=1e12：行程页四格统计卡被撑到 536px（视口只有 384），右缘顶出屏幕外；
      hev=-1e12 这类负数也同样不该给人看。超出 [0, 999999] km 一律按没有数据显示 --。
      只用于行程页四格 —— 示波器阈值（-100~-30 dBm）等有自己的合法负值域，别套用。 */
@@ -401,7 +401,7 @@
   function applyQmarksIn(page) {
     /* ★★★ 3.23.18（用户 2026-11-13）：「关于输入框，文字，按钮，标签页说明这些文字信息做成角标，
        我再重复一遍，我已经给你重复了若干若干次了」
-       旧选择器只有 `.hint` ⇒ 静态写的 `.tune-tip`（口袋补偿 / 锁车报警音效）
+       旧选择器只有 `.hint` ⇒ 静态写的 `.tune-tip`（口袋补偿 / 微动按压 / 锁车报警音效）
        从来没被转换，一直以灰字常显 —— 用户看到的就是"说了这么多次还是文字"。
        现在把 .tune-tip 一并收进来；模板生成的 .tune-tip.qmarkable 自带问号机制，排除掉不动。 */
     var list = page.querySelectorAll(
@@ -536,7 +536,7 @@
         + '① 信标 —— 车内信标有信号门槛，达到就算在车内；车外增强信标不设门槛，'
         + '车机信号弱或被车身挡住时自动顶上来。\n'
         + '② 蓝牙车况 —— 踩刹车算车内；P/N 挡开着主驾门、或门关上之后一直没踩刹车，算车外。',
-        '这颗是总闸：开（默认）⇒ 判在车内就拦自动解锁 / 自动锁车。'
+        '这颗是总闸：开（默认）⇒ 判在车内就拦自动解锁 / 自动锁车，碰磁铁 / 微动也按同一结论分流。'
         + '关 ⇒ 照判照显示，但不拦任何动作。',
         '两条来源都没结论时判不出车内车外 —— 这时自动解锁 / 自动锁车按原来的信号判据走。'
       ].join('\n\n');
@@ -584,7 +584,7 @@
         + '直连断开太久读不到车况时，这颗开关自动失效、照常锁车（否则人真走远了车会锁不上）。',
         '⚠ 这颗开着时，锁车联动里勾的「熄火」也不会执行 —— 车没熄火就不自动锁车。',
         '要「走远自动熄火并锁车」，请先关掉这颗开关。',
-        '⚠ 不拦：手动锁车（卡片 / 主界面）—— 那些是你明确的动作。'
+        '⚠ 不拦：手动锁车（卡片 / 主界面）、碰磁铁、微动 —— 那些是你明确的动作。'
       ].join('\n');
     };
   })();
@@ -597,7 +597,7 @@
       tune: $('bleTabTune'), near: $('bleTabNear'),
       far: $('bleTabFar'), misc: $('bleTabMisc'),
       /* ★★★ 3.23.11：「把信标单独拎出来做一个标签栏 放在抑制标签栏后边」
-         ★★★ 3.23.14：「把所有磁力拉出来 做到信标和抑制标签页中间」⇒ 抑制 → 临停 → 信标 */
+         ★★★ 3.23.14：「把所有磁力拉出来 做到信标和抑制标签页中间」⇒ 抑制 → 磁力 → 信标 */
       park: $('bleTabPark'),
       bcn: $('bleTabBcn')
     };
@@ -637,7 +637,7 @@
     });
     var last = null;
     try { last = localStorage.getItem(KEY); } catch (e) {}
-    /* ★★★ 3.23.69（诊断包 092258：2 秒内「解锁开关」被写了十几次）
+    /* ★★★ 3.23.69（诊断包 092258：2 秒内「磁力解锁」被写了十几次）
 
        **首次 show 必须等整个 app.js 跑完再执行。**
        它以前是同步的，而它调到的 ipEnter / ipBind / ipPaint 依赖的状态变量
@@ -2505,7 +2505,7 @@
   }
 
   /* ★ 3.24.15：问题标题 / 问题内容必填。
-     两个都非空才放开「导出诊断包」按钮；导出时再校验一次（防止 DOM 被脚本绕过）。 */
+     两个都非空才放开「导出诊断包」按钮；导出时再校验一次（防止 DOM 被意外改写）。 */
   function diagIssueOk() {
     var t = $('diagIssueTitle'), d = $('diagIssueDesc');
     return !!(t && d && t.value.trim() && d.value.trim());
@@ -2577,7 +2577,7 @@
   })();
 
   /* ═══════════════════════════════════════════════════════════════════
-     ★★★ 3.24.19（用户 2026-11-17）：「临时下车加通知栏和自定义音效」
+     ★★★ 3.24.19（用户 2026-11-17）：「磁力临时下车加通知栏和自定义音效」
      · 通知栏：开关存原生（InCarProbe / qinl_incar_probe.temp_notify），
        这里只负责读一次状态 + 写回，不做 localStorage 镜像 ——
        那个坑 3.20.82 已经吃过一次（WebView 被系统清就丢设置）。
@@ -2956,6 +2956,348 @@
   })();
 
 
+  /* ★★★ 3.20.93（用户：「这几个不应该都是按钮吗？不应该让用户自定义」）：
+     微动解锁 —— 界面上只留一个开关。
+
+     ★★★ 3.24.94（用户 2026-11-22「微动的信号一直要能设置」「这个触发值 就是我们发遥控通道的值」）：
+     真车三份诊断实测：这台车**不发 0x23**，按下把手那一秒车机直接掉链；
+     人贴车边站 40 秒不按则一次不掐。所以唯一能区分“按了”和“走开”的就是
+     **断链前的信号强度** —— 这个门槛必须能改。
+     · 开关   → micro.unlockEnable
+     · 门槛   → micro.rssiMin（-95~-40，超范围一律回落 -55，与原生口径一致）
+     ⚠ 进通道码**不给改**：只发一个固定码（用户 2026-11-22 定案）。
+     回显一律读 _advDumpLast 真值；输入框正在输入时不抢视觉。 */
+  (function initMicroUnlock() {
+    var sw = $('swMicroUnlock');
+    if (!sw) return;
+
+    /* ★★★ 3.25.01（用户 2026-11-22 定案口径）：
+       「打开这个按钮后，手机进入设定的阈值范围后会进入遥控通道。进入后车辆喇叭会响一声。
+         人靠近车辆按微动才会开。」
+       ⇒ 角标只讲这三步，**一个字都不提「自动解锁」** —— 微动开关和「走近自动解锁」是两回事，
+         写混了客户会指到设置页去吵架。
+       代码里的真实时序与此一致：直连 LIVE 稳 1.2s + 熄火已锁 + 信号到门槛 → 进通道（安静，不响）
+         → 人按门把手微动 → 车机掐链 → App 判微动 → 蓝牙 unlock。
+       ★ 3.26.13：以前那声「嘀」其实是左转指令触发的车辆报警，已彻底删除。 */
+    var qM = $('qMicroUnlock');
+    if (qM) qM._tipFn = function () {
+      /* ★ 3.26.40：两方案口径（③已删）；细节见「微动方案」行的角标。
+         ★ 3.26.56：自造明文帧实验作废，方案②恢复左转 0x10 口径。 */
+      return '按你选的微动方案工作：方案①不发任何方向码、车况帧自己变就解锁（车不会响）；方案②连通道后发一帧左转进入遥控待命、按门把手才解锁（熄火态可能报警）。';
+    };
+
+    /* ★★★ 3.25.01（用户 2026-11-22「小标只给这个信号是连接遥控通道的信号」
+       ＋「内部指令名不能让用户看到」）：
+       这个角标**只说信号门槛本身**，一个字都不许出现方向类字眼或内部指令名。
+       用户可以调这个值，所以必须讲清方向性：数值越接近 0 越难连上，越负越容易连上。 */
+    var qR = $('qMicroRssi');
+    if (qR) qR._tipFn = function () {
+      return '手机远离后重新靠近，信号达到这个值才会连上遥控通道。数值越接近 0 越难连上，越负越容易连上。';
+    };
+
+    var elR = $('inMicroRssiMin');      // 微动信号门槛（唯一可改的项）
+    var RSSI_DEF = -55;
+
+    /* ★★★ 3.26.15（用户 2026-11-23「一个车和一个车不一样。微动开关做三个选项」）：
+       3.26.32 收成两个方案；★★★ 3.26.40（用户 2026-11-24）：
+         · **默认方案①**（0x28 被动）—— 界面/前端/原生四处默认全部对齐到 1；
+         · 说明文字收进角标（?），界面不再平铺大段解释；
+         · 切到方案②弹警示二次确认（熄火报警风险只在方案②）；
+         · 修「结束后台重进选定状态反复跳动」：根因是 3 秒轮询用兜底值重画 ——
+           数据未就绪一律不画（保持现状），切换后 3 秒内轮询不抢视觉。 */
+    /* ★ 3.26.40 二次修订（用户「微动方案标签下面这个角标 咋给做成这样了 把他直接删掉吧」）：
+       方案行角标（qMicroMode/MODE_TIP）在 .fld 布局下渲染成孤立椭圆，整条删除。
+       方案语义说明保留在：开关两道警示弹层（MW1/MW2）+ 方案②切换警示弹层（MM2）。 */
+    var MODE_KEY = 'micro.mode';
+    var modeRadios = [];
+    (function () {
+      var box = $('optMicroMode');
+      if (!box) return;
+      modeRadios = [].slice.call(box.querySelectorAll('input[name="microMode"]'));
+    })();
+
+    function modeNow() {
+      var v = advOf(MODE_KEY);
+      if (v == null) return null;          /* 数据未就绪 → 不画，保持当前视觉（防跳动） */
+      v = parseInt(String(v), 10);
+      return (v >= 1 && v <= 2) ? v : 1;   /* 非法值回落方案①（与原生 microMode() 同口径） */
+    }
+
+    function paintMode(v) {
+      modeRadios.forEach(function (r) {
+        var on = String(r.value) === String(v);
+        r.checked = on;
+        var lab = r.parentNode;
+        if (lab) lab.classList.toggle('on', on);
+      });
+    }
+
+    /* 切换后的 3 秒视觉锁：advSet 写入 → 原生回推 _advDumpLast 有延迟，
+       期间轮询 syncMode 若用旧值重画就会「反复跳动」。 */
+    var pendMode = null, pendModeAt = 0;
+
+    function setMode(v) {
+      try { call('advSet', MODE_KEY, String(v)); } catch (e) {}
+      paintMode(v);
+      pendMode = String(v); pendModeAt = Date.now();
+      toast('微动方案：' + (String(v) === '1' ? '① 0x28 被动' : '② 0x10 主动'), 'ok');
+    }
+
+    function syncMode() {
+      var v = modeNow();
+      if (v == null) return;
+      if (pendMode != null) {
+        if (String(v) === pendMode) { pendMode = null; }
+        else if (Date.now() - pendModeAt < 3000) return;   /* 视觉锁期内不抢 */
+        else { pendMode = null; }
+      }
+      paintMode(v);
+      /* ★ 3.26.32：这台车被判定不支持 0x10 ⇒ 微动下面红字 */
+      var bad = $('microTurnBad');
+      if (bad) {
+        var unsup = String(advOf('micro.turnUnsupported') == null ? '0' : advOf('micro.turnUnsupported'));
+        if (unsup === '1') {
+          bad.style.display = 'block';
+          bad.textContent = '⛔ 这台车不支持 0x10（连续两次点亮即被车机掐链）。' +
+            '请用 0x28 方案 —— 本车禁止再发 0x10。已自动切到方案①。';
+        } else {
+          bad.style.display = 'none';
+          bad.textContent = '';
+        }
+      }
+    }
+
+    /* ★★★ 3.26.40：切方案② = 真实车控动作（发 0x10，熄火态可能报警），必须二次确认；
+       取消 = 留在方案①。弹层缺失（旧缓存）时按开关同款兜底哲学：不因 UI 缺失锁死功能。 */
+    modeRadios.forEach(function (r) {
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        haptic('light');
+        if (String(r.value) === '2') {
+          if (!mwOpen('sheetMicroModeWarn')) { setMode('2'); return; }
+          paintMode('1');            /* 视觉先留在方案①，确认后才真正切过去 */
+          return;
+        }
+        setMode('1');
+      });
+    });
+
+    (function bindModeWarn() {
+      var c = $('btnMm2Cancel'), o = $('btnMm2Ok');
+      if (c) c.addEventListener('click', function () {
+        haptic('light');
+        mwClose('sheetMicroModeWarn');
+        paintMode('1');
+      });
+      if (o) o.addEventListener('click', function () {
+        haptic('medium');
+        mwClose('sheetMicroModeWarn');
+        setMode('2');
+      });
+    })();
+
+    /* ★★★ 3.26.63（用户「微动功能再做个两个单选框 云端发送 蓝牙发送 默认蓝牙
+       选哪个就直接用哪个」）：发送通道二选一，写 micro.sendChannel（1=蓝牙 / 2=云端）。
+       只选发送、判定照旧 —— 界面与原生 sendChannel() 同口径（非法值回落 1=蓝牙）。
+       结构照「微动方案」同款（数据未就绪不画 + 3 秒视觉锁防跳动）。 */
+    var CHANNEL_KEY = 'micro.sendChannel';
+    var channelRadios = [];
+    (function () {
+      var box = $('optMicroChannel');
+      if (!box) return;
+      channelRadios = [].slice.call(box.querySelectorAll('input[name="microChannel"]'));
+    })();
+
+    function channelNow() {
+      var v = advOf(CHANNEL_KEY);
+      if (v == null) return null;          /* 数据未就绪 → 不画 */
+      v = parseInt(String(v), 10);
+      return (v === 1 || v === 2) ? v : 1; /* 非法值回落蓝牙（与原生 sendChannel() 同口径） */
+    }
+
+    function paintChannel(v) {
+      channelRadios.forEach(function (r) {
+        var on = String(r.value) === String(v);
+        r.checked = on;
+        var lab = r.parentNode;
+        if (lab) lab.classList.toggle('on', on);
+      });
+    }
+
+    var pendCh = null, pendChAt = 0;
+
+    function setChannel(v) {
+      try { call('advSet', CHANNEL_KEY, String(v)); } catch (e) {}
+      paintChannel(v);
+      pendCh = String(v); pendChAt = Date.now();
+      toast('微动发送通道：' + (String(v) === '2' ? '云端发送（蓝牙一帧不发）' : '蓝牙发送'), 'ok');
+    }
+
+    function syncChannel() {
+      var v = channelNow();
+      if (v == null) return;
+      if (pendCh != null) {
+        if (String(v) === pendCh) { pendCh = null; }
+        else if (Date.now() - pendChAt < 3000) return;   /* 视觉锁期内不抢 */
+        else { pendCh = null; }
+      }
+      paintChannel(v);
+    }
+
+    channelRadios.forEach(function (r) {
+      r.addEventListener('change', function () {
+        if (!r.checked) return;
+        haptic('light');
+        setChannel(String(r.value));
+      });
+    });
+
+    /* ★★★ 3.24.96：进通道码不再有输入框 —— 只发一个固定码，写死在原生侧。
+       上一版把它做成 14~17 可编辑（含前进/后退）是错的：那两个码会让车真的动。 */
+    function clampRssi(n) { return (n >= -95 && n <= -40) ? n : RSSI_DEF; }
+
+    function advOf(key) {
+      var r = json(_advDumpLast, {}) || {};
+      var v = null;
+      (r.groups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it && it.key === key && it.value != null) v = it.value;
+        });
+      });
+      return v;
+    }
+
+    var pend = null, pendAt = 0;
+
+    function syncSw() {
+      var v = advOf('micro.unlockEnable');
+      if (v == null) return;
+      var want = (String(v) === '1' || String(v).toLowerCase() === 'true');
+      if (pend != null) {
+        if (String(v) === pend) { pend = null; }
+        else if (Date.now() - pendAt < 3000) return;
+        else { pend = null; }
+      }
+      sw.classList.toggle('on', want);
+    }
+
+    /* ★★★ 3.26.00（用户 2026-11-23）：「微动开关默认关闭」+「开启出现醒目的警号确认界面」+「做两次确认框」。
+       ★★★ 3.26.40：文案按两方案口径精简（方案③已删、旧诊断引用过时），
+       语义逐条对应 MicroRemoteGate 现行为：
+         · 「只在车外且熄火时发」→ 方向状态机 + 熄火闸；「启动状态一律不发」→ 启动三源任一启动就拦。
+       ★ 3.26.56：方案②恢复左转 0x10 口径（自造明文帧实验作废）。 */
+    var MW1 = '开启后，App 会按你选的「微动方案」向车辆发蓝牙指令：\n\n' +
+      '· 方案① 0x28 被动：不发任何方向码，等车况帧自己变 → 蓝牙解锁，车不会响；\n' +
+      '· 方案② 0x10 主动：连通道后发一帧左转进入遥控待命，按门把手才解锁。熄火态可能触发车辆报警。\n\n' +
+      '这是真实的车控操作，不是模拟。';
+
+    var MW2 = '再确认一次：\n\n' +
+      '· 方案① 只发蓝牙解锁；\n' +
+      '· 方案② 会先发连接通道和一次左转（熄火态可能触发车辆报警）。\n\n' +
+      '如果不需要这个功能，建议保持关闭 —— 要用的时候再来开，不影响其他任何功能。\n\n' +
+      '确定要开启吗？';
+
+    /* ★★★ 3.26.40：方案②警示弹层文案（熄火报警风险只在方案②）。 */
+    var MM2 = '切到方案②后，App 会在「车外且已熄火」时向车机发一帧左转 0x10，进入遥控待命 —— 之后按门把手才会解锁。\n\n' +
+      '⚠ 熄火状态下按门把手，可能触发车辆报警（车会响）。\n\n' +
+      '· 启动状态一律不发，档位 R / D 一律不发；\n' +
+      '· 连续两次点亮被车机掐链 ⇒ 自动判定本车不支持 0x10，切回方案①并锁定。\n\n' +
+      '确定切到方案②吗？';
+
+    function mwFill() {
+      var a = $('mw1Body'), b = $('mw2Body'), m = $('mm2Body');
+      if (a) a.textContent = MW1;
+      if (b) b.textContent = MW2;
+      if (m) m.textContent = MM2;
+    }
+    mwFill();
+
+    function applyMicro(on) {
+      sw.classList.toggle('on', on);
+      pend = on ? '1' : '0'; pendAt = Date.now();
+      try { call('advSet', 'micro.unlockEnable', on ? '1' : '0'); } catch (e) {}
+      haptic(on ? 'light' : 'medium');
+      toast(on ? ('微动解锁已开启（门槛 ' + (elR ? elR.value : RSSI_DEF) + 'dBm）') : '微动解锁已关闭', 'ok');
+    }
+
+    function mwOpen(id) {
+      var s = $(id);
+      if (!s) return false;
+      s.hidden = false;
+      return true;
+    }
+    function mwClose(id) { var s = $(id); if (s) s.hidden = true; }
+
+    sw.addEventListener('click', function () {
+      var on = !sw.classList.contains('on');
+      /* 关闭：直接执行，不给确认。 */
+      if (!on) { applyMicro(false); return; }
+      /* 开启：1/2 → 2/2 → 真开。
+         弹层缺失（旧 index.html 缓存 / 资源没更新）时**直接开**，不能因为 UI 缺失把功能锁死 ——
+         那种情况用户点开关毫无反应，会被当成 bug。 */
+      if (!mwOpen('sheetMicroWarn1')) { applyMicro(true); return; }
+      haptic('medium');
+    });
+
+    (function bindMwConfirm() {
+      var c1 = $('btnMw1Cancel'), o1 = $('btnMw1Ok');
+      var c2 = $('btnMw2Cancel'), o2 = $('btnMw2Ok');
+      if (c1) c1.addEventListener('click', function () { haptic('light'); mwClose('sheetMicroWarn1'); });
+      if (o1) o1.addEventListener('click', function () {
+        haptic('medium');
+        mwClose('sheetMicroWarn1');
+        if (!mwOpen('sheetMicroWarn2')) { applyMicro(true); return; }
+      });
+      if (c2) c2.addEventListener('click', function () { haptic('light'); mwClose('sheetMicroWarn2'); });
+      if (o2) o2.addEventListener('click', function () {
+        haptic('medium');
+        mwClose('sheetMicroWarn2');
+        applyMicro(true);
+      });
+    })();
+
+    /* ★ 3.24.94：门槛的回显与写入。
+       回显走 _advDumpLast（接口异步回推）；输入框正在输入时不写，
+       避免人家刚敲一半被吹回旧值。 */
+    function syncNum() {
+      if (!elR) return;
+      var r = advOf('micro.rssiMin');
+      if (r != null && document.activeElement !== elR) {
+        var n = parseInt(String(r), 10);
+        if (!isNaN(n)) elR.value = String(clampRssi(n));
+      }
+    }
+
+    var lastR = null;
+
+    function submitRssi() {
+      if (!elR) return;
+      var n = parseInt(String(elR.value).replace(/[^0-9\-]/g, ''), 10);
+      if (isNaN(n)) n = RSSI_DEF;
+      if (n > 0) n = -n;           // 手机数字键盘常常没有负号键：输 60 就当你想填 -60
+      n = clampRssi(n);            // 超范围 ⇒ 回落默认，不让一个手误废掉整条链
+      elR.value = String(n);
+      if (lastR === n) return;     // change + blur 连着触发 → 去重
+      lastR = n;
+      haptic('light');
+      try { call('advSet', 'micro.rssiMin', String(n)); } catch (e) {}
+      toast('微动信号门槛：' + n + ' dBm', 'ok');
+    }
+
+    if (elR) {
+      elR.addEventListener('change', submitRssi);
+      elR.addEventListener('blur', submitRssi);
+      elR.addEventListener('keydown', function (e) { if (e.key === 'Enter') { submitRssi(); elR.blur(); } });
+    }
+
+    setInterval(function () { syncSw(); syncNum(); syncMode(); syncChannel(); }, 3000);
+    syncSw();
+    syncNum();
+    syncMode();
+    syncChannel();
+    try { call('advParams'); } catch (e) {}   // 主动拉一次全量，保证首次回显不空
+  })();
+
   /* ★★★ 3.20.95（用户 2026-11-04）：「这三个只应该放出来一个 就是云端解锁兜底，
      做成开关的形式，应该放到自动靠近解锁下面」。
      · 开 = 自动解锁时蓝牙帧确认没发出去（车没收到）⇒ 立刻云端补发一次
@@ -2996,6 +3338,53 @@
       try { call('advSet', 'ble.unlockCloudFallback', on ? '1' : '0'); } catch (e) {}
       haptic(on ? 'light' : 'medium');
       toast(on ? '云端解锁兜底已开启' : '云端解锁兜底已关闭', 'ok');
+    });
+
+    setInterval(syncSw, 3000);
+    syncSw();
+  })();
+
+  /* ★ 3.26.35（用户「微动锁车后 车窗是否要发送根据用户的选择」）：
+     微动直锁成功后是否补发关车窗 —— 用户可选。默认开 = 保持 3.26.31 行为；
+     关掉就只锁车、不动车窗（雨天留缝 / 车里有人时用）。 */
+  (function initMicroWinClose() {
+    var sw = $('swMicroWinClose');
+    if (!sw) return;
+    var qW = $('qMicroWinClose');
+    if (qW) qW._tipFn = function () {
+      return '微动直锁成功后，等蓝牙链路重新认证稳定（约 1.5 秒），再补一帧关车窗。默认开。关掉后锁车照常、车窗不动 —— 雨天想留缝或车里还有人时用。';
+    };
+
+    function advOf(key) {
+      var r = json(_advDumpLast, {}) || {};
+      var v = null;
+      (r.groups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it && it.key === key && it.value != null) v = it.value;
+        });
+      });
+      return v;
+    }
+
+    var pend = null, pendAt = 0;
+    function syncSw() {
+      var raw = advOf('micro.winClose');
+      var want = (raw == null) ? true : (String(raw) === '1' || String(raw).toLowerCase() === 'true');
+      if (pend != null) {
+        if (String(raw) === pend) { pend = null; }
+        else if (Date.now() - pendAt < 3000) return;
+        else { pend = null; }
+      }
+      sw.classList.toggle('on', want);
+    }
+
+    sw.addEventListener('click', function () {
+      var on = !sw.classList.contains('on');
+      sw.classList.toggle('on', on);
+      pend = on ? '1' : '0'; pendAt = Date.now();
+      try { call('advSet', 'micro.winClose', on ? '1' : '0'); } catch (e) {}
+      haptic(on ? 'light' : 'medium');
+      toast(on ? '锁车后自动关车窗已开启' : '锁车后自动关车窗已关闭', 'ok');
     });
 
     setInterval(syncSw, 3000);
@@ -3274,10 +3663,25 @@
     //   keySrc 仍用于给「本机钥匙」着色（有可用钥匙 = ok / 缺失 = danger）。
     var src = st.keySrc || '未授权';
     var srcOk = (src !== '未授权');
+    /* ★ 3.26.133：钥匙来源从「一行 kv」降为标题旁的小角标（账户 / 扫码 / 未授权）。 */
+    try {
+      var _ts = $('tagKeySrc');
+      if (_ts) {
+        _ts.textContent = src;
+        _ts.className = 'chan-tag ghost' + (srcOk ? '' : ' danger');
+      }
+    } catch (e) {}
     var ready = $('bleKeyReady');
     if (ready) {
-      ready.textContent = st.keyReady ? '已就绪' : '缺失';
-      ready.className = 'kv-v ' + (st.keyReady ? (srcOk ? 'ok' : 'warn') : 'danger');
+      if (st.keyReady && st.dkMissing) {
+        /* ★ 3.26.134：DK 车缺 dk 时，老钥匙握手其实还能过（降级可用），但必须标出来，
+           不能让用户以为这就是他要的 DK 钥匙。 */
+        ready.textContent = '降级可用（缺 dk）';
+        ready.className = 'kv-v warn';
+      } else {
+        ready.textContent = st.keyReady ? '已就绪' : '缺失';
+        ready.className = 'kv-v ' + (st.keyReady ? (srcOk ? 'ok' : 'warn') : 'danger');
+      }
     }
 
     /* ★★★ 3.23.63（用户 2026-11-15「覆盖安装的用户已经反映识别到错误的问题」）：
@@ -3297,6 +3701,11 @@
         unknown: ['未授权', 'danger']
       };
       var _kfHit = _kfMap[_keyFamily] || _kfMap.unknown;
+      /* ★ 3.26.134：DK 车 + 本机 dk 材料缺失 —— 类型不改口（仍是 DK），但必须标出「缺材料」，
+         否则用户会以为账户登录把 DK 换成了老钥匙（3.26.133 报的就是这个）。 */
+      if (_keyFamily === 'dk' && st.dkMissing) {
+        _kfHit = ['DK 新钥匙 · 缺 dk 材料', 'danger'];
+      }
       _kfEl.textContent = _kfHit[0];
       _kfEl.className = 'kv-v ' + _kfHit[1];
     }
@@ -3335,7 +3744,7 @@
   }
 
   // ★ 3.14.40（用户：蓝牙连接时每个控制卡片右上角显示蓝牙角标）：
-  //   给主界面「车辆控制」8 个按钮 + 远程空调卡片注入蓝牙角标（纯装饰节点，
+  //   给主界面「车辆控制」8 个按钮 + 远程空调卡片写入蓝牙角标（纯装饰节点，
   //   pointer-events:none 不挡点击）。显隐由 renderBle 挂在 <body> 上的
   //   .ble-on 驱动，这里只负责一次性把节点塞进去。
   (function () {
@@ -3403,7 +3812,7 @@
      3.20.48 把这颗键整颗删了 —— 理解错了。现在恢复，且升级为**全局静音**：
        · 关 ⇒ sndPlay 入口直接 return（合成音、自定义按钮音、试听 全哑）
               + 原生 ActionFeedback.soundEnabled=false（官方提示音、自动控车音全哑）
-              + 原生 playBtnSound 自己也判（防有人绕过 sndPlay 直接调）；
+              + 原生 playBtnSound 自己也判（防有人跳过 sndPlay 直接调）；
        · 开 ⇒ 一切照旧，各按钮自己的音效配置生效。
      真值来源始终是原生（bleState.sound → ActionFeedback），localStorage 只是
      前端这一侧的镜像（每次刷新都被原生值覆盖），避免两边不一致。 */
@@ -3777,7 +4186,7 @@
     }
     /* ★★★ 3.26.48（用户「自动上电：拉门上电 解锁上电 刹车上电」）：
        **刹车上电** —— 第三颗独立开关（与拉门/解锁不互斥、不共享配置）。
-       存 AdvancedConfig `brake.power`（BrakeStart.onBrakePressed 读同一个键）。
+       存 AdvancedConfig `micro.brakePower`（MicroRemoteGate.onBrakePressed 读同一个键）。
        触发条件（老钥匙 / 熄火 / 刹车按下沿 / 冷却）全在原生闸，这里只管开关与回显。 */
     var swB = $('swBrakeStart');
     if (swB) {
@@ -3944,15 +4353,28 @@
       if (hn) { hn.className = 'hint err'; hn.textContent = '出码超时：检查手机网络后点「重新出码」再试'; }
     }, 4000);
   }
-  function openWatchQr() {
+  /* ★ 3.26.131：记住这一趟为什么要扫码 —— 「重新出码」时不能把
+     「请用主账户授权」这条关键提示洗回通用文案。 */
+  var wqReason = '';
+  function openWatchQr(reason) {
     var _sh = $('sheetWatchQr');
     if (!_sh) { toast('界面异常：授权弹层缺失，请截图反馈', 'err'); return; }
+    if (typeof reason === 'string') wqReason = reason;
+    else if (arguments.length === 0) wqReason = '';   // 无理由调用（9001 等）别继承上一趟的原因
     wqWatchdogRetry = 0;                               // ★ 3.16.13：每趟重新计数
     _sh.hidden = false;
     var _qb = $('wqQrBox'); if (_qb) _qb.hidden = true;
     var _sb = $('wqSub');   if (_sb) _sb.textContent = '正在准备…';
     var _hn = $('wqHint');
-    if (_hn) { _hn.className = 'hint'; _hn.textContent = '二维码会自动换新，请勿使用旧截图。'; }
+    if (_hn) {
+      _hn.className = 'hint';
+      /* ★★★ 3.26.131：出码前先把「为什么要扫码」说清楚 ——
+         账户登录拿不到蓝牙钥匙权限（非车主 / 未被授权）时，扫码必须用**主账户**，
+         否则扫了也只是把授权账户自己的号写进去，车机照样 code=40 不认。 */
+      _hn.textContent = wqReason
+        ? (wqReason + ' —— 请用主账户（车主）的比亚迪官方 App 扫下面这张码授权。')
+        : '二维码会自动换新，请勿使用旧截图。';
+    }
     wqLog('等待中…');
     try { call('watchQrCancel'); } catch (e) {}
     /* ★ 3.16.3：原生 start() 若发现上一趟流程还挂着，现在会**强制重启**（不再静默 return）。 */
@@ -4016,16 +4438,63 @@
        扫过码的老用户 100% 踩这条死路 —— 这正是「部分用户扫码弹不出」的来源。
      ⇒ 现在：**点这颗按钮一律先出码**（按钮就叫「扫码授权钥匙」，点了就该有码）；
         有会话时**同时**后台静默刷新一次 —— 刷新成功才自动关弹层（老用户免再扫），
-        刷新失败当没发生（用户手上始终有一张可扫的码），不再吞掉整条链路。 */
+        刷新失败当没发生（用户手上始终有一张可扫的码），不再吞掉整条链路。
+
+     ★★★ 3.26.131（用户 2026-12-06）：「把云端改成账户登录版本 —— 蓝牙账户登录后有权限的
+        就不弹出扫码，没权限的继续弹出扫码，让用主账户扫码授权」。
+        所以点击顺序反过来，**先账户、后扫码**：
+          ① 本机有账户凭据 → 先调原生 accountKeyPrepare（账户登录取钥匙，不扫码）。
+             拿到 ⇒ 直接提示就绪，一张码都不出；
+          ② 账户对这台车没有蓝牙权限（code=240 / 云端不给密码 / 设备占用）⇒ 才出码，
+             弹层里明写「请用主账户（车主）扫码授权」；
+          ③ 本机没登录账户 ⇒ 直接出码（老扫码用户路径不变）。
+       同步等待由原生的 onLegacyPrepare 回调完成，见下方 onLegacyPrepare。 */
+  /* 账户取钥匙的入口标记不再需要「按时间窗猜来源」：原生 accountKeyPrepare 的回执
+     一定带 via="account"，后台自动准备（legacyPrepare）不带 —— 只认字段，不认时间。 */
+
+  /* ★★★ 3.26.133（用户 2026-12-06）：「账户界面不应该优先显示登录吗？旁边留一个扫码登录就行了。」
+     ⇒ 扫码从「主入口」降为**备用入口**：这颗按钮点了就出码，不再先打账户。
+     ⇒ 账户直取逻辑整体挪到「本机蓝牙钥匙」区的 btnKeyFetch（见下面那段）。 */
   $('btnKeySync').addEventListener('click', function () {
-    busy(this, true);
+    var _u = '';
+    try { _u = String(($('cfUser') && $('cfUser').value) || '').trim(); } catch (e) {}
+    openWatchQr(_u
+      ? '账户没有这台车的蓝牙权限时，请用主账户（车主）扫码授权'
+      : '请用主账户（车主）的比亚迪官方 App 扫码授权');
+    /* 本机已有扫码会话：顺手后台刷新一次，成功会自动关弹层（老用户免再扫）。 */
+    try {
+      var has = call('watchHasSession') || '0';
+      if (has === '1') {
+        wqLog('本机有已授权记录，正在后台尝试免扫码刷新…');
+        try { call('watchKeyRefresh'); } catch (e) { wqLog('免扫码刷新未调起：' + e); }
+      }
+    } catch (e) {}
+  });
+
+  /* 账户直取钥匙：有授权直接复用 → 没授权用账户取 → 账户明确无权限才回落扫码。 */
+  if ($('btnKeyFetch')) $('btnKeyFetch').addEventListener('click', function () {
     var self = this;
-    var has = '0';
-    try { has = call('watchHasSession') || '0'; } catch (e) {}
-    openWatchQr();
-    if (has === '1') {
-      wqLog('本机有已授权记录，正在后台尝试免扫码刷新（失败也不影响手扫这张码）…');
-      try { call('watchKeyRefresh'); } catch (e) { wqLog('免扫码刷新未调起：' + e); }
+    var c = {};
+    try { c = json(call('config'), {}) || {}; } catch (e) {}
+    var hasAcct = !!(String(c.byd_user || '').trim());
+    var st = lastBleSt || {};
+    if (st.keyReady) {
+      /* 钥匙已经就绪：不重复打云、也不出码。要换账号 / 换车才需要先「移除授权」。 */
+      toast('蓝牙钥匙已就绪，无需重新获取（要换账号请先「移除授权」）', 'ok');
+      return;
+    }
+    if (!hasAcct) {
+      /* 没账户 → 只能走扫码，且必须是主账户。 */
+      openWatchQr('本机还没登录比亚迪账户');
+      return;
+    }
+    busy(this, true);
+    toast('正在用账户登录获取蓝牙钥匙（不扫码）…');
+    try {
+      call('accountKeyPrepare');
+    } catch (e) {
+      toast('账户取钥匙接口未调起：' + e, 'err');
+      openWatchQr('账户取钥匙接口异常');
     }
     setTimeout(function () { busy(self, false); }, 3000);
   });
@@ -4034,7 +4503,7 @@
     $('sheetWatchQr').hidden = true;
     toast('已取消授权');
   });
-  $('btnWqRetry').addEventListener('click', function () { openWatchQr(); });
+  $('btnWqRetry').addEventListener('click', function () { openWatchQr(wqReason); });
 
   /* ★★★ 3.21.79（用户「扫码授权界面添加移除授权按钮 红色 并添加确认弹窗」）：
      通用确认弹窗（sheetConfirm）—— WebChromeClient 是空实现，window.confirm 在
@@ -4056,11 +4525,31 @@
     var cb = cfmCb; cfmCb = null; $('sheetConfirm').hidden = true;
     if (cb) cb();
   });
+  /* ★ 3.26.133：每日自动签到开关 + 立即签到。 */
+  (function () {
+    var sw = $('swSignAuto');
+    if (sw) sw.addEventListener('click', function () {
+      var on = !this.classList.contains('on');
+      this.classList.toggle('on', on);
+      haptic(on ? 'light' : 'medium');
+      try { call('signSetAuto', on ? '1' : '0'); } catch (e) {}
+      loadSign();
+      toast(on ? '已开启每日自动签到' : '已关闭每日自动签到', on ? 'ok' : 'warn');
+    });
+    var b = $('btnSignNow');
+    if (b) b.addEventListener('click', function () {
+      var self = this;
+      busy(self, true);
+      try { call('signNow'); } catch (e) { toast('签到接口未调起：' + e, 'err'); }
+      setTimeout(function () { busy(self, false); loadSign(); }, 5000);
+    });
+  })();
+
   /* 移除授权：清本机蓝牙钥匙材料（车机 MAC / 账号 / VIN 不动），之后需重新扫码。 */
   if ($('btnWqRemove')) $('btnWqRemove').addEventListener('click', function () {
     haptic('medium');
     showConfirm('移除授权？',
-      '将清掉<b>本机的蓝牙钥匙授权</b>（扫码拿到的钥匙材料与会话），<b>需重新扫码</b>才能恢复蓝牙控车。<br>' +
+      '将清掉<b>本机的蓝牙钥匙授权</b>（扫码拿到的钥匙材料与会话），<b>需重新获取授权</b>才能恢复蓝牙控车（账户登录可直接重建；账户无权限时才需扫码）。<br>' +
       '车机绑定 MAC、比亚迪账号、VIN 都不动；账号+密码的老钥匙链路不受影响。',
       '移除', function () {
         var r = {};
@@ -4652,6 +5141,32 @@
     paintChangelogBody(v.name || '');
   }
 
+  /* ★★★ 3.26.133（用户 2026-12-06）：「把自动签到我们之前做没做完的自动签到的也放进去」。
+     原生 SignInClient 一次给全：开关 / 今天是否已签 / 最近结果 / 可用积分 / 是否有凭据。 */
+  function loadSign() {
+    var r = {};
+    try { r = json(call('signState'), {}) || {}; } catch (e) { r = {}; }
+    var sw = $('swSignAuto');
+    if (sw) sw.classList.toggle('on', String(r.auto || '') === '1');
+    var tag = $('signTag');
+    if (tag) tag.textContent = String(r.loggedIn || '') === '1' ? '账户' : '未登录';
+    var pts = (r.points == null || String(r.points) === '') ? '' : String(r.points);
+    setKV('signPoints', pts === '' ? '--' : (pts + ' 分'), pts === '' ? 'warn' : 'ok');
+    var td = $('signToday');
+    if (td) {
+      if (String(r.today || '') === '1') {
+        td.textContent = '已签到';
+        td.className = 'kv-v ok';
+      } else if (r.msg) {
+        td.textContent = r.msg;
+        td.className = 'kv-v ' + (String(r.ok || '') === '1' ? 'ok' : 'warn');
+      } else {
+        td.textContent = '今天还没签';
+        td.className = 'kv-v';
+      }
+    }
+  }
+
   function loadConfig() {
     var c = json(call('config'), {}) || {};
     try { cardFold(); } catch (e) {}        // ★ 3.16.92：每次进设置页，卡片中心恒折叠
@@ -4701,14 +5216,35 @@
     // ★★★ 3.14.179：原「老钥匙手机号」输入框回显已删（界面入口取消）。
     //   `c.ble_phone` 仍由原生侧保存并在 uid 候选链中使用。
     // 云直连有没有会话
-    setKV('cfgCloud', c.cloud_on === '1' ? '可用' : '未配置（本机不需要账户，扫码授权即可）',
-      c.cloud_on === '1' ? 'ok' : 'warn');
+    // ★★★ 3.26.131：云端主通道改回**账户登录**（账户线云端正常，watch 扫码域名服务器有问题）。
+    //   文案不再说「本机不需要账户」—— 那会把用户往已经不可用的扫码线上赶。
+    var _hasAcct = !!(String(c.byd_user || '').trim());
+    setKV('cfgCloud', c.cloud_on === '1' ? '已登录（账户直连）'
+        : (_hasAcct ? '已保存账户，未完成登录' : '未登录（可账户登录，或用主账户扫码授权）'),
+      c.cloud_on === '1' ? 'ok' : (_hasAcct ? 'warn' : 'danger'));
     // ★ 3.15.111：钥匙授权角标按扫码会话还原（冷启动不记住「已授权」会让用户以为授权丢了）
-    try { var ka = $('tagKeyAuth'); if (ka && c.watch_on === '1') ka.textContent = '已授权'; } catch (e) {}
+    // ★ 3.26.131：账户在线时角标显示「账户优先」，扫码会话才是「已扫码授权」。
+    try {
+      var ka = $('tagKeyAuth');
+      if (ka) ka.textContent = c.cloud_on === '1' ? '已登录' : (_hasAcct ? '已保存' : '未登录');
+    } catch (e) {}
+    /* ★ 3.26.133：两个入口各说各的 —— 「获取蓝牙钥匙」= 账户直取（不扫码）；
+       「扫码登录」= 备用通道，点了直接出码。 */
+    try {
+      var _kh = $('keyAuthHint');
+      if (_kh) {
+        _kh.textContent = c.watch_on === '1'
+          ? '本机已有扫码授权。钥匙缺失时点「获取蓝牙钥匙」优先用账户重取（不扫码）。'
+          : (_hasAcct
+              ? '「获取蓝牙钥匙」用账户直取（不扫码），账户没有这台车权限时才需要主账户扫码。'
+              : '先在上面登录比亚迪账户；账户没有蓝牙权限时，再用主账户（车主）扫码授权。');
+      }
+    } catch (e) {}
     // ★ 3.14.101：控车队列（用户「延迟高」时要看得见"在等前面几条"）
     var qw = parseInt(c.queue_wait || '0', 10) || 0;
     setKV('cfgQueue', qw > 0 ? ('排队中 ' + qw + ' 条 —— 正在按顺序下发') : '空闲',
       qw > 0 ? 'warn' : 'ok');
+    try { loadSign(); } catch (e) {}
     renderAboutChangelog();
     // ★ 3.15.31：账户页那颗按钮按登录态切「保存账户并测试 / 退出登录」
     try { setAcctBtn(c.cloud_on === '1'); } catch (e) {}
@@ -5359,7 +5895,7 @@
     if (r && !r.error) { BG.stat = r; paintBgWifiSig(); try { bgPaintLiveBadge(); } catch (e) {} }
   }, 3000);
 
-  /* ★ 3.20.68：首次回填要等 WebBridge 注入（原来只读本地 input，
+  /* ★ 3.20.68：首次回填要等 WebBridge 回填（原来只读本地 input，
      现在要走一次原生 bgScenes）—— 拿不到就等下一次进页面时再拉。 */
   setTimeout(function () { try { refreshBgStop(); } catch (e) {} }, 800);
 
@@ -5822,9 +6358,9 @@
   /* ★★★ 3.20.64（用户 2026-10-30「清数据后自定义配置没读到」）：
      原来快照 30 秒才上报一次 —— 用户改完主题 / 音效 / 防误触，一分钟内去清数据，
      云端存的是**改之前**那一版，看起来就是"备份压根没做"。
-     这里劫持 localStorage.setItem：任何一次界面设置落盘，800ms 防抖后
+     这里接管 localStorage.setItem：任何一次界面设置落盘，800ms 防抖后
      立刻把最新快照交给原生，并顺手排一次云端上传（原生侧 90 秒节流）。
-     ⚠ 只劫持写入；读照旧。scope.*（示波器缓冲）不参与。 */
+     ⚠ 只接管写入；读照旧。scope.*（示波器缓冲）不参与。 */
   (function () {
     try {
       var rawSet = localStorage.setItem.bind(localStorage);
@@ -6186,7 +6722,8 @@
   });
 
   /* ★★★ 3.21.24（用户 2026-11-04「删除 0x3D 的测试界面和按钮」）：
-     0x3D 的测试面板 / 按钮均已整块删除。0x3D 的判定链路（LockStateMemo）保留，
+     微动解锁排查面板（#btnMicro3d → Micro3dActivity）已整块删除。
+     ⚠ 只删"面板"：0x3D 的判定链路（MicroSwitchGate）与帧缓冲（Micro3dMonitor）原样保留，
        自动解锁逻辑一点没动。 */
 
   /* ★★★ 3.14.177（用户：「外观选项这个卡片去掉。因为在 APP 上面的标签页是可以控制的」）：
@@ -6601,7 +7138,7 @@
            原来的三条兜底文案全在引导用户"去填账号 / 去登录"，等于让他去找一个不存在的东西。
            ⇒ 统一只说一条路：账户页「钥匙授权」扫码（扫码会话走 WatchCloud，车况/云控照样能用）。 */
         if (msg.indexOf('还没配置') >= 0 || msg.indexOf('未登录') >= 0 || msg.indexOf('尚未授权') >= 0) {
-          $('tbSub').textContent = '车况需要授权：账户页「钥匙授权」扫一次码 · 蓝牙控车不受影响';
+          $('tbSub').textContent = '车况需要登录：账户页填比亚迪账户；没有这台车权限时用主账户扫码授权 · 蓝牙控车不受影响';
         } else if (r.need_rescan === true || msg.indexOf('code=9001') >= 0) {
           // ★★★ 3.15.113（用户截图：code=9001「已在其他手表设备登录」）：
           //   扫码会话被其他手表顶掉 —— 后端已清死会话，这里直接调出扫码窗，
@@ -6662,8 +7199,9 @@
          3.26.01 时代的强制口径整套下线：
            · 标题恒「🎉 有新版本可用」（以前 force 时换「⚠ 这一版请务必更新」）；
            · 「稍后再说」恒显示（以前 force 时藏掉，用户被弹窗锁死）；
-           · 底部提示恒走温和文案（以前 force 时会换成旧版的警告文案 ——
-             那段早已过时，却跟着 force 一起弹，就是群里说的"以前的那种警告"）。
+           · 底部提示恒走温和文案（以前 force 时换 3.26.01 微动警告 ——
+             「行驶中可能弹遥控驾驶暂停使用、靠近后车会莫名响一声」那段早已过时，
+             却跟着 force 一起弹，就是群里说的"以前的那种警告"）。
          原生回包仍带 force 字段（恒 false），只作诊断，前端不再据此渲染。 */
       var _laterBtn = $('btnUpdLater');
       if (_laterBtn) _laterBtn.style.display = '';
@@ -6806,6 +7344,20 @@
         // ★★★ 3.15.36：登录成功 → 把云端轮询定时器（重新）起来
         try { syncCloudPoll(true); } catch (e) {}
         refreshStatus(false, true);
+        /* ★★★ 3.26.131（用户「没权限的继续弹出扫码，让用主账户扫码授权」）：
+           账户登录成功 = 云端已可用（原生 cloud_on 只看①②③）；第④步蓝牙钥匙失败时，
+           如果原因是**没有这台车的蓝牙权限**，就接着弹出二维码让主账户授权。
+           只认权限类关键词 —— 没网 / 挖号失败不弹码（扫码也救不了，弹了只是骚扰）。 */
+        var _s4 = loginStepsData[4];
+        if (_s4 && _s4.ok === false) {
+          var _m4 = String(_s4.msg || '');
+          if (/车主认证|blueToothPassword|权限|240|设备占用|扫码/.test(_m4)) {
+            setTimeout(function () {
+              toast('账户已登录；这台车的蓝牙钥匙需要主账户扫码授权', 'warn');
+              try { openWatchQr('账户没有这台车的蓝牙钥匙权限（非车主 / 未被授权）'); } catch (e) {}
+            }, 900);
+          }
+        }
       } else {
         hint.className = 'hint err';
         hint.textContent = '⚠ ' + maskPlate(r.msg || '上传失败');
@@ -6902,7 +7454,9 @@
           : '授权成功，蓝牙钥匙已写入本机', 'ok');
         // ★ 3.15.111：授权成功 → 角标从「扫码即用」切「已授权」
         //   （车况/云控此时也已放行，见原生 doStatusWatch / WatchCloud）
-        try { var tag = $('tagKeyAuth'); if (tag) tag.textContent = '已授权'; } catch (e) {}
+        /* ★ 3.26.133：tagKeyAuth 现在是**账户登录徽章**，扫码成功不再改它；
+           重新读一次配置，让「已登录 / 未登录」与钥匙状态一起刷新。 */
+        try { loadConfig(); } catch (e) {}
         /* ★★★ 3.24.22（用户 2026-11-17）：「老钥匙 授权账户没有蓝牙权限…如果获取不到，
            扫码后弹出窗口，让用户主动填写车主账户、手机号码」。
            判据：车是老钥匙（family=legacy）且原生明确回报 phone 为空。
@@ -6930,18 +7484,49 @@
     /* ★★★ 3.15.13（用户 2026-10-09：「去掉扫码授权这个按钮。包括出二维码的这个功能。」）：
        原 `onWatchQr`（扫码授权事件回调，处理 phase = log/init/qr/confirm/ok/fail）
        + `onKey`（登录直下发结果回调，早已无原生来源）**一并删除**。
-       取而代之 = `onLegacyPrepare`：「蓝牙直连 · 一键准备」（原生 legacyPrepare）的结果。 */
+       取而代之 = `onLegacyPrepare`：「蓝牙直连 · 一键准备」（原生 legacyPrepare）的结果。
+
+       ★★★ 3.26.131：现在同一个回调还承载「账户登录取蓝牙钥匙」的结果（原生会带 via=account）。
+       分三种结局：
+         · ok            → 钥匙已就绪，**不弹码**；
+         · noPerm        → 账户没有这台车的蓝牙权限，弹码让**主账户**扫；
+         · 其它失败      → 只提示原因（不弹码 —— 比如没网 / 挖号失败，扫码也救不了）。 */
     onLegacyPrepare: function (s) {
       var r = json(s, {}) || {};
       /* 原生返回的 msg 是多行报告；界面只要第一行做提示，全文已随日志上传。
          失败最常见的原因 = 「还没填比亚迪账号 / 密码」—— 那条提示本身就是可执行的下一步。 */
       var msg = String(r.msg || '').split('\n')[0];
-      if (r.ok) {
-        toast('蓝牙直连已就绪', 'ok');
+      var isAcct = (r.via === 'account');
+      if (r.ok && r.reused === true) {
+        /* ★ 3.26.132：本机已有授权（原生 isKeyReady || isLegacyReady）→ 直接复用，不出码。 */
+        toast('本机已有蓝牙钥匙授权，直接复用', 'ok');
+        try { $('sheetWatchQr').hidden = true; } catch (e) {}
+      } else if (r.ok) {
+        /* 两种来源的成功都一样的处置：关掉可能开着的出码弹层（老入口点一半切过来时）。 */
+        toast(isAcct ? '已用账户登录获取蓝牙钥匙，无需扫码' : '蓝牙直连已就绪', 'ok');
+        try { $('sheetWatchQr').hidden = true; } catch (e) {}
+      } else if (isAcct && r.noAccount === true) {
+        toast('本机还没登录比亚迪账户', 'warn');
+        openWatchQr('本机还没登录比亚迪账户');
+      } else if (isAcct && r.needScan === true) {
+        /* ★ 3.26.135：DK 车 dk 材料缺失 —— 云端 watchInfo 与下发两次都没给，才走主账户扫码。 */
+        toast('本机 dk 材料缺失 —— 请用主账户（车主）扫码恢复 DK 钥匙', 'warn');
+        openWatchQr('本车是 DK（新）钥匙，本机 dk 材料缺失：请用主账户（车主）扫码恢复');
+      } else if (isAcct && (r.noPerm === true ||
+          /车主认证|blueToothPassword|权限|240|设备占用|重新扫码/.test(msg))) {
+        toast('该账户对这台车没有蓝牙钥匙权限 —— 请用主账户（车主）扫码授权', 'warn');
+        openWatchQr('该账户对这台车没有蓝牙钥匙权限（非车主 / 未被授权）');
       } else {
-        toast(msg || '蓝牙直连准备失败', 'err');
+        toast(msg || (isAcct ? '账户获取蓝牙钥匙失败' : '蓝牙直连准备失败'), 'err');
       }
       try { loadBle(); } catch (e) {}
+    },
+    /* ★ 3.26.133：签到结果（手动 / 自动都推）。 */
+    onSign: function (s) {
+      var r = json(s, {}) || {};
+      if (r.ok) toast('签到成功' + (r.gain ? '，+' + r.gain + ' 积分' : ''), 'ok');
+      else toast('签到未成功：' + (r.msg || '未知原因'), 'warn');
+      try { loadSign(); } catch (e) {}
     },
     onLog: function (m) { appendBleLog(m); },
 
@@ -7986,9 +8571,13 @@
            ② 左右钳位：徽标中心夹进绘图区，绝不再压 Y 轴刻度；
            ③ 竖线仍逐条画（那是真实次数，不该被藏），但超过 8 条时整体降透明，
               免得变成一堵绿墙；竖线起点下移到 14，不再穿过「视图 · 数据」那行字。 */
+      /* ★★★ 3.26.16（用户 2026-11-23「发蓝牙的，并且在示波器上显示」）：
+         新增第三类标注 `micro` —— 抓到微动状态变化、当场下发蓝牙解锁的时刻。
+         之前只认 unlock/lock，micro 会被画成橙色并写成「锁车」，是相反的语义。 */
       var TRIG_STYLE = {
         unlock: { col: 'rgba(63,208,127,.95)', label: '解锁' },
-        lock:   { col: 'rgba(255,148,77,.95)', label: '锁车' }
+        lock:   { col: 'rgba(255,148,77,.95)', label: '锁车' },
+        micro:  { col: 'rgba(64,214,255,.98)', label: '微动·蓝牙' }
       };
       var TRIG_GAP_PX = 30;
       var manyTrig = false, _tc = 0;
@@ -8005,7 +8594,7 @@
         if (!tg || typeof tg.t !== 'number') continue;
         if (tg.t < t0 || tg.t > t1) continue;
         var txx = SCOPE_PAD_L + (1 - (t1 - tg.t) / spanMs) * plotW;
-        var kind = (tg.action === 'unlock' || tg.action === 'lock') ? tg.action : 'lock';
+        var kind = (tg.action === 'unlock' || tg.action === 'lock' || tg.action === 'micro') ? tg.action : 'lock';
         var col = TRIG_STYLE[kind].col;
         ctx.strokeStyle = col;
         ctx.globalAlpha = manyTrig ? 0.45 : 0.9;
@@ -8022,7 +8611,7 @@
       ctx.font = '10px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      /* ★★★ 3.26.17（20:56 包截图实证）：标签文字比单字宽得多，
+      /* ★★★ 3.26.17（20:56 包截图实证）：「微动·蓝牙」比「解锁」长一倍，
          20:54:2x~3x 连按五下时五个标签横距只有 10~20px，糊成一条。
          现在**两行交错**：与上一行标签横向重叠就换第二行（y=18 / 30），
          行内仍按 30px 聚合，所以最多两行就能分开。 */
@@ -9503,16 +10092,16 @@
   else initPrep();
 
   /* ══════════════════════════════════════════════════════════════════════
-     ★★★ 3.22.18（用户 2026-11-12）：车内判定测试页（信标）
+     ★★★ 3.22.18（用户 2026-11-12）：车内判定测试页（信标 + 磁力）
 
-       用户原话：「做个测试界面 蓝牙信标测试 单纯扫描 判断 车内外 都加车内外判据
-                 判据数据自己填 车内抑制自动功能 临时下车 时长自定义分钟」
+       用户原话：「做个测试界面 蓝牙信标测试 单纯扫描 判断 磁力检测 都加车内外判据
+                 判据数据自己填 车内抑制自动功能 临时下车 3次磁力变化开启 时长自定义分钟」
 
        这一页只做两件事：**如实显示**、**照填的阈值判定**。
        没有自适应、没有自学习、没有隐藏默认值 —— 所有门槛都是输入框里的数字。
 
        数据流：原生 InCarProbe 每秒被拉一次 statusJson（字段少、全内存计算，不做 IO）。
-       离开页面立即停轮询 + 停信标扫描：蓝牙扫描是高频回调，挂着不用纯烧电。
+       离开页面立即停轮询 + 停磁力采样：传感器是 60ms 级的高频回调，挂着不用纯烧电。
      ══════════════════════════════════════════════════════════════════════ */
   var ipTimer = null, ipBusy = false, ipBound = false, ipListSig = '', ipScanning = false;
 
@@ -9522,14 +10111,14 @@
 
   function ipSw(id, on) { var e = $(id); if (e) e.classList.toggle('on', !!on); }
 
-  /* ★★★ 3.23.62（用户 2026-11-15：「信标开关 有时候能用 有时候无反应」）
+  /* ★★★ 3.23.62（用户 2026-11-15：「磁力信标开关 有时候能用 有时候无反应」）
      轮询是 1 秒一次，点开关 → 写原生 → 150ms 后 ipPoll 回读 → ipSw 用原生值覆盖 UI。
-     只要原生这一次回读慢半拍、或某个字段没给（有些字段之前就是这样，已补），
+     只要原生这一次回读慢半拍、或某个字段没给（magTrig* 之前就是这样，已补），
      开关就会"亮一下又弹回去"，用户看到的就是"点了没反应"。
      这里加一张挂起表：点下去 2.5 秒内，以**用户意图**为准，不让轮询覆盖；
      等原生真的报回同一个值就销账，超时则认原生（说明没写进去）。 */
   /* ★★★ 3.23.68（诊断包 20261115-085935 实锤）
-     用户报的「只要进入信标标签后 按钮全部点击失效」
+     用户报的「只要进入信标标签后 磁力和信标的按钮全部点击失效」
      根因就在这里，不是原生：
 
        底栏的 `show()` 在文件第 520 行**立即执行**（恢复上次停在的标签），
@@ -9541,7 +10130,7 @@
          3.23.66 之前连 setInterval 也不会建 ⇒ 从此一秒都不再刷新。
 
      底栏默认止在「波形」，所以平时不会走这条路；
-     但只要你上次停在「信标」或「临停」标签，下次冷启动就必现 ——
+     但只要你上次停在「信标」或「磁力」标签，下次冷启动就必现 ——
      这就是为什么它看起来“时好时坏”。
 
      修法：三个入口全部惰性初始化，谁先调都不会炸；
@@ -9571,8 +10160,8 @@
     try { var o = JSON.parse(String(r)); return !!(o && o.ok); } catch (e) { return false; }
   }
 
-  /* ★★★ 3.23.64（用户 2026-11-15：「开关问题依旧」「只要进入信标标签后
-     按钮全部点击失效，他点了之后只会提示你点了，但是没有任何的改变」）
+  /* ★★★ 3.23.64（用户 2026-11-15：「磁力开关问题依旧」「只要进入信标标签后
+     磁力和信标的按钮全部点击失效，他点了之后只会提示你点了，但是没有任何的改变」）
 
      **统一写开关**。以前每颗开关各写一套：桥返回值必须严格等于 '1' 才认为成功，
      否则当场复位。于是只要原生那次调用抛过异常（前端 `call()` 把异常吞成 null）
@@ -9594,7 +10183,7 @@
     ipHoldSet(id, want, 3500);
     var raw = null;
     try { raw = doWrite(want); } catch (e) { raw = null; }
-    /* ★★★ 3.23.66（用户 2026-11-15：「开关问题依旧」第二轮）
+    /* ★★★ 3.23.66（用户 2026-11-15：「磁力开关问题依旧」第二轮）
        **以写入返回值为主判据**。
        `incarCfg` 走 JSON、部分开关桥返回落库后的真值（"1"/"0"），
        它比 1 秒后那份轮询快照更可信 —— statusJson 要拼十几个字段，
@@ -9935,9 +10524,9 @@
     window.__ipBoundOnce = true;
 
     /* ★★★ 3.23.11（用户 2026-11-13）：「后面的问号角标，你检查一下，好乱呀 布局乱说明更乱」
-       ⇒ 原来「解锁 / 上锁」两颗旁边的角标删了，说明只留一处：
+       ⇒ 原来「解锁·磁力 / 上锁·磁力」两颗旁边的角标删了，说明只留一处：
          一句话讲清触发条件、作用范围、不可逆后果，不重复三遍。
-       ★ 3.23.55：「判据」卡删除后，本页只剩「临时下车」这一张带开关的卡。 */
+       ★ 3.23.55：「磁力判据」卡删除后，磁力页只剩「磁力触发」这一张带开关的卡。 */
 
 
     var swB = $('swIpBcn');

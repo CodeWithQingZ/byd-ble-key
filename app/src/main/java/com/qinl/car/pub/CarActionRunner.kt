@@ -84,7 +84,7 @@ object CarActionRunner {
      *
      * 用途：`CarStateGate` 新增的「上电 ⇒ 车内」硬沿必须排除自己发的上电 ——
      * 拉门上电 / 解锁上电 / 刹车上电 / 首页启动这四种都是「人可能还在车外」的形态，
-     * 拿它当车内证据会把车内外判定整条抑制掉。
+     * 拿它当车内证据会把微动通道整条抑制掉。
      */
     @Volatile
     var lastStartCmdAt: Long = 0L
@@ -209,9 +209,11 @@ object CarActionRunner {
             return
         }
         if (action == ACTION_TEMP_PARK) {
-            /* 历史遗留动作：桌面卡片目录里已不再提供这一格；这里保留一个**空壳**，
-             * 只为了老卡片配置（已拖到桌面的那张）点下去不致崩。 */
-            AppLog.add("$trigger：「临时停采」旧桌面按钮已移除，本次点击已忽略")
+            /* ★★★ 3.23.10（用户 2026-11-13）：「磁力上锁这个标签删除 代码也删除」。
+             *   桌面卡片目录里已不再提供这一格；这里保留一个**空壳**，
+             *   只为了老卡片配置（已拖到桌面的那张）点下去不致崩。
+             *   真正要切开关请进 App → 蓝牙 → 抑制 → 媒体抑制。 */
+            AppLog.add("$trigger：「磁力上锁」桌面按钮已在 3.23.10 移除（请到 App「抑制」页操作），本次点击已忽略")
             ActionFeedback.report(app, ACTION_TEMP_PARK, false, "开关", "该按钮已移除，请到 App「抑制」页操作")
             return
         }
@@ -418,8 +420,9 @@ object CarActionRunner {
                             refresh = {
                                 try {
                                     withTimeoutOrNull(1_600L) {
-                                        com.qinl.car.pub.cloud.WatchCloud.brief(
-                                            System.currentTimeMillis() - 120_000L, 1)
+                                        /* ★ 3.26.132：账户优先 —— 账户用户也要能拿到云端门位 */
+                                        com.qinl.car.pub.cloud.CloudRoute.brief(
+                                            minTimeMs = System.currentTimeMillis() - 120_000L, pollMax = 1)
                                     }
                                 } catch (_: Throwable) { null }?.let { f ->
                                     if (f.isNotEmpty() && f["stale"] != true) {
@@ -756,20 +759,21 @@ object CarActionRunner {
             CarStateGate.markLocal(action)
             BleScanService.requestNotifyRefresh()
         } catch (_: Throwable) {}
-        /* ★★★ 3.23.30：把「这次动作让车锁变成什么」写进 LockStateMemo。
+        /* ★★★ 3.23.30：把「这次动作让车锁变成什么」写进 MicroSwitchGate。
            这台车机 0x3D 只在状态变化时推、查询也不回，所以「等一帧」经常等不到；
-           而我们自己的动作是**已知事实**。自动动作靠它定方向（锁着→解 / 开着→锁）。 */
+           而我们自己的动作是**已知事实**。磁力手势靠它定方向（锁着→解 / 开着→锁）。 */
         try {
             when (action) {
-                "lock" -> com.qinl.car.pub.LockStateMemo.noteSelfAction(true, "本机锁车成功")
-                "unlock" -> com.qinl.car.pub.LockStateMemo.noteSelfAction(false, "本机解锁成功")
+                "lock" -> com.qinl.car.pub.MicroSwitchGate.noteSelfAction(true, "本机锁车成功")
+                "unlock" -> com.qinl.car.pub.MicroSwitchGate.noteSelfAction(false, "本机解锁成功")
             }
         } catch (_: Throwable) {}
         // ② 再拉云端校正
         scope.launch {
             try {
                 val fresh = withTimeoutOrNull(8_000L) {
-                    com.qinl.car.pub.cloud.WatchCloud.brief()
+                    /* ★ 3.26.132：账户优先（原来写死扫码域，账户用户恒失败） */
+                    com.qinl.car.pub.cloud.CloudRoute.brief(force = true)
                 } ?: return@launch
                 if (fresh.isEmpty() || fresh["stale"] == true) return@launch
                 // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）

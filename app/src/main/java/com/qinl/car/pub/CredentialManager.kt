@@ -39,6 +39,14 @@ object CredentialManager {
     //   落盘后：命中一次就永久记住，重启第一件事就是读回来，再不用重新登录。
     const val BYD_IDT2 = "byd_identifier_type2"
 
+    // ★★★ 3.26.134（用户 2026-12-06 diag：授权账号车况 `240 → idt=2 → 247 非法用户请求`）：
+    //   240 的第二条降级档 —— **identifierType=1**。
+    //   历史实测（2026-09-14 perm_probe，同一个被授权账号）：0 ⇒ 240；**1 ⇒ code=0；2 ⇒ code=0**。
+    //   说明 1 和 2 都是云端认的「非车主身份」，只是不同端点的接受面不一样
+    //   （本机 12:12:03 控车 idt=2 成功、车况 idt=2 却 247 —— 同账号同会话，说明是端点口径差异）。
+    //   ⇒ 值 "1" = 本账号车况走 idt=1；空 = 没探明。
+    const val BYD_IDT1 = "byd_identifier_type1"
+
     // ★★★ 3.15.62：车辆能力（电动尾门）—— getLatestConfig 判定结果，**按 VIN 落盘**
     //   （每车只拉一次配置表；换车/换账号 VIN 变了才重新判）。值 = "1"(支持) / "0"(不支持)。
     const val BYD_CAP_TRUNK_VIN = "byd_cap_trunk_vin"
@@ -161,6 +169,16 @@ object CredentialManager {
     // ★ 3.14.79：蓝牙协议选择。空/"legacy" = 老钥匙（账号+密码，零扫码）；"dk" = 旧的手表 DK 路径。
     const val BLE_PROTO_MODE = "ble_proto_mode"
 
+    // ★★★ 3.26.134（用户 2026-12-06：「我是DK钥匙 但是你现在做出来是我账户登录之后是老钥匙 这不对」）：
+    //   **这台车本身是哪一类钥匙车**（与「本机有没有 dk 材料」是两件事）。
+    //   "dk"     = 这台车按 DK（新钥匙）协议走（scanned dk 落过盘，或云端 authBluetoothProtocol+State 都是 1）；
+    //   "legacy" = 明确的老钥匙车（云端 proto=0 / 只有 pwd14）；
+    //   空       = 还没学到。
+    //   铁律：**只升不降**（legacy→dk 允许，dk→legacy 一律忽略）——
+    //   一次账户登录把 DK 车写成 legacy，用户就再也回不到 DK（车机被带进 legacy 态），
+    //   这就是 3.26.133 事故的根因。车本身不会变，所以这个记忆可以永久保留。
+    const val BLE_CAR_FAMILY = "ble_car_family"
+
     // ★★★ 3.21.06（用户 2026-11-04「未认证都是停扫/定时过后启动第一次」）：
     //   上次**认证成功**的那个 uid 候选序号（`LegacyBleFrames.uidCandidates()` 的下标）。
     //   以前这个序号只在内存里、且认证成功就被归零 ⇒ 进程每次重建（停扫恢复 / 系统回收 /
@@ -195,10 +213,60 @@ object CredentialManager {
      * 选中 = 连着车机音频时**拦自动锁车**（与「解锁」那颗对称，见 [MediaBtProbe.suppressLock]）。
      */
     const val CAR_BT_SUP_LOCK = "car_bt_sup_lock"
+    /**
+     * ★★★ 3.23.10（用户 2026-11-13）：「重新在解锁和上锁中加入磁力选择 如果开启 就显示自定义磁力阈值输入框
+     *   默认关闭 只允许蓝牙 不允许云端指令」。
+     *
+     *   「解锁」方向上的**磁力**子选项（1=开，默认 0）。开启后额外多一条判据：
+     *   磁力判定"在车内" ⇒ 不自动解锁。阈值见 [CAR_BT_SUP_MAG_UNLOCK_UT]。
+     *
+     *   ⚠ 作用域硬约束：**只拦自动链路，不拦云端/手动指令** —— 磁力是本地传感器读数，
+     *     用来判断"该不该自动动手"，不能反过来妨碍用户明确下发的控车命令。
+     */
+    const val CAR_BT_SUP_MAG_UNLOCK = "car_bt_sup_mag_unlock"
+    /** 「上锁」方向上的磁力子选项（1=开，默认 0）。语义同上，作用在自动锁车。 */
+    const val CAR_BT_SUP_MAG_LOCK = "car_bt_sup_mag_lock"
+    /** 磁力解锁阈值（μT，默认 30）：与"车外基线"的偏差 ≥ 本值 ⇒ 判在车内。 */
+    const val CAR_BT_SUP_MAG_UNLOCK_UT = "car_bt_sup_mag_unlock_ut"
+    /** 磁力上锁阈值（μT，默认 30）。 */
+    const val CAR_BT_SUP_MAG_LOCK_UT = "car_bt_sup_mag_lock_ut"
 
-    /* ★★★ 3.26.99：磁力解锁 / 磁力上锁 / 磁力抑制两颗（CAR_BT_SUP_MAG_*）
-       + 磁力手势四项（CAR_BT_MAG_TRIG_*）随磁力功能整体删除。 */
-
+    /* ★★★ 3.23.14（用户 2026-11-13）：真正的「磁力解锁 / 磁力上锁」—— 磁力翻转**触发**控车，
+       与上面四个 CAR_BT_SUP_MAG_*（抑制语义）完全独立。默认关。 */
+    const val CAR_BT_MAG_TRIG_UNLOCK = "car_bt_mag_trig_unlock"
+    const val CAR_BT_MAG_TRIG_LOCK = "car_bt_mag_trig_lock"
+    /* ★★★ 3.23.23（用户 2026-11-13）：「用户如果选择磁力解锁和上锁，它下面就会出现一个
+       自定义输入框，解锁和上锁通用一个数值。如果磁力值瞬间超过了预设值，
+       就说明用户想要解锁和上锁」⇒ 一个阈值管两个方向，默认 1000 μT。 */
+    const val CAR_BT_MAG_TRIG_UT = "car_bt_mag_trig_ut"
+    /**
+     * ★★★ 3.23.92（用户 2026-11-16「磁力的所有自定义的值应该做成跳变值才对」）：
+     *   阈值口径从「绝对 μT 电平」改成「200ms 内的跳变幅度」。
+     *
+     *   为什么换 key 而不是原地改默认值：老盘上存的是**电平语义**的 1000，
+     *   在新口径下"200ms 里变化 1000 μT"几乎只有用力磕碰才够 —— 直接沿用等于
+     *   把老用户的手势功能废掉。换一个新 key，读不到就走默认 200，老值自然失效。
+     *   默认 200 的推导见 `InCarProbe.JP_WIN_MS` 那段注释。
+     */
+    const val CAR_BT_MAG_TRIG_UT_DELTA = "car_bt_mag_trig_ut_delta"
+    /**
+     * ★★★ 3.24.72（用户 2026-11-21，群友「小白」现场）：
+     *   **磁力手势的蓝牙信号门槛**（dBm）。默认 -75，范围 -100 ~ -40。
+     *
+     * ## 现场
+     *   车外较远距离（操作日志 RSSI -91 / -95），手机裤兜/挂扣上带磁铁，
+     *   走路时磁铁靠近手机 ⇒ 磁力跳变 ⇒ 磁力手势成立 ⇒ **误解锁**。
+     *   链路在几十米外仍 LIVE（车机发射功率够），所以「蓝牙连着」完全不能
+     *   证明人贴着车。
+     *
+     * ## 语义
+     *   磁力跳变成立之后，**再看一眼当前 RSSI**：
+     *     · RSSI 有效且 **弱于**本门槛 ⇒ 判「人不在车边」→ 不做手势动作，打日志；
+     *     · RSSI 有效且强于门槛 ⇒ 照旧执行；
+     *     · RSSI **无读数**（刚连上 / 融合窗空）⇒ **放行**（没数据时不能凭空否决用户动作）。
+     *   只作用于磁力手势，不影响走近判定 / 自动锁车 / 云端下发。
+     */
+    const val CAR_BT_MAG_TRIG_RSSI = "car_bt_mag_trig_rssi"
     /**
      * ★★★ 3.21.75（用户 2026-11-09）：「通话音频（HFP）也算连着」，**默认 0 = 不算**。
      *
@@ -618,7 +686,7 @@ object CredentialManager {
 
     /**
      * ★★★ 3.23.63（用户 2026-11-15：「覆盖安装的用户已经反映识别到错误的问题」）
-     *   **钥匙类型三态**，给界面文案 / 老钥匙分支用。
+     *   **钥匙类型三态**，给界面文案 / 磁力手势 / 老钥匙分支用。
      *
      *   为什么不能直接用 [explicitlyLegacy]：它的兜底是 `!isNewBtKeyAuthMode()`，
      *   于是「压根没授权过的新装机用户」也会被判成老钥匙 —— 那恰恰是这次用户报的错。
@@ -630,6 +698,10 @@ object CredentialManager {
      *   值都在 SharedPreferences 里，**覆盖安装不丢**，所以升级用户能立刻拿到正确类型。
      */
     fun keyFamily(): String {
+        // ★★★ 3.26.134：**车本身是 DK ⇒ 永远显示 DK**，哪怕本机 dk 材料丢了。
+        //   旧实现从「三条件全中」倒推类型 ⇒ 缺 dk 就报「老钥匙」，用户在 DK 车上
+        //   看到「老钥匙」直接就是事故（用户 2026-12-06 报的就是这个）。
+        if (carFamily() == "dk") return "dk"
         val mode = get(BLE_PROTO_MODE).trim()
         if (mode.equals("dk", ignoreCase = true)) return "dk"
         if (mode.equals("legacy", ignoreCase = true)) return "legacy"
@@ -638,6 +710,22 @@ object CredentialManager {
         val state = get(BLE_AUTH_PROTO_STATE).trim()
         val dk = get(BLE_KA_KEY).trim()
         return if (proto.isNotEmpty() || state.isNotEmpty() || dk.isNotEmpty()) "legacy" else "unknown"
+    }
+
+    /** 车本身的钥匙类别（"dk" / "legacy" / ""）。见 [BLE_CAR_FAMILY]。 */
+    fun carFamily(): String = get(BLE_CAR_FAMILY, "").trim().lowercase()
+
+    /**
+     * 学到「这台车是哪一类钥匙车」。**只升不降**：
+     * 空→dk / 空→legacy / legacy→dk 允许；dk→legacy、dk→空 一律忽略。
+     */
+    fun learnCarFamily(fam: String) {
+        val v = fam.trim().lowercase()
+        if (v != "dk" && v != "legacy") return
+        val cur = carFamily()
+        if (cur == v) return
+        if (cur == "dk") return          // 已经是 DK 车，任何回调都不许把它降级
+        put(BLE_CAR_FAMILY, v)
     }
 
     /**
@@ -695,5 +783,33 @@ object CredentialManager {
         vin?.let { put(BLE_WATCH_VIN, it.trim()) }
         userId?.let { put(BLE_WATCH_USER_ID, it.trim()) }
         put(BLE_WATCH_IMEI, watchImei.trim())
+    }
+
+    /**
+     * ★★★ 3.26.135：**账户登录直取 DK 材料落盘**。
+     *
+     * 与 [saveWatchAuth] 的区别：这里来的 dk 是**主域 watchInfo / syn 下发**（官方手机端
+     * 登录后自动走的那条路），不需要手表域的 encryToken/signToken —— 那两个键在 DK 认证
+     * 链路里根本没有读取点（只有写入与清理），所以账户线可以直接把 dk 用起来。
+     *
+     * 落盘即满足 [isNewBtKeyAuthMode] 三条件（proto=1 && state=1 && dk 非空），
+     * 并清掉账户线旧版写下的 "legacy" 强制开关 —— 否则 DK 车会被 explicitlyLegacy 压回老钥匙。
+     */
+    fun saveAccountDk(dk: String?, keyNo: Long?, mac: String?, vin: String?, userId: String?) {
+        if (dk.isNullOrBlank()) return
+        put(BLE_DK_KEY, dk.trim())
+        put(BLE_KA_KEY, dk.trim())
+        put(BLE_KD_KEY, dk.trim())
+        put(BLE_DK_SRC, "account")   // 来源=账户登录直取（区别于 "scan"）
+        put(BLE_KEY_NO, (keyNo ?: 0L).toString())
+        put(BLE_KEY_NO_FP, dk.trim().take(8).uppercase())
+        put(BLE_AUTH_PROTO, "1")
+        put(BLE_AUTH_PROTO_STATE, "1")
+        put(BLE_PROTO_MODE, "")
+        learnCarFamily("dk")
+        put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "账户登录")
+        if (!mac.isNullOrBlank()) put(BLE_WATCH_MAC, mac.trim())
+        if (!vin.isNullOrBlank()) put(BLE_WATCH_VIN, vin.trim())
+        if (!userId.isNullOrBlank()) put(BLE_WATCH_USER_ID, userId.trim())
     }
 }
