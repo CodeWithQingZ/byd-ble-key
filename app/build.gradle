@@ -7,7 +7,9 @@ android {
     namespace 'com.qinl.car.pub'
     compileSdk 34
     defaultConfig {
-        applicationId "com.qinl.car.pub"
+        // 共存包：包名加 .fence 后缀，与正式包 com.qinl.car.pub 并存安装、互不覆盖。
+        // namespace 仍是 com.qinl.car.pub（R 类/代码包不变），仅最终安装包名改变。
+        applicationId "com.qinl.car.pub.fence"
         minSdk 25
         targetSdk 34
         // 版本号与交付文件名保持一致：qinl-car-<versionName>-release.apk
@@ -6452,8 +6454,8 @@ android {
              · 恢复直通补上两条既有护栏：非计划长空窗（3.22.22）、充电停采恢复（3.23.6），
                与 absRelocatedHit 同口径。
              不改阈值、不改主上穿通道、不改锁车。 */
-        versionCode 1091
-        versionName "3.26.141"
+        versionCode 1118
+        versionName "3.26.141-release"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {
@@ -6518,6 +6520,10 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+    // ★★★ 地理围栏抑制（分级短路链第 2 级）：GMS 系统级低功耗围栏。
+    //   GMS 不可用时 GeoFence.suppresses() 直接返回 false（跳过该级，用户决策），
+    //   不会因缺这个类而崩 —— 所有 GMS 引用都包在 try/Class.forName 里。
+    implementation 'com.google.android.gms:play-services-location:21.3.0'
 
     // ★ 2026-09-29 全本地化：加密层对拍测试用（只进 test 编译路径，**不打进 APK**）
     testImplementation 'junit:junit:4.13.2'

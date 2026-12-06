@@ -208,6 +208,15 @@ object DiagExport {
         }
         sb.appendLine("导出时间 ：$ts")
         sb.appendLine("App 版本 ：${AppLog.appVersion}")
+        /* ★★★ 2026-12-05（用户要求）：包版本 / 是否支持 GMS 这类**静态环境信息**，
+           放导出头部一次说清，不再塞进每 5min 一次的高频流水日志里（那些只留核心事件）。 */
+        val vc = runCatching {
+            @Suppress("DEPRECATION")
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionCode
+        }.getOrDefault(-1)
+        sb.appendLine("包名     ：${ctx.packageName}")
+        sb.appendLine("versionCode ：$vc")
+        sb.appendLine("GMS 服务 ：${if (GeoFence.gmsAvailable(ctx)) "可用（系统级围栏生效）" else "不可用（围栏走手机定位距离判定）"}")
         sb.appendLine("Android  ：${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）")
         sb.appendLine("机型     ：${AppLog.deviceModel()}")
         sb.appendLine("车牌     ：${carPlate()}")
@@ -220,6 +229,11 @@ object DiagExport {
            这些活状态在流水里只有碎片还会被刷掉，必须导出时向各单例现问现答。 */
         sb.appendLine("── 〇 当前现场快照（导出那一刻的活状态，诊断先看这里）──────")
         sb.append(snapshotText(ctx))
+        sb.appendLine()
+        /* ★ 3.26.116-diag：车型图 URL 探测小结 + 车况 JSON 原文（zip 内 vehicle_probe.json）。
+           用户要「车型图到底有没有 URL」时，这里直接给结论，不用再从几千行日志里翻。 */
+        sb.appendLine("── 车型图 URL 探测（桌面小组件白色SUV图）──────────────")
+        sb.append(vehicleProbeText(ctx))
         sb.appendLine()
         sb.appendLine("── 蓝牙车控码（native 运行时真值）────────────────────────")
         sb.appendLine(bleCodeTableText())
@@ -345,6 +359,7 @@ object DiagExport {
         }
         runCatching { item("微动闸门", MicroRemoteGate.stateLine()) }
         runCatching {
+            runCatching { item("微动闸门", com.qinl.car.pub.MicroRemoteGate.stateLine()) }
             item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
                 "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
         }
@@ -715,6 +730,49 @@ object DiagExport {
         if (m.isEmpty()) "未绑定" else m
     } catch (_: Throwable) { "未绑定" }
 
+    /** 车型图探测小结：读落盘的 vehicle_probe.json，给出是否有图片 URL 的结论。 */
+    private fun vehicleProbeText(ctx: android.content.Context): String = buildString {
+        val f = java.io.File(ctx.filesDir, "vehicle_probe.json")
+        if (!f.exists() || f.length() == 0L) {
+            appendLine("  车况 JSON：未落盘（本次会话还没成功解密过车况，或用的是旧版本）")
+            appendLine("  车型图 URL：无法判定 —— 请连一次车/刷新车况后再导出")
+            return@buildString
+        }
+        val txt = try { f.readText(Charsets.UTF_8) } catch (_: Throwable) { "" }
+        appendLine("  车况 JSON：已落盘（${txt.length} 字符，zip 内 vehicle_probe.json 是完整原文）")
+        val stored = try { CredentialManager.get("car_img_url").trim() } catch (_: Throwable) { "" }
+        appendLine("  抽取到的车型图 URL：${stored.ifEmpty { "（空 —— 抽取未命中，车况里没有可用的图片字段）" }}")
+        // 列出 JSON 里所有像图片 URL 的值，供人工判断字段名
+        val hits = ArrayList<String>()
+        try {
+            fun looksImg(s: String) = s.contains("http", true) &&
+                (s.contains(".jpg", true) || s.contains(".png", true) || s.contains(".jpeg", true) ||
+                 s.contains(".webp", true) || s.contains("image", true) || s.contains("pic", true))
+            fun walk(n: Any?, d: Int) {
+                if (n == null || d > 8 || hits.size >= 30) return
+                when (n) {
+                    is org.json.JSONObject -> {
+                        val it = n.keys()
+                        while (it.hasNext()) {
+                            val k = it.next() ?: continue
+                            val v = n.opt(k)
+                            if (v is String && looksImg(v)) hits.add("$k = ${v.take(160)}")
+                            else walk(v, d + 1)
+                        }
+                    }
+                    is org.json.JSONArray -> for (i in 0 until n.length()) walk(n.opt(i), d + 1)
+                }
+            }
+            walk(org.json.JSONObject(txt), 0)
+        } catch (_: Throwable) {}
+        if (hits.isEmpty()) {
+            appendLine("  JSON 内疑似图片 URL 字段：无（车况里可能真的不返回车型图）")
+        } else {
+            appendLine("  JSON 内疑似图片 URL 字段（前 30）：")
+            for (h in hits) appendLine("      $h")
+        }
+    }
+
     // ═══════════════════ ③ zip ═══════════════════
 
     private fun buildZip(zipFile: File, txt: File, png: File?, nameBase: String) {
@@ -724,11 +782,24 @@ object DiagExport {
             }
             put(txt.name, txt.readBytes())
             png?.let { if (it.exists()) put(it.name, it.readBytes()) }
-            put("README.txt", readme(nameBase, txt.name, png?.name ?: "").toByteArray(Charsets.UTF_8))
+            // ★ 3.26.116-diag：附上车况 JSON 原文（车型图 URL 排查用）
+            val probeFile = try {
+                java.io.File(com.qinl.car.pub.QinlApp.Companion.appContext!!.filesDir, "vehicle_probe.json")
+            } catch (_: Throwable) { null }
+            probeFile?.let { if (it.exists() && it.length() > 0) put("vehicle_probe.json", it.readBytes()) }
+            // ★ 诊断增强：vehicleInfo / watchBlueInfo 原始响应各自独立落盘，排查车型图 URL 到底在不在云端返回里
+            val ctx = try { com.qinl.car.pub.QinlApp.Companion.appContext } catch (_: Throwable) { null }
+            if (ctx != null) {
+                for (n in arrayOf("probe_vehicleInfo.json", "probe_watchBlueInfo.json")) {
+                    val pf = java.io.File(ctx.filesDir, n)
+                    if (pf.exists() && pf.length() > 0) put(n, pf.readBytes())
+                }
+            }
+            put("README.txt", readme(nameBase, txt.name, png?.name ?: "", probeFile != null && probeFile.exists() && probeFile.length() > 0).toByteArray(Charsets.UTF_8))
         }
     }
 
-    private fun readme(nameBase: String, txtName: String, pngName: String): String = buildString {
+    private fun readme(nameBase: String, txtName: String, pngName: String, probeInZip: Boolean = false): String = buildString {
         appendLine("秦L 车机助手 · 诊断包（$nameBase）")
         appendLine("─────────────────────────────────────")
         appendLine("$txtName     诊断正文：环境 / 你的设置（含每项说明）/ 运行日志")
@@ -737,7 +808,11 @@ object DiagExport {
             appendLine("                        （蓝线=过滤后的判定值，点是采样，横虚线=阈值，竖虚线=自动动作）")
         }
         appendLine()
-        appendLine("怎么用：把这两个文件（或整个 zip）发给 AI，说清现象即可。")
+        if (probeInZip) {
+            appendLine("vehicle_probe.json    车况 JSON 原文（排查桌面小组件车型图 URL 用）")
+        }
+        appendLine()
+        appendLine("怎么用：把这几个文件（或整个 zip）发给 AI，说清现象即可。")
         appendLine("例：『14:02 那段 1 分钟的下坡，人一直在车上，为什么锁了车？』")
     }
 

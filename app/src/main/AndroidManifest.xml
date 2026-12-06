@@ -383,6 +383,19 @@
             android:name=".BgRecheckReceiver"
             android:exported="false" />
 
+        <!-- ★★★ 2026-12-02 v1089：位移触发 / 1h 兜底的独立 5min 心跳。
+             闹钟由本应用自己的 PendingIntent 投递（链式自维持）⇒ exported=false。 -->
+        <receiver
+            android:name=".LocationPullReceiver"
+            android:exported="false" />
+
+        <!-- ★★★ 地理围栏 Transition 广播（分级短路链第 2 级）：GMS 在系统层托管围栏，
+             只在 ENTER/EXIT 那一刻以本应用 PendingIntent 投递 ⇒ exported=false。
+             GMS 不可用的设备根本不会注册围栏，这个 receiver 永远收不到广播。 -->
+        <receiver
+            android:name=".GeofenceReceiver"
+            android:exported="false" />
+
         <!-- ★★★ 3.21.37（用户 2026-11-06）：「每天早上 6 点、晚上 7 点，定时检查一次服务器更新」。
              到点只做三件事：拉更新清单 / 拉更新日志 / 拉常见问题；不建服务、不进通知栏。
              闹钟由本应用自己的 PendingIntent 投递 ⇒ exported=false 足够。 -->

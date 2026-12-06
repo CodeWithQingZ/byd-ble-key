@@ -51,6 +51,14 @@ class WatchApiClient(
         const val P_VEHICLE = "watch/watchApp/login/watchLogin/getVehicleInfo"
         const val P_BLUE = "watch/discern/bluetooth/getWatchBlueInfo"
 
+        /* ★★★ 3.26.119（2026-12-02 用户实证）：车辆位置端点。
+           之前误判"watch 域无位置接口"是只扫了手表 App dex 的结论；主 App
+           `com.byd.aeri.caranywhere` dex 里确有一整组 vehicleInfo/gps 系列端点，
+           按 watch 网关前缀直发 `watch/vehicleInfo/gps/locationRequestService`
+           **实测返回 code=0 + latitude/longitude/gpsTimeStamp**（合肥坐标实证）。
+           inner 只需 vin，纯只读查询（不像 vehicleRealTimeRequest 会触发上报）。 */
+        const val P_GPS_LOCATION = "watch/vehicleInfo/gps/locationRequestService"
+
         /* ★ 3.15.111：watch 域车况 / 云控端点（共 12 端点）。 */
         const val P_RT_REQ = "watch/vehicleInfo/vehicle/vehicleRealTimeRequest"
         const val P_RT_RES = "watch/vehicleInfo/vehicle/vehicleRealTimeResult"
@@ -258,7 +266,119 @@ class WatchApiClient(
             return JSONObject()
         }
         val plain = WatchCipher.aes256CbcDecryptBase64Key(rd, aesKey)
-        return safeJson(plain) ?: JSONObject().put("_raw", plain)
+        val json = safeJson(plain) ?: JSONObject().put("_raw", plain)
+        // ★ 3.26.117 车型图：任何一次成功解密的车况 JSON 都顺手探测车型图 URL，
+        //   命中后交给 CarImageStore 去重持久化，桌面小组件下次渲染即可显示白色 SUV。
+        probeCarImage(json)
+        return json
+    }
+
+    /** 车型图 URL 去重（同一 URL 不重复写盘）。 */
+    private var lastHitUrl: String = ""
+
+    /** ★ 诊断增强：标记当前 business() 调用的来源接口，vehicleInfo/watchBlueInfo 落盘独立文件。
+     *  纯诊断用，不参与任何业务/显示逻辑。 */
+    @Volatile
+    private var probeSource: String = ""
+
+    /** 从车况 JSON 抽取并持久化车型图 URL（复刻官方 3.26.117 probeCarImage）。 */
+    private fun probeCarImage(json: JSONObject) {
+        try {
+            // ★ 3.26.116-diag：把每次成功解密的车况 JSON 原文落盘，供诊断导出带走。
+            //   以前只在内存里走一圈就丢，用户想看「车型图 URL 到底在不在 JSON 里」时无据可查。
+            dumpProbeJson(json)
+
+            val url = com.qinl.car.pub.CarImageStore.extract(json, 8)
+            if (url.isEmpty()) {
+                // 未命中也要留证据：列出 JSON 里所有疑似图片字段，便于人工判断字段名。
+                com.qinl.car.pub.AppLog.add("[车型图] 抽取未命中；疑似图片字段=" + probeImgKeys(json))
+                // ★ 老配对补图：本地无图时补拉一次 vehicleInfo（一次性 guard，绝不每次车况都拉）
+                backfillCarImageOnce()
+                return
+            }
+            com.qinl.car.pub.AppLog.add("[车型图] 命中 URL=" + url.take(180))
+            if (url == lastHitUrl) return
+            lastHitUrl = url
+            val modelFp = try { com.qinl.car.pub.CredentialManager.get("car_model", "").trim() } catch (_: Throwable) { "" }
+            com.qinl.car.pub.CarImageStore.persist(url, modelFp, false)
+        } catch (_: Throwable) {}
+    }
+
+    /** ★★★ 老配对补图（用户 2026-12-06「本地没有这个的时候才调用一次就好，不要每次车况都拿」）：
+     *  117 原生在扫码/静默刷新的 fetchKeyMaterial 里调 getVehicleInfo 拿车型图 URL；
+     *  老配对用户 plate/model 都已存在 → WatchCloud.persistPlateModel 的 digPlateModel 不触发
+     *  → getVehicleInfo 从不调用 → 车型图永远进不来。这里在「车况 JSON 抽取未命中」时补一次。
+     *
+     *  三条 guard 严守「只一次、不是每次车况都拿」：
+     *   ① 本地已有图（CarImageStore.get() 非空）→ 直接返回；
+     *   ② 进程级 backfillTried 已置位 → 直接返回（无论上次成没成，本次开机不再试）；
+     *   ③ 先置位再发请求 → 防止 vehicleInfo() 自身响应又走 business→probeCarImage 递归补拉。
+     *  触发点落在 probeCarImage 的「未命中」分支：车况里没图才补，命中了什么都不做。 */
+    private fun backfillCarImageOnce() {
+        val store = com.qinl.car.pub.CarImageStore
+        try {
+            if (store.get().isNotEmpty()) return          // ① 本地已有图
+            if (store.backfillTried) return                // ② 本次进程已试过
+            // ③ 扫码阶段还没 encryToken，vehicleInfo() 必失败 —— 此时不置位，
+            //    等登录后有 token 的车况响应再补（否则白费那唯一一次机会）。
+            if (encryToken.isNullOrEmpty()) return
+            store.backfillTried = true                     // ④ 先置位，防递归
+            log("车型图本地无图 → 一次性补拉 vehicleInfo（老配对补图）")
+            // 响应经 business() → probeCarImage() 自动抽取持久化；此处只需触发一次。
+            val v = vehicleInfo()
+            com.qinl.car.pub.AppLog.add(
+                "[车型图] 补拉 vehicleInfo 完成；命中=" +
+                    (store.get().ifEmpty { "（仍未命中；候选=" + probeImgKeys(v) + "）" })
+            )
+        } catch (t: Throwable) {
+            com.qinl.car.pub.AppLog.add("[车型图] 补拉 vehicleInfo 失败：" + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    /** 落盘 JSON 原文到 filesDir（供诊断导出）。
+     *  ★ 诊断增强：vehicleInfo/watchBlueInfo 各写独立文件，不再被后续车况/空调响应覆盖；
+     *  其余仍写 vehicle_probe.json（保持既有行为）。纯诊断用，不参与业务/显示逻辑。 */
+    private fun dumpProbeJson(json: JSONObject) {
+        try {
+            val ctx = com.qinl.car.pub.QinlApp.Companion.appContext ?: return
+            val txt = json.toString(2)
+            val name = when (probeSource) {
+                "vehicleInfo" -> "probe_vehicleInfo.json"
+                "watchBlueInfo" -> "probe_watchBlueInfo.json"
+                else -> "vehicle_probe.json"
+            }
+            java.io.File(ctx.filesDir, name).writeText(txt, Charsets.UTF_8)
+        } catch (_: Throwable) {}
+    }
+
+    /** 列出 JSON 里所有 key/value 像图片 URL 的字段（前 20 个），作为抽取未命中时的证据。 */
+    private fun probeImgKeys(node: Any?, depth: Int = 0): String {
+        if (node == null || depth > 8) return ""
+        val out = ArrayList<String>()
+        fun looksImg(s: String): Boolean =
+            s.contains("http", true) && (s.contains(".jpg", true) || s.contains(".png", true)
+                || s.contains(".jpeg", true) || s.contains(".webp", true) || s.contains("image", true)
+                || s.contains("pic", true) || s.contains("car", true))
+        fun walk(n: Any?, d: Int) {
+            if (n == null || d > 8 || out.size >= 20) return
+            when (n) {
+                is JSONObject -> {
+                    val it = n.keys()
+                    while (it.hasNext()) {
+                        val k = it.next() ?: continue
+                        val v = n.opt(k)
+                        if (v is String && looksImg(v)) {
+                            out.add("$k=${v.take(140)}")
+                        } else walk(v, d + 1)
+                    }
+                }
+                is org.json.JSONArray -> {
+                    for (i in 0 until n.length()) walk(n.opt(i), d + 1)
+                }
+            }
+        }
+        walk(node, depth)
+        return if (out.isEmpty()) "（无 http 图片字段）" else out.joinToString(" | ")
     }
 
     private fun firstStr(o: JSONObject, keys: List<String>): String? {
@@ -419,13 +539,23 @@ class WatchApiClient(
 
     fun vehicleInfo(): JSONObject {
         requireToken()
-        return business(post(P_VEHICLE, bodyLoginParams()), encryToken!!)
+        probeSource = "vehicleInfo"
+        try {
+            return business(post(P_VEHICLE, bodyLoginParams()), encryToken!!)
+        } finally {
+            probeSource = ""
+        }
     }
 
     /** ★★ 拿蓝牙数字钥匙 dk。返回 dk / empowerBluetoothKeyNo / blueToothPassword / vin … */
     fun watchBlueInfo(): JSONObject {
         requireToken()
-        return business(post(P_BLUE, bodyLoginParams()), encryToken!!)
+        probeSource = "watchBlueInfo"
+        try {
+            return business(post(P_BLUE, bodyLoginParams()), encryToken!!)
+        } finally {
+            probeSource = ""
+        }
     }
 
     // ───────────────────────── ④ 车况 / 云控（3.15.111 新增） ─────────────────────────
@@ -507,6 +637,12 @@ class WatchApiClient(
     fun statusNow(vin: String): JSONObject {
         requireToken()
         return business(post(P_STATUS_NOW, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
+    }
+
+    /** 车辆位置（只读）：内层仅 vin，返回 latitude/longitude/gpsTimeStamp/onlineStatus。 */
+    fun vehicleLocation(vin: String): JSONObject {
+        requireToken()
+        return business(post(P_GPS_LOCATION, loginBody(linkedMapOf("vin" to vin))), encryToken!!)
     }
 
     /** ③ 唤醒车机（remoteAwakeRequest，内层仅 vin）。 */

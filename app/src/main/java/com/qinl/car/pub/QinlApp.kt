@@ -218,6 +218,11 @@ class QinlApp : Application() {
                     override fun onLost(network: android.net.Network) {
                         try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
                         try { AutoPause.sync(applicationContext, "WiFi 断开") } catch (_: Throwable) {}
+                        // ★ 2026-12-02 P0：WiFi 抑制解除 → 拉一次车位（恢复采集前校验圆心）
+                        AppLog.add("[位置] WiFi 断开→触发车位刷新")
+                        try {
+                            com.qinl.car.pub.LocationScheduler.pull(com.qinl.car.pub.LocationScheduler.R_WIFI_RESUME)
+                        } catch (_: Throwable) {}
                     }
 
                     /**
@@ -242,7 +247,19 @@ class QinlApp : Application() {
                         if (!lastCapSyncAt.compareAndSet(prev, now)) return
                         // ★ 3.21.61：RSSI 变了 ⇒ 缓存必须作废，否则 10 秒 TTL 内判的是旧信号
                         try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
+                        // ★ v1087：这是"人走开→信号掉→抑制解除"最常走的路径（WiFi 还连着，不触发 onLost）。
+                        //   原来这里只 sync 恢复采集、没有拉车位，用户就看到"抑制停了却没重新拉位置"。
+                        //   用配置意图翻转判断"刚解除"（避免每次信号抖动都拉），只在停→开的那一刻拉一次。
+                        val wasPaused = try { AutoPause.wasPaused(applicationContext) } catch (_: Throwable) { false }
                         try { AutoPause.sync(applicationContext, "WiFi 信号变化") } catch (_: Throwable) {}
+                        val stillPaused = try { AutoPause.wasPaused(applicationContext) } catch (_: Throwable) { false }
+                        if (wasPaused && !stillPaused) {
+                            AppLog.add("[位置] WiFi 信号弱化→抑制解除，触发车位刷新")
+                            try {
+                                com.qinl.car.pub.LocationScheduler.pull(
+                                    com.qinl.car.pub.LocationScheduler.R_WIFI_RESUME)
+                            } catch (_: Throwable) {}
+                        }
                     }
                 })
             }
@@ -435,6 +452,17 @@ class QinlApp : Application() {
            配合「启动① / DOM 就绪 / 首帧」三行里的「进程起 +Xms」，
            下一份诊断包就能拆出：进程→Application 完成 / Application→Activity / Activity→首帧。 */
         AppLog.add("启动⓪：Application 初始化完成，进程起 +" + AppLog.bootElapsedMs() + "ms")
+
+        // ★★★ 2026-12-02 P0：冷启动拉一次车机位置（建立车位基准）。
+        //   调度器内部有门禁：WiFi 抑制中/采到车会跳过，后台被广播拉起也不会空拉。
+        try {
+            com.qinl.car.pub.LocationScheduler.pull(com.qinl.car.pub.LocationScheduler.R_COLD)
+        } catch (_: Throwable) {}
+        // ★★★ 2026-12-02 v1089：武装位移/兜底独立心跳（5min，幂等）。
+        //   进程每次起来补一次（闹钟被强杀/Doze 清空都能续上）；内部每拍自维持。
+        try {
+            com.qinl.car.pub.LocationPullReceiver.schedule(this)
+        } catch (_: Throwable) {}
     }
 
     companion object {

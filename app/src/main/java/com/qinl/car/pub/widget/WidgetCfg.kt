@@ -258,6 +258,18 @@ object WidgetCfg {
         BtnDef("sup_lock", "离开自动锁车", R.drawable.ic_w_bt_sup_l, Kind.TOGGLE, "far_lock_toggle",
             R.drawable.ic_w_bt_sup_l_off),
 
+        /* ★ 3.26.117 合并：磁力锁四颗（照 117 CATALOG，mag_u/mag_l + 两颗抑制 supmag）。
+           Kind.TOGGLE，cmd 分别 mag_unlock_toggle / mag_lock_toggle / supmag_*；
+           图标用从 117 复制的 ic_w_mag_*（含 _off 灰态）。 */
+        BtnDef("mag_u", "磁力解锁", R.drawable.ic_w_mag_u, Kind.TOGGLE, "mag_unlock_toggle",
+            R.drawable.ic_w_mag_u_off),
+        BtnDef("mag_l", "磁力上锁", R.drawable.ic_w_mag_l, Kind.TOGGLE, "mag_lock_toggle",
+            R.drawable.ic_w_mag_l_off),
+        BtnDef("supmag_u", "磁力不解锁", R.drawable.ic_w_mag_sup_u, Kind.TOGGLE, "supmag_unlock_toggle",
+            R.drawable.ic_w_mag_sup_u_off),
+        BtnDef("supmag_l", "磁力不上锁", R.drawable.ic_w_mag_sup_l, Kind.TOGGLE, "supmag_lock_toggle",
+            R.drawable.ic_w_mag_sup_l_off),
+
         /* ══════════════════ ★★★ 3.24.22：固定方向档（单项功能）══════════════════
 
            用户 2026-11-17：「把智能按钮的功能分开 排列到下面 就是单个功能，
@@ -378,6 +390,10 @@ object WidgetCfg {
     fun toggleActLabelOf(cmd: String, swOn: Boolean): String = when (cmd) {
         "bg_toggle" -> if (swOn) "暂停采集" else "开始采集"
         "near_unlock_toggle" -> if (swOn) "关走近解锁" else "开走近解锁"
+        /* ★ 3.26.117 合并：磁力锁两颗（照 117 actLabelOf 的 sswitch_2 / sswitch_7）。
+           开=关、关=开，与走近解锁同构；抑制类 supmag_* 维持功能名不翻转。 */
+        "mag_unlock_toggle" -> if (swOn) "关磁力解锁" else "开磁力解锁"
+        "mag_lock_toggle" -> if (swOn) "关磁力上锁" else "开磁力上锁"
         "door_start_toggle" -> if (swOn) "关拉门上电" else "开拉门上电"
         // 这一项的开关名是「充电停采」：开 = 手机充电时停掉整条采集栈，点它 = 恢复采集。
         // ★ 3.24.77：原文案「暂停充电 / 继续充电」被用户读成「给车充电暂停」，改成采集口径。
@@ -518,6 +534,15 @@ object WidgetCfg {
     /** 默认四格 = 电量 / 纯电续航 / 总里程 / 能耗（智能：充电态自动切换）—— 与旧版显示一致 */
     val DATAS_DEF = listOf("battery", "ev_range", "mileage", "energy_smart")
 
+    /* ★★★ 2026-12-06 宽屏 6 格（用户 5×2 组件）：窄屏仍 4 格，宽屏数据区 3列×2行=6 格。
+       这是超出 117 的新功能（117 只有 4 格），独立 API，不碰窄屏的 DATA_N/dataIds。 */
+    const val DATA_N_WIDE = 6
+    /** 宽屏 6 格默认：前 4 格同窄屏，第 5/6 格 = 油量 / 车内温度 */
+    val DATAS_DEF_WIDE = DATAS_DEF + listOf("fuel", "in_car_temp")
+    /** 宽屏判据：组件宽度（dp）≥ 此值用 6 格布局 car_widget_wide.xml。
+       4 格 minWidth=250dp；5 格组件通常 ≥ 320dp，取 300 做阈值（留余量，避免 4 格拉宽误触发）。 */
+    const val WIDE_MIN_W_DIP = 300
+
     data class DataDef(val id: String, val label: String)
 
     /** 车况数据目录（设置页单选列表 + 渲染共用单一数据源；字段来自 last_brief） */
@@ -582,6 +607,31 @@ object WidgetCfg {
     fun setData(ctx: Context, index: Int, id: String) {
         if (index !in 0 until DATA_N || DATA_CATALOG.none { it.id == id }) return
         val cur = dataIds(ctx).toMutableList()
+        cur[index] = id
+        try { prefs(ctx).edit().putString(KEY_DATAS, cur.joinToString(",")).apply() } catch (_: Throwable) {}
+    }
+
+    /** ★ 宽屏 6 格绑定（恒返回 6 个；前 4 格沿用同一份 datas，第 5/6 格缺失/非法补默认） */
+    fun dataIdsWide(ctx: Context): List<String> {
+        val base = dataIds(ctx) // 4 格（已补位）
+        val raw = try { prefs(ctx).getString(KEY_DATAS, null) } catch (_: Throwable) { null }
+        val parts = if (raw.isNullOrBlank()) emptyList() else raw.split(",").map { it.trim() }
+        val valid = DATA_CATALOG.map { it.id }.toSet()
+        val out = ArrayList<String>(DATA_N_WIDE)
+        out.addAll(base)
+        // 第 5/6 格：优先用 datas 里存的（若用户改过），否则默认值
+        for (i in DATA_N until DATA_N_WIDE) {
+            val stored = parts.getOrNull(i)?.takeIf { it in valid && it !in out }
+            out.add(stored ?: DATAS_DEF_WIDE.getOrNull(i)?.takeIf { it !in out }
+                ?: DATA_CATALOG.map { it.id }.first { it !in out })
+        }
+        return out
+    }
+
+    /** ★ 宽屏改单个数据格（index 0..5），写回 datas CSV（第 5/6 格也落盘，窄屏只读前 4 格不受影响） */
+    fun setDataWide(ctx: Context, index: Int, id: String) {
+        if (index !in 0 until DATA_N_WIDE || DATA_CATALOG.none { it.id == id }) return
+        val cur = dataIdsWide(ctx).toMutableList()
         cur[index] = id
         try { prefs(ctx).edit().putString(KEY_DATAS, cur.joinToString(",")).apply() } catch (_: Throwable) {}
     }
@@ -882,10 +932,14 @@ object WidgetCfg {
     fun capsuleAlertRes(ctx: Context): Int =
         if (isNeon(ctx)) R.drawable.widget_capsule_alert else R.drawable.widget_cls_capsule_alert
 
-    /** 控车按钮底（busy = 控车中） */
+    /** 控车按钮底（busy = 控车中）
+     *  ★★★ 117 对齐（2026-12-06）：117 目标图按钮是**透明底 + 无边框**（白卡片底透出来，
+     *  字用 @color/w_val 深蓝黑、图标彩色）。之前霓虹常态用 widget_btn_bg 九宫图是
+     *  灰底青边（与 117 目标图不符），现改为透明无边框的 widget_cls_btn_bg（#14ffffff 白 8%、
+     *  16dp 圆角、无描边）。busy 态保留九宫图做控车中的视觉反馈，不影响功能。 */
     fun btnBgRes(ctx: Context, busy: Boolean): Int =
         if (isNeon(ctx)) {
-            if (busy) R.drawable.widget_btn_busy_bg else R.drawable.widget_btn_bg
+            if (busy) R.drawable.widget_btn_busy_bg else R.drawable.widget_cls_btn_bg
         } else {
             if (busy) R.drawable.widget_cls_btn_busy_bg else R.drawable.widget_cls_btn_bg
         }
@@ -909,48 +963,21 @@ object WidgetCfg {
      *   现在滑条 = **图片自身的 alpha**（[imgAlpha]），直接打到 `w_bg_img.setImageAlpha`，
      *   内容层不再遮挡任何东西。
      */
+    /** ★★★ 3.26.117 严格按官方 APK 复刻：bgResOf 与 117 的 WidgetCfg.bgResOf smali 逐字一致。
+        117 原版逻辑（见 dec117full WidgetCfg.smali:2129）：
+          - 有自定义背景 → 按 theme 选 clear_w / clear_d / img_a0；
+          - 无自定义背景 → 恒返回 widget_bg_white（白底 #ffeff4fa 圆角卡）。
+        原 release 在此处多出 `if (isNeon) return widget_bg`（深蓝霓虹外框）与 20 档透明度分支，
+        117 原版均不存在 —— 这正是「切到霓虹后卡片是深蓝、而目标图是白底」的根因。
+        按用户要求严格对齐 APK，去掉这两段 release 私有逻辑。 */
     fun bgResOf(ctx: Context): Int {
         val img = hasCustomBg(ctx)
         if (img) return when (theme(ctx)) {
             THEME_LIGHT -> R.drawable.widget_bg_clear_w
             THEME_DARK -> R.drawable.widget_bg_clear_d
-            // auto：widget_bg_img_a0 本身就是 #00000000 + w_stroke 边框，正好当"透明带框"用
             else -> R.drawable.widget_bg_img_a0
         }
-        /* ★★★ 3.23.72：霓虹风格恒用 nine-patch 外框（widget_bg → widget_frame）。
-           以前 THEME_DARK 走的是 widget_bg_a{alpha}_d 那批**纯色 shape**（20 档透明度），
-           而新的霓虹外框只画在 widget_bg 这一张 9-patch 上 —— 不切过来的话，
-           锁了黑也只看到一块半透明深蓝，边框、四角亮弧、内圈淡青全没有。
-           代价：卡片不透明度不再是 20 档可调（9-patch 自带 91% 底），
-           与他的定稿一致（文档 2.4「透明度锁 30%」「设置页透明度行 gone」）。
-
-           ★ 3.23.73：这一条改成按**风格**判断，不再按主题 —— 经典风格要保留
-             20 档纯色透明度（老用户就是靠它调"透到能看见壁纸"）。 */
-        if (isNeon(ctx)) return R.drawable.widget_bg
-
-        // ★ 主题联动（静态命名档位 `*_l` 白 / `*_d` 黑，无 night 限定符 ⇒ 不怕资源混淆改名；
-        //   auto 沿用旧限定符资源，观感与 3.16.25 前一致）
-        val b = bucket(alpha(ctx))
-        return when (theme(ctx)) {
-            THEME_LIGHT -> bgRes("plain_l", b)
-            THEME_DARK -> bgRes("plain_d", b)
-            else -> {
-                @Suppress("USELESS_ELVIS")
-                when (b) {
-                    0 -> R.drawable.widget_bg_a0
-                    10 -> R.drawable.widget_bg_a10
-                    20 -> R.drawable.widget_bg_a20
-                    30 -> R.drawable.widget_bg_a30
-                    40 -> R.drawable.widget_bg_a40
-                    50 -> R.drawable.widget_bg_a50
-                    60 -> R.drawable.widget_bg_a60
-                    70 -> R.drawable.widget_bg_a70
-                    80 -> R.drawable.widget_bg_a80
-                    90 -> R.drawable.widget_bg_a90
-                    else -> R.drawable.widget_bg_a100
-                }
-            }
-        }
+        return R.drawable.widget_bg_white
     }
 
     /**

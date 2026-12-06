@@ -1243,6 +1243,33 @@ internal object BydCar {
     }
 
     /**
+     * ★★★ 车辆位置（地理围栏数据源）—— 端点 `mobile/park/v1/vehicle/location/get`
+     *   从官方主 App classes.dex 实证，挂在账号域（与车况同域名、同会话）。
+     *
+     * 设计原则（与项目「不猜端点、不伪造数据」一致）：
+     *   · inner 用通用 [BydCloud.buildCnInnerBase]（设备身份 + VIN），不臆造业务字段；
+     *   · 响应**原样返回**（不映射成固定 bean）—— DEX 没暴露响应字段名，
+     *     实机验证时靠 WebBridge 打的「原始字段名」日志核对真实键名，再决定怎么解析；
+     *   · 失败如实抛出，由上层 BydFriendly 报给用户，绝不填一个假坐标。
+     *
+     * @return 响应 map（code=0 时的业务载荷）；空 map 表示云端没给数据
+     */
+    suspend fun fetchVehicleLocation(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, randomHex = randomHex)
+        BydCloud.tr("车辆位置：→ ${BydCloud.EP_VEHICLE_LOCATION} vin=${vin.take(6)}…")
+        val resp = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_VEHICLE_LOCATION, inner, nowMs, nowMs
+        )
+        val map = if (resp is Map<*, *>) resp as Map<String, Any?> else emptyMap()
+        BydCloud.tr("车辆位置：响应 ${map.size} 字段 = ${map.keys.sorted().joinToString(",")}")
+        return map
+    }
+
+    /**
      * ★★★ 3.14.65 诊断探针：用**指定的 identifierType** 打一次 `vehicleRealTimeResult`，
      * 原样返回 `(code, message, 是否有载荷)`，**不抛错、不做 240 降级、不记忆**。
      *

@@ -793,10 +793,10 @@ object CarPrep {
             }
         } catch (_: Throwable) {}
 
-        // ② 云端 brief 兜底
+        // ② 云端 brief 兜底（判定型：要知道引擎此刻到底启没启，必须真值不吃缓存）
         return try {
             val b = withTimeoutOrNull(6_000L) {
-                com.qinl.car.pub.cloud.CloudRoute.brief()
+                com.qinl.car.pub.cloud.CloudRoute.brief(force = true)
             } ?: return false
             val on = b["engine_on"] == true ||
                 (b["power_gear"] as? Number)?.toInt() == 3 ||

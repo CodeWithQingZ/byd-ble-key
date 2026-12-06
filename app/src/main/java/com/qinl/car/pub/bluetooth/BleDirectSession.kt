@@ -1115,6 +1115,14 @@ object BleDirectSession {
      * [openGatt] 的挂死分支用它决定「重建」还是「安静等下一帧广播」。
      */
     @Volatile private var lastCarSeenAt: Long = 0L
+
+    /**
+     * ★ 2026-12-02 位置拉取门禁用：距离上次在广播里看到本车过了多久（毫秒）。
+     * 从没扫到过返回 Long.MAX_VALUE。LocationScheduler 用它判"人在车边就不拉云端车位"。
+     * （rebase 到官方141线后从 release 定制补回，围栏 LocationScheduler/GeoFence 依赖。）
+     */
+    fun carSeenAgoMs(@Suppress("UNUSED_PARAMETER") ctx: android.content.Context? = null): Long =
+        if (lastCarSeenAt > 0L) System.currentTimeMillis() - lastCarSeenAt else Long.MAX_VALUE
     @Volatile private var lastCarSeenRssi: Int = INVALID_RSSI
 
     /** ★ 3.21.31：连续盲连次数（决定 [blindRetryGapMs] 走到阶梯第几档；连接成功即清零）。 */

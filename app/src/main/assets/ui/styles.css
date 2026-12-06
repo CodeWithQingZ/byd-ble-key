@@ -329,6 +329,31 @@ html[data-theme="light"] .hero-bg-light{display:block}  /* …换上浅色图 */
    权重 (0,3,0) 高过上面两条 (0,2,1)，所以任何主题下都压得住。 */
 .hero-bg.has-user-dark  .hero-bg-dark.hero-bg-default{display:none}
 .hero-bg.has-user-light .hero-bg-light.hero-bg-default{display:none}
+
+/* ★★★ 3.26.109：扫码登录后的云端 45° 车模图 —— 完整显示 + 干净柔光托底。
+   ★ 修复「模型周边黑乎乎」：原 3.26.106 照搬豆包「带背景图」的双层方案，
+     模糊层 brightness(.62) + blur(18px) 把车窗/轮胎/底盘阴影压暗后晕开铺满整卡，
+     叠在**透明底 PNG**上必然在车身四周形成一圈脏灰黑雾。
+     透明图 contain 后留白本来就是卡片底色，根本不需要「模糊填边」——
+     直接撤掉模糊层，改用下面的径向柔光托底，白车干净、比例不变。 */
+.hero-bg-img.hero-bg-cloud{
+  object-fit:contain;object-position:center;
+  /* 极淡投影：让白车在浅色底上浮起来，不产生灰黑的脏雾 */
+  filter:drop-shadow(0 6px 14px rgba(16,32,56,.16));
+}
+/* 模糊层元素保留（兼容旧 DOM）但不再参与渲染，避免脏雾 */
+.hero-bg-img.hero-bg-cloud-blur{ display:none !important; }
+/* 云端图命中时让内置默认图让位；用户自定义图仍在最上层，不受影响。 */
+.hero-bg.has-model-dark  .hero-bg-dark.hero-bg-default{display:none}
+.hero-bg.has-model-light .hero-bg-light.hero-bg-default{display:none}
+/* 车模命中时的干净托底：右侧车区一圈柔和的浅/深径向光，向数据区自然过渡。
+   权重 (0,2,0) 高于 html[data-theme=light] .hero-bg (0,1,1)，两主题都能压住兜底色。 */
+.hero-bg.has-model-light{
+  background:radial-gradient(115% 85% at 74% 40%,#FAFCFF 0%,#EFF4FB 42%,#E2EAF5 100%);
+}
+.hero-bg.has-model-dark{
+  background:radial-gradient(115% 85% at 74% 40%,#1C2940 0%,#101827 52%,#080C14 100%);
+}
 /* 白纱：比「给暗色图加滤镜」那版轻了整整一档 ——
    浅色图本身已经是明亮白棚，不再需要重纱去救可读性；
    轻纱只做一件事：让左侧深色文字有一块干净的底，右侧把车完整露出来。 */
@@ -3252,3 +3277,8 @@ html[data-theme="light"] .tap-rip{
    那些本来就是合法的两态控件，不属于“一次性动作”。
    结论：**不要做这种“全局兜底”** —— 你永远不知道哪个类名会在哪个页面被当成选中态。
    规则只留在 2984 行那段注释里，代码上不加任何全局覆盖。 */
+
+/* ★★★ 2026-12-01 围栏卡：按钮行 + 半径滑块行 */
+.btn-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.btn-row .btn{flex:1 1 auto;min-width:96px}
+.range-row input[type=range]{accent-color:var(--accent,#4a9eff);cursor:pointer}

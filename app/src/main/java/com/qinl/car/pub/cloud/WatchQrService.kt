@@ -693,6 +693,24 @@ object WatchQrService {
                 "协议族=${fam.ifEmpty { "?" }} authProto=${proto.ifEmpty { "(未给)" }}" +
                 " dk=${if (dk.isEmpty()) "无" else "有"} 蓝牙密码=${if (pwd.isEmpty()) "无" else "有"}"
         )
+
+        // ★★★ 3.26.116：严格照 117 APK 的 saveKey —— 从蓝牙钥匙接口(watchBlueInfo=bi)响应
+        //   直取 carImgUrl / carImgModel 存入 CarImageStore（桌面小组件白色 SUV 车型图的主来源）。
+        //   之前 release 只有「从车况 JSON extract」一条路，漏了这条主路径，车型图一直空。
+        //   117 原版逻辑：listOf(carImgModel,"").filter{!isBlank}.joinToString("|") → persist(url, fp, force=true)
+        try {
+            val carImgUrl = bi.optString("carImgUrl", "")
+            val carImgModel = bi.optString("carImgModel", "")
+            val modelFp = listOf(carImgModel, "").filter { it.isNotBlank() }.joinToString("|")
+            com.qinl.car.pub.CarImageStore.persist(carImgUrl, modelFp, true)
+            AppLog.add(
+                "[车型图] watchBlueInfo 直取 carImgUrl=" +
+                    (if (carImgUrl.isEmpty()) "(空 —— 云端本次未给)" else carImgUrl.take(160)) +
+                    " carImgModel=$carImgModel"
+            )
+        } catch (t: Throwable) {
+            AppLog.add("[车型图] carImgUrl 落盘失败：" + (t.message ?: t.javaClass.simpleName))
+        }
     }
 
     /** 安全读取已落盘会话 JSON。即使 SESSION_KEY 缺失 / 存了空串 / 内容损坏，也返回空对象而非抛异常。 */

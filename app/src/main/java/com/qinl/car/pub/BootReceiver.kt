@@ -84,6 +84,8 @@ class BootReceiver : BroadcastReceiver() {
             if (isBoot) DailyCheckReceiver.schedule(context)
             // ★★★ 3.21.83：备车闹钟同样被系统清空 ⇒ 重启后必须重排，否则「每周备车」重启一次就永久失效。
             if (isBoot) CarPrep.schedule(context)
+            // ★★★ 2026-12-02 v1089：位移/兜底独立心跳的闹钟重启后也被清空 ⇒ 重排。
+            if (isBoot) LocationPullReceiver.schedule(context)
         } catch (t: Throwable) {
             AppLog.add("保活唤醒：拉起失败 → " + (t.message ?: t.javaClass.simpleName))
             Log.w(TAG, "onReceive 失败", t)

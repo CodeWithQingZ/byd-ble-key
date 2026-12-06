@@ -1,855 +1,107 @@
-<?xml version="1.0" encoding="utf-8"?><!-- ★★★ 2026-10-15 七改（用户）★★★
-     ① 右上角：「更新时间：HH:mm」前放刷新钮，最右侧（原刷新钮位置）改设置钮
-        → 打开小组件设置页（WidgetSettingsActivity）；
-     ② 数据策略（用户定稿）：**只有点刷新钮 / 点控车钮才从云端拉取**，
-        其余时间（30 分钟兜底重绘、App 推送）一律只读 App 写入的 last_brief 缓存；
-     ③ 控车按钮区 = **4 个固定键位**（八改：设置页「车控功能1..4」各自选定功能，
-        恒 4 枚不隐藏）；默认四键 = 智能车门锁 / 开后备箱 / 智能空调 / 一键熄火；
-     ④ 卡片背景透明度由设置页滑条控制（0-100）—— render 时切到对应档位 drawable
-        （widget_bg_a00 .. a100，见 WidgetCfg.bgResOf）；
-     ⑤ 全部控件均为 RemoteViews 兼容类型。Space / View 不在白名单，弹性空隙一律用空 LinearLayout。
-
-     ★★★ 3.20.56（用户 2026-10-29 逐条定稿）—— 三段式：
-     「上面的标题整行和改版之前一样。型号就显示型号，车牌显示车牌，点击可以互换。
-       在刷新按钮前面加蓝牙或者云端的图标就行，不用加文字。
-       下面的按钮也跟改版之前一样。中间显示车况的高度才能做新增更改。
-       左边显示5个车况带小图标。最右边显示胎压：第一行胎压正常/异常，下面4个胎压值。
-       中间4个正常显示车辆其他车况。」
-
-     ┌──────────────────────────────────────────────────────┐
-     │ 车型(点一下换车牌) [通道图标] [刷新] 更新时间 ⚙      │ ← 行1 整行（≠3.20.55 的左栏+车牌小牌）
-     ├──────────┬──────────────────────┬────────────────────┤
-     │ 🔒已上锁 │  电量      纯电续航   │     胎压正常        │ ← 中间区（唯一可动高度的区）
-     │ 🚪已关门 │  77%        87        │   250  250         │
-     │ 🪟已关窗 │  燃油续航    能耗     │   247  255         │
-     │ ⛽已熄火 │  469        ··        │                    │
-     │ ⚡未充电 │                       │                    │
-     ├──────────┴──────────────────────┴────────────────────┤
-     │   [解锁]    [后备箱]    [空调]    [熄火]             │ ← 行3 整行（同改版前）
-     └──────────────────────────────────────────────────────┘
-
-     · 左栏 58dp：5 枚状态**各带一枚 10dp 小图标**（锁/门/窗/引擎/充电）；
-     · 中栏 weight=1：4 个数据格改 **2×2**（原来横排一行只占 ~50dp，下面靠两段弹性空隙撑版面；
-       现在左栏 5 枚竖排是 74dp，2×2 才填得满这段高度）；
-     · 右栏 58dp：胎压块 —— 第一行「胎压正常 / 胎压异常」，下面 4 个值（前轮一行、后轮一行）；
-       胎压**不再是可自定义的数据格**（用户「取消卡片显示自定义选项里面胎压」）⇒
-       WidgetCfg.DATA_CATALOG 已删 `tires`。
-     · 通道标志（蓝牙/云端）从 3.20.55 的"左栏底部带文字"改成**标题行里一个纯图标**，
-       位置在刷新钮左边（用户「在刷新按钮前面加…不用加文字」）。
-
-     高度账（4×2 卡 = 156dp，去掉 11dp 上下内边距 = 134dp 可用）：
-       行1 20dp + 中间区 78dp + 按钮行 36dp(含 2dp 上间距) = 134dp —— 正好，不靠空隙凑。 -->
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/w_root"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent">
-
-    <!-- ★★★ 2026-10-16（用户「卡片背景要能自定义替换」）：
-         **背景图** —— 只有设置页里选过自定义图片时才可见（代码 setImageViewBitmap + 置 VISIBLE）。
-         位图在代码里已按卡片实际像素缩放并**裁好 20dp 圆角**（见 CarWidgetProvider.carBgBitmap），
-         所以这里 centerCrop 直接铺满、四角与底色 shape 严丝合缝，旧 launcher 也不会露直角。
-         ⚠ ImageView 在 RemoteViews 白名单内；传的是缩小后的小图（≤512px 宽），
-           避免 Binder 事务超 1MB 抛 TransactionTooLargeException。 -->
-    <ImageView
-        android:id="@+id/w_bg_img"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:importantForAccessibility="no"
-        android:scaleType="centerCrop"
-        android:visibility="gone" />
-
-    <!-- 内容层 / 卡片底色 —— 由 CarWidgetProvider 用 setBackgroundResource 切档：
-         · 无自定义图 = 纯色档位（day 白 / night 深蓝）——与旧版观感**完全一致**；
-         · 有自定义图 = 同档位不透明度的**黑色遮罩**（滑条 0% 图全显、100% 图被全遮），
-           在图片上再压一层可控遮罩，保证车况文字在任何壁纸下都读得清。 -->
-    <LinearLayout
-        android:id="@+id/w_card"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="@drawable/widget_bg"
-        android:orientation="vertical"
-        android:padding="12dp">
-
-        <!-- ══════════ 行1：标题行（整行，与改版前一致） ══════════ -->
-        <LinearLayout
-            android:id="@+id/w_row_head"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <!-- 车型 / 车牌 —— 点一下互换（prefs: widget_title_plate，见 ACTION_TOGGLE_TITLE）。
-                 一次只显示一个，宽度就只留给"一个身份"；不再像 3.20.55 那样被车牌小牌挤到只剩省略号。 -->
-            <TextView
-                android:id="@+id/w_title"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="BYD 控车"
-                android:textColor="@color/w_val"
-                android:textSize="18sp"
-                android:textStyle="bold" />
-
-            <!-- ★ 3.20.56 通道标志：蓝牙（已连车、可直控）/ 云端（走云）。
-                 用户「在刷新按钮前面加蓝牙或者云端的图标就行，不用加文字」
-                 ⇒ 纯图标 16dp，**没有文字**，也不占左栏。 -->
-            <ImageView
-                android:id="@+id/w_link_ico"
-                android:layout_width="16dp"
-                android:layout_height="16dp"
-                android:layout_marginStart="4dp"
-                android:importantForAccessibility="no"
-                android:src="@drawable/ic_w_ble" />
-
-            <!-- 刷新钮（七改：挪到更新时间文字前）：主动从云端拉一次车况并回写缓存 -->
-            <ImageView
-                android:id="@+id/w_refresh"
-                android:layout_width="24dp"
-                android:layout_height="24dp"
-                android:contentDescription="刷新车况（从云端拉取）"
-                android:padding="4dp"
-                android:src="@drawable/ic_w_refresh" />
-
-            <TextView
-                android:id="@+id/w_time"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="3dp"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:maxWidth="140dp"
-                android:text="更新时间：--:--"
-                android:textColor="@color/w_label"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-
-            <!-- 设置钮（七改：占原刷新钮位置）：打开小组件设置页 -->
-            <ImageView
-                android:id="@+id/w_settings"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:layout_marginStart="4dp"
-                android:contentDescription="小组件设置"
-                android:src="@drawable/ic_w_settings" />
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout android:id="@+id/w_root" android:layout_width="fill_parent" android:layout_height="fill_parent"
+  xmlns:android="http://schemas.android.com/apk/res/android">
+    <ImageView android:id="@+id/w_bg_img" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="fill_parent" android:scaleType="centerCrop" android:importantForAccessibility="no" />
+    <LinearLayout android:orientation="vertical" android:id="@+id/w_card" android:background="@drawable/widget_bg_white" android:paddingLeft="0.0dip" android:paddingTop="10.0dip" android:paddingRight="0.0dip" android:paddingBottom="0.0dip" android:layout_width="fill_parent" android:layout_height="fill_parent">
+        <LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:id="@+id/w_row_head" android:paddingLeft="12.0dip" android:paddingRight="12.0dip" android:layout_width="fill_parent" android:layout_height="wrap_content">
+            <TextView android:textSize="17.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:id="@+id/w_title" android:layout_width="0.0dip" android:layout_height="wrap_content" android:text="BYD 控车" android:maxLines="1" android:layout_weight="1.0" />
+            <ImageView android:id="@+id/w_link_ico" android:layout_width="16.0dip" android:layout_height="16.0dip" android:src="@drawable/ic_w_ble" android:importantForAccessibility="no" android:layout_marginStart="4.0dip" />
+            <ImageView android:id="@+id/w_refresh" android:padding="4.0dip" android:layout_width="24.0dip" android:layout_height="24.0dip" android:src="@drawable/ic_w_refresh" android:contentDescription="刷新车况（从云端拉取）" />
+            <TextView android:textSize="11.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:id="@+id/w_time" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="更新时间：--:--" android:maxLines="1" android:layout_marginStart="3.0dip" />
+            <ImageView android:id="@+id/w_settings" android:layout_width="20.0dip" android:layout_height="20.0dip" android:src="@drawable/ic_w_settings" android:contentDescription="小组件设置" android:layout_marginStart="4.0dip" />
         </LinearLayout>
-
-        <!-- ══════════ 中间区：左状态列 / 中四格 / 右胎压（唯一允许改高度的区） ══════════ -->
-        <LinearLayout
-            android:id="@+id/w_row_mid"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_marginTop="3dp"
-            android:layout_weight="1"
-            android:orientation="horizontal">
-
-            <!-- ===== 左栏：5 枚状态，各带一枚 10dp 小图标 =====
-                 58dp = 图标 10 + 间距 2 + 文字（最多 4 字 × 9sp ≈ 36）+ 左内边距 4 ⇒ 52，留 6dp 余量。
-                 5 枚 × 14dp + 4 × 1dp 间隙 = 74dp，正好落在中间区 ~74dp 里。 -->
-            <LinearLayout
-                android:id="@+id/w_state_col"
-                android:layout_width="58dp"
-                android:layout_height="match_parent"
-                android:gravity="center_vertical"
-                android:orientation="vertical">
-
-                <LinearLayout
-                    android:id="@+id/w_st_row1"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/widget_capsule"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingBottom="0.5dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="0.5dp"
-                    android:visibility="gone">
-
-                    <ImageView
-                        android:id="@+id/w_st_ico1"
-                        android:layout_width="10dp"
-                        android:layout_height="10dp"
-                        android:importantForAccessibility="no"
-                        android:src="@drawable/ic_w_lock" />
-
-                    <TextView
-                        android:id="@+id/w_st_lock"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="2dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="已上锁"
-                        android:textColor="@color/w_label"
-                        android:textSize="9sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/w_st_row2"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:layout_marginTop="1.5dp"
-                    android:background="@drawable/widget_capsule"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingBottom="0.5dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="0.5dp"
-                    android:visibility="gone">
-
-                    <ImageView
-                        android:id="@+id/w_st_ico2"
-                        android:layout_width="10dp"
-                        android:layout_height="10dp"
-                        android:importantForAccessibility="no"
-                        android:src="@drawable/ic_w_st_door" />
-
-                    <TextView
-                        android:id="@+id/w_st_door"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="2dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="已关门"
-                        android:textColor="@color/w_label"
-                        android:textSize="9sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/w_st_row3"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:layout_marginTop="1.5dp"
-                    android:background="@drawable/widget_capsule"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingBottom="0.5dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="0.5dp"
-                    android:visibility="gone">
-
-                    <ImageView
-                        android:id="@+id/w_st_ico3"
-                        android:layout_width="10dp"
-                        android:layout_height="10dp"
-                        android:importantForAccessibility="no"
-                        android:src="@drawable/ic_w_windows" />
-
-                    <TextView
-                        android:id="@+id/w_st_win"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="2dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="已关窗"
-                        android:textColor="@color/w_label"
-                        android:textSize="9sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/w_st_row4"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:layout_marginTop="1.5dp"
-                    android:background="@drawable/widget_capsule"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingBottom="0.5dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="0.5dp"
-                    android:visibility="gone">
-
-                    <ImageView
-                        android:id="@+id/w_st_ico4"
-                        android:layout_width="10dp"
-                        android:layout_height="10dp"
-                        android:importantForAccessibility="no"
-                        android:src="@drawable/ic_w_st_engine" />
-
-                    <TextView
-                        android:id="@+id/w_st_engine"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="2dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="已熄火"
-                        android:textColor="@color/w_label"
-                        android:textSize="9sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:id="@+id/w_st_row5"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:layout_marginTop="1.5dp"
-                    android:background="@drawable/widget_capsule"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingBottom="0.5dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="0.5dp"
-                    android:visibility="gone">
-
-                    <ImageView
-                        android:id="@+id/w_st_ico5"
-                        android:layout_width="10dp"
-                        android:layout_height="10dp"
-                        android:importantForAccessibility="no"
-                        android:src="@drawable/ic_w_ac_off" />
-
-                    <TextView
-                        android:id="@+id/w_st_charge"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="2dp"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="空调关"
-                        android:textColor="@color/w_label"
-                        android:textSize="9sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-            </LinearLayout>
-
-            <!-- ===== 中栏：4 个数据格，**2×2** ===== -->
-            <LinearLayout
-                android:id="@+id/w_cells"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginStart="3dp"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:orientation="horizontal">
-
-                    <LinearLayout
-                        android:id="@+id/w_cell_battery"
-                        android:layout_width="0dp"
-                        android:layout_height="match_parent"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:id="@+id/w_lab_battery"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="电量"
-                            android:textColor="@color/w_label"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/w_battery"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:autoSizeMaxTextSize="19sp"
-                            android:autoSizeMinTextSize="10sp"
-                            android:autoSizeStepGranularity="1sp"
-                            android:autoSizeTextType="uniform"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="--"
-                            android:textColor="@color/w_val"
-                            android:textSize="18sp"
-                            android:textStyle="bold" />
+        <LinearLayout android:orientation="horizontal" android:id="@+id/w_row_mid" android:paddingLeft="12.0dip" android:paddingRight="12.0dip" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_marginTop="4.0dip" android:layout_weight="1.0">
+            <LinearLayout android:orientation="vertical" android:id="@+id/w_left_col" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                <LinearLayout android:orientation="vertical" android:id="@+id/w_state_col" android:layout_width="fill_parent" android:layout_height="wrap_content">
+                    <LinearLayout android:orientation="horizontal" android:id="@+id/w_st_row_a" android:layout_width="fill_parent" android:layout_height="wrap_content">
+                        <LinearLayout android:gravity="center" android:orientation="horizontal" android:id="@+id/w_st_row1" android:background="@drawable/widget_capsule" android:paddingLeft="3.0dip" android:paddingTop="1.5dip" android:paddingRight="3.0dip" android:paddingBottom="1.5dip" android:visibility="gone" android:layout_width="0.0dip" android:layout_height="wrap_content" android:layout_weight="1.0">
+                            <ImageView android:id="@+id/w_st_ico1" android:layout_width="10.0dip" android:layout_height="10.0dip" android:src="@drawable/ic_w_lock" android:importantForAccessibility="no" />
+                            <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:id="@+id/w_st_lock" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="已上锁" android:maxLines="1" android:includeFontPadding="false" android:layout_marginStart="2.0dip" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="0.5sp" android:autoSizeMinTextSize="7.0sp" android:autoSizeMaxTextSize="9.0sp" />
+                        </LinearLayout>
+                        <LinearLayout android:gravity="center" android:orientation="horizontal" android:id="@+id/w_st_row3" android:background="@drawable/widget_capsule" android:paddingLeft="3.0dip" android:paddingTop="1.5dip" android:paddingRight="3.0dip" android:paddingBottom="1.5dip" android:visibility="gone" android:layout_width="0.0dip" android:layout_height="wrap_content" android:layout_weight="1.0" android:layout_marginStart="2.0dip">
+                            <ImageView android:id="@+id/w_st_ico3" android:layout_width="10.0dip" android:layout_height="10.0dip" android:src="@drawable/ic_w_windows" android:importantForAccessibility="no" />
+                            <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:id="@+id/w_st_win" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="已关窗" android:maxLines="1" android:includeFontPadding="false" android:layout_marginStart="2.0dip" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="0.5sp" android:autoSizeMinTextSize="7.0sp" android:autoSizeMaxTextSize="9.0sp" />
+                        </LinearLayout>
+                        <LinearLayout android:gravity="center" android:orientation="horizontal" android:id="@+id/w_st_row4" android:background="@drawable/widget_capsule" android:paddingLeft="3.0dip" android:paddingTop="1.5dip" android:paddingRight="3.0dip" android:paddingBottom="1.5dip" android:visibility="gone" android:layout_width="0.0dip" android:layout_height="wrap_content" android:layout_weight="1.0" android:layout_marginStart="2.0dip">
+                            <ImageView android:id="@+id/w_st_ico4" android:layout_width="10.0dip" android:layout_height="10.0dip" android:src="@drawable/ic_w_st_engine" android:importantForAccessibility="no" />
+                            <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:id="@+id/w_st_engine" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="已熄火" android:maxLines="1" android:includeFontPadding="false" android:layout_marginStart="2.0dip" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="0.5sp" android:autoSizeMinTextSize="7.0sp" android:autoSizeMaxTextSize="9.0sp" />
+                        </LinearLayout>
+                        <LinearLayout android:gravity="center" android:orientation="horizontal" android:id="@+id/w_st_row5" android:background="@drawable/widget_capsule" android:paddingLeft="3.0dip" android:paddingTop="1.5dip" android:paddingRight="3.0dip" android:paddingBottom="1.5dip" android:visibility="gone" android:layout_width="0.0dip" android:layout_height="wrap_content" android:layout_weight="1.0" android:layout_marginStart="2.0dip">
+                            <ImageView android:id="@+id/w_st_ico5" android:layout_width="10.0dip" android:layout_height="10.0dip" android:src="@drawable/ic_w_ac_off" android:importantForAccessibility="no" />
+                            <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:id="@+id/w_st_charge" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="空调关" android:maxLines="1" android:includeFontPadding="false" android:layout_marginStart="2.0dip" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="0.5sp" android:autoSizeMinTextSize="7.0sp" android:autoSizeMaxTextSize="9.0sp" />
+                        </LinearLayout>
                     </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="1dp"
-                        android:layout_height="match_parent"
-                        android:layout_marginBottom="5dp"
-                        android:layout_marginTop="5dp"
-                        android:background="@drawable/widget_divider"
-                        android:orientation="vertical" />
-
-                    <LinearLayout
-                        android:id="@+id/w_cell_range"
-                        android:layout_width="0dp"
-                        android:layout_height="match_parent"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:id="@+id/w_lab_range"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="续航"
-                            android:textColor="@color/w_label"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/w_range"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:autoSizeMaxTextSize="19sp"
-                            android:autoSizeMinTextSize="10sp"
-                            android:autoSizeStepGranularity="1sp"
-                            android:autoSizeTextType="uniform"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="--"
-                            android:textColor="@color/w_val"
-                            android:textSize="18sp"
-                            android:textStyle="bold" />
+                    <LinearLayout android:orientation="horizontal" android:id="@+id/w_st_row_b" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="2.0dip">
+                        <LinearLayout android:gravity="center_vertical" android:orientation="horizontal" android:id="@+id/w_st_row6" android:background="@drawable/widget_capsule_ok" android:paddingLeft="5.0dip" android:paddingTop="1.5dip" android:paddingRight="6.0dip" android:paddingBottom="1.5dip" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="3.0dip">
+                            <ImageView android:id="@+id/w_st_ico6" android:layout_width="10.0dip" android:layout_height="10.0dip" android:src="@drawable/ic_w_st_charge" android:importantForAccessibility="no" />
+                            <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:id="@+id/w_st_chg" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="充电中" android:maxLines="1" android:includeFontPadding="false" android:layout_marginStart="2.0dip" />
+                        </LinearLayout>
                     </LinearLayout>
                 </LinearLayout>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginLeft="5dp"
-                    android:layout_marginRight="5dp"
-                    android:background="@drawable/widget_divider"
-                    android:orientation="horizontal" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:orientation="horizontal">
-
-                    <LinearLayout
-                        android:id="@+id/w_cell_mileage"
-                        android:layout_width="0dp"
-                        android:layout_height="match_parent"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:id="@+id/w_lab_mileage"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="总里程"
-                            android:textColor="@color/w_label"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/w_mileage"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:autoSizeMaxTextSize="19sp"
-                            android:autoSizeMinTextSize="10sp"
-                            android:autoSizeStepGranularity="1sp"
-                            android:autoSizeTextType="uniform"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="--"
-                            android:textColor="@color/w_val"
-                            android:textSize="18sp"
-                            android:textStyle="bold" />
+                <LinearLayout android:orientation="vertical" android:id="@+id/w_cells" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_marginTop="3.0dip" android:layout_weight="1.0">
+                    <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_weight="1.0">
+                        <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_cell_battery" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                            <TextView android:textSize="10.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:gravity="center" android:id="@+id/w_lab_battery" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="电量" android:maxLines="1" />
+                            <TextView android:textSize="16.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_battery" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="--" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="1.0sp" android:autoSizeMinTextSize="10.0sp" android:autoSizeMaxTextSize="16.0sp" />
+                        </LinearLayout>
+                        <LinearLayout android:orientation="vertical" android:background="@drawable/widget_divider" android:layout_width="1.0dip" android:layout_height="fill_parent" android:layout_marginTop="4.0dip" android:layout_marginBottom="4.0dip" />
+                        <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_cell_range" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                            <TextView android:textSize="10.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:gravity="center" android:id="@+id/w_lab_range" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="续航" android:maxLines="1" />
+                            <TextView android:textSize="16.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_range" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="--" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="1.0sp" android:autoSizeMinTextSize="10.0sp" android:autoSizeMaxTextSize="16.0sp" />
+                        </LinearLayout>
                     </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="1dp"
-                        android:layout_height="match_parent"
-                        android:layout_marginBottom="5dp"
-                        android:layout_marginTop="5dp"
-                        android:background="@drawable/widget_divider"
-                        android:orientation="vertical" />
-
-                    <LinearLayout
-                        android:id="@+id/w_cell_energy"
-                        android:layout_width="0dp"
-                        android:layout_height="match_parent"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:id="@+id/w_lab_energy"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="能耗"
-                            android:textColor="@color/w_label"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/w_energy"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="1dp"
-                            android:autoSizeMaxTextSize="19sp"
-                            android:autoSizeMinTextSize="9sp"
-                            android:autoSizeStepGranularity="1sp"
-                            android:autoSizeTextType="uniform"
-                            android:ellipsize="end"
-                            android:gravity="center"
-                            android:maxLines="1"
-                            android:text="--"
-                            android:textColor="@color/w_val"
-                            android:textSize="18sp"
-                            android:textStyle="bold" />
+                    <LinearLayout android:orientation="horizontal" android:background="@drawable/widget_divider" android:layout_width="fill_parent" android:layout_height="1.0dip" android:layout_marginLeft="5.0dip" android:layout_marginRight="5.0dip" />
+                    <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="0.0dip" android:layout_weight="1.0">
+                        <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_cell_mileage" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                            <TextView android:textSize="10.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:gravity="center" android:id="@+id/w_lab_mileage" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="总里程" android:maxLines="1" />
+                            <TextView android:textSize="16.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_mileage" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="--" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="1.0sp" android:autoSizeMinTextSize="10.0sp" android:autoSizeMaxTextSize="16.0sp" />
+                        </LinearLayout>
+                        <LinearLayout android:orientation="vertical" android:background="@drawable/widget_divider" android:layout_width="1.0dip" android:layout_height="fill_parent" android:layout_marginTop="4.0dip" android:layout_marginBottom="4.0dip" />
+                        <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_cell_energy" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                            <TextView android:textSize="10.0sp" android:textStyle="bold" android:textColor="@color/w_label" android:ellipsize="end" android:gravity="center" android:id="@+id/w_lab_energy" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="能耗" android:maxLines="1" />
+                            <TextView android:textSize="16.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_energy" android:layout_width="fill_parent" android:layout_height="wrap_content" android:text="--" android:maxLines="1" android:autoSizeTextType="uniform" android:autoSizeStepGranularity="1.0sp" android:autoSizeMinTextSize="9.0sp" android:autoSizeMaxTextSize="16.0sp" />
+                        </LinearLayout>
                     </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
-
-            <!-- ===== 右栏 58dp：胎压块 =====
-                 用户「最右边显示胎压：第一行显示胎压正常/异常，下面4个胎压值」。
-                 ★★★ 3.20.67（用户 2026-10-30）：「**右边胎压 和左边 高度顶边低边和样式保持对齐**」
-                 ⇒ 结构改成和左栏**完全同构**：5 行，每行 `0dp + weight=1` 等分中间区，
-                   每行一个胶囊底 + 9sp 居中字。左边 5 枚 = 锁/门/窗/引擎/充电，
-                   右边 5 行 = 胎压状态 + 左前/右前/左后/右后，两栏行高必然一致、
-                   顶边底边严格对齐（不再是"一块多行文本自己居中，上下留白"）。
-                 ⚠ 行数必须恒为 5：左栏不足 5 枚时由代码置 INVISIBLE（不是 GONE）占位，
-                   否则 weight 会把 4 行撑高，左右又错位。 -->
-            <LinearLayout
-                android:id="@+id/w_tire_col"
-                android:layout_width="58dp"
-                android:layout_height="match_parent"
-                android:layout_marginStart="2dp"
-                android:orientation="vertical">
-
-                <TextView
-                    android:id="@+id/w_tire_state"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/widget_capsule"
-                    android:ellipsize="end"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:text="胎压"
-                    android:textColor="@color/w_label"
-                    android:textSize="9sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/w_tire_v1"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_marginTop="1.5dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/widget_capsule"
-                    android:ellipsize="end"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:text="左前 --"
-                    android:textColor="@color/w_val"
-                    android:textSize="9sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/w_tire_v2"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_marginTop="1.5dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/widget_capsule"
-                    android:ellipsize="end"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:text="右前 --"
-                    android:textColor="@color/w_val"
-                    android:textSize="9sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/w_tire_v3"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_marginTop="1.5dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/widget_capsule"
-                    android:ellipsize="end"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:text="左后 --"
-                    android:textColor="@color/w_val"
-                    android:textSize="9sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/w_tire_v4"
-                    android:layout_width="match_parent"
-                    android:layout_height="0dp"
-                    android:layout_marginTop="1.5dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/widget_capsule"
-                    android:ellipsize="end"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:maxLines="1"
-                    android:text="右后 --"
-                    android:textColor="@color/w_val"
-                    android:textSize="9sp"
-                    android:textStyle="bold" />
+            <LinearLayout android:orientation="vertical" android:id="@+id/w_car_col" android:layout_width="100.0dip" android:layout_height="fill_parent" android:layout_marginStart="6.0dip">
+                <ImageView android:id="@+id/w_car_img" android:background="@drawable/car_model_bg" android:visibility="gone" android:layout_width="fill_parent" android:layout_height="0.0dip" android:scaleType="fitCenter" android:layout_weight="1.0" android:importantForAccessibility="no" />
+                <LinearLayout android:orientation="vertical" android:id="@+id/w_tire_grid" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="3.0dip">
+                    <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content">
+                        <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_tire_v1" android:background="@drawable/widget_capsule" android:paddingTop="1.0dip" android:paddingBottom="1.0dip" android:layout_width="0.0dip" android:layout_height="wrap_content" android:text="左前 --" android:maxLines="1" android:includeFontPadding="false" android:layout_weight="1.0" />
+                        <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_tire_v2" android:background="@drawable/widget_capsule" android:paddingTop="1.0dip" android:paddingBottom="1.0dip" android:layout_width="0.0dip" android:layout_height="wrap_content" android:text="右前 --" android:maxLines="1" android:includeFontPadding="false" android:layout_weight="1.0" android:layout_marginStart="3.0dip" />
+                    </LinearLayout>
+                    <LinearLayout android:orientation="horizontal" android:layout_width="fill_parent" android:layout_height="wrap_content" android:layout_marginTop="3.0dip">
+                        <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_tire_v3" android:background="@drawable/widget_capsule" android:paddingTop="1.0dip" android:paddingBottom="1.0dip" android:layout_width="0.0dip" android:layout_height="wrap_content" android:text="左后 --" android:maxLines="1" android:includeFontPadding="false" android:layout_weight="1.0" />
+                        <TextView android:textSize="9.0sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:gravity="center" android:id="@+id/w_tire_v4" android:background="@drawable/widget_capsule" android:paddingTop="1.0dip" android:paddingBottom="1.0dip" android:layout_width="0.0dip" android:layout_height="wrap_content" android:text="右后 --" android:maxLines="1" android:includeFontPadding="false" android:layout_weight="1.0" android:layout_marginStart="3.0dip" />
+                    </LinearLayout>
+                </LinearLayout>
             </LinearLayout>
         </LinearLayout>
-
-        <!-- ══════════ 行3：控车按钮区（整行，与改版前一致） ══════════
-             八改：4 个固定键位（设置页「车控功能1..4」各选功能）。
-             每槽 weight=1 恒等分；图标/命令由 render 按配置逐槽渲染。 -->
-        <LinearLayout
-            android:id="@+id/w_row_btn"
-            android:layout_width="match_parent"
-            android:layout_height="36dp"
-            android:layout_marginTop="3dp"
-            android:orientation="horizontal">
-
-            <LinearLayout
-                android:id="@+id/w_btn_1"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="@drawable/widget_btn_bg"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="5dp"
-                android:paddingEnd="4dp">
-
-                <ImageView
-                    android:id="@+id/w_btn_1_ico"
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_w_unlock" />
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="3dp"
-                    android:layout_weight="1"
-                    android:gravity="center_vertical"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/w_btn_1_lab"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="车门锁"
-                        android:textColor="@color/w_val"
-                        android:textSize="8.5sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/w_btn_1_ask"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="再点一次"
-                        android:textColor="@color/w_btn_ask"
-                        android:textSize="8sp"
-                        android:visibility="gone" />
-                </LinearLayout>
+        <LinearLayout android:orientation="horizontal" android:id="@+id/w_divider_h" android:background="@drawable/widget_divider" android:layout_width="fill_parent" android:layout_height="1.0dip" android:layout_marginTop="3.0dip" />
+        <LinearLayout android:orientation="horizontal" android:id="@+id/w_row_btn" android:layout_width="fill_parent" android:layout_height="34.0dip">
+            <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_btn_1" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                <ImageView android:id="@+id/w_btn_1_ico" android:layout_width="15.0dip" android:layout_height="15.0dip" android:src="@drawable/ic_w_unlock" android:importantForAccessibility="no" />
+                <TextView android:textSize="8.5sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:id="@+id/w_btn_1_lab" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="车门锁" android:maxLines="1" android:includeFontPadding="false" />
+                <TextView android:textSize="8.0sp" android:textColor="@color/w_btn_ask" android:ellipsize="end" android:id="@+id/w_btn_1_ask" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="再点一次" android:maxLines="1" android:includeFontPadding="false" />
             </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/w_btn_2"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/widget_btn_bg"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="5dp"
-                android:paddingEnd="4dp">
-
-                <ImageView
-                    android:id="@+id/w_btn_2_ico"
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_w_trunk" />
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="3dp"
-                    android:layout_weight="1"
-                    android:gravity="center_vertical"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/w_btn_2_lab"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="开后备箱"
-                        android:textColor="@color/w_val"
-                        android:textSize="8.5sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/w_btn_2_ask"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="再点一次"
-                        android:textColor="@color/w_btn_ask"
-                        android:textSize="8sp"
-                        android:visibility="gone" />
-                </LinearLayout>
+            <LinearLayout android:orientation="vertical" android:background="@drawable/widget_divider" android:layout_width="1.0dip" android:layout_height="fill_parent" />
+            <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_btn_2" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                <ImageView android:id="@+id/w_btn_2_ico" android:layout_width="15.0dip" android:layout_height="15.0dip" android:src="@drawable/ic_w_trunk" android:importantForAccessibility="no" />
+                <TextView android:textSize="8.5sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:id="@+id/w_btn_2_lab" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="开后备箱" android:maxLines="1" android:includeFontPadding="false" />
+                <TextView android:textSize="8.0sp" android:textColor="@color/w_btn_ask" android:ellipsize="end" android:id="@+id/w_btn_2_ask" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="再点一次" android:maxLines="1" android:includeFontPadding="false" />
             </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/w_btn_3"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/widget_btn_bg"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="5dp"
-                android:paddingEnd="4dp">
-
-                <ImageView
-                    android:id="@+id/w_btn_3_ico"
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_w_ac" />
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="3dp"
-                    android:layout_weight="1"
-                    android:gravity="center_vertical"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/w_btn_3_lab"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="空调"
-                        android:textColor="@color/w_val"
-                        android:textSize="8.5sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/w_btn_3_ask"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="再点一次"
-                        android:textColor="@color/w_btn_ask"
-                        android:textSize="8sp"
-                        android:visibility="gone" />
-                </LinearLayout>
+            <LinearLayout android:orientation="vertical" android:background="@drawable/widget_divider" android:layout_width="1.0dip" android:layout_height="fill_parent" />
+            <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_btn_3" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                <ImageView android:id="@+id/w_btn_3_ico" android:layout_width="15.0dip" android:layout_height="15.0dip" android:src="@drawable/ic_w_ac" android:importantForAccessibility="no" />
+                <TextView android:textSize="8.5sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:id="@+id/w_btn_3_lab" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="空调" android:maxLines="1" android:includeFontPadding="false" />
+                <TextView android:textSize="8.0sp" android:textColor="@color/w_btn_ask" android:ellipsize="end" android:id="@+id/w_btn_3_ask" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="再点一次" android:maxLines="1" android:includeFontPadding="false" />
             </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/w_btn_4"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:background="@drawable/widget_btn_bg"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="5dp"
-                android:paddingEnd="4dp">
-
-                <ImageView
-                    android:id="@+id/w_btn_4_ico"
-                    android:layout_width="16dp"
-                    android:layout_height="16dp"
-                    android:importantForAccessibility="no"
-                    android:src="@drawable/ic_w_off" />
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="3dp"
-                    android:layout_weight="1"
-                    android:gravity="center_vertical"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:id="@+id/w_btn_4_lab"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="熄火"
-                        android:textColor="@color/w_val"
-                        android:textSize="8.5sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/w_btn_4_ask"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:ellipsize="end"
-                        android:includeFontPadding="false"
-                        android:maxLines="1"
-                        android:text="再点一次"
-                        android:textColor="@color/w_btn_ask"
-                        android:textSize="8sp"
-                        android:visibility="gone" />
-                </LinearLayout>
+            <LinearLayout android:orientation="vertical" android:background="@drawable/widget_divider" android:layout_width="1.0dip" android:layout_height="fill_parent" />
+            <LinearLayout android:gravity="center" android:orientation="vertical" android:id="@+id/w_btn_4" android:layout_width="0.0dip" android:layout_height="fill_parent" android:layout_weight="1.0">
+                <ImageView android:id="@+id/w_btn_4_ico" android:layout_width="15.0dip" android:layout_height="15.0dip" android:src="@drawable/ic_w_off" android:importantForAccessibility="no" />
+                <TextView android:textSize="8.5sp" android:textStyle="bold" android:textColor="@color/w_val" android:ellipsize="end" android:id="@+id/w_btn_4_lab" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="熄火" android:maxLines="1" android:includeFontPadding="false" />
+                <TextView android:textSize="8.0sp" android:textColor="@color/w_btn_ask" android:ellipsize="end" android:id="@+id/w_btn_4_ask" android:visibility="gone" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="再点一次" android:maxLines="1" android:includeFontPadding="false" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

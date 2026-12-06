@@ -390,6 +390,27 @@ object WatchCloud {
         return Triple(c, vin, basicOf(o))
     }
 
+    /**
+     * ★ 2026-12-02 车辆位置（扫码线）：`watch/vehicleInfo/gps/locationRequestService`，
+     * 只读、不触发车机。围栏 GeofenceReceiver 用它拿真实车位（rebase 后从 release 补回）。
+     * 返回 Map 键名对齐账号域 BydCar.fetchVehicleLocation，前端统一解析。
+     */
+    suspend fun gpsLocation(): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val (c, vin, _) = prep() ?: throw WatchApiError("本机没有可用的扫码授权记录")
+        val r = netWrap("车辆位置") { c.vehicleLocation(vin) }
+        val out = LinkedHashMap<String, Any?>()
+        out["vin"] = vin
+        for (k in listOf("latitude", "longitude", "gpsTimeStamp", "onlineStatus")) {
+            val v = r.opt(k)
+            if (v != null && v != JSONObject.NULL) out[k] = v
+        }
+        if (!out.containsKey("latitude") && r.has("lat")) out["latitude"] = r.opt("lat")
+        if (!out.containsKey("longitude") && r.has("lng")) out["longitude"] = r.opt("lng")
+        AppLog.add("[$TAG] 车辆位置 ▶ ${out.toString().take(200)}")
+        if (out.size <= 1) out["raw"] = r.toString()
+        out
+    }
+
     // ───────────────────────── 车况 ─────────────────────────
 
     /**

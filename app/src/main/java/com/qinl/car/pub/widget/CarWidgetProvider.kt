@@ -140,6 +140,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
         /** 「刷新中」标志的存活上限：超了就当上一轮丢了并强制复位，允许重新点（自愈，别让刷新永久无反应） */
         private const val REFRESH_STALE_MS = 70_000L
 
+
         /**
          * 可以走 [CarActionRunner] 的动作 —— **只有这三个**。
          *
@@ -189,6 +190,10 @@ open class CarWidgetProvider : AppWidgetProvider() {
             ACT_CHARGE_PAUSE,
             // ★ 3.24.02：临时下车（10 分钟窗口，纯本机状态，同样不发控车命令）
             ACT_TEMP_AWAY,
+            /* ★ 3.26.117 合并：磁力锁四颗开关（纯 prefs 翻转，走 MagGesture）。
+               cmd 与 WidgetCfg.CATALOG 的 mag_* 按钮一致。 */
+            "mag_lock_toggle", "mag_unlock_toggle",
+            "supmag_lock_toggle", "supmag_unlock_toggle",
         )
 
         /**
@@ -653,11 +658,13 @@ open class CarWidgetProvider : AppWidgetProvider() {
          */
         fun previewView(ctx: Context, wDip: Int = 320, hDip: Int = 180,
                         kind: Int = KIND_2X): android.view.View? = try {
-            val s = snap(ctx, wDip, hDip, slotCountOf(ctx, kind))
+            val wideCells = isWideCells(kind, wDip, ctx)
+            val s = snap(ctx, wDip, hDip, slotCountOf(ctx, kind), wideCells)
             // ★ 3.21.08：简约版用另一份布局（左右两栏没有，中间 4 格横排放大）——
             //   预览必须与桌面同一份 layout，否则"设置里看着是详情版、桌面上是简约版"。
             // ★ 3.23.64：三套版式（详情 / 简约 / 8 键）—— 预览必须与桌面同一份 layout
-            val lay = layoutOf(ctx, kind)
+            // ★ 2026-12-06：宽屏 6 格预览也用同一份 car_widget_wide.xml
+            val lay = layoutOf(ctx, kind, wDip)
             val root = android.view.LayoutInflater.from(ctx).inflate(lay, null)
             root.findViewById<android.widget.TextView>(R.id.w_title)?.run {
                 text = s.title; setTextColor(s.valColor)
@@ -673,14 +680,15 @@ open class CarWidgetProvider : AppWidgetProvider() {
             val capResP = WidgetCfg.capsuleRes(ctx, s.dark)
             // ★ 3.20.83 三档配色：与桌面 buildViews 同一套（预览不许和桌面各说各话）
             val okResP = WidgetCfg.capsuleOkRes(ctx, s.dark)
+            // 【117 改版】4 枚胶囊槽位（锁/窗/熄火/空调）—— 与原 5 槽位一一去掉 row2/门
             val stRowIdsP = intArrayOf(
-                R.id.w_st_row1, R.id.w_st_row2, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
+                R.id.w_st_row1, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
             )
             val stTxtIdsP = intArrayOf(
-                R.id.w_st_lock, R.id.w_st_door, R.id.w_st_win, R.id.w_st_engine, R.id.w_st_charge,
+                R.id.w_st_lock, R.id.w_st_win, R.id.w_st_engine, R.id.w_st_charge,
             )
             val stIcoIdsP = intArrayOf(
-                R.id.w_st_ico1, R.id.w_st_ico2, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
+                R.id.w_st_ico1, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
             )
             for (i in stRowIdsP.indices) {
                 val rowV = root.findViewById<android.view.View>(stRowIdsP[i])
@@ -696,7 +704,14 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     rowV?.visibility = android.view.View.VISIBLE
                     root.findViewById<android.widget.TextView>(stTxtIdsP[i])?.run {
                         text = item.text
-                        setTextColor(if (item.alert || item.good) 0xFFFFFFFF.toInt() else s.labColor)
+                        // ★★★ 117 对齐：alert 白 / good 绿 #1F9E5A / 中性 labColor（与桌面 buildViews 同口径）
+                        setTextColor(
+                            when {
+                                item.alert -> 0xFFFFFFFF.toInt()
+                                item.good -> 0xFF1F9E5A.toInt()
+                                else -> s.labColor
+                            },
+                        )
                     }
                     root.findViewById<android.widget.ImageView>(stIcoIdsP[i])?.run {
                         setImageResource(
@@ -712,6 +727,35 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 //   少一行会让剩下的 4 行各撑高 1/4，右栏还是 5 行 ⇒ 左右立刻错位。
                 //   INVISIBLE 保留占位，只是不画（用户「顶边低边保持对齐」）。
             }
+            // ★ 3.26.117 合并：充电胶囊第二行（与桌面 buildViews 同口径）
+            try {
+                val row6 = root.findViewById<android.view.View>(R.id.w_st_row6)
+                val rowB = root.findViewById<android.view.View>(R.id.w_st_row_b)
+                if (s.chargeTxt.isNotEmpty()) {
+                    row6?.visibility = android.view.View.VISIBLE
+                    root.findViewById<android.widget.TextView>(R.id.w_st_chg)?.run {
+                        text = s.chargeTxt
+                        setTextColor(-0xe061a6)
+                    }
+                    rowB?.visibility = android.view.View.VISIBLE
+                } else {
+                    row6?.visibility = android.view.View.GONE
+                    rowB?.visibility = android.view.View.GONE
+                }
+            } catch (_: Throwable) {}
+            // ★ 3.26.117 车型图（预览路径）：有图设位图+VISIBLE，无图 GONE（与桌面一致）
+            try {
+                root.findViewById<android.widget.ImageView>(R.id.w_car_img)?.let { iv ->
+                    val bmp = carModelBmp(ctx, 320)
+                    if (bmp != null) {
+                        iv.setImageBitmap(bmp)
+                        iv.setBackgroundResource(R.drawable.car_model_bg)
+                        iv.visibility = android.view.View.VISIBLE
+                    } else {
+                        iv.visibility = android.view.View.GONE
+                    }
+                }
+            } catch (_: Throwable) {}
             // ★ 3.20.56 胎压块：第一行状态 + 下面 4 个轮子
             // ★ 3.20.67：4 个值拆成 4 个 TextView（右栏 5 行等高，与左栏 5 枚胶囊对齐）
             root.findViewById<android.widget.TextView>(R.id.w_tire_state)?.run {
@@ -745,10 +789,16 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     setTextColor(s.valColor)
                 }
             }
-            // 四格动态标签 + 数值（★ 3.16.90：数据格内容可在卡片设置里自定义）
-            val labIds = intArrayOf(R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage, R.id.w_lab_energy)
-            val valIds = intArrayOf(R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy)
-            for (i in 0 until WidgetCfg.DATA_N) {
+            // 数据格动态标签 + 数值（★ 3.16.90 自定义；★ 2026-12-06 宽屏 6 格追加第 5/6）
+            val labIds = intArrayOf(
+                R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage, R.id.w_lab_energy,
+                R.id.w_lab_5, R.id.w_lab_6,
+            )
+            val valIds = intArrayOf(
+                R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,
+                R.id.w_val_5, R.id.w_val_6,
+            )
+            for (i in s.vals.indices) {
                 root.findViewById<android.widget.TextView>(labIds[i])?.run {
                     text = s.labs[i]; setTextColor(s.labColor)
                 }
@@ -804,11 +854,14 @@ open class CarWidgetProvider : AppWidgetProvider() {
                             else -> WidgetCfg.actLabelOf(act)
                         }
                         text = s.lab.getOrNull(i)?.takeIf { it.isNotEmpty() } ?: fallback
-                        // ★ 3.24.22：与桌面同口径 —— 图片底/经典版一律白字，只有霓虹纯色底用青绿
+                        /* ★★★ 117 对齐（2026-12-06）：有背景图白字 / ask 红 #D03030 /
+                           常态深蓝灰 #33415C（照 117 smali line 3010-3033，与桌面同一套）。 */
                         setTextColor(
-                            if (askP) 0xFFFFFFFF.toInt()
-                            else if (WidgetCfg.isNeon(ctx) && s.bgBmp == null) 0xFF5FE8D2.toInt()
-                            else 0xFFFFFFFF.toInt()
+                            when {
+                                s.bgBmp != null -> 0xFFFFFFFF.toInt()
+                                askP -> 0xFFD03030.toInt()
+                                else -> 0xFF33415C.toInt()
+                            },
                         )
                     }
                 }
@@ -898,6 +951,12 @@ open class CarWidgetProvider : AppWidgetProvider() {
              */
             val waveL: Int = -1,
             val waveR: Int = -1,
+            /**
+             * ★ 3.26.117 合并：充电胶囊第二行文字（w_st_row6 / w_st_chg / w_st_row_b）。
+             * 照 117 原版：仅 charging 态有值（「充电中」或「充满 X分」），否则空 ⇒ 整行隐藏。
+             * 油车/未充电时不显示，不影响目标图那 4 枚胶囊。放末尾避免顶掉位置参数。
+             */
+            val chargeTxt: String = "",
         )
 
         /**
@@ -923,7 +982,8 @@ open class CarWidgetProvider : AppWidgetProvider() {
         )
 
         private fun snap(ctx: Context, wDip: Int = 320, hDip: Int = 180,
-                         slotN: Int = WidgetCfg.slotCount(ctx)): Snap {
+                         slotN: Int = WidgetCfg.slotCount(ctx),
+                         wideCells: Boolean = false): Snap {
             val json = try { prefs(ctx).getString("last_brief", "") ?: "" } catch (_: Throwable) { "" }
             val b = try { if (json.isBlank()) null else JSONObject(json) } catch (_: Throwable) { null }
             // ★ 3.24.64：盘上可能存着被裸 put 压成字符串的数组（tires/doors/windows）——
@@ -993,8 +1053,9 @@ open class CarWidgetProvider : AppWidgetProvider() {
                  不透明（透出一点深色玻璃底，白字就有底了）。纯色模式一个字都不动。 */
             val hasImg = try { WidgetCfg.hasCustomBg(ctx) } catch (_: Throwable) { false }
             val bgLum = bgLuminance(ctx)
-            val dark = if (bgLum != null) bgLum < 0.55f
-                       else try { WidgetCfg.isDark(ctx) } catch (_: Throwable) { false }
+            // 117 snap 逐指令：无自定义背景 → dark=false；有背景 → dark=(bgLum<0.55)。
+            // 117 全文不调用 WidgetCfg.isDark，不跟系统深色模式。
+            val dark = if (bgLum != null) bgLum < 0.55f else false
             val valColor = when {
                 hasImg -> 0xFFFFFFFF.toInt()
                 dark -> 0xFFF2F6FB.toInt()
@@ -1013,11 +1074,15 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 else -> { timeTxt = "更新时间：$atTxt"; timeColor = labelColor }
             }
 
-            // ② 车况四格 —— ★ 3.16.90：每格显示什么由卡片设置「车况数据N」决定（WidgetCfg.dataIds）
-            val dataIds = try { WidgetCfg.dataIds(ctx) } catch (_: Throwable) { WidgetCfg.DATAS_DEF }
-            val vals = Array(WidgetCfg.DATA_N) { "--" }
-            val labs = Array(WidgetCfg.DATA_N) { "" }
-            for (i in 0 until WidgetCfg.DATA_N) {
+            // ② 车况数据格 —— ★ 3.16.90：每格显示什么由卡片设置「车况数据N」决定（WidgetCfg.dataIds）
+            //    ★ 2026-12-06 宽屏 6 格：wideCells 时取 6 格（dataIdsWide），否则原样 4 格。
+            val cellN = if (wideCells) WidgetCfg.DATA_N_WIDE else WidgetCfg.DATA_N
+            val dataIds = try {
+                if (wideCells) WidgetCfg.dataIdsWide(ctx) else WidgetCfg.dataIds(ctx)
+            } catch (_: Throwable) { if (wideCells) WidgetCfg.DATAS_DEF_WIDE else WidgetCfg.DATAS_DEF }
+            val vals = Array(cellN) { "--" }
+            val labs = Array(cellN) { "" }
+            for (i in 0 until cellN) {
                 val (lab, v) = dataCell(dataIds.getOrElse(i) { "" }, b)
                 labs[i] = lab; vals[i] = v
             }
@@ -1165,25 +1230,22 @@ open class CarWidgetProvider : AppWidgetProvider() {
             // ④.6 胶囊徽章列（3.20.54）+ 每枚一枚小图标（3.20.56）。
             //      铁律不变：**brief 里没有的字段一枚都不显示** —— 宁可少一枚，也不编一个"已关门"。
             //      图标与文本必须同一个字段决定，否则会出现"文字说已关门、图标画着开门"。
+            /* ★★★ 3.26.117 桌面组件 UI 改版（复刻官方白卡）：
+               新 4 键布局 w_st_row_a 只有 4 枚胶囊槽位（锁/窗/熄火/空调），
+               与官方 117 一致地**去掉「门」状态**（门本就不在 117 组件里），
+               good 态图标改用绿色 _g 系列（浅色白卡上更清晰）。
+               控车按钮、车况拉取等 release 定制逻辑一律不动，仅状态徽章列按 117 口径。 */
             val st = ArrayList<State>()
             if (b != null && !b.isNull("locked")) {
                 if (b.optBoolean("locked")) st.add(State(
-                    "已上锁", false, R.drawable.ic_w_lock, good = true, iconGood = R.drawable.ic_w_lock_w,
+                    "已上锁", false, R.drawable.ic_w_lock, good = true, iconGood = R.drawable.ic_w_lock_g,
                 )) else st.add(State("未上锁", true, R.drawable.ic_w_unlock, R.drawable.ic_w_unlock_w))
             }
-            val doorKnown = b?.optInt("door_open_known", 0) ?: 0
-            if (doorKnown > 0) {
-                val openN = b?.optInt("door_open_n", 0) ?: 0
-                if (openN > 0) st.add(
-                    State("$openN 门未关", true, R.drawable.ic_w_st_door, R.drawable.ic_w_st_door_w)
-                ) else st.add(State(
-                    "已关门", false, R.drawable.ic_w_st_door, good = true, iconGood = R.drawable.ic_w_st_door_w,
-                ))
-            }
+            // 【117 改版】门状态不再进组件胶囊（新布局无 row2 槽位）
             val winClosed = if (b == null || b.isNull("windows_closed")) null else b.optBoolean("windows_closed")
             when (winClosed) {
                 true -> st.add(State(
-                    "已关窗", false, R.drawable.ic_w_windows, good = true, iconGood = R.drawable.ic_w_windows_w,
+                    "已关窗", false, R.drawable.ic_w_windows, good = true, iconGood = R.drawable.ic_w_windows_g,
                 ))
                 false -> {
                     val openWin = b?.optInt("windows_open_n", 0) ?: 0
@@ -1198,21 +1260,17 @@ open class CarWidgetProvider : AppWidgetProvider() {
             }
             // ★ 3.24.01：engineOn 已在按钮渲染前声明，这里直接用
             when (engineOn) {
-                // ★ 3.20.86（用户）：正常态浅绿、异常态红 —— 已熄火 = 正常（浅绿）；
-                //   已上电 / 启动 = 异常醒目（红），对应「没熄火」「启动状态」要红色。
                 false -> st.add(State(
-                    "已熄火", false, R.drawable.ic_w_st_engine, good = true, iconGood = R.drawable.ic_w_st_engine_w,
+                    "已熄火", false, R.drawable.ic_w_st_engine, good = true, iconGood = R.drawable.ic_w_st_engine_g,
                 ))
                 true -> st.add(State(
                     "已上电", true, R.drawable.ic_w_st_engine, R.drawable.ic_w_st_engine_w,
                 ))
                 null -> {}
             }
-            // ★ 3.20.87（用户「空调开要显示红色，空调关是绿色」）：
-            //   空调开 = 红底（alert），空调关 = 绿底（good）。
             when (airOn) {
                 true -> st.add(State("空调开", true, R.drawable.ic_w_ac, R.drawable.ic_w_ac_w))
-                false -> st.add(State("空调关", false, R.drawable.ic_w_ac_off, good = true, iconGood = R.drawable.ic_w_ac_off_w))
+                false -> st.add(State("空调关", false, R.drawable.ic_w_ac_off, good = true, iconGood = R.drawable.ic_w_ac_off_g))
                 null -> {}
             }
 
@@ -1247,6 +1305,15 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 } else -1
             } catch (_: Throwable) { -1 }
 
+            // ★ 3.26.117 合并：充电胶囊文字。117 原版口径（照 smali 逐字）：
+            //   charge_phase == "charging" 才算；取 charge_left_min → fmtDurShort，
+            //   空（没给/0）则回落「充电中」；非 charging ⇒ 空串（整行隐藏）。
+            val chargePhase = try { b?.optString("charge_phase", "") ?: "" } catch (_: Throwable) { "" }
+            val chargeTxt = if (chargePhase == "charging") {
+                val leftMin = try { b?.optInt("charge_left_min", 0) ?: 0 } catch (_: Throwable) { 0 }
+                fmtDurShort(leftMin).ifEmpty { "充电中" }
+            } else ""
+
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
                 vals, labs, bgRes, bgBmp,
@@ -1259,6 +1326,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 labArr,
                 waveBatt,
                 waveTemp,
+                chargeTxt,
             )
         }
 
@@ -1333,6 +1401,12 @@ open class CarWidgetProvider : AppWidgetProvider() {
                    磁力碰出来的窗口与手动开的窗口同一个判据，所以磁力触发时卡片也显示「关闭」。
                    进程重启后这个值归 0（窗口本身也只在内存里），显示回到「临时下车」是对的。 */
                 ACT_TEMP_AWAY -> com.qinl.car.pub.InCarProbe.tempAwayActive()
+
+                /* ★ 3.26.117 合并：磁力锁四颗回显（照 117 localToggle/toggleOn 口径）。 */
+                "mag_unlock_toggle" -> com.qinl.car.pub.MagGesture.magTriggerUnlock()
+                "mag_lock_toggle" -> com.qinl.car.pub.MagGesture.magTriggerLock()
+                "supmag_unlock_toggle" -> com.qinl.car.pub.MagGesture.magSuppressUnlock()
+                "supmag_lock_toggle" -> com.qinl.car.pub.MagGesture.magSuppressLock()
                 else -> false
             }
         } catch (_: Throwable) { false }
@@ -1528,15 +1602,23 @@ open class CarWidgetProvider : AppWidgetProvider() {
         }
 
         /** 当前「风格 × 入口」的 layout id（4×2 仍交给 WidgetCfg.layoutOf 判简约 / 详情） */
-        fun layoutOf(ctx: Context, kind: Int = KIND_2X): Int = when (kind) {
+        fun layoutOf(ctx: Context, kind: Int = KIND_2X, wDip: Int = 0): Int = when (kind) {
             KIND_11 -> if (WidgetCfg.isNeon(ctx)) R.layout.car_widget_1x1
                        else R.layout.car_widget_1x1_cls
             KIND_1X -> if (WidgetCfg.isNeon(ctx)) R.layout.car_widget_1row
                        else R.layout.car_widget_1row_cls
             KIND_3X -> if (WidgetCfg.isNeon(ctx)) R.layout.car_widget_8key
                        else R.layout.car_widget_8key_cls
-            else -> WidgetCfg.layoutOf(ctx)
+            /* ★ 2026-12-06 宽屏 6 格：仅详情版 + 宽度≥阈值用 car_widget_wide.xml。
+               简约版/8 键版不受影响；宽度未知(wDip=0)时退回 4 格，行为不变。 */
+            else -> if (wDip >= WidgetCfg.WIDE_MIN_W_DIP && !WidgetCfg.isSimple(ctx))
+                        R.layout.car_widget_wide
+                    else WidgetCfg.layoutOf(ctx)
         }
+
+        /** 是否宽屏 6 格（与 layoutOf 同判据；渲染数据格数量据此决定） */
+        private fun isWideCells(kind: Int, wDip: Int, ctx: Context): Boolean =
+            kind == KIND_2X && wDip >= WidgetCfg.WIDE_MIN_W_DIP && !WidgetCfg.isSimple(ctx)
 
         /** 这颗卡片要不要按 8 键排：4×3 入口恒是；4×2 入口看设置页「版式」 */
         private fun is8Of(ctx: Context, kind: Int): Boolean =
@@ -1624,9 +1706,10 @@ open class CarWidgetProvider : AppWidgetProvider() {
             //   下面所有 setTextViewText / setInt 都按 id 打，简约版布局里缺的 id
             //   RemoteViews 会自己跳过（ReflectionAction 对 findViewById==null 直接 return），
             //   所以不需要给每一处再套 if。
-            val v = RemoteViews(ctx.packageName, layoutOf(ctx, kind))
+            val wideCells = isWideCells(kind, size.first, ctx)
+            val v = RemoteViews(ctx.packageName, layoutOf(ctx, kind, size.first))
             val is8 = is8Of(ctx, kind)
-            val s = snap(ctx, size.first, size.second, slotCountOf(ctx, kind))
+            val s = snap(ctx, size.first, size.second, slotCountOf(ctx, kind), wideCells)
             /* ★ 3.16.90 修订（用户）：「启用开关 + 显示项自定义」撤销 —— 卡片是用户自己添加的，
                开关无意义；显示布局固定，不自定义。恒按完整布局渲染。 */
             try { v.setTextColor(R.id.w_time, s.timeColor) } catch (_: Throwable) {}
@@ -1638,24 +1721,27 @@ open class CarWidgetProvider : AppWidgetProvider() {
             }
             try { v.setInt(R.id.w_refresh, "setImageAlpha", if (s.refreshing) 90 else 255) } catch (_: Throwable) {}
 
-            v.setTextViewText(R.id.w_battery, s.vals[0])
-            v.setTextViewText(R.id.w_range, s.vals[1])
-            v.setTextViewText(R.id.w_mileage, s.vals[2])
-            v.setTextViewText(R.id.w_energy, s.vals[3])
+            /* ★ 2026-12-06 宽屏 6 格：普通版 4 格 id；宽屏版追加第 5/6 格（w_val_5/6）。
+               RemoteViews 对不存在的 id 静默跳过，故数组恒可含 6 项。 */
+            val valIdsAll = intArrayOf(
+                R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,
+                R.id.w_val_5, R.id.w_val_6,
+            )
+            val labIdsAll = intArrayOf(
+                R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage, R.id.w_lab_energy,
+                R.id.w_lab_5, R.id.w_lab_6,
+            )
             /* ★ 客户需求（2026-10-29）「胎压…上下两排」：
                只有内容里真的带换行的格才放开到 2 行（当前只有胎压这么拼），
                其它格保持 1 行 —— XML 里若统一改成 maxLines=2，
                电量/续航这些单行数字的 autoSize 结果会跟着变（字号/高度都动）。 */
-            val valIds = intArrayOf(R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy)
-            for (i in valIds.indices) {
+            for (i in s.vals.indices) {
+                v.setTextViewText(valIdsAll[i], s.vals[i])
                 val lines = if (s.vals[i].indexOf('\n') >= 0) 2 else 1
-                try { v.setInt(valIds[i], "setMaxLines", lines) } catch (_: Throwable) {}
+                try { v.setInt(valIdsAll[i], "setMaxLines", lines) } catch (_: Throwable) {}
+                // ★ 3.16.90：标签也动态（数据格内容可自定义）
+                v.setTextViewText(labIdsAll[i], s.labs[i])
             }
-            // ★ 3.16.90：标签也动态（数据格内容可自定义）
-            v.setTextViewText(R.id.w_lab_battery, s.labs[0])
-            v.setTextViewText(R.id.w_lab_range, s.labs[1])
-            v.setTextViewText(R.id.w_lab_mileage, s.labs[2])
-            v.setTextViewText(R.id.w_lab_energy, s.labs[3])
             // ★★★ 3.16.90 二修（用户「桌面卡片为啥不能更新？点刷新更新时间没有反应」）：
             //   上一版删「停用态」时把这两行 setTextViewText 一起删了 —— 标题和更新时间
             //   从此永远停在旧渲染上，刷新拉到新数据也不落文字。必须补回。
@@ -1671,14 +1757,15 @@ open class CarWidgetProvider : AppWidgetProvider() {
             } catch (_: Throwable) {}
             // ★ 3.20.56：左列 5 枚徽章 —— 每枚 = 容器(胶囊底) + 10dp 图标 + 文本。
             //   缺数据的枚整行 GONE（竖列自然收紧，不留空位）；异常枚红底白字白图标。
+            // 【117 改版】4 枚胶囊槽位（锁/窗/熄火/空调）—— 与原 5 槽位一一去掉 row2/门
             val stRowIds = intArrayOf(
-                R.id.w_st_row1, R.id.w_st_row2, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
+                R.id.w_st_row1, R.id.w_st_row3, R.id.w_st_row4, R.id.w_st_row5,
             )
             val stTxtIds = intArrayOf(
-                R.id.w_st_lock, R.id.w_st_door, R.id.w_st_win, R.id.w_st_engine, R.id.w_st_charge,
+                R.id.w_st_lock, R.id.w_st_win, R.id.w_st_engine, R.id.w_st_charge,
             )
             val stIcoIds = intArrayOf(
-                R.id.w_st_ico1, R.id.w_st_ico2, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
+                R.id.w_st_ico1, R.id.w_st_ico3, R.id.w_st_ico4, R.id.w_st_ico5,
             )
             val capRes = WidgetCfg.capsuleRes(ctx, s.dark)
             // ★ 3.20.83 三档配色：红=异常 / 绿=良好（昼夜各一枚实底绿）/ 中性灰=过渡态
@@ -1699,10 +1786,16 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     } catch (_: Throwable) {}
                     v.setTextViewText(stTxtIds[i], item.text)
                     try {
-                        // 红底/绿底都用白字（与 alert 同口径），中性胶囊维持主题标签色
+                        /* ★★★ 117 对齐（2026-12-06）：照 117 smali line 2151-2178 ——
+                           alert(异常)=白字 / good(良好)=绿字 #1F9E5A(-0xe061a6) / 中性=labColor。
+                           之前 good 也涂成白字是错的：117 目标图里"已上锁/已关窗/已熄火"是绿字。 */
                         v.setTextColor(
                             stTxtIds[i],
-                            if (item.alert || item.good) 0xFFFFFFFF.toInt() else s.labColor,
+                            when {
+                                item.alert -> 0xFFFFFFFF.toInt()
+                                item.good -> 0xFF1F9E5A.toInt()
+                                else -> s.labColor
+                            },
                         )
                     } catch (_: Throwable) {}
                     try {
@@ -1720,6 +1813,31 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     v.setViewVisibility(stRowIds[i], android.view.View.INVISIBLE)
                 }
             }
+            // ★ 3.26.117 合并：充电胶囊第二行（w_st_row6 / w_st_chg / w_st_row_b）。
+            //   照 117 smali：chargeTxt 非空 ⇒ row6 VISIBLE + 文字 + 颜色 -0xe061a6(=0x1F9E5A)，
+            //   w_st_row_b 同理 VISIBLE；否则两者 GONE。油车/未充电恒隐藏，不影响目标图。
+            try {
+                if (s.chargeTxt.isNotEmpty()) {
+                    v.setViewVisibility(R.id.w_st_row6, android.view.View.VISIBLE)
+                    v.setTextViewText(R.id.w_st_chg, s.chargeTxt)
+                    v.setTextColor(R.id.w_st_chg, -0xe061a6)
+                    v.setViewVisibility(R.id.w_st_row_b, android.view.View.VISIBLE)
+                } else {
+                    v.setViewVisibility(R.id.w_st_row6, android.view.View.GONE)
+                    v.setViewVisibility(R.id.w_st_row_b, android.view.View.GONE)
+                }
+            } catch (_: Throwable) {}
+            // ★ 3.26.117 车型图（桌面 RemoteViews 路径）：有图设位图+VISIBLE，无图 GONE
+            try {
+                val carBmp = carModelBmp(ctx, if (s.bgBmp != null) 320 else 512)
+                if (carBmp != null) {
+                    v.setImageViewBitmap(R.id.w_car_img, carBmp)
+                    v.setInt(R.id.w_car_img, "setBackgroundResource", R.drawable.car_model_bg)
+                    v.setViewVisibility(R.id.w_car_img, android.view.View.VISIBLE)
+                } else {
+                    v.setViewVisibility(R.id.w_car_img, android.view.View.GONE)
+                }
+            } catch (_: Throwable) {}
             // ★ 3.20.56 胎压块：第一行状态 + 两排四个值
             v.setTextViewText(R.id.w_tire_state, s.tireState)
             try {
@@ -1760,27 +1878,23 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 v.setTextViewText(tireViewIds[i], if (tireShort) t.substringAfter(' ', t) else t)
                 try { v.setTextColor(tireViewIds[i], s.valColor) } catch (_: Throwable) {}
             }
-            /* ★★★ 3.24.26：被拉成 4×2（≈146dp）时中栏只剩十几 dp ——
-               车模 fitCenter 后小到看不见，四角胶囊也会压到左右两栏上。
-               ⇒ 高度 < 150dp 时整块收起（车模框 + 四个胶囊），只留「胎压状态」那一枚；
-                  左右两栏的数字有 autoSize，自己会缩到放得下。
-               `w_car_box` 只在 8 键版布局里存在，其它版式 RemoteViews 静默跳过。 */
-            try {
-                val tiny = size.second in 1..149
-                val vis = if (tiny) android.view.View.GONE else android.view.View.VISIBLE
-                v.setViewVisibility(R.id.w_car_box, vis)
-                for (id in tireViewIds) v.setViewVisibility(id, vis)
-            } catch (_: Throwable) {}
+            /* ★★★ 按用户实际诉求（2026-12-06）：4x2 也要稳定显示车模 + 四枚胎压。
+               117 smali L2520-2562 有「高度 1..149 时 GONE 车模与 tire_v1..v4」的逻辑，
+               但 4x2 的 appWidgetMaxHeight 常落在阈值内导致胎压被藏，与用户要的效果冲突。
+               以用户可见效果为准：不隐藏，w_car_box / tire_v1..v4 保持布局默认 VISIBLE。 */
             // 胎压异常那一行是红底 ⇒ 字必须是白的（与左栏异常胶囊一致）
             try {
                 if (s.tireBad) v.setTextColor(R.id.w_tire_state, 0xFFFFFFFF.toInt())
             } catch (_: Throwable) {}
             // ★ 主题联动文字色（数值=白/深一套，标签同套；静态标签三格也一并刷）
+            //   ★ 2026-12-06 宽屏 6 格：第 5/6 格（w_val_5/6、w_lab_5/6）一并刷色。
             for (id in intArrayOf(
                 R.id.w_battery, R.id.w_range, R.id.w_mileage, R.id.w_energy,
+                R.id.w_val_5, R.id.w_val_6,
             )) { try { v.setTextColor(id, s.valColor) } catch (_: Throwable) {} }
             for (id in intArrayOf(
                 R.id.w_lab_energy, R.id.w_lab_battery, R.id.w_lab_range, R.id.w_lab_mileage,
+                R.id.w_lab_5, R.id.w_lab_6,
             )) { try { v.setTextColor(id, s.labColor) } catch (_: Throwable) {} }
 
             /* ★★★ 3.24.22 翼框水波（用户「左侧翼…电量水波纹，右边…车内温度水波纹」）。
@@ -1842,15 +1956,17 @@ open class CarWidgetProvider : AppWidgetProvider() {
                             slotLabIds[i],
                             s.lab.getOrNull(i)?.takeIf { it.isNotEmpty() } ?: fallback,
                         )
+                        /* ★★★ 117 对齐（2026-12-06）：照 117 smali line 3010-3033 ——
+                           有自定义背景图→白字；无背景图 + ask(待确认)→红 #D03030(-0x2fcfd0)；
+                           常态→深蓝灰 #33415C(-0xccbea4)。之前"常态不设色 + ask 白字"与 117 不符
+                           （1111 曾误判 117 不设字色，实际 3033 行有 setTextColor）。 */
                         v.setTextColor(
                             slotLabIds[i],
-                            /* ★ 3.24.17：经典版底色是深灰玻璃，青绿字糊在里面看不清；
-                               霓虹版沿用定稿青绿 #5FE8D2。待二次确认时两套都变纯白更醒目。
-                               ★ 3.24.22：**有自定义背景图时也一律纯白** —— 青绿压在照片上
-                               （尤其浅色处）基本看不见，而图片底已经压过 8% 深玻璃，白字最稳。 */
-                            if (ask) 0xFFFFFFFF.toInt()
-                            else if (neonSkin && s.bgBmp == null) 0xFF5FE8D2.toInt()
-                            else 0xFFFFFFFF.toInt(),
+                            when {
+                                s.bgBmp != null -> 0xFFFFFFFF.toInt()
+                                ask -> 0xFFD03030.toInt()
+                                else -> 0xFF33415C.toInt()
+                            },
                         )
                     } catch (_: Throwable) {}
                 }
@@ -1929,11 +2045,14 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         s.lab.getOrNull(idx)?.takeIf { it.isNotEmpty() }
                             ?: WidgetCfg.actLabelOf(cmd1),
                     )
+                    /* ★★★ 117 对齐：有背景图白字 / ask 红 #D03030 / 常态深蓝灰 #33415C */
                     v.setTextColor(
                         R.id.w_btn_1_lab,
-                        if (ask1) 0xFFFFFFFF.toInt()
-                        else if (neonSkin && s.bgBmp == null) 0xFF5FE8D2.toInt()
-                        else 0xFFFFFFFF.toInt(),
+                        when {
+                            s.bgBmp != null -> 0xFFFFFFFF.toInt()
+                            ask1 -> 0xFFD03030.toInt()
+                            else -> 0xFF33415C.toInt()
+                        },
                     )
                     v.setViewVisibility(
                         R.id.w_btn_1_ask,
@@ -1989,10 +2108,80 @@ open class CarWidgetProvider : AppWidgetProvider() {
         @Volatile private var bgBmp: Bitmap? = null
         @Volatile private var bgKey: Triple<Long, Int, Int>? = null
 
+        /* ★★★ 3.26.117 车型图（复刻官方白卡组件）：CarImageStore 抽出 URL 后下载到
+           filesDir/widget_car_model.png，位图按 (文件时间戳+长度, 目标尺寸) 缓存。
+           下载走后台协程，完成后 updateAll 触发重绘。与背景图缓存相互独立。 */
+        @Volatile private var carBmpCache: Bitmap? = null
+        @Volatile private var carBmpCacheKey: Pair<Long, Int>? = null
+        @Volatile private var carImgFetching = false
+        private const val CAR_IMG_FILE = "widget_car_model.png"
+        private const val CAR_IMG_URL_KEY = "widget_car_img_url"
+
         /** 恢复默认底 / 换图后清缓存（否则会一直用旧位图渲染） */
         fun invalidateBgCache() {
             bgBmp = null
             bgKey = null
+        }
+
+        /** 车型图缓存失效（换车型 URL 时调用）。 */
+        fun invalidateCarImgCache() {
+            carBmpCache = null
+            carBmpCacheKey = null
+        }
+
+        /**
+         * 车型图位图：URL 由 [CarImageStore] 从车况抽出；命中本地缓存直接解码，
+         * 未命中则后台下载 + 写盘 + 主线程 updateAll 刷新。无 URL 返回 null。
+         */
+        private fun carModelBmp(ctx: Context, size: Int): Bitmap? {
+            val url = try { com.qinl.car.pub.CarImageStore.get() } catch (_: Throwable) { "" }
+            if (url.isEmpty()) return null
+            val f = java.io.File(ctx.filesDir, CAR_IMG_FILE)
+            val memo = try {
+                ctx.getSharedPreferences("qinl_runtime", 0).getString(CAR_IMG_URL_KEY, "")
+            } catch (_: Throwable) { "" }
+            val cached = f.exists() && f.length() > 0 && url == memo
+            if (cached) {
+                val key = Pair(f.lastModified() + f.length(), size)
+                carBmpCache?.let { b ->
+                    if (!b.isRecycled && carBmpCacheKey == key) return b
+                }
+                return try {
+                    var bmp = BitmapFactory.decodeFile(f.absolutePath) ?: return null
+                    if (bmp.width > size) {
+                        val h = (bmp.height.toLong() * size / bmp.width).coerceAtLeast(1).toInt()
+                        val scaled = Bitmap.createScaledBitmap(bmp, size, h, true)
+                        if (scaled !== bmp) bmp.recycle()
+                        bmp = scaled
+                    }
+                    carBmpCache = bmp
+                    carBmpCacheKey = key
+                    bmp
+                } catch (_: Throwable) { null }
+            }
+            // 未命中：后台下载一次
+            if (!carImgFetching) {
+                carImgFetching = true
+                scope.launch {
+                    try {
+                        val req = okhttp3.Request.Builder().url(url).build()
+                        val resp = okhttp3.OkHttpClient().newCall(req).execute()
+                        resp.use { r ->
+                            val bytes = if (r.isSuccessful) r.body?.bytes() else null
+                            if (bytes != null && bytes.size >= 1024) {
+                                java.io.FileOutputStream(f).use { it.write(bytes) }
+                                ctx.getSharedPreferences("qinl_runtime", 0).edit()
+                                    .putString(CAR_IMG_URL_KEY, url).apply()
+                                invalidateCarImgCache()
+                                withTimeoutOrNull(50) { delay(1) } // 让出，避免同帧重复解码
+                                updateAll(ctx.applicationContext)
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                    finally { carImgFetching = false }
+                }
+            }
+            return null
         }
 
         /**
@@ -2176,7 +2365,8 @@ open class CarWidgetProvider : AppWidgetProvider() {
                                     if (k == KIND_1X || k == KIND_11) continue
                                     // ★ 3.21.08：局部刷新也要用**这张卡自己的** layoutId ——
                                     //   否则简约版 / 4×1 卡片上转圈动画会被 launcher 当成另一套视图丢弃。
-                                    val pv = RemoteViews(ctx.packageName, layoutOf(ctx, k))
+                                    // ★ 2026-12-06：宽屏卡也按其真实宽度选 layout，否则 wide 卡转圈被丢。
+                                    val pv = RemoteViews(ctx.packageName, layoutOf(ctx, k, widgetSize(ctx, mgr, id).first))
                                     pv.setImageViewBitmap(R.id.w_refresh, frame)
                                     mgr.partiallyUpdateAppWidget(id, pv)
                                 } catch (_: Throwable) {}
@@ -2588,6 +2778,36 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         AppLog.add("临时下车（卡片）→ 关")
                     }
                     com.qinl.car.pub.ActionFeedback.report(ctx, ACT_TEMP_AWAY, true, "开关", detail)
+                    true
+                }
+                /* ★ 3.26.117 合并：磁力锁四颗开关翻转（照 117 localToggle）。
+                   trigger 两颗默认关、suppress 两颗默认开；点一下取反并落 prefs。 */
+                "mag_unlock_toggle" -> {
+                    val on = !com.qinl.car.pub.MagGesture.magTriggerUnlock()
+                    com.qinl.car.pub.MagGesture.setMagTriggerUnlock(on)
+                    com.qinl.car.pub.ActionFeedback.report(ctx, action, true, "开关",
+                        "已${if (on) "开启" else "关闭"}（磁力解锁）")
+                    true
+                }
+                "mag_lock_toggle" -> {
+                    val on = !com.qinl.car.pub.MagGesture.magTriggerLock()
+                    com.qinl.car.pub.MagGesture.setMagTriggerLock(on)
+                    com.qinl.car.pub.ActionFeedback.report(ctx, action, true, "开关",
+                        "已${if (on) "开启" else "关闭"}（磁力上锁）")
+                    true
+                }
+                "supmag_unlock_toggle" -> {
+                    val on = !com.qinl.car.pub.MagGesture.magSuppressUnlock()
+                    com.qinl.car.pub.MagGesture.setMagSuppressUnlock(on)
+                    com.qinl.car.pub.ActionFeedback.report(ctx, action, true, "开关",
+                        "已${if (on) "开启" else "关闭"}（磁力不解锁抑制）")
+                    true
+                }
+                "supmag_lock_toggle" -> {
+                    val on = !com.qinl.car.pub.MagGesture.magSuppressLock()
+                    com.qinl.car.pub.MagGesture.setMagSuppressLock(on)
+                    com.qinl.car.pub.ActionFeedback.report(ctx, action, true, "开关",
+                        "已${if (on) "开启" else "关闭"}（磁力不上锁抑制）")
                     true
                 }
                 else -> false

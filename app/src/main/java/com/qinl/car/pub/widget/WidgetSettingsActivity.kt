@@ -898,21 +898,22 @@ class WidgetSettingsActivity : AppCompatActivity() {
         }
     }
 
-    // ── ③ 车况数据 1..4（★ 3.16.90）──────────────────────────────
+    // ── ③ 车况数据 1..6（★ 3.16.90；★ 2026-12-06 宽屏扩到 6 格）──────────
 
-    /** 生成 4 行「车况数据N › 当前数据名」，样式与「车控功能N」完全同款 */
+    /** 生成 6 行「车况数据N › 当前数据名」，样式与「车控功能N」完全同款。
+        第 5/6 格仅在宽屏（≥5 格宽）卡片上显示，窄屏仍只用前 4 格。 */
     private fun buildDataRows() {
         val box = try { findViewById<LinearLayout>(R.id.wsSlotBox) } catch (_: Throwable) { null } ?: return
         // 分隔一下两个区块
         box.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, dp(8)) })
         box.addView(TextView(this).apply {
-            text = "车况数据（第 N 格显示什么）"
+            text = "车况数据（第 N 格显示什么·第5/6格仅宽屏显示）"
             setTextColor(colorAttr(R.attr.q_text_sub))
             textSize = 13f
         })
         dataVals.clear()
-        val ids = try { WidgetCfg.dataIds(this) } catch (_: Throwable) { WidgetCfg.DATAS_DEF }
-        for (i in 0 until WidgetCfg.DATA_N) {
+        val ids = try { WidgetCfg.dataIdsWide(this) } catch (_: Throwable) { WidgetCfg.DATAS_DEF_WIDE }
+        for (i in 0 until WidgetCfg.DATA_N_WIDE) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -943,14 +944,14 @@ class WidgetSettingsActivity : AppCompatActivity() {
             })
             row.setOnClickListener { openDataPicker(i) }
             box.addView(row)
-            if (i < WidgetCfg.DATA_N - 1) box.addView(divider())
+            if (i < WidgetCfg.DATA_N_WIDE - 1) box.addView(divider())
         }
     }
 
     /** 「车况数据N」单选弹窗：条目 = WidgetCfg.DATA_CATALOG，交互与「车控功能N」一致 */
     private fun openDataPicker(index: Int) {
-        val ids = try { WidgetCfg.dataIds(this) } catch (_: Throwable) { WidgetCfg.DATAS_DEF }
-        var sel = ids.getOrElse(index) { WidgetCfg.DATAS_DEF[index] }
+        val ids = try { WidgetCfg.dataIdsWide(this) } catch (_: Throwable) { WidgetCfg.DATAS_DEF_WIDE }
+        var sel = ids.getOrElse(index) { WidgetCfg.DATAS_DEF_WIDE[index] }
 
         val dlg = Dialog(this)
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -1004,7 +1005,7 @@ class WidgetSettingsActivity : AppCompatActivity() {
             }
             setOnClickListener {
                 try {
-                    WidgetCfg.setData(this@WidgetSettingsActivity, index, sel)
+                    WidgetCfg.setDataWide(this@WidgetSettingsActivity, index, sel)
                     dataVals.getOrNull(index)?.text = WidgetCfg.labelOfData(sel)
                     CarWidgetProvider.updateAll(this@WidgetSettingsActivity)
                     refreshPreview()

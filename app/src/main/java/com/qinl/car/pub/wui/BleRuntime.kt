@@ -1131,11 +1131,19 @@ object BleRuntime {
      * ⚠ 追加在判定层（而不是改每个调用点）：onStartCommand 拒启、看门狗 return、
      *   onDestroy 不排复活闹钟 —— 所有现有判定点自动生效，一处不改。
      */
-    fun bgPaused(ctx: Context): Boolean {
-        if (userPauseOn(ctx)) return true
-        /* ★ 3.26.70：临时下车 / 媒体抑制全选两条停采判据已随媒体链路删除。 */
-        return wifiPauseActive(ctx) || schedPauseActive(ctx) || chargePauseActive(ctx)
-    }
+fun bgPaused(ctx: Context): Boolean {
+    if (userPauseOn(ctx)) return true
+    /* ★ 3.26.70：临时下车 / 媒体抑制全选两条停采判据已随媒体链路删除。 */
+    /* ★★★ 分级短路抑制链（用户 2026-12-01 定案）—— 从省电到费电逐级短路：
+         第 1 级 WiFi（零成本）：命中就停采，后面围栏/定时/充电一律不查。
+         第 2 级 地理围栏（GMS 系统级低功耗）：离车超半径就停采，定时/充电不查。
+         第 3 级 都不抑制：定时/充电，再往下才是真正 BLE 采集。
+       ⚠ 必须写成显式 if 阶梯（不能用 || 连写）：|| 会连"后一级的判定"都执行，
+         达不到"前一级拦住就不跑后一级"的省电目的。 */
+    if (wifiPauseActive(ctx)) return true
+    if (com.qinl.car.pub.GeoFence.suppresses(ctx)) return true
+    return schedPauseActive(ctx) || chargePauseActive(ctx)
+}
 
     // ══════════════════════════════════════════════════════════════════
     // ★★★ 3.21.15（用户 2026-11-04）：「加入手机充电关闭采集开关，默认关，
