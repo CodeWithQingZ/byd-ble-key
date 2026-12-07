@@ -2129,6 +2129,22 @@ open class CarWidgetProvider : AppWidgetProvider() {
             carBmpCacheKey = null
         }
 
+        /** ★ 换账号/换车：彻底清掉车型图（URL 记忆 + 落盘位图 + 内存位图）。
+         *  与 [CarImageStore.clear] 配套——后者清 URL 源，这里清 widget 自己的缓存副本。
+         *  调完后 widget 下一次渲染拿不到 URL → 显示默认底，等新账号抽到图再下载。 */
+        fun clearCarImageCache(ctx: android.content.Context) {
+            carBmpCache = null
+            carBmpCacheKey = null
+            carImgFetching = false
+            try {
+                ctx.getSharedPreferences("qinl_runtime", 0).edit().remove(CAR_IMG_URL_KEY).apply()
+            } catch (_: Throwable) {}
+            try {
+                val f = java.io.File(ctx.filesDir, CAR_IMG_FILE)
+                if (f.exists()) f.delete()
+            } catch (_: Throwable) {}
+        }
+
         /**
          * 车型图位图：URL 由 [CarImageStore] 从车况抽出；命中本地缓存直接解码，
          * 未命中则后台下载 + 写盘 + 主线程 updateAll 刷新。无 URL 返回 null。
