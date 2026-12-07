@@ -213,7 +213,15 @@ object CarImageStore {
                     val x = extractAny(value.opt(it.next()), depth - 1)
                     if (!TextUtils.isEmpty(x)) return x
                 }
-                ""
+                // ★ 3.26.117 打分兜底：递归都没命中时，对 {key:url} 逐项打分取最高分，
+                //   避免抽到 banner/icon/thumb 这类装饰图。
+                val cands = ArrayList<Pair<String, String>>()
+                val arr = value.keys()
+                while (arr.hasNext()) {
+                    val k = arr.next() ?: continue
+                    cands.add(k to (value.opt(k)?.toString()?.trim() ?: ""))
+                }
+                scorePick(cands)
             }
             is JSONArray -> {
                 for (i in 0 until value.length()) {
@@ -222,8 +230,53 @@ object CarImageStore {
                 }
                 ""
             }
+            is Map<*, *> -> {
+                for ((k, v) in value) {
+                    val x = extractAny(v, depth - 1)
+                    if (!TextUtils.isEmpty(x)) return x
+                }
+                scorePick(value.map { (k, v) -> (k?.toString() ?: "") to (v?.toString()?.trim() ?: "") })
+            }
             else -> ""
         }
+    }
+
+    /** ★ 3.26.117 选图打分：按字段名 + URL 特征给候选打分，取最高分。
+     *  正向词 car/model/vehicle/auto；泛图词 img/pic/photo/banner…；图片后缀；BYD 官方域。 */
+    private fun imageScore(key: String, url: String): Int {
+        val k = key.lowercase()
+        val u = url.lowercase()
+        val isCarWord = listOf("car", "model", "vehicle", "auto").any { k.contains(it) }
+        val isImgWord = listOf("img", "pic", "photo", "image", "banner", "bg", "home", "logo", "icon", "thumb", "poster", "cover", "avatar").any { k.contains(it) }
+        val isImgExt = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif").any { u.contains(it) }
+        val isBydDomain = u.contains("byd.auto") || u.contains("bydauto") || (u.contains("byd") && u.contains("cdn"))
+        return when {
+            isCarWord && isImgExt -> 5
+            isCarWord -> 4
+            isImgWord && isImgExt -> 3
+            !isImgWord && !isImgExt -> if (isBydDomain) 1 else 0
+            else -> 2
+        }
+    }
+
+    /** 打分选择器：从 (key,value) 候选里取 imageScore 最高且是合法 http(s) URL 的那个。 */
+    private fun scorePick(candidates: List<Pair<String, String>>): String {
+        var best = ""
+        var bestScore = -1
+        for ((k, v) in candidates) {
+            if (!isHttpUrl(v)) continue
+            val sc = imageScore(k, v)
+            if (sc > bestScore) {
+                bestScore = sc
+                best = normalize(v)
+            }
+        }
+        return best
+    }
+
+    private fun isHttpUrl(s: String): Boolean {
+        val low = s.lowercase()
+        return low.startsWith("http://") || low.startsWith("https://")
     }
 
     /** 是否像一个 http(s) 图片地址。 */
