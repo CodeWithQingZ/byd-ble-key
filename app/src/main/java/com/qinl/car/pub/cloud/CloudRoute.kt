@@ -89,6 +89,24 @@ object CloudRoute {
         if (hasAccount()) BydLocal.brief(force)
         else WatchCloud.brief(minTimeMs, pollMax)
 
+    /**
+     * ★★★ 2026-12-07：车辆位置（地理围栏数据源）—— 与车况同口径，**账号域优先**。
+     *
+     * 之前 [com.qinl.car.pub.LocationScheduler] 里是「watch 优先、失败回退账号域」：
+     * 账户登录是当前主线（3.26.131 起，watch 服务器有问题），账户用户根本没有扫码
+     * 会话 ⇒ watch 必失败一次才回退，白跑一趟 + 日志噪声。现在按本文件铁律统一成
+     * 「有账户走账户」：
+     *   · 有账户 → [BydLocal.vehicleLocation]（账号域 `mobile/park/v1/vehicle/location/get`）；
+     *   · 无账户的老扫码用户 → [WatchCloud.gpsLocation]（watch 域兜底）。
+     *
+     * 两条线返回 Map 的键名已对齐（`latitude` / `longitude` / `gpsTimeStamp`），
+     * 上层 LocationScheduler 的多字段兼容解析无需改动。异常照旧向上抛，
+     * 由 LocationScheduler 的 fail-open catch 兜底，不在这里吞。
+     */
+    suspend fun vehicleLocation(): Map<String, Any?> =
+        if (hasAccount()) BydLocal.vehicleLocation()
+        else WatchCloud.gpsLocation()
+
     /** 下发一条云端指令。两条线的 `command` 签名一致（name + args）。 */
     suspend fun command(action: String, args: Map<String, String>): Map<String, Any?> =
         if (hasAccount()) BydLocal.command(action, args) else WatchCloud.command(action, args)

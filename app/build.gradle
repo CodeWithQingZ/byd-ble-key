@@ -6455,7 +6455,7 @@ android {
                与 absRelocatedHit 同口径。
              不改阈值、不改主上穿通道、不改锁车。 */
         versionCode 1118
-        versionName "3.26.141-release"
+        versionName "3.26.141"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

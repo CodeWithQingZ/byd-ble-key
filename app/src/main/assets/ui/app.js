@@ -3719,6 +3719,23 @@
       _kfEl.textContent = _kfHit[0];
       _kfEl.className = 'kv-v ' + _kfHit[1];
     }
+    /* ★★★ 2026-12-07（用户要求）：双击「钥匙类型」→ 复制云端请求所需的全套 token 到剪贴板，
+       供脚本测试接口用。原生 copyLocalToken() 早已写好（2026-12-01），但前端一直没绑双击，
+       等于功能不存在。这里补上绑定：token 明文只进系统剪贴板，toast 只显示脱敏条数。 */
+    if (_kfEl && !_kfEl._tokenDbl) {
+      _kfEl._tokenDbl = true;
+      _kfEl.style.cursor = 'pointer';
+      _kfEl.title = '双击复制云端请求 token（脚本测试接口用）';
+      _kfEl.addEventListener('dblclick', function (e) {
+        e.preventDefault();
+        e.stopPropagation();  // 别让 heroCard 的 dblclick 顺手还原背景图
+        var r = {};
+        try { r = json(call('copyLocalToken'), {}) || {}; } catch (err) { r = {}; }
+        try { haptic('light'); } catch (err) {}
+        if (r && r.ok) toast(r.msg || '已复制云端 token', 'ok');
+        else toast((r && r.msg) || '复制失败', 'warn');
+      });
+    }
     var _qKf = $('qKeyFamily');
     if (_qKf && !_qKf._tipFn) {
       _qKf._tipFn = function () {

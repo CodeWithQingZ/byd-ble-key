@@ -388,12 +388,41 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         } catch (_: Throwable) {}
         try {
             com.qinl.car.pub.byd.BydSessionStore.load()?.let { s ->
-                lines += "[云端会话]"
+                lines += "[账号域云端会话]（postTokenJson 复刻用）"
                 lines += "userId=" + s.userId
                 lines += "signToken=" + s.signToken
                 lines += "encryToken=" + s.encryToken
                 if (!s.superId.isNullOrEmpty()) lines += "superId=" + s.superId
+                // ★ 2026-12-07（用户要求）：脚本复刻账号域请求所需的**派生密钥与身份**。
+                //   contentKey / signKey / identifier 都是签名串与密文的直接入参，
+                //   脚本里不必再自己 md5，直接抄这几行即可对齐 App 的请求。
+                lines += "contentKey=" + s.contentKey()   // md5(encryToken) 大写
+                lines += "signKey=" + s.signKey()         // md5(signToken) 大写
+                lines += "identifier=" + s.effectiveApiIdentifier  // 外层 identifier（superId 优先）
                 n += 4
+            }
+        } catch (_: Throwable) {}
+        // ★ 2026-12-07（用户要求）：账号域云端请求配置 —— 脚本直接发请求时，
+        //   baseUrl / appChannel / imeiMD5 / 品牌键都要与 App 一致，否则签名对不上或判异常设备。
+        try {
+            com.qinl.car.pub.byd.BydLocal.config()?.let { cfg ->
+                lines += "[账号域请求配置]"
+                lines += "baseUrl=" + cfg.baseUrl
+                lines += "appChannel=" + cfg.appChannel
+                lines += "cnAppVersion=" + cfg.cnAppVersion
+                lines += "imeiMD5=" + cfg.device.imeiMd5       // = md5Hex(账号手机号)，签名必需
+                lines += "imei=" + cfg.device.imei
+                lines += "mac=" + cfg.device.mac
+                lines += "ostype=" + cfg.device.ostype
+                lines += "osVersion=" + cfg.device.osVersion
+                lines += "targetBrand=" + com.qinl.car.pub.byd.BrandOverride.targetBrand(cfg)
+                lines += "vehicleBrand=" + com.qinl.car.pub.byd.BrandOverride.vehicleBrand(cfg)
+                lines += "identifierType=0"   // 有 vin → 0；无 vin → 2（见 buildCnTokenOuterEnvelope）
+                lines += "[鉴权说明]"
+                lines += "签名串=sha1(buildCnSignString(inner+appChannel+identifier+identifierType+imeiMD5+reqTimestamp+targetBrand+vehicleBrand[+objective]),signKey)"
+                lines += "inner密文=aesEncryptHex(compactAscii(inner),contentKey) → encryData"
+                lines += "位置端点=/mobile/park/v1/vehicle/location/get（POST，inner 需含 vin）"
+                n += 12
             }
         } catch (_: Throwable) {}
         try {

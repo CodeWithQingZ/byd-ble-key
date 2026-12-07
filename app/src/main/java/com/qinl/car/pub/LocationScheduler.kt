@@ -116,15 +116,12 @@ object LocationScheduler {
     private suspend fun doPull(ctx: Context, reason: String) {
         try {
             val m = withContext(Dispatchers.IO) {
-                // 优先 watch 域（实测可用），失败回退账号域
-                try {
-                    val r = com.qinl.car.pub.cloud.WatchCloud.gpsLocation()
-                    if (!r.isNullOrEmpty() && (r["latitude"] != null || r["longitude"] != null)) r
-                    else com.qinl.car.pub.byd.BydLocal.vehicleLocation()
-                } catch (e: Throwable) {
-                    AppLog.add("[位置] watch 域失败，回退账号域：" + (e.message ?: e.javaClass.simpleName).take(80))
-                    com.qinl.car.pub.byd.BydLocal.vehicleLocation()
-                }
+                // ★★★ 2026-12-07：账号域优先（与车况线 CloudRoute 同口径）。
+                //   旧版「watch 优先、失败回退账号域」对账户登录主线不利：账户用户没有扫码
+                //   会话 ⇒ watch 必失败一次才回退。现统一走 CloudRoute.vehicleLocation()：
+                //   有账户走账号域 BydLocal.vehicleLocation()，无账户老扫码用户才走 watch 兜底。
+                //   返回 Map 键名已对齐（latitude/longitude/gpsTimeStamp），解析无需改。
+                com.qinl.car.pub.cloud.CloudRoute.vehicleLocation()
             }
             val lat = num(m?.get("latitude")) ?: num(m?.get("lat"))
             val lng = num(m?.get("longitude")) ?: num(m?.get("lng"))

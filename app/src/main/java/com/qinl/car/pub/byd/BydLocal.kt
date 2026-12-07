@@ -375,9 +375,37 @@ object BydLocal {
             runCatching { refreshVehicleInfo(cfg, s, v) }
             // ★★★ 3.15.62：顺带拉一次「车辆能力表」（每 VIN 一次、落盘），供主页后备箱按钮判两态。
             runCatching { ensureCapabilities(cfg, s, v) }
+            // ★★★ 2026-12-07（用户「桌面组件车模型没加载」+ 反编译 117/129 佐证）：
+            //   官方车型图 URL 藏在**车况响应的嵌套 JSON** 里（数字 key "45"=45°车模 / "0"），
+            //   复刻的 CarImageStore.extract 就是为此写的。但 probeCarImage 以前只在 watch 域
+            //   （WatchApiClient）车况解密后调用；账号登录走 BydLocal.brief，从不抽取 ⇒ 车型图永远空。
+            //   这里补上账号域的抽取：车况 raw 直接喂 extract（它接受 Map），命中即持久化，
+            //   走同一套去重/换车型判断。失败静默、不拖慢车况（与 watch 线一致）。
+            probeAccountCarImage(raw)
             val briefOut = toAppBrief(raw, hvac).toMutableMap()
             briefOut["power_trunk"] = powerTrunkSupported()
             briefOut
+        }
+    }
+
+    /**
+     * ★★★ 2026-12-07：账号域车况 → 抽取嵌套 JSON 里的 45° 车模图 URL 并持久化。
+     *
+     * 与 watch 线 [com.qinl.car.pub.cloud.WatchApiClient.probeCarImage] 同构，
+     * 区别只是数据源：账号域车况是 Map（fetchRealtime 解密后的 respondData），
+     * extract 直接接受 Map，按 "45"/"0" 数字 key 与 carImg/autoImg/picUrl 等字段递归命中。
+     * 命中后用 CarImageStore.persist 走同一套去重/换车型逻辑，桌面小组件下次渲染即可显示。
+     */
+    private fun probeAccountCarImage(raw: Map<String, Any?>?) {
+        if (raw.isNullOrEmpty()) return
+        try {
+            val url = com.qinl.car.pub.CarImageStore.extract(raw, 8)
+            if (url.isEmpty()) return
+            val fp = listOf(vehModel, vehPlate, vin()).filter { it.isNotEmpty() }.joinToString("|")
+            com.qinl.car.pub.CarImageStore.persist(url, fp, false)
+            AppLog.add("[车型图] 账号域车况命中：${url.take(120)}")
+        } catch (t: Throwable) {
+            AppLog.add("[车型图] 账号域车况抽取失败：${t.javaClass.simpleName}")
         }
     }
 
@@ -842,6 +870,22 @@ object BydLocal {
         vehOk = vehPlate.isNotEmpty() || vehModel.isNotEmpty()
         if (vehOk) AppLog.add("车况：车牌/车型已取到（${vehPlate.ifEmpty { "?" }} / ${vehModel.ifEmpty { "?" }}）")
         else AppLog.add("车况：车辆列表里没找到 autoPlate / modelName")
+
+        // ★★★ 2026-12-07（用户「桌面组件车模型没加载」）：账号域车辆列表里就带车型图 URL
+        //   （实机字段名 `diFansVehicleImg`，另有 `picUrl` 系列），但 CarImageStore 的写入
+        //   以前只有 watch 域/扫码两条路（WatchApiClient 从车况抽、WatchQrService 扫码直取），
+        //   账号登录主线从不写 ⇒ 桌面小组件车型图永远空。这里在车辆列表刷新成功后补上。
+        //   用同一套 deep() 深搜（URL 可能藏在 vehicleFunLearnInfo 之外的子层），命中任一即存。
+        val imgUrl = deep("diFansVehicleImg", "carImgUrl", "autoImg", "carImg", "picUrl", "vehicleImg", "imageUrl")
+        if (imgUrl.startsWith("http://") || imgUrl.startsWith("https://")) {
+            val fp = listOf(vehModel, vehPlate, v).filter { it.isNotEmpty() }.joinToString("|")
+            try {
+                com.qinl.car.pub.CarImageStore.persist(imgUrl, fp, false)
+                AppLog.add("[车型图] 账号域车辆列表命中：${imgUrl.take(90)}")
+            } catch (t: Throwable) {
+                AppLog.add("[车型图] 账号域持久化失败：${t.javaClass.simpleName}")
+            }
+        }
     }
 
     /** [BydCar.fetchRealtime] 的返回可能是 `{"raw": {...}}` 包装，取里面那层判定 */
