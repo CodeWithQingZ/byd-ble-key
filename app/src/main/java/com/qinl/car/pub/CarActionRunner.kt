@@ -35,6 +35,13 @@ object CarActionRunner {
     const val ACTION_LOCK = "lock"
     const val ACTION_TRUNK = "trunk_open"
 
+    /**
+     * ★★★ 3.26.141+：智能一键锁车的**锁车侧**动作 id。
+     *   与 [ACTION_LOCK]（单发 0x07）不同，这一条走「离开锁车」的完整联动链
+     *   （熄火 → 关窗 → 锁车 + 云端兜底），见 [runLockChainManual]。
+     */
+    const val ACTION_LOCK_CHAIN = "lock_chain"
+
     /** 卡片第四格：自动化总开关（走近解锁 + 离开锁车），不是控车指令。 */
     const val ACTION_AUTO = "auto_toggle"
 
@@ -309,7 +316,125 @@ object CarActionRunner {
             ActionFeedback.report(app, ACTION_BG_TOGGLE, true, "开关", detail)
             return
         }
+        // ★★★ 3.26.141+：智能一键锁车（锁车侧）—— 走完整联动链，与单发 lock 分开执行体。
+        if (action == ACTION_LOCK_CHAIN) {
+            runLockChainManual(app, trigger)
+            return
+        }
         scope.launch { execute(app, action, trigger, bleOnly, forceCloud, noCloudFallback) }
+    }
+
+    /**
+     * ★★★ 3.26.141+（用户：「桌面组件增加一个快捷键 智能一键锁车…一是走离开锁车的锁车动作」）：
+     * **手动触发一次「离开锁车」的完整联动锁车链** —— 与自动离车落锁同源：
+     *
+     *   ① 车况门控 [CarStateGate]（复用 `gate("lock")`：后备箱/车门开着一律拦，安全方向）；
+     *   ② 蓝牙联动链 [com.qinl.car.pub.bluetooth.BleLinkage.runLockChain] `manual=false`
+     *      —— 按用户配置的 LOCK_STEPS 发 熄火→关窗→锁车（顺序/取舍同源，不是单发 0x07）；
+     *   ③ 云端兜底 [CloudLockChain.run] `guarded=false, manual=false` —— 蓝牙锁车步没发出去时补一整条；
+     *   ④ beginAction/endAction 挂起靠近判定，避免联动期间被误判走远/走近；
+     *   ⑤ 台账 [CmdLogStore] + 反馈 [ActionFeedback] + 刷车况，与手动控车同口径。
+     *
+     * ⚠ 非阻塞：本方法内部自己 `scope.launch`，发完立刻返回（与 [run] 其他动作一致）。
+     */
+    fun runLockChainManual(ctx: Context, trigger: String = "桌面小组件") {
+        val app = ctx.applicationContext
+        scope.launch {
+            val t0 = System.currentTimeMillis()
+            val phoneSt = try { CmdLogStore.phoneState(app) } catch (_: Throwable) { "" }
+            // ── ① 车况门控（与 lock 同源：后备箱 / 四门开着 → 拦；已锁不再发） ──
+            when (val g = try { CarStateGate.gate("lock") } catch (_: Throwable) { null }) {
+                is CarStateGate.Decision.Block -> {
+                    AppLog.add("$trigger 一键联动锁车 → 已阻止：${g.why}")
+                    CmdLogStore.add(app, CmdLogStore.Item(
+                        ts = System.currentTimeMillis(), action = ACTION_LOCK_CHAIN, cn = "一键锁车",
+                        via = "已阻止·车况门控", ok = false, detail = g.why,
+                        costMs = 0L, trigger = trigger, rssi = 0, phone = phoneSt))
+                    ActionFeedback.blocked(app, ACTION_LOCK_CHAIN, "车况门控", g.why)
+                    return@launch
+                }
+                is CarStateGate.Decision.Done -> {
+                    AppLog.add("$trigger 一键联动锁车 → 跳过：${g.why}")
+                    return@launch
+                }
+                else -> {}
+            }
+            // ── ② 蓝牙联动链（带物理连接门控；人不在车边则不白等，直走云端） ──
+            val mac = try { CredentialManager.get(CredentialManager.BLE_TARGET_MAC, "").trim() }
+            catch (_: Throwable) { "" }
+            val keyOk = try {
+                BydBleKeyManager.getInstance(app).isKeyReady || LegacyBleFrames.isLegacyReady()
+            } catch (_: Throwable) { false }
+            val btOn = try {
+                (app.getSystemService(Context.BLUETOOTH_SERVICE)
+                    as? android.bluetooth.BluetoothManager)?.adapter?.isEnabled == true
+            } catch (_: Throwable) { true }
+            val directLive = try { BleDirectSession.isLive() } catch (_: Throwable) { false }
+            val bleLive = btOn && BleScanService.isRunning && (
+                directLive || run {
+                    val seenAt = try {
+                        maxOf(BleScanService.lastSeenAt, BleDirectSession.lastAliveAt,
+                            BleDirectSession.lastConnectedAt, BleDirectSession.lastDropAt)
+                    } catch (_: Throwable) { 0L }
+                    seenAt > 0L && System.currentTimeMillis() - seenAt <= BLE_GATE_FRESH_MS
+                })
+            val pureCloud = try { BleRuntime.pureCloudAll(app) } catch (_: Throwable) { false }
+
+            var lockOk = false
+            var via = "云端联动链"
+            var detail = ""
+            val steps = ArrayList<String>()
+
+            if (!pureCloud && mac.isNotEmpty() && keyOk && bleLive) {
+                try {
+                    com.qinl.car.pub.BleScanService.beginAction()
+                    val oc = com.qinl.car.pub.bluetooth.BleLinkage.runLockChain(
+                        app, mac, onStep = { m -> steps.add(m) }, manual = false)
+                    lockOk = oc.keyOk
+                    detail = oc.detail
+                    via = "蓝牙联动链"
+                    AppLog.add("$trigger 一键联动锁车 → 蓝牙链：${if (lockOk) "锁车步已发出" else "锁车步未发出"}（$detail）")
+                } catch (t: Throwable) {
+                    AppLog.add("$trigger 一键联动锁车 → 蓝牙链异常：${t.message} → 转云端兜底")
+                } finally {
+                    try { com.qinl.car.pub.BleScanService.endAction() } catch (_: Throwable) {}
+                }
+            } else {
+                val why = when {
+                    pureCloud -> "纯云端指令已开启"
+                    mac.isEmpty() -> "未发现车钥匙"
+                    !keyOk -> "钥匙未授权"
+                    else -> "车机蓝牙链路未连接（人车不在同一范围）"
+                }
+                AppLog.add("$trigger 一键联动锁车 → $why → 直接走云端联动链")
+            }
+
+            // ── ③ 云端兜底：蓝牙没把「锁车」这步发出去 ⇒ 云端补一整条联动链 ──
+            if (!lockOk) {
+                try {
+                    val oc = CloudLockChain.run(
+                        onStep = { m -> steps.add(m) }, guarded = false, manual = false)
+                    lockOk = oc.keyOk
+                    val cloudDetail = oc.detail
+                    detail = if (detail.isNotBlank()) "$detail ｜ 云端：$cloudDetail" else cloudDetail
+                    via = if (via == "蓝牙联动链") "蓝牙失败→云端联动链" else "云端联动链"
+                    AppLog.add("$trigger 一键联动锁车 → 云端链：${if (lockOk) "锁车步成功" else "锁车步失败"}（$cloudDetail）")
+                } catch (t: Throwable) {
+                    AppLog.add("$trigger 一键联动锁车 → 云端链异常：${t.message}")
+                    detail = if (detail.isNotBlank()) "$detail ｜ 云端异常：${t.message}" else "云端异常：${t.message}"
+                }
+            }
+            if (steps.isNotEmpty()) detail = "$detail（${steps.joinToString(" → ")}）"
+
+            // ── ⑤ 台账 + 反馈 + 刷车况 ──
+            CmdLogStore.add(app, CmdLogStore.Item(
+                ts = System.currentTimeMillis(), action = ACTION_LOCK_CHAIN, cn = "一键锁车",
+                via = via, ok = lockOk, detail = detail,
+                costMs = System.currentTimeMillis() - t0,
+                trigger = trigger, rssi = 0, phone = phoneSt))
+            ActionFeedback.report(app, ACTION_LOCK_CHAIN, lockOk, via, detail)
+            try { refreshStateAfterAction("lock", app) } catch (_: Throwable) {}
+        }
     }
 
     /**

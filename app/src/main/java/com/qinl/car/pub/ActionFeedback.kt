@@ -107,6 +107,8 @@ object ActionFeedback {
     fun cn(action: String): String = when (action) {
         "unlock", "near" -> "解锁"
         "lock", "far" -> "锁车"
+        // ★ 3.26.141+：智能一键锁车的锁车侧（完整联动链），与单发「锁车」区分
+        "lock_chain" -> "一键锁车"
         "trunk_open" -> "开后备箱"
         "trunk_close" -> "关后备箱"
         // ★ 3.24.36：预约充电（账户域设置型动作，不走 CloudCmdQueue）

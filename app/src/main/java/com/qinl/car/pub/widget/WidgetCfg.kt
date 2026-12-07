@@ -106,7 +106,13 @@ object WidgetCfg {
      * （走近解锁 / 临时下车）。`cmd` 存的是 [com.qinl.car.pub.CarActionRunner] 的动作名，
      * 点击走 `CarActionRunner.run`（它内部对这几个动作是同步翻状态 + 记台账 + 弹反馈，不进云队列）。
      */
-    enum class Kind { FIXED, SMART_LOCK, SMART_AC, SMART_START, SMART_TRUNK, SMART_WINDOW, TOGGLE }
+    enum class Kind {
+        FIXED, SMART_LOCK, SMART_AC, SMART_START, SMART_TRUNK, SMART_WINDOW,
+        /** ★ 3.26.141+：智能一键锁车 —— 锁着→车辆解锁；没锁→走「离开锁车」的完整联动锁车链
+         *  （熄火→关窗→锁车，与离开自动锁车同源，区别于 SMART_LOCK 的单发 lock）。 */
+        SMART_FAR_LOCK,
+        TOGGLE,
+    }
 
     /**
      * ★★★ 3.24.01：**已被合并掉的旧功能 id → 现在的智能项**。
@@ -164,6 +170,13 @@ object WidgetCfg {
         //   同一个图标在"选功能"列表里出现两次，用户分不清哪个是哪个（卡片上更分不清）。
         //   规则：**语义不同的功能，形状必须不同**；仅"同一个动作的开/关"才允许共用形状 + 换色/加斜杠。
         BtnDef("smart_lock", "智能锁车", R.drawable.ic_w_smart_lock, Kind.SMART_LOCK),
+        /* ★★★ 3.26.141+（用户：「桌面组件增加一个快捷键 智能一键锁车，参考智能锁车，
+           一个功能是车辆解锁，一是走离开锁车的锁车动作」）：
+           与 smart_lock 的两态画法完全一致（锁着→画开锁，没锁→画锁），
+           差别只在**锁车那一侧**发的动作 —— smart_lock 发单发 `lock`，
+           本项发 `lock_chain`（走离开锁车那套完整联动链：熄火→关窗→锁车 + 云端兜底）。
+           图标用专属 ic_w_smart_far_lock（锁 + 右上联动波纹），设置列表里与 smart_lock 一眼可分。 */
+        BtnDef("smart_far_lock", "智能一键锁车", R.drawable.ic_w_smart_far_lock, Kind.SMART_FAR_LOCK),
         /* ★★★ 3.24.01（用户 2026-11-16）：「桌面卡片设置里面的好多按钮是重复的，
            检查一下，能做成智能开关的全部做成智能开关，并标注智能」
 
@@ -317,7 +330,7 @@ object WidgetCfg {
     fun isSmart(id: String): Boolean {
         val k = (byId(id) ?: return false).kind
         return k == Kind.SMART_LOCK || k == Kind.SMART_AC || k == Kind.SMART_START ||
-            k == Kind.SMART_TRUNK || k == Kind.SMART_WINDOW
+            k == Kind.SMART_TRUNK || k == Kind.SMART_WINDOW || k == Kind.SMART_FAR_LOCK
     }
 
     /**
@@ -358,6 +371,8 @@ object WidgetCfg {
     fun actLabelOf(cmd: String, swOn: Boolean = false): String = when (cmd) {
         "lock" -> "车辆上锁"
         "unlock" -> "车辆解锁"
+        /* ★ 3.26.141+：智能一键锁车的锁车侧 —— 走完整联动链，文案与单发「车辆上锁」区分开。 */
+        "lock_chain" -> "一键锁车"
         "ac_on" -> "开空调"
         "ac_off" -> "关空调"
         "start" -> "启动"

@@ -206,6 +206,8 @@ open class CarWidgetProvider : AppWidgetProvider() {
         /** 允许的动作白名单（与车辆页全集一致，云端支持性见 BydCar 命令表） */
         private val CMD_WHITELIST = setOf(
             "unlock", "lock", "trunk_open", "trunk_close", "windows", "flash", "find", "start", "off", "ac_on", "ac_off",
+            // ★ 3.26.141+：智能一键锁车的锁车侧 —— 完整联动锁车链（在 doCommand 里单独拦截执行）。
+            "lock_chain",
             // ★ 3.23.72：车窗透气（降缝隙）。云端有这条（WatchCloud: air_vent → DOWNWINDOW），
             //   白名单以前漏了它，所以卡片上选不到 —— 不是 App 没这个功能。
             "air_vent",
@@ -1160,6 +1162,24 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         },
                         if (locked == false) "lock" else "unlock",
                         busy == "unlock" || busy == "lock",
+                    )
+                    /* ★★★ 3.26.141+（用户：「桌面组件增加快捷键 智能一键锁车，参考智能锁车，
+                       一个功能是车辆解锁，一是走离开锁车的锁车动作」）：
+                       两态画法与 smart_lock 完全相同（铁律：画点下去会变成什么），
+                       唯一差别是**锁车侧发 `lock_chain`**（完整联动链：熄火→关窗→锁车 + 云端兜底），
+                       而不是 smart_lock 的单发 `lock`。
+                         · 车已锁 → 开锁图标（点它=车辆解锁，单发 unlock，走 BLE_ROUTE）
+                         · 车未锁 → 联动波纹锁图标（点它=一键联动锁车）
+                         · 车况未知 → 中性 ic_w_smart_far_lock —— 与 smart_lock 一样，
+                           未知时发 unlock（安全侧：不假设车已锁而贸然联动熄火关窗）。 */
+                    WidgetCfg.Kind.SMART_FAR_LOCK -> Triple(
+                        when (locked) {
+                            false -> R.drawable.ic_w_smart_far_lock
+                            true -> R.drawable.ic_w_unlock
+                            else -> R.drawable.ic_w_smart_far_lock
+                        },
+                        if (locked == false) "lock_chain" else "unlock",
+                        busy == "unlock" || busy == "lock_chain",
                     )
                     /* 空调（同样遵守"画目标状态"）：
                           开着 → 色块徽章雪花（点它=关空调）
@@ -2623,7 +2643,33 @@ open class CarWidgetProvider : AppWidgetProvider() {
             doCommand(ctx, action)
         }
 
+        /**
+         * ★★★ 3.26.141+：智能一键锁车的**锁车侧** —— 走「离开锁车」的完整联动锁车链。
+         *
+         * 与卡片上其他控车键不同：这里不是单发 `lock`，而是与自动离开锁车同源的
+         * 「熄火 → 关车窗 → 锁车」（顺序/开关读用户配置）+ 蓝牙失败云端兜底，
+         * 由 [CarActionRunner.runLockChainManual] 统一执行（门控 / 台账 / 反馈全落地）。
+         * 按下反馈 + 末尾刷车况沿用 [doCommand] 的既定节奏（3.26.85 起不空等）。
+         */
+        private fun doLockChain(ctx: Context) {
+            val action = "lock_chain"
+            busyCmd = action
+            busyCmdAt = System.currentTimeMillis()
+            updateAll(ctx.applicationContext)
+            CarActionRunner.runLockChainManual(ctx, TRIGGER)
+            val app0 = ctx.applicationContext
+            scope.launch {
+                try { delay(PRESS_FLASH_MS) } catch (_: Throwable) {}
+                if (busyCmd == action) busyCmd = null
+                updateAll(app0)
+                scheduleBriefRefresh(app0)
+            }
+        }
+
         private fun doCommand(ctx: Context, action: String) {
+            // ★ 3.26.141+：智能一键锁车的锁车侧 —— 走「离开锁车」那套完整联动链
+            //   （熄火→关窗→锁车 + 云端兜底），与单发 lock 分开，故在白名单流程前单独拦截。
+            if (action == "lock_chain") { doLockChain(ctx); return }
             // ★ 3.20.31：本机开关（走近解锁 / 临时下车）—— 不是控车命令，单独一条路
             if (action in TOGGLE_ROUTE) { doToggle(ctx, action); return }
             // ★★★ 3.24.35：一键备车 —— CarPrep.sendNowManual 自己有完整链路

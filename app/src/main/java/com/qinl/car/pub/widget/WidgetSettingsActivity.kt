@@ -814,6 +814,8 @@ class WidgetSettingsActivity : AppCompatActivity() {
                根本不知道它点下去是关还是开 —— 只能靠图标猜。 */
             val smartHint: String? = when {
                 item.id == "smart_lock" -> "已上锁 → 解锁　·　未上锁 → 上锁"
+                /* ★ 3.26.141+：与 smart_lock 的区别写在说明里 —— 锁车那侧走完整联动链。 */
+                item.id == "smart_far_lock" -> "已上锁 → 车辆解锁　·　未上锁 → 一键联动锁车（熄火+关窗+锁）"
                 item.id == "smart_trunk" -> "后备箱开着 → 关　·　关着 → 开"
                 item.id == "smart_ac" -> "空调开着 → 关　·　关着 → 开"
                 item.id == "smart_start" -> "已上电 → 熄火　·　已熄火 → 启动"
