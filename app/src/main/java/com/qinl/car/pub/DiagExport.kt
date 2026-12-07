@@ -659,10 +659,13 @@ object DiagExport {
                 "两个值都拆开写：开关开着但「插着=否」说明系统没读到电源状态；两边都是「是/生效中」却还在采集，就是停采链路（AutoPause/服务）没跑。"
             )
             val stopCode = runCatching { com.qinl.car.pub.AutoPause.stopReasonCode(ctx) }.getOrDefault("")
+            /* ★★★ 2026-12-07 补回 141 升级遗漏：围栏停采码 geofence 已在 stopReasonCode
+               里返回，但这里的原因说明文字一直没列它 —— 诊断包里看到 geofence 却查不到
+               含义。按短路链顺序补齐：wifi → geofence → sched → charge。 */
             row(
                 "当前停采原因",
                 if (stopCode.isEmpty()) "没在停（正在采集）" else stopCode,
-                "manual=总开关关 ｜ charge=充电中 ｜ wifi=WiFi 信号够 ｜ sched=定时时段。空 = 三条都不成立。"
+                "manual=总开关关 ｜ wifi=WiFi 信号够 ｜ geofence=离开地理围栏 ｜ sched=定时时段 ｜ charge=充电中。空 = 都不成立。"
             )
         }
         /* ★★★ 3.26.92：**被动帧台账** —— 车机主动推了哪些类型、各多少帧、最后一帧长什么样。

@@ -1117,6 +1117,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *  · `ssid` / `rssi`（-127 = 系统没给信号值）/ `known`（信号值是否可读）
      *  · `thr` 进入门槛 / `exit` 退出门槛（thr − 5，迟滞）
      *  · `on`   WiFi 这一条现在是否在停扫（= 判定的最终结论）
+     *  · `geofence` 围栏这一条是否在抑制（短路链第 2 级，2026-12-07 补回）
      *  · `sched` 定时停扫是否生效 / `paused` 后台是否总暂停（含用户总开关）
      *  · `verdict` 判定理由（原生算好的那句话，前端别自己再拼一套，免得两处口径打架）
      *  · `cfg` 名单原始串
@@ -1155,6 +1156,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         out.put("exit", thr - BleRuntime.BG_WIFI_RSSI_HYST)
         out.put("on", if (wifiOn) 1 else 0)
         out.put("sched", if (BleRuntime.schedPauseActive(act)) 1 else 0)
+        /* ★★★ 2026-12-07 补回 141 升级遗漏：停采原因评估里缺围栏这一路。
+           WiFi/定时/充电各有独立标志给前端，围栏只有总 paused（含围栏）却无单独位，
+           前端无法区分"是围栏停的还是 WiFi 停的"。补 geofence 标志，口径与
+           AutoPause.stopReasonCode 的 geofence 码一致（短路链第 2 级）。 */
+        out.put("geofence", if (com.qinl.car.pub.GeoFence.suppresses(act)) 1 else 0)
         // ★ 3.21.15：第三条停采条件（充电）—— 前端「现在」那行据此显示"手机充电中"
         out.put("charge", if (BleRuntime.chargePauseActive(act)) 1 else 0)
         out.put("chargeOn", if (BleRuntime.chargePauseOn(act)) 1 else 0)

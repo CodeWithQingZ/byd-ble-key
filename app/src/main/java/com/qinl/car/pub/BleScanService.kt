@@ -3681,10 +3681,16 @@ class BleScanService : Service() {
     /** 当前这份停采是哪个条件触发的（只用于日志 / 通知，不影响判定）。 */
     private fun autoPauseWhy(): String = try {
         val rt = com.qinl.car.pub.wui.BleRuntime
+        /* ★★★ 2026-12-07 补回 141 升级遗漏：围栏这条停采判据在
+           AutoPause.active / bgPaused / stopReasonCode / BgRecheckReceiver 四处都补回了，
+           唯独这里的「停采原因」展示漏了 —— 表现是围栏抑制生效、服务日志/通知却只写
+           「自动停采」，用户看不出是围栏停的。与 stopReasonCode 同序：
+           WiFi → 地理围栏 → 定时 → 充电，命中即停、同一次只报一条。 */
         when {
-            rt.chargePauseActive(this) && !rt.wifiPauseActive(this) && !rt.schedPauseActive(this) -> "手机正在充电"
-            rt.schedPauseActive(this) -> "处于停采时段"
             rt.wifiPauseActive(this) -> "连着停采 WiFi（${rt.wifiVerdict}）"
+            com.qinl.car.pub.GeoFence.suppresses(this) -> "离开地理围栏"
+            rt.schedPauseActive(this) -> "处于停采时段"
+            rt.chargePauseActive(this) -> "手机正在充电"
             else -> "自动停采"
         }
     } catch (_: Throwable) {

@@ -469,10 +469,12 @@
     q._tipFn = function () {
       var el = $('scopeConn');
       var t = el ? String(el.textContent || '').trim() : '';
-      /* ★★★ 3.21.86：第二行现在是**具体停采原因**（充电 / WiFi / 定时 / 临时下车 /
-         媒体抑制 / 手动），问号点开必须解释对应那一条，不能再笼统说「抑制中」。 */
+      /* ★★★ 3.21.86：第二行现在是**具体停采原因**（充电 / WiFi / 围栏 / 定时 / 临时下车 /
+         媒体抑制 / 手动），问号点开必须解释对应那一条，不能再笼统说「抑制中」。
+         ★ 2026-12-07：围栏那条原先没有解释，点问号落到通用文案 —— 补上。 */
       if (t.indexOf('充电停采') >= 0) return '手机正在充电，且开了「充电时停止采集」⇒ 后台扫描暂停（省电）。拔掉充电线立即恢复，2 分钟内还有一次兜底复核。';
       if (t.indexOf('WiFi 停采') >= 0) return '当前连着的 WiFi 在停采名单里、且信号达到该场景门槛 ⇒ 后台扫描暂停。离开这个 WiFi 或信号掉下去立即恢复。';
+      if (t.indexOf('围栏停采') >= 0) return '人离车超过了围栏半径（车机坐标为中心）⇒ 后台扫描暂停（省电）。回到围栏内立即恢复；连着停采 WiFi 或直连着车时围栏不介入。';
       if (t.indexOf('定时停采') >= 0) return '当前处在「定时停采」时段内 ⇒ 后台扫描暂停，时段结束自动恢复（可跨夜）。';
       if (t.indexOf('手动停采') >= 0) return '后台采集总开关是关的 ⇒ 扫描已停。去「蓝牙 → 后台停采」重新打开。';
       if (t.indexOf('已直连') >= 0) return '链路已认证，解锁 / 锁车可直接走蓝牙，不用等云端。';
@@ -3524,11 +3526,13 @@
       _bc.classList.toggle('done', linkLive);
       _bc.classList.toggle('standby', linkStandby);
       _bc.title = st.linkDetail || '';
-      // ★★★ 3.21.83：停采原因角标。五种固定码 → 中文短标签，见 AutoPause.stopReasonCode。
+      // ★★★ 3.21.83：停采原因角标。固定码 → 中文短标签，见 AutoPause.stopReasonCode。
       //   只在「确实没在采集」时显示：直连在线 / 采集运行中都算在采，不挂角标。
+      //   ★★★ 2026-12-07 补回 141 升级遗漏：围栏停采码 geofence 之前没映射，
+      //   围栏抑制生效时角标空白（原生返回 geofence，前端不认）。补上。
       var _bdg = $('btnStopBadge');
       if (_bdg) {
-        var _rsCn = { wifi: 'WiFi', sched: '定时', charge: '充电', temp: '下车', media: '蓝牙', manual: '手动' };
+        var _rsCn = { wifi: 'WiFi', geofence: '围栏', sched: '定时', charge: '充电', temp: '下车', media: '蓝牙', manual: '手动' };
         var _rs = st.stopReason || '';
         var _rsTxt = (!linkLive && !st.running && _rsCn[_rs]) ? _rsCn[_rs] : '';
         _bdg.textContent = _rsTxt;
@@ -5619,6 +5623,8 @@
     var now = [];
     try {
       if (Number(BG.stat.on || 0) === 1) now.push('正在按 WiFi 停扫');
+      /* ★ 2026-12-07 补回 141 升级遗漏：围栏停采状态（原生 bgStopStat.geofence） */
+      if (Number(BG.stat.geofence || 0) === 1) now.push('正在按地理围栏停采');
       if (Number(BG.stat.sched || 0) === 1) now.push('正在定时停扫');
       if (Number(BG.stat.charge || 0) === 1) now.push('正在按充电停扫');
     } catch (e) {}
@@ -5659,6 +5665,8 @@
         }
       }
       if (Number(r.sched || 0) === 1) txt += '（定时时段内）';
+      /* ★ 2026-12-07 补回 141 升级遗漏：围栏停采也是"为什么要停"的一种，漏了用户会纳闷 */
+      if (Number(r.geofence || 0) === 1) txt += '（离开地理围栏）';
       /* ★ 3.21.15：充电停采也是"为什么要停"的一种，必须写出来，否则用户以为功能坏了 */
       if (Number(r.charge || 0) === 1) txt += '（手机正在充电）';
     } else {
@@ -8154,7 +8162,7 @@
        用户完全看不出是谁在拦 —— 截图现场就是「充电中 + 抑制中」，但没写充电。
 
        现在：主状态一行（已直连 / 待命 / 未连接 / 守护未开），
-             停采原因一行小字（充电停采 / WiFi 停采 / 定时停采 / 临时下车 / 媒体抑制 / 手动停采）。
+             停采原因一行小字（充电停采 / WiFi 停采 / 围栏停采 / 定时停采 / 临时下车 / 媒体抑制 / 手动停采）。
        数据源 = 原生 `stopReason`，每次 bleState 推送都**实时重算**（AutoPause.stopReasonCode），
        所以插拔充电线、走出 WiFi、时段到点，下一帧就变，不需要重进页面。 */
     var PAUSE_CN = {
@@ -8162,6 +8170,7 @@
       sched: '定时停采',
       charge: '充电停采',
       wifi: 'WiFi 停采',
+      geofence: '围栏停采',  // ★ 2026-12-07 补回 141 升级遗漏：围栏停采原因码
       temp: '临时下车',
       media: '媒体抑制'
     };
@@ -8258,7 +8267,7 @@
        ⇒ 停采时不画保持线，改在图上直接写「采集已停 · <原因>」。 */
     var _pauseCn = ({
       manual: '手动', sched: '定时', charge: '充电',
-      wifi: 'WiFi', temp: '临时下车', media: '媒体抑制'
+      wifi: 'WiFi', geofence: '围栏', temp: '临时下车', media: '媒体抑制'  // geofence: 2026-12-07 补回
     })[st && st.stopReason] || '';
     var _drawLive = ((_drawLink === 'live') ||
       (_drawLink === undefined && st && st.connected === true)) && !_pauseCn;
