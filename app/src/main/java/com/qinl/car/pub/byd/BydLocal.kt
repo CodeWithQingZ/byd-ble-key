@@ -846,7 +846,19 @@ object BydLocal {
         } catch (_: Throwable) {}
         // ★ 3.14.171：云端对部分车会把生产型号代码塞进 modelName（`秦L (HA3HL HA3HK HA3HU)`），
         //   这里统一净化（见 cleanModelName），界面/日志/缓存一起干净。
-        vehModel = cleanModelName(deep("modelName", "displayModelName", "vehicleName", "model", "model_name"))
+        // ★ 车名显示优先级：用户在官方 App 自定义的别名(autoAlias，如「小灰灰」) 优先；
+        //   取不到用车系字段 carSeries/outModelType（如「宋L DM-i」）；
+        //   最后才回退官方 modelName（cleanModelName 净化掉 SA5H 之类生产代码）。
+        //   实测：改车名落在 diLinkAutoInfoList[].autoAlias，modelName 始终为官方固定值。
+        val aliasName = deep("autoAlias")
+        val seriesName = deep("carSeries", "outModelType")
+        val modelRaw = deep("modelName", "displayModelName", "vehicleName", "model", "model_name")
+        vehModel = when {
+            aliasName.isNotEmpty() -> cleanModelName(aliasName)
+            seriesName.isNotEmpty() -> cleanModelName(seriesName)
+            else -> cleanModelName(modelRaw)
+        }
+        AppLog.add("[车名诊断] autoAlias=$aliasName carSeries=$seriesName modelName=$modelRaw → 显示=$vehModel")
         // ★ 3.15.41：品牌锚定到「当前车」——车辆记录自带品牌号 `vehicleBrand`
         //   （实机「唐 DM-i」该字段=1 佐证），用它校正 [BrandOverride]，
         //   修掉「多品牌账号仅凭 rel 表猜键 ⇒ 腾势车判成仰望」的误判。
@@ -859,7 +871,8 @@ object BydLocal {
             " outModelType=" + topV("outModelType") + " autoStyleName=" + topV("autoStyleName") +
             " modelName=" + topV("modelName"))
         val vehBrandField = deep("vehicleBrand", "vehicle_brand", "brandFlag", "brandName", "brand_name")
-        val rawModelName = deep("modelName", "displayModelName", "vehicleName", "model", "model_name")
+        // 品牌识别必须基于官方车型名(modelRaw)，不能用自定义别名(小灰灰)——否则识别不出品牌。
+        val rawModelName = modelRaw
         if (vehBrandField.isNotEmpty()) {
             AppLog.add("[品牌诊断] 当前车品牌字段=$vehBrandField")
             BrandOverride.setBrandOverrideByVehicle(vehBrandField)
