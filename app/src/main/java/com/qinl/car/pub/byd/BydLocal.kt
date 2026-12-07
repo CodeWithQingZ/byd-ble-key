@@ -936,7 +936,60 @@ object BydLocal {
                 else -> ""
             }
         }
-        val imgUrl = pickImage(pick, 8)
+        // ★★★ 2026-12-07 实测定案（用户「账号域肯定是有的，你尝试下」——用真 token 请求证实）：
+        //   账号域车辆列表 getAllListByUserId 的**顶层**有个 `autoPicConfigResultList`（不在车辆记录里！），
+        //   结构：autoPicConfigResultList[] { vin, configName, configDetailList[] { moduleId, moduleName, attachType, picUrl } }
+        //   官方按「车型+外观色配置」下发整套实车图（45°/侧面/顶视/车辆状态 zip），picUrl 就是时光灰实车图，
+        //   且 moduleId=1011 / moduleName="45°图" 精确标出 45°。这才是"官方百分百匹配"的真正数据源。
+        //   之前 pickImage(pick) 只搜含 vin 的车辆记录（那里只有 diFansVehicleImg 蓝图），从没读过这个顶层字段 ⇒ 没图。
+        fun pick45FromConfig(res: Any?, vin: String): String {
+            if (res == null) return ""
+            fun asMap(o: Any?) = o as? Map<*, *>
+            fun asList(o: Any?): List<*>? = when (o) {
+                is Iterable<*> -> o.toList()
+                is Array<*> -> o.toList()
+                is org.json.JSONArray -> (0 until o.length()).map { o.opt(it) }
+                else -> null
+            }
+            // 递归找名为 autoPicConfigResultList 的字段
+            fun findList(o: Any?, depth: Int): List<*>? {
+                if (depth > 6 || o == null) return null
+                val m = asMap(o) ?: return null
+                m.forEach { (k, vv) ->
+                    if (k?.toString() == "autoPicConfigResultList") {
+                        val l = asList(vv); if (l != null && l.isNotEmpty()) return l
+                    }
+                }
+                m.values.forEach { vv -> val l = findList(vv, depth + 1); if (l != null) return l }
+                return null
+            }
+            val cfgList = findList(res, 0) ?: return ""
+            // ① 优先 vin 精确匹配的那组配置
+            val groups = cfgList.mapNotNull { asMap(it) }
+            val mine = groups.filter { g ->
+                val gv = g["vin"]?.toString().orEmpty()
+                gv.isEmpty() || gv.equals(vin, true)   // 没带 vin 的也接受（兼容）
+            }
+            fun urlOf45(g: Map<*, *>): String {
+                var firstImg = ""
+                val details = asList(g["configDetailList"]) ?: return ""
+                for (d in details) {
+                    val dm = asMap(d) ?: continue
+                    val url = dm["picUrl"]?.toString()?.trim().orEmpty()
+                    if (!isImageUrl(url)) continue          // 过滤 .zip（车辆状态图）
+                    val mid = dm["moduleId"]?.toString().orEmpty()
+                    val mname = dm["moduleName"]?.toString().orEmpty()
+                    if (mid == "1011" || mname.contains("45")) return com.qinl.car.pub.CarImageStore.normalize(url)
+                    if (firstImg.isEmpty()) firstImg = com.qinl.car.pub.CarImageStore.normalize(url)
+                }
+                return firstImg   // 没有 45° 标记就退第一张实车图
+            }
+            for (g in mine) { val u = urlOf45(g); if (u.isNotEmpty()) return u }
+            for (g in groups) { val u = urlOf45(g); if (u.isNotEmpty()) return u }
+            return ""
+        }
+        // 账号域实车图优先级：autoPicConfigResultList 的 45°实车图 > 车辆记录里的 picMain/picUrl。
+        val imgUrl = pick45FromConfig(res, v).ifEmpty { pickImage(pick, 8) }
         if (imgUrl.isNotEmpty()) {
             val fp = listOf(vehModel, vehPlate, v).filter { it.isNotEmpty() }.joinToString("|")
             try {
