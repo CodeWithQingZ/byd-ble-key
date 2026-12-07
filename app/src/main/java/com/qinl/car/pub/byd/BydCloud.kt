@@ -182,15 +182,25 @@ internal object BydCloud {
 
     /**
      * ★★★ 车辆位置（地理围栏数据源）—— 从官方主 App
-     *   com.byd.aeri.caranywhere v9.13.5 的 classes.dex 静态实证：
-     *   端点 `mobile/park/v1/vehicle/location/get`，挂在账号域
-     *   `dilinksuperappserver-cn.byd.auto`（与本类 DEFAULT_BASE_URL 完全一致）。
-     *   配套类：`com.byd.aeri.icar.evnInterface.ICarLocationInterface.getVehicleLocationV2()`、
-     *   `VehicleLocationTopicObject`、`VEHICLE_LOCATION_NOT_REPORT`（车机未上报）。
-     *   ⚠ DEX 里只暴露了路径，未暴露请求/响应字段名 ⇒ 接入用通用 inner，
-     *     响应原样透传并打字段名日志，实机验证时据此核对真实字段（不猜、不伪造坐标）。
+     *   ★★★ 2026-12-07 实机定案（此前一直是错的）：
+     *   旧端点 `mobile/park/v1/vehicle/location/get` 在账号域 **HTTP 404**（那是 mPaaS
+     *   网关 mina.byd.com 下的 RPC 路由，账号域根本没挂）——困扰很久的「围栏位置拿不到」
+     *   根因就是这个路径错误，不是 token 过期、不是权限、不是 host。
+     *
+     *   正确端点：`/vehicleInfo/gps/locationRequestService`，账号域 WBSK 加密（与本项目
+     *   postTokenJson 完全同款）。来源：GitHub 开源逆向项目 github-gsjb/BYD-re 的
+     *   client.js pollGpsInfo()（CN 模式），并与 dex 字符串池交叉验证。
+     *
+     *   ★ 2026-12-07 真实 token 实测（探针 LocationPathProbe，idt=0/2 均成功）：
+     *     response → Wbsk.decode → {"code":"0","respondData":"<hex>"}
+     *     respondData → aesDecryptUtf8(contentKey) →
+     *       {"gpsTimeStamp":"1796563549","latitude":31.81393,
+     *        "onlineStatus":-1,"longitude":117.19854}
+     *     ⇒ 字段 latitude/longitude/gpsTimeStamp 与 LocationScheduler 解析完全对齐，
+     *       gpsTs 秒级会自动 ×1000。解密链在 postSecure（Wbsk.decode）+ decodeRespondData
+     *       （contentKey）里已全现成，改这一个路径即可通。
      */
-    const val EP_VEHICLE_LOCATION = "/mobile/park/v1/vehicle/location/get"
+    const val EP_VEHICLE_LOCATION = "/vehicleInfo/gps/locationRequestService"
 
     /**
      * ★ 3.14.90：原厂 fetchViaPostSecure 的**完整端点顺序**（逐字对齐）。

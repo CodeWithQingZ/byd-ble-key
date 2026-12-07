@@ -1243,7 +1243,7 @@ internal object BydCar {
     }
 
     /**
-     * ★★★ 车辆位置（地理围栏数据源）—— 端点 `mobile/park/v1/vehicle/location/get`
+     * ★★★ 车辆位置（地理围栏数据源）—— 端点 `/vehicleInfo/gps/locationRequestService`
      *   从官方主 App classes.dex 实证，挂在账号域（与车况同域名、同会话）。
      *
      * 设计原则（与项目「不猜端点、不伪造数据」一致）：

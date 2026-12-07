@@ -421,7 +421,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 lines += "[鉴权说明]"
                 lines += "签名串=sha1(buildCnSignString(inner+appChannel+identifier+identifierType+imeiMD5+reqTimestamp+targetBrand+vehicleBrand[+objective]),signKey)"
                 lines += "inner密文=aesEncryptHex(compactAscii(inner),contentKey) → encryData"
-                lines += "位置端点=/mobile/park/v1/vehicle/location/get（POST，inner 需含 vin）"
+                lines += "位置端点=/vehicleInfo/gps/locationRequestService（POST，inner 需含 vin）"
                 n += 12
             }
         } catch (_: Throwable) {}
@@ -2859,7 +2859,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     // ──────────── 地理围栏（车辆位置 + 围栏抑制，分级短路链第 2 级） ────────────
 
     /**
-     * ★★★ 车辆位置：账号域 `mobile/park/v1/vehicle/location/get`（图上"车机上报坐标"）。
+     * ★★★ 车辆位置：账号域 `/vehicleInfo/gps/locationRequestService`（图上"车机上报坐标"）。
      *   异步 + push，绝不阻塞 WebView 的 JS 线程。
      *   ⚠ DEX 只暴露了端点路径、未暴露响应字段名 ⇒ 这里把**原始字段名**打进日志并
      *     原样透传给前端（前端做多字段名兼容解析）。实机一测即可据日志核对真实键名。

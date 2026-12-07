@@ -96,7 +96,7 @@ object CloudRoute {
      * 账户登录是当前主线（3.26.131 起，watch 服务器有问题），账户用户根本没有扫码
      * 会话 ⇒ watch 必失败一次才回退，白跑一趟 + 日志噪声。现在按本文件铁律统一成
      * 「有账户走账户」：
-     *   · 有账户 → [BydLocal.vehicleLocation]（账号域 `mobile/park/v1/vehicle/location/get`）；
+     *   · 有账户 → [BydLocal.vehicleLocation]（账号域 `/vehicleInfo/gps/locationRequestService`）；
      *   · 无账户的老扫码用户 → [WatchCloud.gpsLocation]（watch 域兜底）。
      *
      * 两条线返回 Map 的键名已对齐（`latitude` / `longitude` / `gpsTimeStamp`），

@@ -630,7 +630,7 @@ object BydLocal {
      *   现在：异常记一条（类型 + message，message 里带云端响应片段），并做 10 分钟失败退避。
      */
     /**
-     * ★★★ 车辆位置（地理围栏数据源）：`mobile/park/v1/vehicle/location/get`。
+     * ★★★ 车辆位置（地理围栏数据源）：`/vehicleInfo/gps/locationRequestService`。
      *   复用 [withSession]（自动登录 / VIN / 会话过期重登），不新写会话逻辑。
      *   ⚠ 必须在 IO 线程调用。响应原样返回，字段解析交给上层（DEX 未暴露字段名）。
      */

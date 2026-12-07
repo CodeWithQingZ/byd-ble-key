@@ -24,7 +24,7 @@ import org.json.JSONObject
  *     · bgPaused 只读这个状态位（一次 SharedPreferences 读，零射频、零定位）。
  *
  * ## 数据源
- *   围栏中心 = 车机上报坐标，来自账号域 `mobile/park/v1/vehicle/location/get`
+ *   围栏中心 = 车机上报坐标，来自账号域 `/vehicleInfo/gps/locationRequestService`
  *   （见 BydCloud.EP_VEHICLE_LOCATION / BydLocal.vehicleLocation）。
  *   坐标由前端取到后调用 [setCenter] 落盘；本模块不主动打网络。
  *
