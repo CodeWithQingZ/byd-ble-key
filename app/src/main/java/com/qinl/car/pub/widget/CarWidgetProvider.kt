@@ -1000,7 +1000,12 @@ open class CarWidgetProvider : AppWidgetProvider() {
             val modelOverride = try {
                 CredentialManager.get(CredentialManager.CAR_NAME_OVERRIDE, "").trim()
             } catch (_: Throwable) { "" }
-            val rawModel = modelOverride.ifEmpty { b?.optString("model", "").orEmpty().trim() }
+            // ★ 车名口径与 App 顶栏同源：brief.model 已按「autoAlias(官方App改的小灰灰)
+            //   > carSeries(宋L DM-i) > 净化modelName」取好，桌面优先用它，确保改名确定性生效；
+            //   钥匙App手填的 override 降为兜底——仅当云端brief没有车名时才用，
+            //   否则旧的手填值会盖住官方App刚改的别名（用户本次明确要求桌面同样按此逻辑取名）。
+            val cloudModel = b?.optString("model", "").orEmpty().trim()
+            val rawModel = cloudModel.ifEmpty { modelOverride }
             val modelTitle = splitYear(rawModel).first.ifEmpty { "BYD 控车" }
             val plate = b?.optString("plate", "").orEmpty().trim()
             // ★ 3.20.56（用户「型号就显示型号，车牌显示车牌，点击可以互换」）：
