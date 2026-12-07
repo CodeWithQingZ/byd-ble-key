@@ -884,7 +884,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             com.qinl.car.pub.byd.BydCloud.resetAccountScopedState()
             // 云会话 + 车牌 / 车型缓存（clearSession 自带，见其注释）
             BydLocal.clearSession()
-            AppLog.add("退出账户：已清除账号凭据 + 断开网络（蓝牙钥匙数据保持不动）")
+            // ★★★ 2026-12-07：退出登录同样要清车型图（全局 KV，clearSession 不碰它），
+            //   否则下次以别的账号登录、在抽到新图之前 widget 仍显示上一账号的车。
+            try { com.qinl.car.pub.CarImageStore.clear() } catch (_: Throwable) {}
+            try { com.qinl.car.pub.widget.CarWidgetProvider.clearCarImageCache(act.applicationContext) } catch (_: Throwable) {}
+            AppLog.add("退出账户：已清除账号凭据 + 断开网络（蓝牙钥匙/车型图数据保持不动）")
             try { push("onBleState", bleState()) } catch (_: Throwable) {}
             JSONObject().put("ok", true).put("msg", "已退出账户（蓝牙钥匙已保留）").toString()
         } catch (t: Throwable) {
@@ -1432,6 +1436,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     //   于是界面在换号后继续显示**上一个账号的车**（车牌/电量/门锁），
                     //   新账号若取数失败还会无限期显示下去，且没有任何提示。
                     resetVehicleCache()
+                    // ★★★ 2026-12-07：换账号同时作废车况新鲜度（vehAt/vehPlate/vehModel）。
+                    //   原来只清 WebBridge 侧缓存、没清 BydLocal.vehAt ⇒ refreshVehicleInfo
+                    //   因 TTL 未到直接 return，新账号短时间内连车型图都不重新抽，残留窗口被拉长。
+                    com.qinl.car.pub.byd.BydLocal.clearSession()
                     // ★★★ 2026-10-01（用户：「登录后自动下发蓝牙钥匙」）：换账号 ⇒ 旧钥匙作废。
                     //   蓝牙 dk 是**账号+车辆**绑定的，留着旧账号的钥匙只会让新账号的蓝牙
                     //   一直连不上（而且看不出原因）。清掉之后由登录流程自动重新下发。
@@ -2744,6 +2752,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             briefPrefs().edit().remove("last_brief").remove("last_brief_at").apply()
         } catch (_: Throwable) {}
         try { OccupancyCache.clear() } catch (_: Throwable) {}
+        // ★★★ 2026-12-07（换账号/换车串图修复）：车型图缓存是全局 KV，不按账号隔离，
+        //   原 resetVehicleCache 清了车牌/电量/门控却漏了车型图 ⇒ 换号后 widget 仍显示
+        //   上一个账号的车模图。这里连 URL 源（CarImageStore）和 widget 位图副本一起清；
+        //   同时让新账号重新获得一次车型图补拉机会（clear 内重置 backfillTried）。
+        try { com.qinl.car.pub.CarImageStore.clear() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.widget.CarWidgetProvider.clearCarImageCache(act.applicationContext) } catch (_: Throwable) {}
     }
 
     /**

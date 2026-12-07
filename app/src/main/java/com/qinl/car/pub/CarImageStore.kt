@@ -321,8 +321,13 @@ object CarImageStore {
             return old
         }
         val modelChanged = !modelFp.isBlank() && modelFp != modelFp()
-        if (!force && !modelChanged && normalized == old) {
-            AppLog.add("[车型图] 命中但未覆盖（同 URL / 同车型）")
+        // ★ 3.26.117 原生语义：force=false 时「已有旧图 + 同车型」一律不覆盖，
+        //   与新旧 URL 是否相同无关。原实现只有在 URL 完全相同时才跳过，导致
+        //   probeAccountCarImage（force=false）用 117 打分抽出的蓝唐通用图
+        //   覆盖掉 refreshVehicleInfo（force=true）刚写入的实车图。改回 117 语义后，
+        //   只有 force=true（主动换实车图）或换车型才能覆盖。
+        if (!force && !modelChanged && old.isNotEmpty()) {
+            AppLog.add("[车型图] 命中但未覆盖（force=false / 已有旧图 / 同车型）")
             return old
         }
         try {
@@ -342,5 +347,7 @@ object CarImageStore {
             CredentialManager.put(K_MODEL, "")
             CredentialManager.put(K_FETCH_AT, "")
         } catch (_: Throwable) {}
+        // ★ 换账号/换车后重置补图标记：给新账号一次重新补拉车型图的机会。
+        backfillTried = false
     }
 }
