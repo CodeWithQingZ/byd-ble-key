@@ -871,17 +871,46 @@ object BydLocal {
         if (vehOk) AppLog.add("车况：车牌/车型已取到（${vehPlate.ifEmpty { "?" }} / ${vehModel.ifEmpty { "?" }}）")
         else AppLog.add("车况：车辆列表里没找到 autoPlate / modelName")
 
-        // ★★★ 2026-12-07（用户「桌面组件车模型没加载」）：账号域车辆列表里就带车型图 URL
-        //   （实机字段名 `diFansVehicleImg`，另有 `picUrl` 系列），但 CarImageStore 的写入
-        //   以前只有 watch 域/扫码两条路（WatchApiClient 从车况抽、WatchQrService 扫码直取），
-        //   账号登录主线从不写 ⇒ 桌面小组件车型图永远空。这里在车辆列表刷新成功后补上。
-        //   用同一套 deep() 深搜（URL 可能藏在 vehicleFunLearnInfo 之外的子层），命中任一即存。
-        val imgUrl = deep("diFansVehicleImg", "carImgUrl", "autoImg", "carImg", "picUrl", "vehicleImg", "imageUrl")
-        if (imgUrl.startsWith("http://") || imgUrl.startsWith("https://")) {
+        // ★★★ 2026-12-07（用户「桌面组件车模型没加载」）：账号域车辆列表里就带车型图 URL，
+        //   但 CarImageStore 的写入以前只有 watch 域/扫码两条路，账号登录主线从不写 ⇒ widget 永远空。
+        //   ★ 2026-12-07 修正：实机有两类图——
+        //     · `picUrl` 系列 = 本账号实车状态图（时光灰 45°/侧面/俯视 + 同名 zip），配色与实车一致；
+        //     · `diFansVehicleImg` = 官方车型通用宣传图（dilink_admin/ 蓝色唐L DM-i，所有同款都一样）。
+        //     widget 应优先显示**实车图**，故 picUrl 放第一、diFansVehicleImg 降为兜底。
+        //   picUrl 里混有 .zip（车辆状态图包），必须过滤只留图片，否则会把 zip 当图存。
+        fun isImageUrl(u: String): Boolean {
+            val low = u.lowercase()
+            if (!(low.startsWith("http://") || low.startsWith("https://"))) return false
+            return low.contains(".png") || low.contains(".jpg") || low.contains(".jpeg") ||
+                low.contains(".webp") || low.contains(".gif")
+        }
+        fun deepImage(vararg keys: String): String {
+            val stack = ArrayDeque<Any?>()
+            stack.add(pick)
+            var guard = 0
+            while (stack.isNotEmpty() && guard++ < 2000) {
+                when (val cur = stack.removeFirst()) {
+                    is Map<*, *> -> {
+                        for (k in keys) {
+                            val x = (cur[k] as? String)?.trim()
+                            if (!x.isNullOrEmpty() && x != "null" && isImageUrl(x)) return x
+                        }
+                        cur.values.forEach { stack.add(it) }
+                    }
+                    is Iterable<*> -> cur.forEach { stack.add(it) }
+                    is Array<*> -> cur.forEach { stack.add(it) }
+                }
+            }
+            return ""
+        }
+        // 先找实车图（picUrl 的 45° 那张），再退到通用宣传图。
+        val imgUrl = deepImage("picUrl", "carImgUrl", "autoImg", "carImg", "vehicleImg", "imageUrl")
+            .ifEmpty { deepImage("diFansVehicleImg") }
+        if (imgUrl.isNotEmpty()) {
             val fp = listOf(vehModel, vehPlate, v).filter { it.isNotEmpty() }.joinToString("|")
             try {
-                com.qinl.car.pub.CarImageStore.persist(imgUrl, fp, false)
-                AppLog.add("[车型图] 账号域车辆列表命中：${imgUrl.take(90)}")
+                com.qinl.car.pub.CarImageStore.persist(imgUrl, fp, true)  // force=true：从蓝唐换成时光灰实车图必须覆盖
+                AppLog.add("[车型图] 账号域车辆列表命中(实车优先)：${imgUrl.take(90)}")
             } catch (t: Throwable) {
                 AppLog.add("[车型图] 账号域持久化失败：${t.javaClass.simpleName}")
             }
