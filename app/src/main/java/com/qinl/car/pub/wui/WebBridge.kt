@@ -4125,10 +4125,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 carTitleModel = runCatching {
                     JSONObject(lastBriefJson).optString("model", "").trim()
                 }.getOrDefault("").ifEmpty { CredentialManager.get("car_model").trim() }
-                carTitleYear = Regex("(\\d{4})款").find(carTitleModel)?.groupValues?.get(1).orEmpty()
-                // ★ 3.16.x：车型名不带「XXXX款」时从 VIN 第 10 位年款码解；
-                //   解不出保持空串，前端不显示年份（绝不编造）。
-                if (carTitleYear.isEmpty()) carTitleYear = vinYearOf()
+                // ★ 2026-12-07（用户「有小灰灰的时候不显示24款」）：车名来自自定义别名
+                //   (autoAlias)时，别名已是私人叫法，不再挂 VIN 推算的官方年款(24款)。
+                //   brief.model_is_alias 由 BydLocal 组包写入，与车名显示同源。
+                val modelIsAlias = runCatching {
+                    JSONObject(lastBriefJson).optBoolean("model_is_alias", false)
+                }.getOrDefault(false)
+                if (modelIsAlias) {
+                    carTitleYear = ""
+                } else {
+                    carTitleYear = Regex("(\\d{4})款").find(carTitleModel)?.groupValues?.get(1).orEmpty()
+                    // ★ 3.16.x：车型名不带「XXXX款」时从 VIN 第 10 位年款码解；
+                    //   解不出保持空串，前端不显示年份（绝不编造）。
+                    if (carTitleYear.isEmpty()) carTitleYear = vinYearOf()
+                }
             }
             put("model", carTitleModel)
             put("year", carTitleYear)

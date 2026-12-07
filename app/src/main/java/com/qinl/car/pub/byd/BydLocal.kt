@@ -723,6 +723,8 @@ object BydLocal {
     //   → 车牌永远空。这里把它补回来，并带缓存（车牌不会变，别每次刷新都问一遍）。
     @Volatile private var vehPlate: String = ""
     @Volatile private var vehModel: String = ""
+    /** 当前 vehModel 是否来自用户自定义别名(autoAlias)——用于顶栏有别名时隐藏年款(24款)。 */
+    @Volatile private var vehModelIsAlias: Boolean = false
     @Volatile private var vehAt: Long = 0L
     @Volatile private var vehOk: Boolean = false
     /** 上次「空调开/关」判定链，用于日志去重（3.20.87）。 */
@@ -858,7 +860,10 @@ object BydLocal {
             seriesName.isNotEmpty() -> cleanModelName(seriesName)
             else -> cleanModelName(modelRaw)
         }
-        AppLog.add("[车名诊断] autoAlias=$aliasName carSeries=$seriesName modelName=$modelRaw → 显示=$vehModel")
+        // 顶栏口径：有自定义别名(小灰灰)时不显示 VIN 推算的年款(24款)——别名已是私人叫法，
+        // 再挂官方年款多余；无别名时照旧显示年款。用 brief 字段传给 WebBridge，与显示解耦。
+        vehModelIsAlias = aliasName.isNotEmpty()
+        AppLog.add("[车名诊断] autoAlias=$aliasName carSeries=$seriesName modelName=$modelRaw → 显示=$vehModel isAlias=$vehModelIsAlias")
         // ★ 3.15.41：品牌锚定到「当前车」——车辆记录自带品牌号 `vehicleBrand`
         //   （实机「唐 DM-i」该字段=1 佐证），用它校正 [BrandOverride]，
         //   修掉「多品牌账号仅凭 rel 表猜键 ⇒ 腾势车判成仰望」的误判。
@@ -1500,6 +1505,8 @@ object BydLocal {
         //   取不到才退回本机手填值（老版本可能在设置页填过）。两者都没有就 null（界面显示"——"）。
         out["plate"] = vehPlate.ifBlank { CredentialManager.get("car_plate").trim() }.ifEmpty { null }
         out["model"] = cleanModelName(vehModel.ifBlank { CredentialManager.get("car_model").trim() }).ifEmpty { null }
+        // 车名是否来自自定义别名(autoAlias)：顶栏据此决定要不要显示 VIN 年款(24款)。
+        out["model_is_alias"] = vehModelIsAlias
         // ★ 本次取数时间（界面"刷新于 HH:MM:SS"靠它，每次刷新都不同）
         out["fetch_ts"] = System.currentTimeMillis()
         return out
