@@ -877,39 +877,58 @@ object BydLocal {
         //     · `picUrl` 系列 = 本账号实车状态图（时光灰 45°/侧面/俯视 + 同名 zip），配色与实车一致；
         //     · `diFansVehicleImg` = 官方车型通用宣传图（dilink_admin/ 蓝色唐L DM-i，所有同款都一样）。
         //     widget 应优先显示**实车图**，故 picUrl 放第一、diFansVehicleImg 降为兜底。
-        //   picUrl 里混有 .zip（车辆状态图包），必须过滤只留图片，否则会把 zip 当图存。
+        //   ★ 2026-12-07 再修正（关键）：车辆列表里 picUrl 是「数组」（4 图 + 1 zip）。
+        //   不能用 CarImageStore.extract() —— 它的 extractImageOnly 对数组里的裸 String URL
+        //   只做 JSON 二次解析、不校验图片后缀 ⇒ picUrl 数组抽不到，反而是裸串 diFansVehicleImg
+        //   被递归命中（蓝唐宣传图）。故这里写一个健壮的 pickImage：
+        //   · 同时处理 String / Map / List / JSONArray / JSONObject（数组不再漏）；
+        //   · 实车图字段（picUrl 等）优先，diFansVehicleImg 官方通用宣传图兜底；
+        //   · 只认图片后缀，.zip 车辆状态包被过滤。
         fun isImageUrl(u: String): Boolean {
-            val low = u.lowercase()
-            if (!(low.startsWith("http://") || low.startsWith("https://"))) return false
+            val low = u.trim().lowercase()
+            if (!(low.startsWith("http://") || low.startsWith("https://") || low.startsWith("//"))) return false
             return low.contains(".png") || low.contains(".jpg") || low.contains(".jpeg") ||
                 low.contains(".webp") || low.contains(".gif")
         }
-        fun deepImage(vararg keys: String): String {
-            val stack = ArrayDeque<Any?>()
-            stack.add(pick)
-            var guard = 0
-            while (stack.isNotEmpty() && guard++ < 2000) {
-                when (val cur = stack.removeFirst()) {
-                    is Map<*, *> -> {
-                        for (k in keys) {
-                            val x = (cur[k] as? String)?.trim()
-                            if (!x.isNullOrEmpty() && x != "null" && isImageUrl(x)) return x
-                        }
-                        cur.values.forEach { stack.add(it) }
-                    }
-                    is Iterable<*> -> cur.forEach { stack.add(it) }
-                    is Array<*> -> cur.forEach { stack.add(it) }
+        fun pickImage(node: Any?, depth: Int): String {
+            if (node == null || depth < 0) return ""
+            return when (node) {
+                is String -> {
+                    val s = node.trim()
+                    if (isImageUrl(s)) com.qinl.car.pub.CarImageStore.normalize(s) else ""
                 }
+                is Map<*, *> -> {
+                    // 第一优先：本账号实车图字段（picUrl 数组第一张通常就是 45°）
+                    for (k in arrayOf("picUrl", "picMain", "pic_set", "picSet", "carImgUrl", "autoImg", "carImg", "vehicleImg", "imageUrl", "imgUrl")) {
+                        val r = pickImage(node[k], depth - 1); if (r.isNotEmpty()) return r
+                    }
+                    // 兜底：官方通用宣传图
+                    val r = pickImage(node["diFansVehicleImg"], depth - 1); if (r.isNotEmpty()) return r
+                    // 再递归所有值
+                    for (v in node.values) { val r = pickImage(v, depth - 1); if (r.isNotEmpty()) return r }
+                    ""
+                }
+                is Iterable<*> -> {
+                    for (v in node) { val r = pickImage(v, depth - 1); if (r.isNotEmpty()) return r }; ""
+                }
+                is Array<*> -> {
+                    for (v in node) { val r = pickImage(v, depth - 1); if (r.isNotEmpty()) return r }; ""
+                }
+                is org.json.JSONArray -> {
+                    for (i in 0 until node.length()) { val r = pickImage(node.opt(i), depth - 1); if (r.isNotEmpty()) return r }; ""
+                }
+                is org.json.JSONObject -> {
+                    val it = node.keys()
+                    while (it.hasNext()) { val r = pickImage(node.opt(it.next()), depth - 1); if (r.isNotEmpty()) return r }; ""
+                }
+                else -> ""
             }
-            return ""
         }
-        // 先找实车图（picUrl 的 45° 那张），再退到通用宣传图。
-        val imgUrl = deepImage("picUrl", "carImgUrl", "autoImg", "carImg", "vehicleImg", "imageUrl")
-            .ifEmpty { deepImage("diFansVehicleImg") }
+        val imgUrl = pickImage(pick, 8)
         if (imgUrl.isNotEmpty()) {
             val fp = listOf(vehModel, vehPlate, v).filter { it.isNotEmpty() }.joinToString("|")
             try {
-                com.qinl.car.pub.CarImageStore.persist(imgUrl, fp, true)  // force=true：从蓝唐换成时光灰实车图必须覆盖
+                com.qinl.car.pub.CarImageStore.persist(imgUrl, fp, true)  // force=true：从旧图换成实车图必须覆盖
                 AppLog.add("[车型图] 账号域车辆列表命中(实车优先)：${imgUrl.take(90)}")
             } catch (t: Throwable) {
                 AppLog.add("[车型图] 账号域持久化失败：${t.javaClass.simpleName}")
