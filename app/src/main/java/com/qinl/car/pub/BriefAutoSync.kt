@@ -97,6 +97,17 @@ object BriefAutoSync {
         trigger(ctx, "网络恢复", NET_GAP_MS)
     }
 
+    /**
+     * ★ 3.26.141+（对齐官方 WIDGET_ALARM_NOTIFY）：独立闹钟驱动。
+     *   由 [com.qinl.car.pub.BriefSyncAlarm] 每 15 分钟广播触发 —— **不依赖 BleScanService 心跳**。
+     *   诊断包 2121 实证：休眠态 + MIUI 保活下服务心跳 50 分钟一次都没到，
+     *   只挂心跳的自动刷新等于没有。这条独立闹钟是取数链路的可靠兜底。
+     *   仍复用 [trigger] 的全部前置闸（新鲜度/卡片/凭据/互斥），不额外耗电。
+     */
+    fun onAlarm(ctx: Context) {
+        trigger(ctx, "定时闹钟", MIN_GAP_MS)
+    }
+
     private fun trigger(ctx: Context, reason: String, gapMs: Long) {
         if (running) return
         val app = ctx.applicationContext ?: ctx

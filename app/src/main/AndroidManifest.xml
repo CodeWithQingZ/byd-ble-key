@@ -369,6 +369,14 @@
             android:name=".ServiceWatchdogReceiver"
             android:exported="false" />
 
+        <!-- ★★★ 3.26.141+：桌面卡片取数的独立精确闹钟（对齐官方 WIDGET_ALARM_NOTIFY）。
+             15 分钟一拍，直接触发 BriefAutoSync，不依赖 BleScanService 心跳 ——
+             休眠态 + MIUI 保活下服务心跳会整段缺失（诊断包 2121 实证 50 分钟零心跳）。
+             exported=false：只由本应用 AlarmManager 投递。广播内不联网不起服务。 -->
+        <receiver
+            android:name=".BriefSyncAlarm"
+            android:exported="false" />
+
         <!-- ★★★ 3.20.68（用户 2026-10-30）：「APP 最耗电的是 CPU 唤醒，能不能在限制的情况下
              把 CPU 也降低？」—— **WiFi 停扫期间的轻量复核**。
 

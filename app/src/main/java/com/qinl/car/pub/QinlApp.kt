@@ -268,6 +268,10 @@ class QinlApp : Application() {
         // ★★★ 3.26.141+：网络恢复（WiFi / 蜂窝，从无网到有网）主动取一趟车况落盘，
         //   让桌面卡片在无网→有网后第一时间跟上。逻辑全在独立的 BriefAutoSync.kt，这里只挂一行。
         try { com.qinl.car.pub.BriefAutoSync.installNetworkObserver(this) } catch (_: Throwable) {}
+        // ★★★ 3.26.141+：桌面卡片取数的独立精确闹钟（对齐官方 WIDGET_ALARM_NOTIFY）。
+        //   每次进程起来都补排一拍（幂等），不依赖 BleScanService 心跳 —— 后者在休眠态 +
+        //   MIUI 保活下会整段缺失（诊断包 2121：50 分钟零心跳 → 快照「从未自动刷新过」）。
+        try { com.qinl.car.pub.BriefSyncAlarm.schedule(this) } catch (_: Throwable) {}
         try {
             AutoPause.sync(this, "进程启动校准")
         } catch (_: Throwable) {
