@@ -157,14 +157,21 @@ object BriefAutoSync {
                 }
                 if (map.isNullOrEmpty()) {
                     log("自动刷新（$reason）：云端无车况，跳过")
+                    record(app, "云端无车况", "取到的车况为空，未落盘；多半是车机未上报新快照")
                     return@launch
                 }
                 val at = System.currentTimeMillis()
                 val brief = BleBriefSink.mapToJson(map)
                 success = BleBriefSink.publishCloud(app, brief, at)
-                log("自动刷新（$reason）：${if (success) "已落盘并推卡片" else "空壳/stale，未落盘"}")
+                val msg = if (success) "已落盘并推卡片" else "空壳/stale，未落盘"
+                log("自动刷新（$reason）：$msg")
+                if (success) record(app, "成功", "已落盘并推卡片（$reason）")
+                else record(app, "空壳/stale 未落盘", "车况为空壳或被判过期，保留上次好数据")
             } catch (t: Throwable) {
-                log("自动刷新（$reason）失败：" + (t.message ?: t.javaClass.simpleName))
+                val raw = t.message ?: t.javaClass.simpleName
+                val (kind, human) = classify(t, raw)
+                log("自动刷新（$reason）失败：$human")
+                record(app, kind, human)
             } finally {
                 // ★ 失败回退：网络瞬间故障（DNS/网络繁忙）时别把 lastAt 占死 15 分钟，
                 //   改成 2 分钟短退避，下次心跳就能重试 —— 但仍有节流，不会打爆云端。
@@ -205,6 +212,69 @@ object BriefAutoSync {
                 }
             })
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * ★ 3.26.141+（对齐官方 NetworkErrorInfo）：失败原因分类 —— 把技术异常翻成"为什么没刷"。
+     *  只为诊断包落盘用，不展示到卡片（后台静默刷新失败绝不打扰用户，这是与官方 getWidgetErrorInfo
+     *  显示错误态的关键区别：官方是前台可见，我们是后台静默，只在诊断包可查）。
+     */
+    private fun classify(t: Throwable, raw: String): Pair<String, String> {
+        val lower = raw.lowercase()
+        // 网络层：DNS 解析失败（这次诊断包 20:19 命中的就是这类）
+        if (lower.contains("unable to resolve host") || lower.contains("unknownhost") ||
+            lower.contains("resolve host")) {
+            return "DNS 解析失败" to "域名解析失败（手机 DNS/WiFi 问题），车机/账号无恙，网络恢复会自动重试"
+        }
+        if (lower.contains("timeout") || lower.contains("timed out") ||
+            lower.contains("failed to connect") || lower.contains("network is unreachable")) {
+            return "网络不通" to "网络连接超时/不可达（手机网络问题），网络恢复会自动重试"
+        }
+        // 业务层：复用 WebBridge.bydFriendly 已确立的码语义（2/224/226 笼统繁忙、22/1002 登录态失效）
+        val code = (t as? com.qinl.car.pub.byd.BydException)?.code
+            ?: Regex("code=(\\d+)").find(raw)?.groupValues?.get(1)
+        if (code in setOf("2", "224", "226")) {
+            return "云端繁忙($code)" to "云端返回 code=$code（繁忙/太频繁），已自动短退避，不密集重试"
+        }
+        if (code in setOf("22", "1002", "1005", "1010")) {
+            return "登录态失效($code)" to "账号登录态失效，需重新登录/扫码授权；这类失败重试无用"
+        }
+        return "其他(${t.javaClass.simpleName})" to raw.take(120)
+    }
+
+    /**
+     * 把每次自动刷新的结果分类 + 原因 + 连续失败次数落盘到 qinl_runtime，
+     * 供 DiagExport 快照段直接展示——下次诊断包一眼看出"上次为什么没刷、失败几次"。
+     * 成功即清零失败计数。异步 apply、无异常外泄。
+     */
+    private fun record(app: Context, kind: String, detail: String) {
+        try {
+            val p = app.getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
+            val streak = if (kind == "成功") 0 else p.getInt("auto_refresh_fail_streak", 0) + 1
+            p.edit()
+                .putString("auto_refresh_last_kind", kind)
+                .putString("auto_refresh_last_detail", detail)
+                .putLong("auto_refresh_last_at", System.currentTimeMillis())
+                .putInt("auto_refresh_fail_streak", streak)
+                .apply()
+        } catch (_: Throwable) {}
+    }
+
+    /** 供诊断包读取：上次自动刷新结果的可读摘要（对齐官方"错误可查"）。 */
+    fun statusText(ctx: Context): String {
+        val p = try {
+            ctx.applicationContext.getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
+        } catch (_: Throwable) { return "（读取失败）" }
+        val kind = p.getString("auto_refresh_last_kind", null) ?: return "从未自动刷新过"
+        val detail = p.getString("auto_refresh_last_detail", "") ?: ""
+        val at = p.getLong("auto_refresh_last_at", 0L)
+        val streak = p.getInt("auto_refresh_fail_streak", 0)
+        val ago = if (at > 0L) "${(System.currentTimeMillis() - at) / 60_000} 分钟前" else "未知时间"
+        return if (kind == "成功") {
+            "成功（$ago）"
+        } else {
+            "上次失败[$kind] $ago · 连续失败 $streak 次\n$detail"
+        }
     }
 
     private fun log(msg: String) {

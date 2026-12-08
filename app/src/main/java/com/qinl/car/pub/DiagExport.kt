@@ -363,6 +363,11 @@ object DiagExport {
             item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
                 "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
         }
+        /* ★ 3.26.141+（对齐官方 NetworkErrorInfo）：后台自动刷新上次结果/失败原因——
+           上次"卡片时间停旧值"的诊断包看不出为什么没刷，现在这里直接给结论。 */
+        runCatching {
+            item("后台自动刷新（桌面卡片取数）", com.qinl.car.pub.BriefAutoSync.statusText(ctx))
+        }
         /* ★★★ 3.26.62（工单 QL-20261125-009）：把「车辆启动时拦截自动锁车」摊进包。
            上一单（QL-20261125-007）卡在证据缺口：这颗开关不在任何导出里，
            无法从包证明用户到底勾没勾，只能靠「改前勾了也不会拦」推定。
