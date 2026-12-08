@@ -55,6 +55,9 @@ object BriefAutoSync {
      *  比 widget 亮屏刷新的 60s 闸放宽到 5min，避免定时/网络恢复/前台刷新三者叠加。 */
     private const val FRESH_SKIP_MS = 5 * 60 * 1000L
 
+    /** 失败后的短退避（回退 lastAt 用）：网络瞬时故障 2 分钟后即可重试，不再干等 15 分钟。 */
+    private const val RETRY_GAP_MS = 2 * 60 * 1000L
+
     /** 单趟云端取数的硬超时 */
     private const val FETCH_TIMEOUT_MS = 25 * 1000L
 
@@ -62,6 +65,8 @@ object BriefAutoSync {
 
     @Volatile private var running = false
     @Volatile private var lastAt = 0L
+    /** 诊断日志节流：5min 最多一条，避免被跳过分支刷屏。 */
+    @Volatile private var lastDiagAt = 0L
 
     /**
      * 心跳驱动：每 [MIN_GAP_MS] 取一趟。
@@ -70,7 +75,16 @@ object BriefAutoSync {
     fun onHeartbeatTick(ctx: Context) {
         val now = System.currentTimeMillis()
         if (now - lastAt < MIN_GAP_MS) return
+        diag("心跳到点：lastAt 距今 ${(now - lastAt) / 1000}s，进入 trigger")
         trigger(ctx, "心跳定时", MIN_GAP_MS)
+    }
+
+    /** 诊断日志（5min 节流，防刷屏）—— 让"为什么没刷"在诊断包里可查。 */
+    private fun diag(msg: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastDiagAt < 5 * 60 * 1000L) return
+        lastDiagAt = now
+        log("[诊断] $msg")
     }
 
     /**
@@ -93,27 +107,47 @@ object BriefAutoSync {
             app.getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
                 .getLong("last_brief_at", 0L)
         } catch (_: Throwable) { 0L }
-        if (freshAt > 0L && System.currentTimeMillis() - freshAt < FRESH_SKIP_MS) return
+        if (freshAt > 0L && System.currentTimeMillis() - freshAt < FRESH_SKIP_MS) {
+            diag("新鲜度闸：last_brief_at 距今 ${(System.currentTimeMillis() - freshAt) / 1000}s < 5min，跳过")
+            return
+        }
 
-        // 没放桌面卡片就不花流量/电（与亮屏刷新同口径）
+        // 没放桌面卡片就不花流量/电（与亮屏刷新同口径）。
+        // ★ 3.26.141+ 修复：必须查全部 4 种组件 —— 之前只查 CarWidgetProvider(4×2)，
+        //   用户放 4×3 / 4×1 / 1×1 时这里恒为 false → 自动刷新一次都不触发（卡片时间停旧值）。
         val placed = try {
             val mgr = android.appwidget.AppWidgetManager.getInstance(app)
-            mgr != null && mgr.getAppWidgetIds(
-                android.content.ComponentName(app, com.qinl.car.pub.widget.CarWidgetProvider::class.java)
-            ).isNotEmpty()
+            mgr != null && arrayOf(
+                com.qinl.car.pub.widget.CarWidgetProvider::class.java,
+                com.qinl.car.pub.widget.CarWidgetProvider4x3::class.java,
+                com.qinl.car.pub.widget.CarWidgetProvider4x1::class.java,
+                com.qinl.car.pub.widget.CarWidgetProvider1x1::class.java,
+            ).any { cls ->
+                try {
+                    mgr.getAppWidgetIds(android.content.ComponentName(app, cls))?.isNotEmpty() == true
+                } catch (_: Throwable) { false }
+            }
         } catch (_: Throwable) { false }
-        if (!placed) return
+        if (!placed) {
+            diag("没放桌面卡片（4 种组件全查为空），跳过")
+            return
+        }
         // 无凭据静默跳过
         val hasAny = try {
             CloudRoute.hasAccount() || com.qinl.car.pub.cloud.WatchCloud.hasSession()
         } catch (_: Throwable) { false }
-        if (!hasAny) return
+        if (!hasAny) {
+            diag("无账户/扫码凭据，跳过")
+            return
+        }
+        diag("前置闸全过 → 发起云端取数（wake=false）")
 
         if (!running) {
             running = true
-            lastAt = System.currentTimeMillis()   // 先占位，失败也不回退（靠下次心跳/网络事件重试）
+            lastAt = System.currentTimeMillis()   // 先占位，防并发；失败时下面回退成短退避
         }
         scope.launch {
+            var success = false
             try {
                 // ★ 省电② wake=false：后台静默取数，从根上短路 BydCar.awake() 唤醒车机。
                 //   force=false 只放宽地板到 5min 挡不住 15min 周期，必须 wake=false 才彻底不唤醒；
@@ -127,11 +161,14 @@ object BriefAutoSync {
                 }
                 val at = System.currentTimeMillis()
                 val brief = BleBriefSink.mapToJson(map)
-                val ok = BleBriefSink.publishCloud(app, brief, at)
-                log("自动刷新（$reason）：${if (ok) "已落盘并推卡片" else "空壳/stale，未落盘"}")
+                success = BleBriefSink.publishCloud(app, brief, at)
+                log("自动刷新（$reason）：${if (success) "已落盘并推卡片" else "空壳/stale，未落盘"}")
             } catch (t: Throwable) {
                 log("自动刷新（$reason）失败：" + (t.message ?: t.javaClass.simpleName))
             } finally {
+                // ★ 失败回退：网络瞬间故障（DNS/网络繁忙）时别把 lastAt 占死 15 分钟，
+                //   改成 2 分钟短退避，下次心跳就能重试 —— 但仍有节流，不会打爆云端。
+                if (!success) lastAt = System.currentTimeMillis() - (MIN_GAP_MS - RETRY_GAP_MS)
                 running = false
             }
         }
