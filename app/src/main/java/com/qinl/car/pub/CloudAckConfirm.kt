@@ -81,7 +81,7 @@ object CloudAckConfirm {
     /** 在 [QinlApp.onCreate] 里登记一次（云控队列本身不持有 Context）。 */
     fun attach(ctx: Context) {
         appCtx = ctx.applicationContext
-        try { WatchCloud.attach(ctx) } catch (_: Throwable) {}
+        try { WatchCloud.attach(ctx) } catch (swE: Throwable) { AppLog.swallow("cloud.ack:84", swE) }
     }
 
     // ───────────────────────── 动作 → 期望状态 ─────────────────────────
@@ -286,7 +286,7 @@ object CloudAckConfirm {
                 val jo = BleBriefSink.mapToJson(b)
                 published = com.qinl.car.pub.BleBriefSink.publishCloud(
                     com.qinl.car.pub.QinlApp.appContext, jo)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("cloud.ack:289", swE) }
         }
         // ① 主界面（活着才推；内部会落盘 + 登记门控 + 写占用缓存）
         val uiOk = try {
@@ -301,11 +301,11 @@ object CloudAckConfirm {
                 // ★ 3.24.64：mapToJson 保数组类型（见 BleBriefSink 注释）
                 val jo = BleBriefSink.mapToJson(b)
                 CarStateGate.record(jo.toString(), System.currentTimeMillis())
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("cloud.ack:304", swE) }
         }
         // ③ 锁屏卡 / 通知栏（publishCloud 已刷过就不重复；stale 时它不推，这里兜住）
         if (!published) {
-            try { BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
+            try { BleScanService.requestNotifyRefresh() } catch (swE: Throwable) { AppLog.swallow("cloud.ack:308", swE) }
         }
     }
 

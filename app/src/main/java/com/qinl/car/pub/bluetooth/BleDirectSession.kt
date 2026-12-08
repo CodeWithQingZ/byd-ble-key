@@ -1748,6 +1748,14 @@ object BleDirectSession {
      * 存在的理由：三道 Handler 看门狗（32s / 5s / 2.5s）在息屏冻结期间一个都跑不到，
      * 醒来后链路仍停在 CONNECTING，没有任何绝对时间判据再检查它。
      */
+    /** ★ 3.26.169：卡死自愈计数（真重建 ++，进 LIVE 清零）——见 [forceRebuildIfStuck]。 */
+    @Volatile
+    var stuckRebuildCount: Int = 0
+        private set
+
+    /** ★ 3.26.169：服务自杀重建后由调用方复位（新服务实例接着盯）。 */
+    fun resetStuckRebuildCount() { stuckRebuildCount = 0 }
+
     fun stuckPhaseMs(): Long {
         if (!enabled) return 0L
         if (isYielding()) return 0L
@@ -1771,9 +1779,15 @@ object BleDirectSession {
         val stuck = stuckPhaseMs()
         if (stuck <= 0L || stuck < minMs) return ""
         val p = phase
+        /* ★★★ 3.26.169（QL-20260107-004 实证的治本方向）：真动手才计数 ——
+           同一轮卡死里每多一次「强制重建」，就多一分「服务实例级状态污染」的证据
+           （diag 实锤：同进程销毁重建客户端 1451 次救不回来，服务 onDestroy/onCreate
+           一轮就好）。进 LIVE 时清零（[setPhase]）；连续 [SELFDESTRUCT_AFTER_REBUILDS]
+           次仍卡死 → 心跳处触发服务自杀重建。 */
+        stuckRebuildCount++
         AppLog.add(
             "[直连] ⏱ 绝对超时兜底：phase=$p 已持续 ${stuck / 1000}s ≥ ${minMs / 1000}s" +
-                "（息屏/冻结期间三道 Handler 看门狗没跑到）→ 强制销毁重建干净客户端"
+                "（息屏/冻结期间三道 Handler 看门狗没跑到）→ 强制销毁重建干净客户端（第 $stuckRebuildCount 次）"
         )
         closeGatt()
         /* 显式落到 WAIT_RETRY：closeGatt 不动 phase，若停在 CONNECTING，
@@ -1960,7 +1974,7 @@ object BleDirectSession {
         lastDropAt = 0L
         waitSinceAt = 0L
         hangLogged = false
-        try { com.qinl.car.pub.MicroSwitchGate.reset() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.MicroSwitchGate.reset() } catch (swE: Throwable) { AppLog.swallow("ble.sess:1969", swE) }
     }
 
     /**
@@ -2445,7 +2459,7 @@ object BleDirectSession {
         pendingOpen = null          // ★ 3.21.52：延迟建连队列一并作废（removeCallbacksAndMessages 已撤，这里清标记）
         zeroStreak = 0
         zeroSleepLogged = false
-        try { authSession?.cancel() } catch (_: Throwable) {}
+        try { authSession?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sess:2454", swE) }
         authSession = null
         authRxSink = null
         closeGatt()
@@ -2604,7 +2618,7 @@ object BleDirectSession {
             /* ★★★ 3.26.39：同 [sendCommandNoWait] —— 等回执版锁车帧**写成功**也翻解锁方向
                （sendCommand 用于手动按钮等需要回执的场景）。 */
             if (wroteSync && (cmdCode and 0xFF) == 0x07) {
-                try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockSent() } catch (_: Throwable) {}
+                try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockSent() } catch (swE: Throwable) { AppLog.swallow("ble.sess:2613", swE) }
             }
             // ★★★ 3.16.84（用户：「只要把蓝牙锁车控制到3秒内就行」）：
             //   回执等待上限改为调用方传入（联动链按 3 秒总预算分配），默认仍是 8 秒。
@@ -2787,7 +2801,7 @@ object BleDirectSession {
                ⇒ 下次微动 = 解锁方向。挂在这里（写帧成功即算发出）= 所有蓝牙锁车
                （微动直锁 / 联动链 / 手动按钮 / 卡片）都覆盖，与发送来源无关。 */
             if ((cmdCode and 0xFF) == 0x07) {
-                try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockSent() } catch (_: Throwable) {}
+                try { com.qinl.car.pub.MicroRemoteGate.onLegacyLockSent() } catch (swE: Throwable) { AppLog.swallow("ble.sess:2796", swE) }
             }
             // ★★★ 3.21.48：写成功之后挂一个**后台**观察窗（不阻塞、不改返回、不动首发时序）。
             //   正常路径：这里只是起一个协程，`delay(gapMs)` 照旧 ⇒ 调用方耗时零变化。
@@ -3071,7 +3085,7 @@ object BleDirectSession {
                 "[直连] 蓝牙${cn}自学习：0x%02x 写出后无回执，且动作前车况未达成 → 记一次「车机未受理」"
                     .format(cmd)
             )
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.sess:3080", swE) }
     }
 
     /**
@@ -3110,7 +3124,7 @@ object BleDirectSession {
                 "[直连] 蓝牙${cn}自学习：车机回执拒绝（结果=$resultCode）→ 记一次「车机不受理 0x%02x」"
                     .format(cmd)
             )
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.sess:3119", swE) }
     }
 
     /**
@@ -3679,7 +3693,7 @@ object BleDirectSession {
         //   等于这条路径白改。断开是我们自己发起的，自愈窗口就从这一刻算。
         reuseSinceAt = now
         reuseWaitLogged = false
-        try { g.disconnect() } catch (_: Throwable) {}
+        try { g.disconnect() } catch (swE: Throwable) { AppLog.swallow("ble.sess:3688", swE) }
     }
 
     /**
@@ -3790,8 +3804,8 @@ object BleDirectSession {
         //   → 再重建 → 无限自掐。这是主动连接模式下最容易踩的一颗雷。
         hangTask?.let { handler.removeCallbacks(it) }
         hangTask = null
-        try { g?.disconnect() } catch (_: Throwable) {}
-        try { g?.close() } catch (_: Throwable) {}
+        try { g?.disconnect() } catch (swE: Throwable) { AppLog.swallow("ble.sess:3799", swE) }
+        try { g?.close() } catch (swE: Throwable) { AppLog.swallow("ble.sess:3800", swE) }
         /* ★★★ 3.21.52：记下真正 close 的时刻。
          * `close()` 是**同步返回**的，但 HCI 层撤销 LE_Create_Connection 不是 ——
          * 紧接着发 connectGatt 会撞上"槽位还没释放/控制器仍忙"，表现正是
@@ -3818,6 +3832,8 @@ object BleDirectSession {
         // ★ 3.26.81：绝对超时兜底的计时起点（见 [stuckPhaseMs]）。
         phaseSinceAt = System.currentTimeMillis()
         if (p == Phase.LIVE) {
+            // ★ 3.26.169：真正恢复（进 LIVE）= 卡死自愈计数归零（见 [forceRebuildIfStuck]）。
+            stuckRebuildCount = 0
             handler.removeCallbacks(reconnectFire)
             // ★ 3.20.85（③）：走通了 ⇒ 看门狗拆除、跨连接「连上未认证」计数归零
             //（这条连接用事实证明链路是好的，重建循环到此为止，退避回正常节奏）。
@@ -3885,7 +3901,7 @@ object BleDirectSession {
         try {
             g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
             AppLog.add("[直连] ↓ 已认证 → 连接优先级降回 BALANCED")
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.sess:3896", swE) }
     }
 
     /** ★★★ 3.26.38：HIGH→BALANCED 的延迟降级定时器（[dropPriorityToBalancedDelayed] 专用）。 */
@@ -4223,7 +4239,7 @@ object BleDirectSession {
                         val gg = gatt ?: return@Runnable
                         if (phase == Phase.DISCOVERING) {
                             AppLog.add("[直连] ⏱ 连上 1.2s 服务发现无回调 → nudge 重发 discoverServices（免费）")
-                            try { gg.discoverServices() } catch (_: Throwable) {}
+                            try { gg.discoverServices() } catch (swE: Throwable) { AppLog.swallow("ble.sess:4234", swE) }
                         }
                     }
                     discoveryNudgeTask = nudge
@@ -4291,7 +4307,7 @@ object BleDirectSession {
                             rssiBeforeDrop = lastRssiBeforeDrop,
                             selfClosed = selfClosed,
                         )
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:4302", swE) }
                     // ★★★ 3.20.46（用户 2026-10-29「按你的思路改，不能影响主连接通道」）——
                     //   **断开后不再销毁 GATT 对象，改为保留给 autoConnect 托管自愈。**
                     //
@@ -4327,23 +4343,31 @@ object BleDirectSession {
                     //   ★ 3.20.23：主动关闭不算失败 —— 否则"我们自己掐一次"会被记成一次连接失败，
                     //   退避阶梯被自己的重连动作顶到 3s/10s/30s（历史上就是这么把自己封死的）。
                     if (!wasLive && !selfClosed) reconnectFail++
-                    /* ★★★ 3.26.140（QL-20261206-005 诊断包：status=147 连刷 40 次、全程「无广播·盲连」，
-                       用户只看到「靠近蓝牙无信号，无法连接」，还在设置里找阈值）：
-                       **连续建连失败 + 长时间没收到本车广播 = 手机射频层面收不到车机广播**，
-                       和阈值 / 信号强弱完全是两回事（旧日志还把哨兵值打成 `断开前RSSI=100`，
-                       看起来"信号很强"，实际一次读数都没拿到）。
-                       这里给一条能直接照着做的结论，免得用户和工单继续往阈值上猜。 */
+                    /* ★★★ 3.26.140 初版；★ 3.26.143 改写（QL-20261206-005 复核）。
+                       ⚠ 初版把「连续建连失败 + 长时间没收到本车广播」直接断言成
+                         「手机侧收不到车机蓝牙广播」，并建议「断开小电瓶负极」——
+                         这条推断站不住，也已撤回：
+                         · 3.16.70 / 3.23.98 起，直连 LIVE 时扫描是**停的**，息屏后台稀疏档
+                           常年零投递（3.24.05 现场 27 分钟 0 帧）。`lastCarSeenAt` 旧，
+                           首先说明的是「**我们没有在扫 / 系统把回调掐了**」，
+                           不是「车机没发广播」；
+                         · 车机与蓝牙钥匙模块是两套独立硬件（2026-11 定案），
+                           任何「重新给模块上电 / 断小电瓶」的说法都是没做过的动作，
+                           不能写进日志让用户去试。
+                       现在只陈述**可观测事实**（失败次数、本进程多久没扫到本车广播），
+                       给三条不要动硬件的处置；不归因、不下结论。 */
                     if (!wasLive && !selfClosed && reconnectFail >= 6) {
-                        val seenAgo = if (lastCarSeenAt > 0L) now0 - lastCarSeenAt else Long.MAX_VALUE
-                        if (seenAgo > 120_000L && now0 - noCarWarnAt > 180_000L) {
+                        val seenAgo = if (lastCarSeenAt > 0L) now0 - lastCarSeenAt else -1L
+                        if ((seenAgo < 0L || seenAgo > 120_000L) && now0 - noCarWarnAt > 180_000L) {
                             noCarWarnAt = now0
                             AppLog.add(
-                                "[直连] ⚠ 连续 ${reconnectFail} 次建连未成功，且" +
-                                    (if (seenAgo == Long.MAX_VALUE) "从未收到过本车广播"
-                                     else "已 ${seenAgo / 1000}s 没收到本车广播") +
-                                    " —— 手机侧收不到车机蓝牙广播（不是阈值问题，也不是信号强弱问题）。" +
-                                    "先关开一次手机蓝牙；仍不行请让车机蓝牙钥匙模块重新上电" +
-                                    "（锁车休眠 10 分钟以上，或断开小电瓶负极 1 分钟再接通）"
+                                "[直连] ⚠ 连续 ${reconnectFail} 次建连未成功；本进程" +
+                                    (if (seenAgo < 0L) "还没有扫到过本车广播"
+                                     else "已有 ${seenAgo / 1000}s 没扫到本车广播") +
+                                    "（直连活着时扫描是停的，稀疏档在息屏下也可能零投递，" +
+                                    "所以这条只说明「这次没连上」，不能据此判定车机模块）。" +
+                                    "如果此刻手机就在车旁：① 关开一次手机蓝牙；② 把 App 从后台划掉重开；" +
+                                    "③ 走到车门 1 米内再试一次"
                             )
                         }
                     }
@@ -4813,7 +4837,7 @@ object BleDirectSession {
                         if (CredentialManager.get("ble.everAuthOk", "").isEmpty()) {
                             CredentialManager.put("ble.everAuthOk", "1")
                         }
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:4832", swE) }
                     reauthStreak = 0   // ★ 3.20.33：重认证成功了，连败计数清零
                     authSameLinkStreak = 0   // ★ 3.21.30：同连接重跑额度随这次成功一起复原
                     authHoldRounds = 0       // ★ 3.22.12：静默保持轮数一并清零
@@ -4826,7 +4850,7 @@ object BleDirectSession {
                     if (!authUsesNewKey) {
                         try {
                             CredentialManager.put(CredentialManager.BLE_UID_GOOD_IDX, legacyUidIdx.toString())
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("ble.sess:4845", swE) }
                         AppLog.add("[直连] ✓ 记住这个 uid 档位 → 下次直接用它（第 ${legacyUidIdx + 1} 个候选）")
                     }
                     // ★★★ 3.20.64（用户 2026-10-30）：**这里不再归 1**。
@@ -4844,7 +4868,7 @@ object BleDirectSession {
                             CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "")
                             AppLog.add("[直连] ✓ 认证已通过 → 清除「补填车主手机号」待办")
                         }
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:4863", swE) }
                     AppLog.add("[直连] ✓✓ 认证通过（$detail）→ 进入 LIVE：保持连接、复用连接控车、蓝牙取车况")
 
                     // ★ 官方在认证前一律关掉「已存在连接就重建」的分支；我们这里连接已建立，
@@ -4909,7 +4933,7 @@ object BleDirectSession {
                             val nowNp = System.currentTimeMillis()
                             if (nowNp - lastOwnerPhonePromptAt > 10 * 60_000L) {
                                 lastOwnerPhonePromptAt = nowNp
-                                try { CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "1") } catch (_: Throwable) {}
+                                try { CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "1") } catch (swE: Throwable) { AppLog.swallow("ble.sess:4928", swE) }
                                 val msg = "车机拒绝了当前手机号（code=40）：这个账号多半是**授权账号**，" +
                                     "车机只认车主本人的手机号。请填一次车主（主账户）手机号。"
                                 val shown = try {
@@ -5017,7 +5041,7 @@ object BleDirectSession {
             val dd = authDeferred
             if (dd != null && !dd.isCompleted && enabled) {
                 AppLog.add("[直连] ✗ 认证超时 ${sessionTimeoutMs}ms → 断开重连")
-                try { sess.cancel() } catch (_: Throwable) {}
+                try { sess.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sess:5036", swE) }
                 if (!dd.isCompleted) dd.complete(false)
                 if (authFailStreak < 12) authFailStreak++
                 setPhase(Phase.WAIT_RETRY)
@@ -5079,7 +5103,7 @@ object BleDirectSession {
         val sink = authRxSink
         if (sink != null) {
             for (p in payloads) {
-                try { sink(p) } catch (_: Throwable) {}
+                try { sink(p) } catch (swE: Throwable) { AppLog.swallow("ble.sess:5098", swE) }
             }
             return
         }
@@ -5130,11 +5154,25 @@ object BleDirectSession {
                这就是「车况实时反馈」——档位 / 启动熄火 / 微动 全在帧里，
                不用再问 0x3D（问 4 次 0 回应）也不用拉云端（快照会冻结 428s）。
                这一版只解析 + 记账，**不参与任何判据**（微动 / 解锁 / 通道闸门一律不动）。 */
+            /* ★★★ 3.26.151：**单条订阅通道被用户关掉 ⇒ 该类型帧整帧丢弃。**
+               语义 = 这条通道从未存在：不解析、不进车况门控、不喂微动；
+               下游依赖它的字段会因新鲜度过期而变成「判不出」，不会拿旧值继续判定。 */
+            if ((rawType == 0x23 || rawType == 0x28 || rawType == 0x32 || rawType == 0x36) &&
+                !subTypeOn(rawType)
+            ) {
+                if (subOffLogged.add(rawType)) {
+                    AppLog.add(
+                        "[状态订阅] 0x%02X 已被用户关闭 → 该类型帧整帧丢弃（不解析、不参与任何判定）"
+                            .format(rawType)
+                    )
+                }
+                continue
+            }
             /* ★ 3.26.20：0x36（V3）/ 0x27（车身状态）与 0x23/0x28 走同一个解析入口 ——
                它们是微动位在本车剩下的两条候选路。
                ★ 3.26.22：0x32（锁态/车窗）也进来 —— 之前它落进 `else -> 忽略`。 */
             if (rawType == 0x23 || rawType == 0x28 || rawType == 0x36 || rawType == 0x27 || rawType == 0x32) {
-                try { onAutoStateFrame(rawType, pl) } catch (_: Throwable) {}
+                try { onAutoStateFrame(rawType, pl) } catch (swE: Throwable) { AppLog.swallow("ble.sess:5167", swE) }
             }
             if (rawType == 0x27 || rawType == 0x28 || rawType == 0x36 || rawType == 0x37 || rawType == 0x32) {
                 /* ★★★ 3.25.08：官方 9.18.1 报告 §1.5B —— 非域控 `0x28` 是「一字段一字节」，
@@ -5473,7 +5511,7 @@ object BleDirectSession {
                 handler.postDelayed({
                     if (enabled && gatt != null && phase == Phase.AUTHING) {
                         authStarted.set(false)
-                        try { authSession?.cancel() } catch (_: Throwable) {}
+                        try { authSession?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sess:5506", swE) }
                         startAuth()
                         armLiveWatchdog()
                     }
@@ -5492,7 +5530,7 @@ object BleDirectSession {
                 "不销毁 GATT、不走重连退避）"
         )
         authStarted.set(false)
-        try { authSession?.cancel() } catch (_: Throwable) {}
+        try { authSession?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sess:5525", swE) }
         handler.post {
             if (enabled && gatt != null) {
                 startAuth()
@@ -5532,7 +5570,7 @@ object BleDirectSession {
         AppLog.add("[直连] ⟳ 同连接重新认证（第 $reauthStreak 次，原因：$why）")
         // 放掉认证闸门 —— 否则 startAuth 的 compareAndSet 直接 return，看着"重认证了"其实什么都没发
         authStarted.set(false)
-        try { authSession?.cancel() } catch (_: Throwable) {}
+        try { authSession?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sess:5565", swE) }
         // ⚠ 本条调用栈来自 notify 回调线程：挂到 handler 上再跑认证，别在 BLE 回调里走长流程
         handler.post {
             // 只判"还该不该跑"：phase 这时仍是 LIVE（作废只废密钥、不废链路），
@@ -5582,11 +5620,11 @@ object BleDirectSession {
         /* ★★★ 3.23.53：车内/车外状态机。**两种来源都喂** ——
            查询应答报的也是真实门位，对「主驾门关→开→关」的翻转判定和「静止 6 小时」的
            计时同样有效；只喂 Notify 会让"车静置时一帧事件都不推"的会话永远没有事件计时。 */
-        try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (swE: Throwable) { AppLog.swallow("ble.sess:5615", swE) }
         // ★★★ 3.20.92 起这里做微动判定；★★★ 3.24.91 起**微动判定已删除**
         //   （用户「微动 0x3d 删 没用了」）—— 现在只更新锁位记忆，两条来源一视同仁。
         val vehRaw = if (pl.size > 13) pl[13].toInt() and 0xFF else -1
-        try { com.qinl.car.pub.MicroSwitchGate.noteCondition(st, now, vehRaw) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.MicroSwitchGate.noteCondition(st, now, vehRaw) } catch (swE: Throwable) { AppLog.swallow("ble.sess:5619", swE) }
         /* ★★★ 3.25.05（用户 2026-11-22「进入遥控通道后 是返回车辆的启动状态了呀。
            这个直接能作为判决的呀」）：
            逐帧复核后的准确口径：**0x3D 不是遥控通道的回执，也不保证会来。**
@@ -5594,7 +5632,7 @@ object BleDirectSession {
              · 14:51:08 同样的 0x10 补点亮 ⇒ 之后 44 分钟一条都没有；
              · PLATE_0028 全程 0 帧。
            ⇒ 这里只做「有则用」：推来了就能提前退通道，不推就靠现拉云端 + 断链退避兜底。 */
-        try { com.qinl.car.pub.MicroRemoteGate.onCarCondition(st, now) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.MicroRemoteGate.onCarCondition(st, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:5627", swE) }
         // ★★★ 3.20.91（用户 2026-11-03「在车边按一下微动，车机就发一帧 0x3D，车本身不动」）：
         //   弄清「微动/后备箱按钮」到底有没有专属位，只能看**原始 payload 的帧间差异**：
         //     · 与上帧**逐字节完全一致** ⇒ 车机只是被触发重发，帧里没有按钮身份 ⇒ 只能靠
@@ -5654,7 +5692,7 @@ object BleDirectSession {
                         st.doorWindowPercentRightRear.toInt() and 0xFF,
                     ),
                 )
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.sess:5687", swE) }
         }
         // ★★★ 3.16.89（用户 2026-10-23「70 几它连接是稳定的，为什么也是失败」）——
         //   **收到车况帧 = 链路此刻确实活着**，phase 必须据此纠正，不能让状态机停在 WAIT_RETRY。
@@ -5675,7 +5713,7 @@ object BleDirectSession {
         lastCarCondition = st
         lastCarConditionAt = now
         // ★ 3.21.81：收到过 0x3D ⇒ 本车是「新车机 / 认码」⇒ 启动熄火自学习永久不参与（用户 2026-11-09 定）
-        try { appCtx?.let { com.qinl.car.pub.wui.BleRuntime.markCond3dSeen(it) } } catch (_: Throwable) {}
+        try { appCtx?.let { com.qinl.car.pub.wui.BleRuntime.markCond3dSeen(it) } } catch (swE: Throwable) { AppLog.swallow("ble.sess:5708", swE) }
         // ★ 映射成与云端同键名的 brief（界面直接能显示，不需要第二套解析）
         latestBriefJson = buildBrief(st)
         // ★★★ 落库：让 CarStateGate 一套判定同时吃云端与蓝牙（不再另起 store）
@@ -5690,7 +5728,7 @@ object BleDirectSession {
         //   落盘 + 桌面卡片 + 媒体卡片由 BleBriefSink 统一做（1.5 秒合并一拍，不多耗电）；
         //   主界面在就顺手推一份，不在就跳过（回前台会自己拉一次）。
         //   ⚠ 必须放在 latestBriefJson / recordBle 之后：它读的就是这两份刚写好的值。
-        try { com.qinl.car.pub.BleBriefSink.onBleCondition(latestBriefJson, now) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.BleBriefSink.onBleCondition(latestBriefJson, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:5723", swE) }
         AppLog.add("[直连] ← 车况（蓝牙）：${st.toChineseSummary()}")
         // ★★★ 3.21.48（用户 2026-11-06「0x3d 也能加入解锁和锁车判据」）：
         //   车况帧是**执行结果**最硬的证据 —— 比 0x24 回执强（回执只代表"受理"，且老钥匙常不回）。
@@ -6107,7 +6145,7 @@ object BleDirectSession {
                     "｜末次 $last｜距上次回调 $gap" +
                     (if (gapMs > 5_000L) "（⚠ RSSI 也停了，空中链路大概率已死）" else "")
             )
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.sess:6140", swE) }
     }
 
     private fun stopPoll() {
@@ -6409,6 +6447,42 @@ object BleDirectSession {
         true
     }
 
+    /**
+     * ★★★ 3.26.151：**单条订阅通道开关**（用户要求「让用户自定义开关订阅」）。
+     *
+     * 为什么要做成逐条：用户现场判断「车况订阅期间车端蓝牙与 NFC 同时不可用、官方 App 云端可用」
+     * 已确认，但**确定不了是哪一条**（0x23 / 0x28 / 0x32 / 0x36 各有各的用途）。
+     * ⇒ 每条一个开关，让用户逐条关、逐条试，用排除法定位。
+     *
+     * 语义是**整条通道不存在**：
+     *  · 发送侧：这一条不下发订阅帧（[sendStateSubFrames] / [scheduleExtraSub]）；
+     *  · 接收侧：车机仍然推来的该类型帧**整帧丢弃**（[onDown] 入口闸门）——
+     *    不进解析、不进车况门控、不喂微动，等价于从未收到；
+     *  · 下游：依赖它的字段因「新鲜度」过期而变成「判不出」，不会拿旧值继续判定
+     *    （见 CarStateGate 的字段级时间戳）。
+     *
+     * 默认全开 ⇒ 行为与 3.26.150 完全一致。
+     */
+    private fun subTypeOn(type: Int): Boolean = try {
+        when (type) {
+            0x23 -> AdvancedConfig.bool("ble.stateSub23")
+            0x28 -> AdvancedConfig.bool("ble.stateSub28")
+            0x32 -> AdvancedConfig.bool("ble.stateSub32")
+            0x36 -> AdvancedConfig.bool("ble.stateSub36")
+            else -> true
+        }
+    } catch (_: Throwable) {
+        true
+    }
+
+    /** 订阅面一行摘要（日志/诊断用）：开着的打 ✓，关掉的打 ✗。 */
+    private fun subFaceText(): String = listOf(0x23, 0x28, 0x32, 0x36).joinToString(" ") {
+        (if (subTypeOn(it)) "✓0x%02X" else "✗0x%02X").format(it)
+    }
+
+    /** 已记过「通道被用户关闭、整帧丢弃」的类型（每次连接清空，避免逐帧刷屏）。 */
+    private val subOffLogged = java.util.Collections.synchronizedSet(HashSet<Int>())
+
     /** 认证进 LIVE 后调用（与 [startCcrPoll] 并列，不替代它）。 */
     private fun startStateSub() {
         stopStateSub()
@@ -6432,6 +6506,7 @@ object BleDirectSession {
         last23StartNe = -1
         last23StartOil = -1
         last23At = 0L
+        subOffLogged.clear()
         if (!stateSubEnabled()) {
             stateSubOffReason = "开关关（ble.stateSubEnable=false）"
             AppLog.add("[状态订阅] 已关闭（$stateSubOffReason）→ 车况只剩云端快照")
@@ -6457,7 +6532,7 @@ object BleDirectSession {
            订阅面收敛为 0x23 + 0x28（0x32/0x36 无 so 老钥匙版帧函数，天然不发）。 */
         if (!authUsesNewKey) {
             AppLog.add(
-                "[状态订阅] 启动：老钥匙链路 → 四通道 0x23 + 0x28 + 0x32 + 0x36（so 密封；" +
+                "[状态订阅] 启动：老钥匙链路 → 订阅面 ${subFaceText()}（so 密封；" +
                     "so 造不出的那条只记「无此帧」，不写空帧），节拍 " + STATE_SUB_AT.joinToString("/") + "ms"
             )
             scheduleStateSub(0)
@@ -6470,7 +6545,7 @@ object BleDirectSession {
             return
         }
         AppLog.add(
-            "[状态订阅] 启动：0x23 主状态 + 0x32 车况帧B + 0x36 辅助状态V3（本会话 dk+carRnd+appRnd **自己密封**），" +
+            "[状态订阅] 启动：DK 链路 → 订阅面 ${subFaceText()}（本会话 dk+carRnd+appRnd **自己密封**），" +
                 "节拍 " + STATE_SUB_AT.joinToString("/") + "ms"
         )
         scheduleStateSub(0)
@@ -6571,21 +6646,26 @@ object BleDirectSession {
             AppLog.add("[状态订阅] 停止续订：$stateSubOffReason")
             return
         }
-        val ok23 = sendOne(0x23)
+        val ok23 = if (subTypeOn(0x23)) sendOne(0x23) else false
         /* ★★★ 3.26.69：**0x32 也进老钥匙**（用户「四个全订」）。老钥匙 so 若有 PWD 版帧函数
            就发；返回空说明这条链路没有该帧（官方同样跳过），只记日志不重试。
            被否只停 0x32 本身（[stateSub32Veto]），不牵连 0x23/0x28/0x36。 */
-        val ok32 = if (stateSub32Veto.isEmpty()) sendOne(0x32) else false
-        val ok28 = if (!authUsesNewKey) sendOne(0x28) else false
+        val ok32 = if (subTypeOn(0x32) && stateSub32Veto.isEmpty()) sendOne(0x32) else false
+        val ok28 = if (subTypeOn(0x28) && !authUsesNewKey) sendOne(0x28) else false
         if (ok23) sent++
         if (ok32) sent++
         if (ok28) sent++
         stateSubSent += sent
+        fun st(type: Int, ok: Boolean): String = when {
+            !subTypeOn(type) -> "已关（用户关闭）"
+            ok -> "已发"
+            else -> "失败（$lastErr）"
+        }
         AppLog.add(
-            "[状态订阅] 第 $stateSubRound/${STATE_SUB_AT.size} 轮（四通道）：" +
-                "0x23=" + (if (ok23) "已发" else "失败（$lastErr）") + " " +
-                "0x32=" + (if (ok32) "已发" else "失败（$lastErr）") + " " +
-                (if (!authUsesNewKey) "0x28=" + (if (ok28) "已发" else "失败（$lastErr）") + " " else "") +
+            "[状态订阅] 第 $stateSubRound/${STATE_SUB_AT.size} 轮（${subFaceText()}）：" +
+                "0x23=" + st(0x23, ok23) + " " +
+                "0x32=" + st(0x32, ok32) + " " +
+                (if (!authUsesNewKey) "0x28=" + st(0x28, ok28) + " " else "") +
                 "｜累计发帧 $stateSubSent" +
                 "｜收到 0x23×$stateRx23 / 0x28×$stateRx28 / 0x32×$stateRx32 / 0x36×$stateRx36"
         )
@@ -6687,7 +6767,7 @@ object BleDirectSession {
                 /* ★ 3.26.69：老钥匙也试一次 0x36（用户「四个全订」）。只在第 1 轮试，
                    so 造不出来就返回空 → 记一行「无此帧」，不写、不重试。 */
                 if (!authUsesNewKey) {
-                    if (stateSubRound <= 1 && stateSubExtraVeto.isEmpty()) {
+                    if (subTypeOn(0x36) && stateSubRound <= 1 && stateSubExtraVeto.isEmpty()) {
                         val r36 = sendSubOne(0x36, 4, "(PWD试订)")
                         AppLog.add(
                             "[状态订阅] 试订 0x36(PWD 老钥匙)=%s｜%s".format(
@@ -6698,7 +6778,7 @@ object BleDirectSession {
                     }
                     return
                 }
-                if (stateSubExtraVeto.isEmpty()) {
+                if (subTypeOn(0x36) && stateSubExtraVeto.isEmpty()) {
                     val r36 = sendSubOne(0x36, 4, "(V3)")
                     AppLog.add(
                         "[状态订阅] 补订 0x36=%s｜%s".format(
@@ -6722,10 +6802,12 @@ object BleDirectSession {
                     ② 只在第 1 轮补订（[stateSub28Sent]）。5 轮订阅各发一遍是多余的，
                        重复订阅反而更容易招来 `2B D8 60`。
                     ③ 老钥匙本来就在 [sendStateSubFrames] 里走 so 订 0x28，这里不再重复。 */
-                if (stateSubRound <= 1 && !stateSub28Sent) {
+                if (subTypeOn(0x28) && stateSubRound <= 1 && !stateSub28Sent) {
                     handler.postDelayed({
                         if (!enabled || phase != Phase.LIVE || stateSubBlocked) return@postDelayed
-                        if (!authUsesNewKey || stateSub28Veto.isNotEmpty() || stateSub28Sent) return@postDelayed
+                        if (!subTypeOn(0x28) || !authUsesNewKey ||
+                            stateSub28Veto.isNotEmpty() || stateSub28Sent
+                        ) return@postDelayed
                         val r28 = sendSubOne(0x28, 4, "(门位)")
                         if (r28.first) stateSub28Sent = true
                         AppLog.add(
@@ -6876,8 +6958,8 @@ object BleDirectSession {
                     AppLog.add("[状态订阅] ✓✓ 订阅生效：车机开始推 0x23 主状态帧（第 1 条）→ 车况实时源已通")
                 }
                 AppLog.add("[状态订阅] ← 0x23 主状态：$last23Text｜${hex(pl)}")
-                try { CarStateGate.recordAutoStates(type, st, null, now) } catch (_: Throwable) {}
-                try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (_: Throwable) {}
+                try { CarStateGate.recordAutoStates(type, st, null, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:6953", swE) }
+                try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (swE: Throwable) { AppLog.swallow("ble.sess:6954", swE) }
                 /* ★★★ 3.26.23（用户 2026-11-24「熄火状态打开主驾驶车门，没有判车外」）：
                    **车内外判据进正式链路** —— 之前只写在测试页里，测试页不开就等于没有。
                    取原始字节（so 的 mCarDoorState 语义没验证过，不敢用）：
@@ -6890,14 +6972,14 @@ object BleDirectSession {
                             pl[6].toInt() and 0xFF,
                             now
                         )
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:6967", swE) }
                     /* ★ 3.26.64：**门位图进锁车门控** —— 以前 i4 只喂车内外/拉门上电，
                        锁车布防读不到，蓝牙门态再新鲜也只能干等云端。 */
                     try {
                         CarStateGate.noteDoorsBle(pl[4].toInt() and 0xFF, "0x23", now)
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:6972", swE) }
                     /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）—— 0x23 也照喂。 */
-                    try { CarStateGate.noteTrunkBle(0x23, pl, now) } catch (_: Throwable) {}
+                    try { CarStateGate.noteTrunkBle(0x23, pl, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:6974", swE) }
                     /* ★ 3.26.27（用户「D 和 R 挡不能再激活遥控通道」）：
                        行驶推断只吃 i1（电源挡位）+ i5（允许遥控行驶）两个原始字节 ——
                        协议标定口径，本车两个诊断包都吻合（见 CarStateGate）。 */
@@ -6907,7 +6989,7 @@ object BleDirectSession {
                             if (pl.size > 5) pl[5].toInt() and 0xFF else 0xFF,
                             now
                         )
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:6984", swE) }
                     /* ★ 3.26.29：启动态也进车况记忆（0x23 1~2Hz 连推，不等云端/0x3D）。 */
                     try {
                         CarStateGate.recordPower23(
@@ -6927,12 +7009,12 @@ object BleDirectSession {
                                 try {
                                     com.qinl.car.pub.BleBriefSink.onBleCondition(
                                         "{\"engine_on\":$on}", now)
-                                } catch (_: Throwable) {}
+                                } catch (swE: Throwable) { AppLog.swallow("ble.sess:7004", swE) }
                             }
                         }
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:7007", swE) }
                     /* ★ 3.26.32：电源挡位（i1）作为启动判据第一源。 */
-                    try { CarStateGate.recordPowerSrc23(pl[1].toInt() and 0xFF, now) } catch (_: Throwable) {}
+                    try { CarStateGate.recordPowerSrc23(pl[1].toInt() and 0xFF, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7009", swE) }
                     /* ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了，全部改成蓝牙实时车况判据」）：
                        **拉门上电的蓝牙门沿改吃 0x23** —— 原判据挂在 0x3D（onCondition），
                        订阅时代 DK 基本不推 0x3D ⇒ 蓝牙判据整条死掉，布防永远是白等。
@@ -6945,7 +7027,7 @@ object BleDirectSession {
                             pl[1].toInt() and 0xFF,
                             now
                         )
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.sess:7022", swE) }
                     /* ★ 3.26.24：熄火判据的原料（只给 subTestTurnLeft 用）。 */
                     if (pl.size >= 4) {
                         last23StartNe = pl[2].toInt() and 0xFF
@@ -6961,7 +7043,7 @@ object BleDirectSession {
                     val notReady23 = (st.mNewEnergyAutoStartState.toInt() and 0xFF) == 0xFF ||
                         (st.mOilAutoStartState.toInt() and 0xFF) == 0xFF
                     com.qinl.car.pub.MicroRemoteGate.onFrame28(notReady23, now)
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.sess:7038", swE) }
             }
             0x28 -> {
                 /* ★ 3.26.22 曾退订、3.26.36（老钥匙）/ 3.26.64（DK 补订）已恢复 ——
@@ -6984,18 +7066,18 @@ object BleDirectSession {
                     AppLog.add("[状态订阅] ✓✓ 订阅生效：车机开始推 0x28 辅助状态A（第 1 条）→ 车况实时源已通")
                 }
                 AppLog.add("[状态订阅] ← 0x28 辅助状态A：$last28Text")
-                try { CarStateGate.recordAutoStates(type, null, st, now) } catch (_: Throwable) {}
+                try { CarStateGate.recordAutoStates(type, null, st, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7061", swE) }
                 /* ★ 3.26.64：0x28 的 mCarDoorState 就是车门位图（历史包 门=00 全关 /
                    门=01 主驾开 / 门=3F 未就绪）—— 以前只打日志，没进车况。 */
-                try { CarStateGate.noteDoorsBle(st.mCarDoorState.toInt() and 0xFF, "0x28", now) } catch (_: Throwable) {}
+                try { CarStateGate.noteDoorsBle(st.mCarDoorState.toInt() and 0xFF, "0x28", now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7064", swE) }
                 /* ★★★ 3.26.15 方案 1：0x28 从「未就绪」跳到真实值 = 车被碰醒。
                    实测沉睡态：新能源启动=255 档位态=FF；苏醒态：0 / 01。 */
                 try {
                     val notReady = (st.mNewEnergyAutoStartState.toInt() and 0xFF) == 0xFF ||
                         (st.mGearState.toInt() and 0xFF) == 0xFF
                     com.qinl.car.pub.MicroRemoteGate.onFrame28(notReady, now)
-                } catch (_: Throwable) {}
-                try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.sess:7071", swE) }
+                try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7072", swE) }
             }
             0x36 -> {
                 /* ★★★ 3.26.22（官方 9.18.1 报告 §1.5A）：**0x36 是位域打包，不是一字节一字段。**
@@ -7030,7 +7112,7 @@ object BleDirectSession {
                     ))
                 }
                 if (ok) {
-                    try { CarStateGate.recordAutoStates(type, null, st, now) } catch (_: Throwable) {}
+                    try { CarStateGate.recordAutoStates(type, null, st, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7107", swE) }
                     /* ★★★ 3.26.37（用户 2026-11-24 诊断包「微动误触发·锁车之后自动解锁」）：
                        **0x36 的微动字节彻底退出微动判定 —— 它是垃圾，不是微动位。**
                        实证（本包 14:34:32~40）：0x36 的 mSmallSwitchState（so 的 NT 解析在
@@ -7045,13 +7127,13 @@ object BleDirectSession {
                 }
                 /* ★ 3.26.27：档位以 0x36 p[2] bit0-3 为准（协议位域 + 标定枚举 1P/2R/3N/4D）。 */
                 if (pl.size > 2) {
-                    try { CarStateGate.recordGear(pl[2].toInt() and 0x0F, "0x36 p[2]", now) } catch (_: Throwable) {}
+                    try { CarStateGate.recordGear(pl[2].toInt() and 0x0F, "0x36 p[2]", now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7122", swE) }
                 }
                 /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）。 */
-                try { CarStateGate.noteTrunkBle(0x36, pl, now) } catch (_: Throwable) {}
+                try { CarStateGate.noteTrunkBle(0x36, pl, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7125", swE) }
                 /* ★ 3.26.32：电源挡位 p[1] 低 3 位（0=OFF 1=ACC 2=ON 3=START）→ 启动判据第二源。 */
                 if (pl.size > 1) {
-                    try { CarStateGate.recordPowerSrc36(pl[1].toInt() and 0x07, now) } catch (_: Throwable) {}
+                    try { CarStateGate.recordPowerSrc36(pl[1].toInt() and 0x07, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7128", swE) }
                 }
             }
             0x32 -> {
@@ -7076,12 +7158,12 @@ object BleDirectSession {
                 /* ★ 3.26.27：0x32 p[10] 也是档位（同一套 1P/2R/3N/4D 编码，实测两包吻合）。
                    0x36 才是权威位域，这里只做补位 + 交叉校验（见 CarStateGate.recordGear）。 */
                 if (pl.size > 10) {
-                    try { CarStateGate.recordGear(pl[10].toInt() and 0xFF, "0x32 p[10]", now) } catch (_: Throwable) {}
+                    try { CarStateGate.recordGear(pl[10].toInt() and 0xFF, "0x32 p[10]", now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7153", swE) }
                 }
                 /* ★ 3.26.32：电源挡位 p[4] 低 3 位 → 启动判据第三源。
                    实测 `_083319`：上电 p[4]=0x0B(3)、熄火 p[4]=0x01(1)。 */
                 if (pl.size > 4) {
-                    try { CarStateGate.recordPowerSrc32(pl[4].toInt() and 0x07, now) } catch (_: Throwable) {}
+                    try { CarStateGate.recordPowerSrc32(pl[4].toInt() and 0x07, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7158", swE) }
                 }
                 if (stateRx32 == 1) {
                     AppLog.add("[状态订阅] ✓✓ 车机开始推 0x32 车况帧B（第 1 条）len=${pl.size} ${hex(pl)}")
@@ -7091,12 +7173,22 @@ object BleDirectSession {
                     last32Hex = key32
                     AppLog.add("[状态订阅] ← 0x32 变化：$last32Text｜$key32")
                 }
-                try { CarStateGate.recordLock(lock, now) } catch (_: Throwable) {}
+                try { CarStateGate.recordLock(lock, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7168", swE) }
                 /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）。 */
-                try { CarStateGate.noteTrunkBle(0x32, pl, now) } catch (_: Throwable) {}
+                try { CarStateGate.noteTrunkBle(0x32, pl, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7170", swE) }
                 /* ★ 3.26.29：锁态直接进车况记忆（0x32 是 1~2Hz 实时帧，比 0x3D/云端快）。 */
                 if (lockedNow != null) {
-                    try { CarStateGate.onLockFrame(lockedNow, now) } catch (_: Throwable) {}
+                    /* ★ 3.26.152：锁态跳变「已上锁 → 已解锁」= 车刚被解开。
+                       App 自己发的解锁会先 arm（[com.qinl.car.pub.CarActionRunner] 与
+                       WebBridge / 自动解锁三处），由 [DoorStartWatcher.onExternalUnlock]
+                       里的 5 秒自解锁时间戳排除重复；剩下的就是 NFC 卡 / 实体钥匙 ——
+                       这正是 12-02 工单里「NFC 解锁后拉门不动作」缺的那条入口。 */
+                    val justUnlocked = try { CarStateGate.onLockFrame(lockedNow, now) } catch (_: Throwable) { false }
+                    if (justUnlocked) {
+                        appCtx?.let { c ->
+                            try { com.qinl.car.pub.DoorStartWatcher.onExternalUnlock(c) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7181", swE) }
+                        }
+                    }
                     /* ★★★ 3.26.51（用户「DK 现在拿不到 0x3D 了」）：锁位**翻转**时推卡片 ——
                        原来 BleBriefSink.onBleCondition 只在 0x3D 到达那一刻触发，
                        订阅时代 0x3D 不推 ⇒ 锁车/解锁后卡片要等前端轮询（息屏时更慢）。
@@ -7107,7 +7199,7 @@ object BleDirectSession {
                         try {
                             com.qinl.car.pub.BleBriefSink.onBleCondition(
                                 "{\"locked\":$lockedNow}", now)
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("ble.sess:7194", swE) }
                     }
                 }
             }

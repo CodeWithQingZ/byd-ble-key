@@ -847,6 +847,13 @@ class MainActivity : AppCompatActivity() {
         //   回前台 = 用户就在手机边 ⇒ 8 秒无帧就立刻重建，不等 90 秒看门狗 / 5 分钟低频档。
         try { com.qinl.car.pub.InCarProbe.onAppForeground("回到前台") } catch (_: Throwable) {}
 
+        /* ★★★ 3.26.154（用户 2026-12-07「自动签到功能没有自己签到」）：
+           自动签到以前只挂在蓝牙服务心跳上（服务 onStartCommand，每 60s 一拍）——
+           用户没做后台保活、或把「后台采集总开关」关了，服务根本起不来，
+           心跳一拍都没有，那一天就永远不会签到；打开 App 也补不上。
+           这里加一条**不依赖服务**的前台入口：回到前台就查一次（今天已签/退避中都会自己跳过）。 */
+        try { com.qinl.car.pub.sign.SignInClient.onForeground(this) } catch (_: Throwable) {}
+
         bridge?.attachBleLog()
         web.postDelayed({
             // ★★★ 3.14.155：回到前台顺手查一次更新（内部 24 小时节流 —— 开关 App 再勤也不会

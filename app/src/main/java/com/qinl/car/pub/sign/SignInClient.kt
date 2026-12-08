@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -47,6 +48,10 @@ object SignInClient {
     // ★ 3.26.134：下次允许自动签到的时间（落盘 —— 以前只有内存变量，
     //   服务重建/进程回收就归零 → 日志里 12:13:12/22/28 每 10 秒重试一次，白打云端）。
     private const val K_NEXT = "next_at"
+    // ★★★ 3.26.154：本地账目 —— 最近 60 天每天一条（同一天只留最后一次），
+    //   解决「用户不知道哪天签了、为什么没签」：服务没跑的日子在账目里就是空的。
+    private const val K_LEDGER = "ledger"
+    private const val LEDGER_KEEP = 60
 
     private const val RETRY_GAP_MS = 10 * 60_000L
     /** 账户令牌被拒（E_SESSION）→ 半小时内不再自动试，避免刷屏与无谓请求。 */
@@ -83,6 +88,10 @@ object SignInClient {
         put("gain", p.getInt(K_GAIN, -1).takeIf { it >= 0 }?.toString() ?: "")
         put("at", p.getLong(K_AT, 0L).takeIf { it > 0L }?.toString() ?: "")
         put("loggedIn", if (hasAnyCred(ctx)) "1" else "0")
+        val nx = p.getLong(K_NEXT, 0L)
+        put("next", if (nx > System.currentTimeMillis())
+            SimpleDateFormat("HH:mm", Locale.US).format(Date(nx)) else "")
+        put("ledger", ledgerOf(ctx, 7))
     }
 
     private fun hasAnyCred(ctx: Context): Boolean = try {
@@ -112,9 +121,23 @@ object SignInClient {
     }
 
     /**
+     * ★★★ 3.26.154：App 回到前台时补签一次。
+     *
+     * 之前「每日自动签到」只挂在服务心跳上（BleScanService.onStartCommand）——
+     * 用户没做后台保活、或者把「后台采集总开关」关了，服务根本起不来，心跳一拍都没有，
+     * 自动签到就永远不发生；打开 App 也只是把服务拉起来（还可能被总开关拒掉），
+     * 补不上那一天。这里给一条**不依赖服务**的前台入口：只要 App 被打开就查一次。
+     *
+     * 与心跳共用同一套闸门（今天已签 / 凭据不可用 / 重试退避 / 并发），所以重复调用是安全的。
+     */
+    fun onForeground(ctx: Context) {
+        tick(ctx, "前台打开")
+    }
+
+    /**
      * 心跳调用：每天一次。只做本地判断，不联网就不耗电。
      */
-    fun tick(ctx: Context) {
+    fun tick(ctx: Context, trigger: String = "心跳") {
         try {
             if (!autoOn(ctx)) return
             if (sp(ctx).getString(K_DATE, "") == today()) return
@@ -129,7 +152,7 @@ object SignInClient {
             val app = ctx.applicationContext
             scope.launch {
                 try {
-                    doSign(app, manual = false)
+                    doSign(app, manual = false, trigger = trigger)
                 } catch (t: Throwable) {
                     AppLog.add("[签到] 自动签到异常：" + (t.message ?: t.javaClass.simpleName))
                 } finally {
@@ -140,15 +163,64 @@ object SignInClient {
         }
     }
 
-    // ───────────────────────── 实际请求 ─────────────────────────
+    // ───────────────────────── 本地账目 ─────────────────────────
 
-    private suspend fun doSign(ctx: Context, manual: Boolean): JSONObject {
+    /** 按天记一条（同一天只留最后一次），最多 60 天。成功与失败都记。 */
+    private fun ledgerPut(
+        ctx: Context, ok: Boolean, dup: Boolean, gain: Int, pts: Long,
+        trigger: String, msg: String,
+    ) {
+        try {
+            val p = sp(ctx)
+            val old = runCatching { JSONArray(p.getString(K_LEDGER, "[]") ?: "[]") }
+                .getOrElse { JSONArray() }
+            val day = today()
+            val out = JSONArray()
+            out.put(JSONObject().apply {
+                put("d", day)
+                put("at", System.currentTimeMillis())
+                put("ok", if (ok) 1 else 0)
+                put("dup", if (dup) 1 else 0)
+                put("gain", gain)
+                put("pts", pts)
+                put("src", trigger)
+                put("msg", msg.take(80))
+            })
+            for (i in 0 until old.length()) {
+                val o = old.optJSONObject(i) ?: continue
+                if (o.optString("d") != day) out.put(o)
+            }
+            val keep = JSONArray()
+            for (i in 0 until minOf(out.length(), LEDGER_KEEP)) keep.put(out.get(i))
+            p.edit().putString(K_LEDGER, keep.toString()).apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 界面 / 诊断用：最近 [days] 天账目（新的在前）。 */
+    fun ledgerOf(ctx: Context, days: Int = 7): JSONArray {
+        val out = JSONArray()
+        try {
+            val old = JSONArray(sp(ctx).getString(K_LEDGER, "[]") ?: "[]")
+            for (i in 0 until minOf(old.length(), days)) {
+                old.optJSONObject(i)?.let { out.put(it) }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    // ───────────────────────── 实际请求 ─────────────────────────
+    private suspend fun doSign(
+        ctx: Context, manual: Boolean,
+        trigger: String = if (manual) "手动" else "心跳",
+    ): JSONObject {
         var pair = credOf(ctx)
             ?: return JSONObject().put("ok", false).put("msg", "还没有可用的登录凭据：请先登录比亚迪账户")
         var (cred, src) = pair
         vault(ctx) ?: return JSONObject().put("ok", false).put("msg", "签到资源缺失（seal.dat）")
 
-        AppLog.add("[签到] 发起${if (manual) "手动" else "自动"}签到（$src，vin=${maskVin(cred.vin)}）")
+        AppLog.add("[签到] 发起${if (manual) "手动" else "自动"}签到（触发=$trigger，凭据=$src，vin=${maskVin(cred.vin)}）")
         dumpCred(cred, src)
         var r = send(ctx, cred)
         var retried = false
@@ -221,6 +293,7 @@ object SignInClient {
             AppLog.add("[签到] 未成功：$msg")
             val p = sp(ctx)
             p.edit().putBoolean(K_OK, false).putString(K_MSG, msg).putLong(K_AT, System.currentTimeMillis()).apply()
+            ledgerPut(ctx, ok = false, dup = false, gain = 0, pts = -1L, trigger = trigger, msg = msg)
             if ("E_SESSION" == r.code) {
                 p.edit().putLong(K_NEXT, System.currentTimeMillis() + SESSION_BACKOFF_MS).apply()
             }
@@ -242,6 +315,8 @@ object SignInClient {
         }
         val avail = if (pts?.ok == true) pts.available else -1L
         if (avail >= 0L) p.edit().putInt(K_POINTS, avail.toInt()).apply()
+        ledgerPut(ctx, ok = true, dup = r.duplicate, gain = r.integral, pts = avail,
+            trigger = trigger, msg = if (r.duplicate) "今天已签过" else "签到成功")
 
         AppLog.add("[签到] 成功：${if (r.duplicate) "重复签到" else "+" + r.integral + " 积分"}" +
             (if (avail >= 0L) "，可用 $avail" else ""))

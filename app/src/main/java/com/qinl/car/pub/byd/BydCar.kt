@@ -1,4 +1,5 @@
 package com.qinl.car.pub.byd
+import com.qinl.car.pub.AppLog
 
 import com.qinl.car.pub.AdvancedConfig
 
@@ -45,6 +46,17 @@ internal object BydCar {
         //   其他成熟实现也把 `CLOSETRUNK` 当一等动作（BydCommands.CLOSE_TRUNK，蓝牙帧 24=0x18）。
         //   ⇒ 之前的"云端无此指令"是**我方动作表漏收**，不是云端限制。现已补上。
         "trunk_close" to ("CLOSETRUNK" to null),
+        /* ★★★ 3.26.146：**前备箱**（FRONTHATCH / CLOSEFRONTHATCH）。
+           名字不是编的 —— 3.24.51 从官方 dex 对表拿到（`FRONTHATCH` 命中、
+           当时猜的 `OPENFRUNK` 0 次命中）。官方 App 同族能力组叫
+           `POWER_FRUNK_CONTROLS_WITH_CONFIRMATION`，说明"前备箱"在官方是一等动作。
+           ⚠ 3.24.53 用这两个词在实车试过没成功，11-20 整块删掉了；
+             但那次**没有区分"词不对"和"这台车没有前备箱"**（车况 forehold 恒 0）。
+             现在恢复了车况位解析（BydLocal.frunk_open），失败会明确落在"车没这个功能"上，
+             不再是黑盒。close 还带一个候选链（见 CMD_ALT）—— CLOSEFRONTHATCH 是 9.18.1
+             才有的新词，老云端不认时退回 FRONTHATCH 由车机自己判方向。 */
+        "frunk_open" to ("FRONTHATCH" to null),
+        "frunk_close" to ("CLOSEFRONTHATCH" to null),
         "booking_air" to ("BOOKINGAIR" to null),
         "BOOKINGAIR" to ("BOOKINGAIR" to null),
         // ★★★ 3.21.83：座椅加热 / 座椅通风 / 方向盘加热（`VENTILATIONHEATING`）。
@@ -55,6 +67,24 @@ internal object BydCar {
     /** 只有这些码才算「这版接口/参数不被接受」→ 值得换下一套接口再试（预约充电 v3 → v1）。
      *  其余（如 3=PIN 错、780=没填 PIN、283=要熄火）换接口也没用，直接抛。 */
     private val RETRYABLE_CODES = setOf("", "2", "226", "230", "240", "242")
+
+    /**
+     * ★★★ 3.26.146：**命令词候选链** —— 只给「同一个动作在云端有多个可能的 commandType」用。
+     *
+     * 现在只有一条：`frunk_close`。官方 9.18.1 才有 `CLOSEFRONTHATCH`，老云端可能不认
+     * （回 226/230/242 = 没这个枚举）；退回 `FRONTHATCH` 让车机按当前状态自己判方向
+     * （**我方推测、未经验证**：前备箱可能一个词开合两用 —— 没有实车证据，
+     *   只是"没有第二个词可选"时的退路；它可能把「关」变成「再开一次」，故必须在日志里
+     *   记 `alt_used`，回执也按实际发出去的词查，失败要如实报，不能当成关成功）。
+     *   ⚠ 副作用已知：真走到退路且车确实执行了 FRONTHATCH，这次「关」实际是「开」。
+     *     卡片会按回执如实刷新（云端车况 forehold=1），不会假装关上。
+     *
+     * ⚠ 只在 [RETRYABLE_CODES] 时换词 —— PIN 错 / 没填 PIN / 车端明确拒绝时换词重发
+     *   只是把同一个错动作再发一遍，还会多扣一次配额。
+     */
+    private val CMD_ALT: Map<String, List<String>> = mapOf(
+        "frunk_close" to listOf("CLOSEFRONTHATCH", "FRONTHATCH"),
+    )
 
     /**
      */
@@ -147,6 +177,29 @@ internal object BydCar {
     /** 校验成功后登记（照官方 `PIN_OK_CACHE[...] = now`）。 */
     private fun markPinVerified(vin: String, pwdHash: String) {
         PIN_OK_CACHE[pinCacheKey(vin, pwdHash)] = System.currentTimeMillis()
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ★★★ 3.26.142（工单 QL-20261206-007）：240「该端点需要车主认证」记忆
+    // ══════════════════════════════════════════════════════════════════════
+    //
+    // 授权账号（非车主）在这台车上 `verifyControlPassword` 恒回 240 —— 端点级权限问题，
+    // 与 PIN 真假无关（同一 PIN 27 秒前登录探测回 code=0，控车链路 240 → idt=2 → code=3）。
+    // 既然 240 不阻断控车（见 [sendCommand] 的 `bypassed_240`），再送验一次只会：
+    //   ① 白打一次请求；② 被云端计入当日 PIN 配额（diag-20261206-181420：还有3次→2次）。
+    // ⇒ 记住这个 vin「verify 恒 240」，TTL 与免密缓存同值（10 分钟）。
+    //   ⚠ 只在 **idt=0 与 idt=2 都 240** 时登记（见 catch 分支），不是一遇 240 就记。
+    //   ⚠ 账号变了 / PIN 变了都不影响：key 只有 vin，但真正的判定仍在 remoteControl，
+    //     就算误跳过一次送验，错的 PIN 也会在那一步被云端拒掉并如实提示。
+    private val PIN_240_VIN = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun pin240Recently(vin: String): Boolean {
+        val at = PIN_240_VIN[vin] ?: return false
+        return System.currentTimeMillis() - at < PIN_TTL_MS
+    }
+
+    private fun markPin240(vin: String) {
+        PIN_240_VIN[vin] = System.currentTimeMillis()
     }
 
     // ── 控车「执行确认」轮询参数（官方 `poll_remote_control` 的本地对应物）───
@@ -413,7 +466,20 @@ internal object BydCar {
             "lrSeatVentilationState" to (o.lrVent ?: 0).coerceIn(0, 3),
             "rrSeatHeatState" to (o.rrHeat ?: 0).coerceIn(0, 3),
             "rrSeatVentilationState" to (o.rrVent ?: 0).coerceIn(0, 3),
-            "steeringWheelHeatState" to (o.swHeat ?: 3).coerceIn(0, 3),
+            /* ★★★ 3.26.145：**第三排四路以前整块漏发**。
+               协议字段表里有 `lrThreeRowSeatHeatState / lrThreeRowSeatVentilationState /
+               rrThreeRowSeatHeatState / rrThreeRowSeatVentilationState` 四个键
+               （BydLocal 的字段清单和另一份实车实现都在用），而"整包下发"要求的正是
+               **所有座位字段一次带全**。我们只发了二排 4 个，三排 4 个缺失 ——
+               与官方/实车实现相比就是残包。这台车虽没有三排 UI，也必须补 0（不参与）。 */
+            "lrThreeRowSeatHeatState" to 0,
+            "lrThreeRowSeatVentilationState" to 0,
+            "rrThreeRowSeatHeatState" to 0,
+            "rrThreeRowSeatVentilationState" to 0,
+            /* ★ 3.26.145：方向盘默认 3（关）→ 0（不参与）。
+               3 是"去把它关掉"：任何只指定主驾座椅的调用方（SeatOptions.swHeat 留空）
+               都会顺手把方向盘加热关掉 —— 3.24.54 在备车链路里绕过了，但通用入口没绕。 */
+            "steeringWheelHeatState" to (o.swHeat ?: 0).coerceIn(0, 3),
             "remoteMode" to 1,
         )
         val ct = o.chairType?.trim()
@@ -530,12 +596,38 @@ internal object BydCar {
     suspend fun verifyPin(
         http: BydHttp, config: BydConfig, session: BydSession, vin: String, pwd: String,
         nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
-    ): Any? = BydCloud.postTokenJson(
-        http, config, session, BydCloud.EP_VERIFY_PIN,
-        buildVerifyPinInner(config, vin, pwd, nowMs, randomHex), nowMs, nowMs,
-        // ★ 3.14.185：验 PIN 属**控车链路** → 按官方口径（有 vin → 0），不吃身份档记忆。
-        controlPath = true,
-    )
+    ): Any? {
+        val r = try {
+            BydCloud.postTokenJson(
+                http, config, session, BydCloud.EP_VERIFY_PIN,
+                buildVerifyPinInner(config, vin, pwd, nowMs, randomHex), nowMs, nowMs,
+                // ★ 3.14.185：验 PIN 属**控车链路** → 按官方口径（有 vin → 0），不吃身份档记忆。
+                controlPath = true,
+            )
+        } catch (e: BydException) {
+            /* ★ 3.26.143（QL-20261206-007 复核补口）：登录流程的这次「探测」也会撞 240。
+               原来只有 `sendCommand` 的 catch 会 `markPin240`，于是：
+               登录探测撞 240（内部已完成 240→idt2 的重发，云端已计一次配额）
+               → 抛错 → 下次控车**再送验一次** → 又计一次配额。
+               ⇒ 探测路径同样登记：这个 vin 的 verifyControlPassword 对本账号恒 240。
+               只登记 240 这一档；3/15/16 是 PIN 真错，不登记（否则会把错误 PIN 的结论固化）。 */
+            if (e.code == "240") {
+                markPin240(vin)
+                com.qinl.car.pub.AppLog.add(
+                    "PIN 探测：verifyControlPassword 回 240（该端点要求车主认证）" +
+                        "→ 记住本车 10 分钟，期间控车不再重复送验、不再消耗配额"
+                )
+            }
+            throw e
+        }
+        /* ★ 3.26.142（QL-20261206-007）：验过一次成功就登记免密缓存。
+           原先只有 [sendCommand] 内部那条路径会 `markPinVerified`，
+           登录流程里的这次「探测」验完就算数不算账 ⇒ 登录后第一次控车必然再验一次
+           （多打一次请求，还可能被云端计入配额）。官方语义正是「验过一次成功 ⇒
+           10 分钟内不再验」，这里补齐。 */
+        markPinVerified(vin, pwd)
+        return r
+    }
 
     /**
      * ★ 3.14.101：PIN 校验的 **224 单次退避重试**。
@@ -967,7 +1059,7 @@ internal object BydCar {
                         "${it.key}=${it.value ?: "null"}"
                     }
                 )
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("car.state:1062", swE) }
         }
 
         // ── 1) 校验控车 PIN（★★★ 3.14.182 改法 A+B）────────────────────
@@ -986,6 +1078,14 @@ internal object BydCar {
             out["verify"] = "cached"
             com.qinl.car.pub.AppLog.add(
                 "控车：PIN 10 分钟内已校验通过（免密缓存）→ 跳过重复校验，不消耗剩余尝试次数"
+            )
+        } else if (pin240Recently(vin)) {
+            /* ★ 3.26.142：这个 vin 10 分钟内已确认「verifyControlPassword 对本账号恒 240」
+               → 直接跳过送验，既不误报密码错，也不再白扣一次配额。 */
+            out["verify"] = "bypassed_240_cached"
+            com.qinl.car.pub.AppLog.add(
+                "控车：10 分钟前已确认本账号的 verifyControlPassword 回 240（端点要求车主认证）" +
+                    "→ 跳过送验、不消耗配额；PIN 交由 remoteControl 判定"
             )
         } else {
             // ★ 3.14.101：撞上 224（网络繁忙）时退避 1 秒重试一次 —— 只在这一步，
@@ -1030,6 +1130,7 @@ internal object BydCar {
                 //     **idt=0 与 idt=2 两条身份都被云端拒了**，240 是真实结论、不是"试得不够"。
                 if (e.code != "240") throw e
                 out["verify"] = "bypassed_240"
+                markPin240(vin)
                 com.qinl.car.pub.AppLog.add(
                     "控车：verifyControlPassword 在 idt=0 与 idt=2 下**都**回 240（该功能需要车主认证）" +
                         " → 不阻断，仍用真 PIN 的 md5 下发，由云端在 remoteControl 时判定"
@@ -1074,9 +1175,34 @@ internal object BydCar {
         }
 
         // 4) 下发（受理）
-        val serialSent = serialProvider()
+        var serialSent = serialProvider()
+        var usedType = commandType
         out["result"] = if (name == "off") {
             powerOff(http, config, session, vin, pwd, serialSent, nowMs, randomHex)
+        } else if (CMD_ALT[name] != null) {
+            /* ★ 3.26.146：候选词链（现只有 frunk_close）。换词时**换新 serial** ——
+               云端按 requestSerial 做幂等，沿用同一个号会把第二词当成重复请求丢掉。 */
+            var lastErr: BydException? = null
+            var accepted: Map<String, Any?>? = null
+            for (t in CMD_ALT[name]!!) {
+                val s = if (lastErr == null) serialSent else serialProvider().also { serialSent = it }
+                try {
+                    accepted = send(http, config, session, vin, pwd, t, functionNo, params, s, nowMs, randomHex)
+                    usedType = t
+                    out["alt_used"] = t
+                    com.qinl.car.pub.AppLog.add("控车候选词：$name → $t 受理成功")
+                    break
+                } catch (e: BydException) {
+                    lastErr = e
+                    if (e.code !in RETRYABLE_CODES) throw e
+                    com.qinl.car.pub.AppLog.add(
+                        "控车候选词：$t 被云端拒绝（code=${e.code} ${e.endpoint}）→ 换下一个候选词"
+                    )
+                }
+            }
+            accepted ?: throw (
+                lastErr ?: BydException("unknown_cmd", "", "前备箱指令下发失败（所有候选词均未受理）")
+                )
         } else {
             try {
                 send(http, config, session, vin, pwd, commandType, functionNo, params,
@@ -1108,7 +1234,8 @@ internal object BydCar {
         //    （3.14.92 的病）。
         out["ack"] = pollControlResult(
             http, config, session, vin,
-            commandType = if (name == "off") "REMOTEPOWER" else commandType,
+            // ★ 3.26.146：候选词链换过词时，回执要按**实际发出去的那个词**查（usedType）。
+            commandType = if (name == "off") "REMOTEPOWER" else usedType,
             serial = serialSent,
             sleep = sleep,
         )
@@ -1346,6 +1473,26 @@ internal object BydCar {
         inner["requestType"] = 0
         val decoded = BydCloud.postTokenJson(
             http, config, session, BydCloud.EP_ENERGY_CONSUMPTION, inner, nowMs, nowMs
+        )
+        return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
+    }
+
+    /**
+     * 云端车辆定位 —— `/vehicleInfo/gps/locationRequestService`（见 [BydCloud.EP_GPS_LOCATION]）。
+     *
+     * ★ 3.26.158（用户 2026-12-07「先把云端位置正常显示」）：pybyd_china 中国分支实证
+     *   （单请求、data 嵌套 latitude/longitude/speed/direction/gpsTimeStamp）。
+     *   字段名以云端原文为准，调用侧把原始键名打进运行日志，便于核对/纠偏。
+     *   失败原样上抛：车库无卫星（code 6051）是**暂态**，调用方如实显示、不落盘停用。
+     */
+    suspend fun fetchGps(
+        http: BydHttp, config: BydConfig, session: BydSession, vin: String,
+        nowMs: Long = System.currentTimeMillis(),
+        randomHex: String = BydCloud.randomHex(),
+    ): Map<String, Any?> {
+        val inner = BydCloud.buildCnInnerBase(config, nowMs, vin = vin, randomHex = randomHex)
+        val decoded = BydCloud.postTokenJson(
+            http, config, session, BydCloud.EP_GPS_LOCATION, inner, nowMs, nowMs
         )
         return if (decoded is Map<*, *>) decoded as Map<String, Any?> else emptyMap()
     }

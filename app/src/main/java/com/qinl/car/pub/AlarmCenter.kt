@@ -109,7 +109,7 @@ object AlarmCenter {
 
            ⇒ 现在 `lock_blocked` **无条件自己播**（仍受全局静音约束、仍走 60s 去重）；
              没选自定义音效就播系统默认铃声（见 [playLockAlarmSound] 的兜底）。 */
-        if (!quiet && needsOwnSound(key)) playLockAlarmSound(ctx)
+        if (!quiet && needsOwnSound(ctx, key)) playLockAlarmSound(ctx)
         pushToUi(ctx)
     }
 
@@ -130,7 +130,8 @@ object AlarmCenter {
      * ⚠ 为什么**不包括** [alarmKeyLockFailed]：那条路上 `ActionFeedback.autoResult(false)`
      *   已经播过失败音，再加一声就是双响（用户投诉过的老问题）。
      */
-    private fun needsOwnSound(key: String): Boolean = key == alarmKeyLockBlocked
+    private fun needsOwnSound(ctx: Context, key: String): Boolean =
+        key == alarmKeyLockBlocked && lockAlarmSoundEnabled(ctx)
 
     /** 3.26.03：系统默认铃声兜底（用户没选自定义音效时用）。 */
     @Volatile private var sysRingtone: android.media.Ringtone? = null
@@ -145,9 +146,20 @@ object AlarmCenter {
             id.substring(com.qinl.car.pub.ActionFeedback.BUILTIN_PREFIX.length) else ""
     } catch (_: Throwable) { "" }
 
-    /** 锁车报警自定义铃声开关（AdvancedConfig.notify.lockAlarmSoundEnable）。 */
+    /**
+     * 锁车「没锁好」报警是否出声（AdvancedConfig.notify.lockAlarmSoundEnable）。
+     *
+     * ★★★ 3.26.150（2026-12-07 用户实报「报警铃声开关失效」）：
+     *   3.26.03 为了修「后备箱没关一声不响」，把这个开关降级成**只管音源**——
+     *   关着也播系统默认铃声。结果开关形同虚设：用户关掉它，报警照样响。
+     *
+     *   现在语义改回「**关 = 完全不响**」，默认值同步改成 1：
+     *     · 开（默认）⇒ 一定有声音：选过自定义音效播自定义，没选播系统默认铃声；
+     *     · 关        ⇒ 完全不出声：通知走静音渠道（照弹、照振动）、首页警示条照亮。
+     *   既保住 3.26.03 的「该响的时候一定响」，又让「想静音」真的能静下来。
+     */
     private fun lockAlarmSoundEnabled(ctx: Context): Boolean =
-        try { com.qinl.car.pub.AdvancedConfig.bool("notify.lockAlarmSoundEnable") } catch (_: Throwable) { false }
+        try { com.qinl.car.pub.AdvancedConfig.bool("notify.lockAlarmSoundEnable") } catch (_: Throwable) { true }
 
     /** 自定义音效文件（与 WebBridge.pickSound("lock_alarm") 落盘路径完全一致：filesDir/btn_custom_sound__lock_alarm）。 */
     private fun lockAlarmSoundFile(ctx: Context): java.io.File =
@@ -393,7 +405,10 @@ object AlarmCenter {
             /* ★★★ 3.26.03：判据从「开了自定义铃声且选过音效」改成「这条报警由 App 自己出声」——
                没选音效时 App 播的是系统铃声兜底（见 [playSystemRingtoneFallback]），
                所以通知**必须**静音，否则又是一声系统提示音 + 一声 App 铃声的双响。 */
-            val customLock = needsOwnSound(a.key) && globalSoundOn(ctx)
+            val customLock = needsOwnSound(ctx, a.key) && globalSoundOn(ctx)
+            /* ★★★ 3.26.150：用户把这条报警关掉了 ⇒ 通知也必须走静音渠道。
+               否则 App 不播铃了，通知渠道自己还会响一声系统提示音，开关还是无效。 */
+            val alarmOffByUser = a.key == alarmKeyLockBlocked && !lockAlarmSoundEnabled(ctx)
             // ★ 3.24.76：振动选择编进渠道 id（见 CHANNEL_ID_NOVIB 注释）——
             //   不再为了改振动去删建同名渠道，否则每切一次振动就把锁屏可见性弄丢一次。
             val wantVib = try {
@@ -402,6 +417,7 @@ object AlarmCenter {
             val chId = when {
                 customLock -> CHANNEL_MUTE_ID
                 muted -> CHANNEL_MUTE_ID
+                alarmOffByUser -> CHANNEL_MUTE_ID
                 wantVib -> CHANNEL_ID
                 else -> CHANNEL_ID_NOVIB
             }

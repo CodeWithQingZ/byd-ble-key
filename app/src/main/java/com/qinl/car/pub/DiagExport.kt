@@ -304,6 +304,14 @@ object DiagExport {
             sb.append(logSectionsText(logText))
         }
         sb.appendLine()
+        // ── 吞异常统计（2026-12-08 可观测化）────────────────────────────
+        // 以前这些异常是彻底丢掉的，日志里一个字都不留；这里把账本单独摊开，
+        // 便于红蓝对抗时直接看"哪一处最会吞"，不用再去猜。
+        sb.appendLine("════════════════════════════════════════════════════════════")
+        sb.appendLine(" 四点五、被就地吞掉的异常统计（本轮运行 · 站点 + 异常类 · 累计次数）")
+        sb.appendLine("════════════════════════════════════════════════════════════")
+        sb.appendLine(runCatching { AppLog.swallowStats(15) }.getOrDefault("（统计读取失败）"))
+        sb.appendLine()
         sb.appendLine("════════════════════════════════════════════════════════════")
         sb.appendLine(" 五、运行日志 · 完整流水（按时间正序，越靠后越新）")
         sb.appendLine("════════════════════════════════════════════════════════════")
@@ -361,7 +369,10 @@ object DiagExport {
         runCatching {
             runCatching { item("微动闸门", com.qinl.car.pub.MicroRemoteGate.stateLine()) }
             item("云端通道", if (com.qinl.car.pub.cloud.CloudRoute.ready())
-                "可用（有账号或扫码会话）" else "不可用（无账号且无扫码会话）")
+                "可用（${com.qinl.car.pub.cloud.CloudRoute.label()}）" else
+                if (com.qinl.car.pub.cloud.CloudRoute.hasAccount() || com.qinl.car.pub.cloud.CloudRoute.hasWatch())
+                    "已判定失效（3.26.169 收口：不再跳云端，请重新登录）"
+                else "不可用（无账号且无扫码会话）")
         }
         /* ★ 3.26.141+（对齐官方 NetworkErrorInfo）：后台自动刷新上次结果/失败原因——
            上次"卡片时间停旧值"的诊断包看不出为什么没刷，现在这里直接给结论。 */
@@ -553,6 +564,76 @@ object DiagExport {
             "开 = 判定“人走近了”就自动发解锁。关掉后波形照画、只显示不控车（排查时建议关掉，避免它真的动车）。")
         row("离开自动锁车", onOff(autoFar),
             "开 = 判定“人走远了”就自动熄火/关窗/锁车（按下面的联动步骤）。关掉后不会自动锁。")
+        /* ★ 3.26.152：拉门上电两个开关不在 AdvancedConfig 表里（存 BleRuntime 自己的 prefs），
+           以前诊断包**看不到**它们 —— 排查「拉门不上电」时第一步就无法确认开关状态。
+           现在连同指令与判据来源一起导出。 */
+        run {
+            val ds = runCatching { com.qinl.car.pub.wui.BleRuntime.doorStart(ctx) }.getOrDefault(false)
+            val us = runCatching { com.qinl.car.pub.wui.BleRuntime.unlockStart(ctx) }.getOrDefault(false)
+            val dCmd = runCatching {
+                com.qinl.car.pub.wui.BleRuntime.doorStartCmdCn(
+                    com.qinl.car.pub.wui.BleRuntime.doorStartCmd(ctx))
+            }.getOrDefault("上电")
+            val dSrc = runCatching {
+                com.qinl.car.pub.wui.BleRuntime.doorStartSourceCn(ctx)
+            }.getOrDefault("蓝牙车况")
+            row("拉门自动上电", "${onOff(ds)}（指令=$dCmd｜判据=$dSrc）",
+                "开 = App 解锁（界面 / 小部件 / 锁屏卡 / 通知 / 走近自动）或车辆被外部解锁（NFC / 实体钥匙）后" +
+                    " 30 秒内，主驾门「关→开」就发一次" + dCmd + "；一次布防只发一次。" +
+                    "★ 3.26.152 起外部解锁（NFC/钥匙）也布防；但「已上电」或车内外判定=车内时不布防。" +
+                    "外部解锁靠 0x32 锁态帧观察：App 必须连着车机且「订阅 0x32」开着，断链时看不到（只能等 App 自己解锁）。" +
+                    "★ 3.26.155：外部解锁观察到布防时门已开 = 用户已拉门（解锁到看到锁态翻转有 0.5~2s 延迟）→ 直接上电，不再放弃。" +
+                    "★ 3.26.163 下车冷却期（3.26.164 起 15 分钟 → 3 分钟）：熄火沿（电源 ON→OFF）后 3 分钟内一律不布防 —— 行车落锁的车「下车开门解联」也会翻转锁态，" +
+                    "那不是「人回来上车」；冷启动首帧即熄火不记沿，停车几小时后回来上车不受影响。" +
+                    "注：若用户为修 NFC 把 0x32/0x36 关了，外部解锁这条路自然失效（App 内解锁不受影响），属预期取舍。")
+            row("解锁即上电", onOff(us),
+                "与「拉门自动上电」二选一：开 = 解锁指令发出 1.5 秒后直接发一次" + dCmd + "，不等拉门。" +
+                    "切到这一项会自动关掉拉门上电（反之亦然）。")
+        }
+        // ★ 3.26.155：订阅通道四态 —— 「NFC 刷不开 / 靠近不解锁」的排查第一步就是看这四条，
+        //   以前诊断包里没有，只能靠用户口述「我关了哪条」。
+        run {
+            fun sb(k: String) = runCatching { com.qinl.car.pub.AdvancedConfig.bool(k) }.getOrDefault(true)
+            row("车况订阅通道",
+                "0x23=${onOff(sb("ble.stateSub23"))}｜0x28=${onOff(sb("ble.stateSub28"))}｜" +
+                    "0x32=${onOff(sb("ble.stateSub32"))}｜0x36=${onOff(sb("ble.stateSub36"))}",
+                "关掉的那条不再解析、重连后也不再下发。" +
+                    "NFC 刷不开的实测定案 = 关 0x32 与 0x36 即恢复（0x23/0x28 可继续开着）；" +
+                    "代价：外部解锁（NFC/钥匙）的拉门上电观察失效，App 内解锁不受影响。")
+        }
+        // ★★★ 3.26.154：签到 —— 以前诊断包里没有这一段，用户说「自动签到没自己签」只能靠
+        //   日志里那几行 [签到] 猜；现在开关、今日状态、凭据有无、最近 7 天账目、下次重试都在这里。
+        run {
+            val sOn = runCatching { com.qinl.car.pub.sign.SignInClient.autoOn(ctx) }.getOrDefault(true)
+            val snap = runCatching {
+                com.qinl.car.pub.sign.SignInClient.snapshot(ctx)
+            }.getOrElse { JSONObject() }
+            val lg = runCatching {
+                com.qinl.car.pub.sign.SignInClient.ledgerOf(ctx, 7)
+            }.getOrElse { org.json.JSONArray() }
+            val days = StringBuilder()
+            for (i in 0 until lg.length()) {
+                val o = lg.optJSONObject(i) ?: continue
+                if (days.isNotEmpty()) days.append("｜")
+                days.append(o.optString("d")).append(" ")
+                days.append(
+                    if (o.optInt("ok") == 1)
+                        (if (o.optInt("dup") == 1) "已签" else "+" + o.optInt("gain"))
+                    else "未签"
+                )
+            }
+            val atMs = snap.optString("at").toLongOrNull() ?: 0L
+            val atTxt = if (atMs > 0L) SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(atMs)) else "无"
+            val nextTxt = snap.optString("next").ifEmpty { "" }
+            row("每日自动签到",
+                "${onOff(sOn)}（今日=${if (snap.optString("today") == "1") "已签" else "未签"}" +
+                    "｜凭据=${if (snap.optString("loggedIn") == "1") "有" else "无"}）",
+                "开 = 每天第一次打开 App 或服务心跳时自动签一次；今天已签、凭据不可用、或正在退避就跳过。" +
+                    "上次=$atTxt ${snap.optString("msg").ifEmpty { "无" }}" +
+                    (if (nextTxt.isEmpty()) "" else "；下次重试 $nextTxt") +
+                    "。最近 7 天：" + (days.toString().ifEmpty { "无记录" }) +
+                    "。★ 3.26.154 起打开 App 也会补签（以前只靠后台服务心跳，没保活就永远不签）。")
+        }
         // ★★★ 3.16.70：不再有「常连模式」开关（已固定纯直连），导出里如实写连接方式，
         //   免得排查时看到"常连=开/关"还以为能切。
         row("连接方式", "纯直连（固定）",

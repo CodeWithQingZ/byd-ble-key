@@ -184,6 +184,17 @@ object CarStateGate {
     @Volatile
     private var engineOffAt: Long = 0L
 
+    /**
+     * ★ 3.26.163：**电源 ON→OFF 沿时刻**（真实看到的「上一读未熄火 → 本读熄火」翻转）。
+     *   下车冷却期（拉门上电防「下车拉门被上电」）用：刚熄火几分钟内出现的
+     *   0x32 锁态翻转 / 主驾门开沿属于「下车开门解联」，不是「人回来上车」。
+     *   ⚠ 冷启动首帧就是熄火**不记沿**（engineOff 从 null→true 无翻转）——
+     *     停车几小时后打开 App 回来上车的场景不受影响。
+     *   0 = 本会话从未见过真实熄火沿。云端 [record] 与蓝牙 [recordBle] 共用一份。
+     */
+    @Volatile
+    private var engineOffSince: Long = 0L
+
     /** ★ 3.21.18：旧快照日志去重（同一批只打一行，别刷满诊断包）。 */
     private var lastStaleDropLogAt = 0L
 
@@ -364,6 +375,8 @@ object CarStateGate {
             // ★ 3.23.9：同时写「云端来源」那一份，供「0x3D 优先」的熄火判据分级使用。
             if (!o.isNull("engine_on")) {
                 val offNow = !o.optBoolean("engine_on")
+                // ★ 3.26.163：熄火沿（上一读未熄火 → 本读熄火）—— 下车冷却期的时钟起点
+                if (offNow && engineOff == false) engineOffSince = atMs
                 engineOff = offNow
                 engineOffAt = atMs
             }
@@ -404,6 +417,8 @@ object CarStateGate {
             // 独立长记忆：熄火状态（与 record() 同口径，供自学习复核 / lastCondAt 使用）
             val engineOn = stalled?.let { !it }
             if (engineOn != null) {
+                // ★ 3.26.163：熄火沿（上一读未熄火 → 本读熄火）—— 与云端 record 同口径
+                if (!engineOn && engineOff == false) engineOffSince = atMs
                 engineOff = !engineOn
                 engineOffAt = atMs
             }
@@ -479,11 +494,15 @@ object CarStateGate {
         doorBleSrc = ""
         engineOff = null
         engineOffAt = 0L
+        engineOffSince = 0L
         asPowerGear = -1
         asStartNewEnergy = -1
         asStartOil = -1
         asSmallSwitch = -1
         asAt = 0L
+        asGearAt = 0L
+        asStartAt = 0L
+        asSmallAt = 0L
         asCount = 0
         asLastType = 0
         asLockState = -1
@@ -531,6 +550,28 @@ object CarStateGate {
     @Volatile
     private var asAt: Long = 0L
 
+    /**
+     * ★★★ 3.26.151：**字段级时刻** —— 每条订阅可被用户单独关掉，字段必须各自记账。
+     *
+     * 原来只有一个 [asAt]：任何状态帧（0x23 / 0x28 / 0x36）都会把它刷新，
+     * 于是「关掉 0x28、但 0x36 还在推」时，微动字段的旧值会被当成刚更新过的值继续参与判定。
+     * ⇒ 档位 / 启动 / 微动 各记各的时刻，读取只认自己那一刻；
+     *   某条通道被关掉后，对应字段在新鲜窗过后自然变成「判不出」，不会拿旧值顶着。
+     *
+     * · [asGearAt]  —— 0x23 / 0x28 / 0x36 任一带了有效档位就更新（三条都真的有档位）；
+     * · [asStartAt] —— 同上（启动态三条都带）；
+     * · [asSmallAt] —— **只由 0x28 更新**：微动位在本车的权威落点就是 0x28 p[14]
+     *   （见 project 记忆与 3.25.08 实证），0x23/0x36 的同名字段不可信，不能拿来续命。
+     */
+    @Volatile
+    private var asGearAt: Long = 0L
+
+    @Volatile
+    private var asStartAt: Long = 0L
+
+    @Volatile
+    private var asSmallAt: Long = 0L
+
     /** 累计收到多少条状态帧（0x23 + 0x28 合计）。 */
     @Volatile
     private var asCount: Int = 0
@@ -571,10 +612,13 @@ object CarStateGate {
                 return
             }
             /* 0xFF 也是「未上报」的等价写法（so 初始化用 -1，机器上是 0xFF）。 */
-            if (gear in 1..9) asPowerGear = gear
-            if (startNe != 0xFF) asStartNewEnergy = startNe
-            if (startOil != 0xFF) asStartOil = startOil
-            if (micro != 0xFF) asSmallSwitch = micro
+            if (gear in 1..9) { asPowerGear = gear; asGearAt = atMs }
+            if (startNe != 0xFF) { asStartNewEnergy = startNe; asStartAt = atMs }
+            if (startOil != 0xFF) { asStartOil = startOil; asStartAt = atMs }
+            /* ★ 3.26.151：微动位**只认 0x28**（p[14]，见 3.25.08 实证）。
+               0x23 / 0x36 的同名字段不可信，不能拿来给 [asSmallAt] 续命 ——
+               否则用户关掉 0x28 后，微动还会被别的帧刷成「新鲜」。 */
+            if (type == 0x28 && micro != 0xFF) { asSmallSwitch = micro; asSmallAt = atMs }
             asAt = atMs
             asLastType = type
             asCount++
@@ -1192,9 +1236,16 @@ object CarStateGate {
     @Volatile private var lockLiveAt: Long = 0L
     private var lockLiveLogged = false
 
-    /** 0x32 锁态入车况（同时喂锁位长记忆，供磁力手势判方向）。 */
-    fun onLockFrame(locked: Boolean, atMs: Long) {
+    /**
+     * 0x32 锁态入车况（同时喂锁位长记忆，供磁力手势判方向）。
+     *
+     * @return true = 这一帧是「**已上锁 → 已解锁**」的跳变。
+     *   ★ 3.26.152：外部解锁（NFC 卡 / 实体钥匙）不经过 App，
+     *   [com.qinl.car.pub.DoorStartWatcher] 只能靠这个跳变观察「车刚被解开」来布防拉门上电。
+     */
+    fun onLockFrame(locked: Boolean, atMs: Long): Boolean {
         try {
+            val prev = lockLive
             lockLive = locked
             lockLiveAt = atMs
             noteLock(locked, atMs)
@@ -1202,7 +1253,9 @@ object CarStateGate {
                 lockLiveLogged = true
                 AppLog.add("[实时订阅] 0x32 锁态已接入车况（不等 0x3D）：现在=${if (locked) "已上锁" else "已解锁"}")
             }
+            return prev == true && !locked
         } catch (_: Throwable) {
+            return false
         }
     }
 
@@ -1411,15 +1464,17 @@ object CarStateGate {
      * @return 1..9 = 档位；null = 15 秒内没有状态帧 / 帧里没带档位
      */
     fun autoPowerGearFresh(maxAgeMs: Long = FRESH_MS): Int? {
-        if (asAt <= 0L) return null
-        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        if (asGearAt <= 0L) return null
+        if (System.currentTimeMillis() - asGearAt > maxAgeMs) return null
         return if (asPowerGear in 1..9) asPowerGear else null
     }
 
     /** 新鲜微动按下值（默认 15 秒窗）。null = 判不出。 */
     fun autoSmallSwitchFresh(maxAgeMs: Long = FRESH_MS): Int? {
-        if (asAt <= 0L) return null
-        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        /* ★ 3.26.151：只认 0x28 的到达时刻 —— 用户关掉 0x28 后这里必须变成 null，
+           而不是拿上一次的值继续判「微动被按了」。 */
+        if (asSmallAt <= 0L) return null
+        if (System.currentTimeMillis() - asSmallAt > maxAgeMs) return null
         return if (asSmallSwitch >= 0) asSmallSwitch else null
     }
 
@@ -1435,8 +1490,8 @@ object CarStateGate {
      * @return true = 明确未启动；false = 明确已启动；null = 没有新鲜帧 / 字段缺失（判不出）
      */
     fun autoStoppedFresh(maxAgeMs: Long = 5_000L): Boolean? {
-        if (asCount == 0 || asAt <= 0L) return null
-        if (System.currentTimeMillis() - asAt > maxAgeMs) return null
+        if (asCount == 0 || asStartAt <= 0L) return null
+        if (System.currentTimeMillis() - asStartAt > maxAgeMs) return null
         val ne = asStartNewEnergy
         val oil = asStartOil
         if (ne < 0 || oil < 0) return null
@@ -1970,6 +2025,11 @@ object CarStateGate {
                 "lock" -> o.put("locked", true)
                 "trunk_open" -> o.put("trunk_open", true)
                 "trunk_close" -> o.put("trunk_open", false)
+                /* ★ 3.26.147（3.26.146 漏改）：前备箱与后备箱同一套「画目标状态」——
+                   成功后不乐观翻一下，卡片要等云端车况回来（2~3 秒，失败更久）才换图标，
+                   用户会以为没生效再点一次。 */
+                "frunk_open" -> o.put("frunk_open", true)
+                "frunk_close" -> o.put("frunk_open", false)
                 else -> return          // 其余动作（空调/闪灯/启动…）brief 里没有对应键，不动
             }
             record(o.toString(), System.currentTimeMillis())
@@ -2005,6 +2065,13 @@ object CarStateGate {
     fun engineOffBleMemo(): Boolean? = engineOffMemo()
 
     fun engineOffCloudMemo(): Boolean? = engineOffMemo()
+
+    /**
+     * ★ 3.26.163：最近一次**真实熄火沿**（电源 ON→OFF）的时刻；0 = 本会话没见过。
+     *   供拉门上电「下车冷却期」读：刚熄火几分钟内的锁态翻转 / 门开沿属于
+     *   「下车开门解联」，不是「人回来上车」。
+     */
+    fun engineOffSinceAt(): Long = engineOffSince
 
     /**
      * ★ 3.23.5：车况**最后一次真刷新**的时刻（brief 或熄火记忆，取较新的那个）。

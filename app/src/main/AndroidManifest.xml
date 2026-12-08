@@ -118,6 +118,25 @@
          少了任何一处震动都不会有。本次两处一并补上。 -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- ★★★ 3.26.166（用户 2026-12-08「地图上点.用高德导航，它跳转不到高德」）：
+         **Android 11（API 30）起包可见性过滤**：targetSdk 30+ 的 App 调
+         getPackageInfo("com.autonavi.minimap") 时，若包名没在 <queries> 里声明，
+         系统直接回 NameNotFoundException —— 哪怕高德明明装着。
+         ⇒ 3.26.165 的 openMapApp 永远判「未安装」⇒ 永远回退 WebView 弹层 = 「跳转不到高德」根因。
+         声明高德/百度包名 + 两个 URI scheme 的 intent 查询，getPackageInfo 才能真正看到它们。 -->
+    <queries>
+        <package android:name="com.autonavi.minimap" />
+        <package android:name="com.baidu.BaiduMap" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="androidamap" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="baidumap" />
+        </intent>
+    </queries>
+
     <!-- ★★★ 3.14.37 修复（用户报「息屏后解锁/上锁失效 + 蓝牙连接不稳」）：
          BydBleSignClient.executeSignedCommand 里用 PARTIAL_WAKE_LOCK 保证 GATT 会话期间
          CPU 不休眠，但这个权限**从未在 Manifest 里声明**：
@@ -369,12 +388,15 @@
             android:name=".ServiceWatchdogReceiver"
             android:exported="false" />
 
-        <!-- ★★★ 3.26.141+：桌面卡片取数的独立精确闹钟（对齐官方 WIDGET_ALARM_NOTIFY）。
-             15 分钟一拍，直接触发 BriefAutoSync，不依赖 BleScanService 心跳 ——
-             休眠态 + MIUI 保活下服务心跳会整段缺失（诊断包 2121 实证 50 分钟零心跳）。
+        <!-- ★★★ 3.26.141+：桌面卡片后台自动刷新的独立精确闹钟（对齐官方 WIDGET_ALARM_NOTIFY）。
              exported=false：只由本应用 AlarmManager 投递。广播内不联网不起服务。 -->
         <receiver
             android:name=".BriefSyncAlarm"
+            android:exported="false" />
+
+        <!-- ★★★ 定时拉车辆位置（围栏/位置数据源），闹钟由本应用 PendingIntent 投递 ⇒ exported=false。 -->
+        <receiver
+            android:name=".LocationPullReceiver"
             android:exported="false" />
 
         <!-- ★★★ 3.20.68（用户 2026-10-30）：「APP 最耗电的是 CPU 唤醒，能不能在限制的情况下
@@ -389,19 +411,6 @@
              自己创建的 PendingIntent，以本应用身份投递。 -->
         <receiver
             android:name=".BgRecheckReceiver"
-            android:exported="false" />
-
-        <!-- ★★★ 2026-12-02 v1089：位移触发 / 1h 兜底的独立 5min 心跳。
-             闹钟由本应用自己的 PendingIntent 投递（链式自维持）⇒ exported=false。 -->
-        <receiver
-            android:name=".LocationPullReceiver"
-            android:exported="false" />
-
-        <!-- ★★★ 地理围栏 Transition 广播（分级短路链第 2 级）：GMS 在系统层托管围栏，
-             只在 ENTER/EXIT 那一刻以本应用 PendingIntent 投递 ⇒ exported=false。
-             GMS 不可用的设备根本不会注册围栏，这个 receiver 永远收不到广播。 -->
-        <receiver
-            android:name=".GeofenceReceiver"
             android:exported="false" />
 
         <!-- ★★★ 3.21.37（用户 2026-11-06）：「每天早上 6 点、晚上 7 点，定时检查一次服务器更新」。

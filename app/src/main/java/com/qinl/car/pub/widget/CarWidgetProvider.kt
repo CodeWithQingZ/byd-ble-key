@@ -206,6 +206,8 @@ open class CarWidgetProvider : AppWidgetProvider() {
         /** 允许的动作白名单（与车辆页全集一致，云端支持性见 BydCar 命令表） */
         private val CMD_WHITELIST = setOf(
             "unlock", "lock", "trunk_open", "trunk_close", "windows", "flash", "find", "start", "off", "ac_on", "ac_off",
+            // ★ 3.26.146：前备箱（云端 FRONTHATCH / CLOSEFRONTHATCH，蓝牙无对应码 ⇒ 恒走云端）
+            "frunk_open", "frunk_close",
             // ★ 3.26.141+：智能一键锁车的锁车侧 —— 完整联动锁车链（在 doCommand 里单独拦截执行）。
             "lock_chain",
             // ★ 3.23.72：车窗透气（降缝隙）。云端有这条（WatchCloud: air_vent → DOWNWINDOW），
@@ -1109,6 +1111,10 @@ open class CarWidgetProvider : AppWidgetProvider() {
                true = 开着（点它=关），false = 关着（点它=开），null = 没取到（按开处理）。 */
             val trunkOpen = WidgetPreviewForce.trunkOpen
                 ?: if (b == null || b.isNull("trunk_open")) null else b.optBoolean("trunk_open")
+            /* ★ 3.26.146：前备箱 —— 云端实时车况的 `forehold`（DoorOpenState：0关/1开/-1未知）。
+               true = 开着（点它=关），false = 关着（点它=开），null = 没上报（按开处理）。
+               和 trunk_open 完全同一个口径，没有另设"智能"判据。 */
+            val frunkOpen = if (b == null || b.isNull("frunk_open")) null else b.optBoolean("frunk_open")
             /* ★★★ 3.24.13：智能车窗要读车窗状态。
                `windows_known` = 车机真的上报了几扇（0~4），`windows_open_n` = 其中明确"开着"的扇数。
                known 必须 >0 才算数 —— 四窗全 0（未上报）时 open 也是 0，直接当"全关"会误判成关窗方向。
@@ -1213,6 +1219,13 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         if (trunkOpen == true) R.drawable.ic_w_trunk_close else R.drawable.ic_w_trunk,
                         if (trunkOpen == true) "trunk_close" else "trunk_open",
                         busy == "trunk_open" || busy == "trunk_close",
+                    )
+                    /* ★ 3.26.146 前备箱（开 / 关 二合一）—— 与 smart_trunk 同一套「画目标状态」：
+                          开着 → 画关盖图标（点它=关）；关着 / 没上报 → 画开盖图标（点它=开）。 */
+                    WidgetCfg.Kind.SMART_FRUNK -> Triple(
+                        if (frunkOpen == true) R.drawable.ic_w_frunk_close else R.drawable.ic_w_frunk,
+                        if (frunkOpen == true) "frunk_close" else "frunk_open",
+                        busy == "frunk_open" || busy == "frunk_close",
                     )
                     /* ★★★ 3.24.13 智能车窗（关窗 / 透气 二合一）—— 同样「画目标状态」：
                           有窗开着 → 画关窗图标（点它=关窗）
@@ -2903,12 +2916,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
         }
 
         /** Mirror of WebBridge.isEmptyShell：全 0 空壳（云端没上报）不算数据 */
-        private fun isEmptyShell(b: JSONObject): Boolean {
-            val mileage = b.optDouble("mileage", 0.0)
-            val battery = b.optDouble("battery", 0.0)
-            val online = b.optBoolean("online", false)
-            return mileage <= 0.0 && battery <= 0.0 && !online
-        }
+        private fun isEmptyShell(b: JSONObject): Boolean = com.qinl.car.pub.BriefJudge.isEmptyShell(b)
     }
 
     // ── AppWidgetProvider 生命周期 ───────────────────────────────────────

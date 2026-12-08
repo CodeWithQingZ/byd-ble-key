@@ -246,7 +246,7 @@
 
           <div class="hero-metric" id="heroMetric">
 
-            <div class="hm-item">
+            <div class="hm-item" id="hmBatteryItem">
 
               <div class="hm-val"><span id="hmBattery">--</span><em>%</em></div>
 
@@ -254,7 +254,7 @@
 
             </div>
 
-            <div class="hm-item">
+            <div class="hm-item" id="hmEvRangeItem">
 
               <div class="hm-val"><span id="hmEvRange">--</span><em>km</em></div>
 
@@ -317,6 +317,21 @@
 
 
       <!-- 快捷控制 -->
+
+      <!-- ★★★ 3.26.159（用户 2026-12-08「我要的是具体的位置，不是经纬度」）：
+           车辆位置一行卡，挂在「车辆控制」上方 —— 显示**具体地名**（逆地理，非经纬度），
+           点整行弹 App 内置瓦片地图（高德底图，不跳系统浏览器不调网页）。 -->
+      <div class="card" id="gpsHomeCard" style="cursor:pointer;margin-bottom:10px">
+
+        <div class="kv switch-row" style="margin:0">
+
+          <span class="kv-k">车辆位置</span>
+
+          <span class="kv-v" id="gpsHomeAddr">点击查询</span>
+
+        </div>
+
+      </div>
 
       <!-- ★ 2026-09-29（用户：「空调开关 链接蓝牙时候 没有蓝牙标签」）：
 
@@ -851,8 +866,7 @@
         <div class="ble-actions" style="margin-top:10px">
 
           <!-- ★★★ 3.21.83（用户 2026-11-09）：「重新连接这个按钮，在停止采集的时候应该显示
-               属于什么状态停止采集的」—— 按钮右上角挂一枚原因角标（WiFi / 围栏 / 充电 / 蓝牙 / 定时 / 手动）。
-               ★ 2026-12-07：围栏角标补回（geofence 码），141 升级时漏了。 -->
+               属于什么状态停止采集的」—— 按钮右上角挂一枚原因角标（WiFi / 充电 / 蓝牙 / 定时 / 手动）。 -->
           <button class="btn btn-primary" id="btnBleConn"><span id="btnBleConnTxt">启动采集</span><span class="stop-badge" id="btnStopBadge" hidden></span></button>
 
           <button class="btn btn-ghost" id="btnBleDisc">停止采集</button>
@@ -1162,7 +1176,7 @@
                或者开空调，这里去发送启动。」
 
                · 开关默认关（不碰存量用户）；
-               · 开 ⇒ 解锁后 60 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
+               · 开 ⇒ 解锁后 30 秒布防窗内，蓝牙车况帧报「左前门 关→开」就发一次；
                · 指令由用户在这里 2 选 1：上电(0x02) / 开空调(0x03)。
 
                ★★★ 3.20.27（用户 2026-10-27）：「做成选项按钮 启动 上电 开空调 三选一」，
@@ -1244,7 +1258,7 @@
                （一个串号查 60 遍），现在每次查到值都重新向车机取新数据 ⇒ 文案补上这一句。 -->
 
           <div class="hint" id="doorStartHint" data-keep style="display:none">
-            只认 App 内解锁（手动点解锁或走近自动解锁）后拉主驾门；解锁后 60 秒内有效，一次解锁最多发一次；判据用蓝牙就走蓝牙、用云端就走云端。车已上电则不补发。
+            「拉门上电」：App 内解锁（界面 / 小部件 / 锁屏卡 / 通知 / 走近自动）或外部解锁（NFC 卡 / 实体钥匙 / 官方 App，需 App 与车机保持蓝牙连接）后 30 秒内，主驾门「关→开」发一次；已上电或判定在车内不补发。「解锁即上电」：App 自己的解锁发出 1.5 秒后直接发一次（外部解锁不算）。车辆熄火后 3 分钟内不布防（下车冷却期：行车落锁的车开门解联会翻转锁态，防止「下车拉门」被当成上电信号）。
           </div>
 
           </div>
@@ -1424,7 +1438,7 @@
 
             <div class="bgstop-t">锁车报警铃声</div>
 
-            <div class="kv switch-row"><span class="kv-k">锁车没锁好·自定义铃声</span>
+            <div class="kv switch-row"><span class="kv-k">锁车没锁好·报警声</span>
 
               <span class="switch" id="swLockAlarmSound"><i></i></span></div>
 
@@ -1438,7 +1452,7 @@
 
               <button class="btn-mini" id="btnLockAlarmSoundPick">选择音效</button></div>
 
-            <div class="tune-tip">开启后，锁车复核发现「车门没锁好 / 锁车没做完」会播放你挑的这段音效（通知照常弹；是否震动见上方「锁车报警·震动」开关）。点「选择音效」从手机里挑一段音频；再点一次可更换。</div>
+            <div class="tune-tip">开（默认）：锁车复核发现「车门没锁好 / 锁车没做完」会出声 —— 选过铃声就播你挑的那段，没选就播系统默认铃声。关：完全不响，通知和首页提示照常。是否震动见上方开关。</div>
 
           </div>
 
@@ -1557,22 +1571,6 @@
              ·「把信标单独拎出来做一个标签栏 放在抑制标签栏后边」⇒ 信标卡整体搬到 #bleTabBcn；
              ·「把抑制标签最下面的显示取消」⇒ 原「现在」（#bgSigLine）整卡删除 ——
                 抑制状态在示波器顶部「连接」那一格已经写着（stopReason 角标）。 -->
-
-        <!-- ★★★ 2026-12-02：地理围栏卡（从 d1a3eb4 补回）—— 抑制页最下面。
-             车辆位置卡删除；「重新同步车辆位置」按钮并入本卡（拿车机坐标设中心，失败可降级手机）。 -->
-        <div class="card">
-          <div class="sec-inline">地理围栏<span class="chan-tag ble" id="tagGeoLocType" title="当前围栏使用的定位类型">围栏内·GMS</span><span class="chan-tag ghost" id="tagGeoState" style="display:none">未启用</span></div>
-          <div class="kv switch-row" id="rowGeoOn"><span class="kv-k">离车远就停采，回到附近自动恢复</span>
-            <span class="switch" id="swGeoOn"><i></i></span>
-            <span class="qmark" id="qGeoOn">?</span></div>
-          <div class="kv"><span class="kv-k">围栏半径（米）</span><span class="kv-v"><input class="tune-input" type="number" id="kvGeoRadius" min="50" max="10000" step="50" value="200"><span class="qmark" id="qGeoRadius">?</span></span></div>
-          <div class="kv" id="rowLocDist" title="点击重新计算手机到车机的直线距离"><span class="kv-k">与车的距离</span><span class="kv-v" id="kvLocDist">--</span></div>
-          <div class="kv"><span class="kv-k">上报 · 周期</span><span class="kv-v" id="kvLocMeta">--</span></div>
-          <div class="btn-row" style="margin-top:10px">
-            <button class="btn btn-primary" id="btnGeoSyncCar">重新同步车辆位置</button>
-          </div>
-          <div class="hint" id="geoHint">离车超过半径即暂停 BLE 采集（省电）：连着停采 WiFi 时不查围栏；围栏拦住就不采集。</div>
-        </div>
 
       </div>
 
@@ -1852,6 +1850,10 @@
 
             <input id="cfPass" type="password" placeholder="比亚迪 App 登录密码" autocomplete="off">
 
+            <!-- ★ 3.26.157（工单 QL-20261207-006）：保存后想单独删掉密码/控制码，此前没有入口
+                 （空提交保留原值是防误清定案）。✕ = 显式删除库里那一项，不动账号和会话。 -->
+            <i class="pin-eye pin-x" id="cfPassClear" title="删除已保存的密码">✕</i>
+
             <i class="pin-eye" id="cfPassEye" title="显示 / 隐藏">👁</i>
 
           </div>
@@ -1863,6 +1865,8 @@
           <div class="pinbox">
 
             <input id="cfPin" type="password" placeholder="6 位远程控制 PIN" autocomplete="off">
+
+            <i class="pin-eye pin-x" id="cfPinClear" title="删除已保存的控制 PIN">✕</i>
 
             <i class="pin-eye" id="cfPinEye" title="显示 / 隐藏">👁</i>
 
@@ -1931,11 +1935,58 @@
 
         <div class="kv"><span class="kv-k">今日签到</span><span class="kv-v" id="signToday">--</span></div>
 
+        <!-- ★★★ 3.26.154：本地账目 —— 最近 7 天签没签、加了几个积分，一眼能看出来。
+             以前只有「今天签没签」一个状态，服务没跑的日子根本查不到。 -->
+        <div class="hint" id="signLedger">最近签到：--</div>
+
         <div class="kv switch-row"><span class="kv-k">每日自动签到</span><span class="switch" id="swSignAuto"><i></i></span></div>
 
-        <div class="hint" id="signHint">登录账户后，每天第一次心跳自动签到一次；也可以手动点「立即签到」。</div>
+        <div class="hint" id="signHint">登录账户后，每天第一次打开 App（或后台心跳）自动签到一次；也可以手动点「立即签到」。</div>
 
         <div class="cfg-actions"><button class="btn btn-primary" id="btnSignNow">立即签到</button></div>
+
+      </div>
+
+
+
+
+      <!-- ★★★ 3.26.148（用户 2026-12-06）：「预约充电之前因为没登录账户做不了，现在登录账户应该也能做了」。
+           事实：功能链（原生 chargeBookingSet/Get/Pref + 账户域 smartCharge saveOrUpdate/changeResult/homePage）
+           一直留着 —— 3.24.61 删的只是**界面入口**（当时用户用的扫码版，扫码域 smartCharge 从未被证实）。
+           现在账户登录是主通道，入口挂回此处，保存直接走账户域。 -->
+
+      <div class="card">
+
+        <div class="sec-inline">预约充电<span class="chan-tag ghost" id="cbTag">--</span></div>
+
+        <div class="hint">
+          设定充电时段，到点车辆自动开始充电（结束时间留空 = 充到满）。
+          <b>需要账户登录</b>（扫码会话没有这个接口）。
+        </div>
+
+        <div class="kv switch-row"><span class="kv-k">启用当前计划</span><span class="switch" id="swChargeBook"><i></i></span></div>
+
+        <div id="chargeBookSub">
+
+          <label class="fld"><span>开始时间</span><input id="cbStart" placeholder="22:30" inputmode="numeric" autocomplete="off"></label>
+
+          <label class="fld"><span>结束时间</span><input id="cbEnd" placeholder="07:00；留空 = 充到满" inputmode="numeric" autocomplete="off"></label>
+
+          <label class="fld"><span>重复</span>
+
+            <select id="cbWay">
+              <option value="s">仅一次</option>
+              <option value="e">每天</option>
+              <option value="0,1,2,3,4">工作日</option>
+            </select>
+
+          </label>
+
+          <button class="btn btn-primary" id="btnChargeSave" style="width:100%;margin-top:6px">保存并启用</button>
+
+          <div class="hint" id="cbHint">云端状态：--</div>
+
+        </div>
 
       </div>
 
@@ -2043,6 +2094,43 @@
         <div class="hint" id="pwHint">耗电只有两处：保持蓝牙连接、云端车况轮询。停采期间两者都停。</div>
 
         </div><!-- /fold-body -->
+
+      </div>
+
+      <!-- ★★★ 3.26.151（用户 2026-12-07）：「订阅放开关，确定是订阅导致的，百分百确定，
+           但是确定不了是哪个订阅，让用户自定义开关订阅，关闭之后相对应的车况逻辑也要关闭。」
+
+           现场依据：QL-20261207-004 车况订阅期间车端本地蓝牙与 NFC 同时不可用、
+           云端（官方 App）可用；但无法从日志判定是哪一条订阅造成的。
+           ⇒ 四条通道各给一个开关，让用户用排除法定位。
+           关掉一条 = 这条既不下发订阅帧，收到的该类型帧也整帧丢弃，
+           依赖它的车况字段过期后变成「判不出」，不会拿旧值继续判定。
+           默认全开 = 与 3.26.150 行为完全一致。 -->
+      <div class="card">
+
+        <div class="sec-inline">车况订阅通道<span class="chan-tag ghost" id="subFaceTag">--</span></div>
+
+        <div class="hint">
+          若出现「靠近不解锁 / NFC 刷不开」，可以逐条关掉下面的通道，用排除法定位是哪一条引起的。
+          <b>关掉后对应的车况会停止更新</b>（每条已注明影响），不会拿旧值继续判定。
+          默认全开。
+        </div>
+
+        <div class="hint">
+          <b>NFC 刷不开的处置（已实测定案）</b>：把 0x32 与 0x36 两条关掉即可恢复，0x23 / 0x28 可以继续开着。
+          代价：关 0x32 后，「拉门上电」的<b>外部解锁</b>（NFC / 实体钥匙解锁后拉门）观察不到，不再自动布防；
+          App 内解锁（界面 / 小部件 / 走近自动）的拉门上电不受影响。
+        </div>
+
+        <div class="kv switch-row"><span class="kv-k">0x23 主状态<br><span class="hint" style="margin:0">档位 / 启动熄火 / 车门开合 / 刹车位 / 微动位</span></span><span class="switch" id="swSub23"><i></i></span></div>
+
+        <div class="kv switch-row"><span class="kv-k">0x28 辅助状态A<br><span class="hint" style="margin:0">微动开关位 / 车门开合位图 / TCP 状态</span></span><span class="switch" id="swSub28"><i></i></span></div>
+
+        <div class="kv switch-row"><span class="kv-k">0x32 车况帧B<br><span class="hint" style="margin:0">锁态 / 车窗 / 档位</span></span><span class="switch" id="swSub32"><i></i></span></div>
+
+        <div class="kv switch-row"><span class="kv-k">0x36 V3 位域<br><span class="hint" style="margin:0">TCP 全状态 / 档位 / 钥匙位置 / 车门锁态</span></span><span class="switch" id="swSub36"><i></i></span></div>
+
+        <div class="hint" id="subFaceHint">改动后：收到的那一类帧立即不再解析；重新连接一次（关蓝牙再开 / 下次上车）后也不再下发对应的订阅。</div>
 
       </div>
 
@@ -2638,6 +2726,11 @@
     </div>
   </div>
 </div>
+
+<!-- ★★★ 3.26.159：内置瓦片地图弹层 —— 高德底图（Web 瓦片直拼，无需 SDK/key），
+     车辆位置 pin 居中 + 拖动平移 + 双档缩放。地址栏显示逆地理结果。
+     为什么不用 SDK：高德/百度 SDK 要申请 key、增包体 8MB+；瓦片 URL 公开可用，
+     三行公式算 tile 坐标即可，深色主题也不受影响（图斑浅色可接受）。 -->
 
 <!-- ★★★ 3.26.40（用户 2026-11-24）：切到方案②（0x10 主动）时弹警示二次确认 ——
      「熄火态可能触发车辆报警」这个风险只存在于方案②，方案①不弹。取消 = 留在方案①。
@@ -3325,7 +3418,10 @@
       <div class="prep-row" data-cap="seat" data-only="winter">
         <div class="prep-k">座椅加热 <span class="prep-sub">主驾</span></div>
         <div class="chips" id="prepSeatHeat">
-          <button type="button" class="chip active" data-v="0">关</button>
+          <!-- ★ 3.26.147：0 是「不参与（别动）」不是「关」。命令尺 1=高 2=低 **3=关** 0=不参与。
+               以前「关」写 data-v=0 ⇒ 下发时被翻成「不参与」⇒ 点关从来没关掉过。 -->
+          <button type="button" class="chip active" data-v="0">不动</button>
+          <button type="button" class="chip" data-v="3">关</button>
           <button type="button" class="chip" data-v="2">低</button>
           <button type="button" class="chip" data-v="1">高</button>
           <!-- ★ 3.22.07 档位实测校准：依次发 1/2/3/0，盯车机面板看对应几档 -->
@@ -3335,7 +3431,10 @@
       <div class="prep-row" data-cap="seat" data-only="summer">
         <div class="prep-k">座椅通风 <span class="prep-sub">主驾</span></div>
         <div class="chips" id="prepSeatVent">
-          <button type="button" class="chip active" data-v="0">关</button>
+          <!-- ★ 3.26.147：0 是「不参与（别动）」不是「关」。命令尺 1=高 2=低 **3=关** 0=不参与。
+               以前「关」写 data-v=0 ⇒ 下发时被翻成「不参与」⇒ 点关从来没关掉过。 -->
+          <button type="button" class="chip active" data-v="0">不动</button>
+          <button type="button" class="chip" data-v="3">关</button>
           <button type="button" class="chip" data-v="2">低</button>
           <button type="button" class="chip" data-v="1">高</button>
         </div>
@@ -3343,9 +3442,11 @@
       <div class="prep-row" data-cap="seat" data-only="winter">
         <div class="prep-k">方向盘加热</div>
         <div class="chips" id="prepSwHeat">
-          <button type="button" class="chip active" data-v="0">关</button>
-          <button type="button" class="chip" data-v="2">低</button>
-          <button type="button" class="chip" data-v="1">高</button>
+          <!-- ★ 3.26.145：方向盘协议只有 开/关（命令 1=开 3=关 0=不参与），没有低/高档。
+               ★ 3.26.147：「关」原来写 data-v=0（=不参与）⇒ 点关等于什么都没发；改成 3 才是真关。 -->
+          <button type="button" class="chip active" data-v="0">不动</button>
+          <button type="button" class="chip" data-v="3">关</button>
+          <button type="button" class="chip" data-v="1">开</button>
         </div>
       </div>
 

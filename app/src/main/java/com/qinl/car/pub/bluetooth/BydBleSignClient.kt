@@ -1,4 +1,5 @@
 package com.qinl.car.pub.bluetooth
+import com.qinl.car.pub.AppLog
 
 import android.annotation.SuppressLint
 import android.bluetooth.*
@@ -524,8 +525,8 @@ class BydBleSignClient private constructor(private val context: Context) {
             fun finish(res: Result<Boolean>) {
                 if (isResumed) return
                 isResumed = true
-                try { session?.cancel() } catch (_: Throwable) {}
-                try { handler.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
+                try { session?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sign:528", swE) }
+                try { handler.removeCallbacksAndMessages(null) } catch (swE: Throwable) { AppLog.swallow("ble.sign:529", swE) }
                 try { testGatt?.disconnect() } catch (_: Exception) {}
                 try { testGatt?.close() } catch (_: Exception) {}
                 continuation.resume(res)
@@ -547,7 +548,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                             sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                             sc.value = frame
                             g.writeCharacteristic(sc)
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("ble.sign:551", swE) }
                     }
                     override fun attachRx(listener: (ByteArray) -> Unit) { rxSink = listener }
                     override fun detachRx() { rxSink = null }
@@ -580,7 +581,7 @@ class BydBleSignClient private constructor(private val context: Context) {
                     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                         if (newState == BluetoothProfile.STATE_CONNECTED) {
                             writeDiag("已连接车机 GATT: ${gatt.device.address}")
-                            try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
+                            try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (swE: Throwable) { AppLog.swallow("ble.sign:584", swE) }
                             gatt.discoverServices()
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             writeDiag("车机 GATT 断开 (status=$status)")
@@ -895,10 +896,10 @@ class BydBleSignClient private constructor(private val context: Context) {
         fun fin(r: Result<String>) {
             if (resumed) return
             resumed = true
-            try { session?.cancel() } catch (_: Throwable) {}
-            try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
-            try { gatt?.disconnect() } catch (_: Throwable) {}
-            try { gatt?.close() } catch (_: Throwable) {}
+            try { session?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.sign:899", swE) }
+            try { h.removeCallbacksAndMessages(null) } catch (swE: Throwable) { AppLog.swallow("ble.sign:900", swE) }
+            try { gatt?.disconnect() } catch (swE: Throwable) { AppLog.swallow("ble.sign:901", swE) }
+            try { gatt?.close() } catch (swE: Throwable) { AppLog.swallow("ble.sign:902", swE) }
             cont.resume(r)
         }
 

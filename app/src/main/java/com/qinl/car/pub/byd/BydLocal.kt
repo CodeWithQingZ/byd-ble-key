@@ -734,6 +734,8 @@ object BydLocal {
     @Volatile private var lastAcJudge: String = ""
     /** HVAC 字段清单是否已记过一次（3.20.89，只记一次，别刷屏）。 */
     @Volatile private var hvacKeysLogged: Boolean = false
+    /** ★ 3.26.144：能源字段留痕（QL-011 燃油车油量不显示）—— 只记相关键，值变了才打一条。 */
+    @Volatile private var lastEnergyTag: String = ""
     /** ★ 3.22.11：座椅/方向盘原始值上一次的快照 —— 值变了才打日志，避免每轮刷屏。 */
     @Volatile private var lastSeatDump: String = ""
     private const val VEH_TTL_OK = 60 * 60_000L      // 成功：1 小时
@@ -848,7 +850,7 @@ object BydLocal {
         //   （BydLocal:1098 的 brief 兜底也读这个键，原来没有写入点、等于永远空 —— 一并补上。）
         if (vehPlate.isNotEmpty()) try {
             CredentialManager.put("car_plate", vehPlate)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("cloud.local:811", swE) }
         // ★ 3.14.171：云端对部分车会把生产型号代码塞进 modelName（`秦L (HA3HL HA3HK HA3HU)`），
         //   这里统一净化（见 cleanModelName），界面/日志/缓存一起干净。
         // ★ 车名显示优先级：用户在官方 App 自定义的别名(autoAlias，如「小灰灰」) 优先；
@@ -1044,6 +1046,11 @@ object BydLocal {
         BydCar.fetchEnergy(http, cfg, s, vin(), powerType = powerType)
     }
 
+    /** 云端车辆定位（见 [BydCar.fetchGps]）。失败原样上抛 —— 车库无卫星（6051）是暂态，不落盘停用。 */
+    suspend fun gps(): Map<String, Any?> = withSession { cfg, s ->
+        BydCar.fetchGps(http, cfg, s, vin())
+    }
+
     /** 诊断里"关键字段优先"的那几个（其余字段排除掉它们再打印） */
     private val KEY_FIELDS = setOf(
         "powerGear", "pwr", "engineStatus", "onlineStatus", "onlineState",
@@ -1218,8 +1225,32 @@ object BydLocal {
         out["stale"] = staleShell
         out["battery"] = rawNum("elecPercent")
         out["ev_range"] = rawNum("evEndurance", "enduranceMileage")
-        out["fuel"] = rawNum("oilPercent")
-        out["fuel_range"] = rawNum("oilEndurance")
+        /* ★★★ 3.26.144（QL-20261206-011 宋Pro 燃油「油量电量续航不显示」）：
+           燃油两格被前端 `isPureEv` 藏掉了 —— 判据是「油量/燃油续航/HEV 里程 没有任何一项 > 0」，
+           而燃油车云端回的是 `elecPercent=0 / enduranceMileage=0`，油量字段若缺失或为哨兵值
+           ⇒ 三项全不 >0 ⇒ 被判成纯电 ⇒ 油量格隐藏，只剩「电量 0% / 纯电续航 0km」。
+
+           这里补两件事：
+           ① 官方模型语义：`oil_percent / oil_endurance` 的 **-1 = 该车没有这项数据**（不是 -1% 油），
+              归一成 null，别让 -1 一路传到界面变「--」还占着"有油量"的位。
+           ② 给出 `oil_known` = 云端报文里到底有没有这两个键 —— 前端用它区分
+              「燃油车但这次没上报」和「纯电车根本没有这项」，不再靠 >0 猜。 */
+        out["fuel"] = rawNum("oilPercent")?.takeIf { it >= 0 }
+        out["fuel_range"] = rawNum("oilEndurance")?.takeIf { it >= 0 }
+        out["oil_known"] = r.containsKey("oilPercent") || r.containsKey("oilEndurance")
+        /* ★ 3.26.144：能源字段留痕。诊断包的「全量」一行在 ~1020 字处会被截断，
+           燃油车的 oilPercent 按字母序正好落在截断之外 ⇒ 出问题只能猜。
+           这里只摘与电量/油量/续航有关的键，变化时打一条，下一次诊断能直接看到原值。 */
+        run {
+            val tag = listOf(
+                "elecPercent", "evEndurance", "enduranceMileage",
+                "oilPercent", "oilEndurance", "hevMileage", "totalMileage"
+            ).joinToString(" ") { k -> "$k=${r[k] ?: "缺失"}" }
+            if (tag != lastEnergyTag) {
+                lastEnergyTag = tag
+                AppLog.add("车况能源字段：$tag")
+            }
+        }
         out["mileage"] = rawNum("totalMileage")
         // ★★★ 3.16.34（用户 2026-10-18 报「里程问题依旧错误，改了好几次了」）：
         //   实锤：PLATE_0025 云端原始报文 `hevMileage=114754 > totalMileage=45190` ——
@@ -1292,6 +1323,11 @@ object BydLocal {
            没标定也没有云端字段 ⇒ CarStateGate.trunkEverKnown()=false ⇒ 该维度不参与布防放行，
            而不是用一个假值掺和判断。 */
         out["trunk_open"] = rawInt("trunkLid")?.let { it == 1 }
+        /* ★★★ 3.26.146：**前备箱**（forehold）—— 云端实时车况里本来就有这个字段，
+           65 份诊断包的「全量#1」都能看到 `forehold=0`，只是我们一直没解析。
+           语义与 trunkLid 同一个枚举（DoorOpenState）：-1 未知 / 0 关 / 1 开。
+           口径照 trunk_open：没上报给 null，不写成 false（否则卡片会把"没报"画成"已关"）。 */
+        out["frunk_open"] = rawInt("forehold")?.let { it == 1 }
         out["skylight"] = rawInt("skylight")?.takeIf { it == 1 || it == 2 }?.let { it == 1 }
         out["tires"] = listOf(
             rawInt("leftFrontTirepressure"), rawInt("rightFrontTirepressure"),
@@ -1439,6 +1475,8 @@ object BydLocal {
         //   ② `firstWind` 是**控制指令**里的设定风量（关空调后仍保留上次档位），不是状态；
         //      状态侧要用 `wind_position`（OFF=0）。
         //   ③ `air_run_state` 官方语义是 AirCirculationMode（内外循环），**永远不参与开关判定**。
+        //   ★ 3.26.144 追加 ④：`mode` / `wind_position` 也是**设定值**，关空调后仍保留上次档位
+        //       ⇒ 一律不准当运行态判据（详见下方 air_on 判定处的实测统计）。
         val hvacNode: Map<*, *>? = when {
             hvac == null -> null
             hvac["statusNow"] is Map<*, *> -> hvac["statusNow"] as Map<*, *>
@@ -1467,15 +1505,22 @@ object BydLocal {
         val hMode = nodeNum("air_conditioning_mode", "airConditioningMode")
         val hWindPos = nodeNum("wind_position", "windPosition")
         val hAcSw = nodeNum("ac_switch", "acSwitch")
+        /* ★★★ 3.26.144（QL-20261206 车辆没启动显示运行中 / diag 20261206-201902）：
+           **只有 `status` 能判空调开关，其余字段一律不许当判据。**
+
+           依据（同一份诊断包里 20:05:31 / 20:12:53 / 20:15:01 三条判定）：
+             · 车熄火停在楼下，云端仍回 `status=0.0 mode=1.0 windPos=0.0 acSwitch=1.0`
+               ⇒ 旧链落到 `mode>=1` 那一档，判成 `air_on=true`，首页写「运行中」。
+             · 全量统计（历史 130+ 条判定）：`status=2.0 mode=1.0` 出现 56 次、
+               `status=2.0 mode=0.0 windPos=4.0` 出现 2 次 —— **车已关空调时 mode / windPos
+               仍保留上次的档位**（它们是"设定值"，不是"运行态"）。
+             · 官方库 `HvacStatus.is_ac_on` 也只认 `status == ON(1)`，多出来的兜底是我们自己加的。
+
+           ⇒ status=1 开 / status=2 关 / 其它（0、-1、缺失）= **未上报，给 null**。
+             界面照旧写「状态未上报」，绝不拿设定值冒充运行态。 */
         out["air_on"] = when {
             hStatus == 1.0 -> true
             hStatus == 2.0 -> false
-            hMode == 0.0 -> false
-            hMode != null && hMode >= 1.0 && hMode <= 2.0 -> true
-            hWindPos == 0.0 -> false
-            hWindPos != null && hWindPos >= 1.0 && hWindPos <= 7.0 -> true
-            hAcSw == 1.0 -> false
-            hAcSw == 2.0 -> true
             else -> null
         }
         // 判定链留痕（结论变化才记一条）+ 首次把 HVAC 键名摊开 —— 再不对就不用猜了，直接看日志。

@@ -6,7 +6,7 @@ package com.qinl.car.pub
  *        可以使用模拟器 使用虚拟蓝牙信号」）。
  *
  * ## 是什么
- *   一组 `sim.*` 前缀的配置键，让判定链/动作链在**没有真实车机蓝牙**的模拟器上
+ *   一组 `sim.*` 前缀的注入键，让判定链/动作链在**没有真实车机蓝牙**的模拟器上
  *   也能完整跑起来。只有 [com.qinl.car.pub.wui.WebBridge.simSet] 能写这些键
  *   （其它写入口一律拒绝 `sim.` 前缀），界面上没有任何入口，普通用户碰不到。
  *
@@ -62,7 +62,7 @@ object SimSignals {
     fun frameDelayMs(): Long = int("sim.frameDelayMs", 0).toLong()
     fun mac(): String = raw("sim.mac")
 
-    /** 一次清掉全部设定（巡检结束复位，避免带着假信号真用车）。 */
+    /** 一次清掉全部注入（巡检结束复位，避免带着假信号真用车）。 */
     fun resetAll() {
         for (k in ALL_KEYS) {
             try { CredentialManager.put(k, "") } catch (_: Throwable) {}

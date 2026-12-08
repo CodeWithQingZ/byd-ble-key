@@ -1343,7 +1343,7 @@ fun bgPaused(ctx: Context): Boolean {
         ((DOOR_START_CLOUD_WINDOW_MS - DOOR_START_CLOUD_DELAY_MS) / DOOR_START_CLOUD_INTERVAL_MS)
             .toInt().coerceAtLeast(1)
 
-    /** 云端判据的布防窗 = [DOOR_START_CLOUD_WINDOW_MS]（固定 60s，与蓝牙判据同口径）。 */
+    /** 云端判据的布防窗 = [DOOR_START_CLOUD_WINDOW_MS]（固定 30s，与蓝牙判据同口径）。 */
     fun doorStartCloudWindowMs(): Long = DOOR_START_CLOUD_WINDOW_MS
 
     // ══════════════════════════════════════════════════════════════════
