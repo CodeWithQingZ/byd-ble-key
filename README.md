@@ -45,3 +45,28 @@ git log --oneline | head          # 演进历史
 git diff v3.24.82 v3.24.83        # 对比任意两版差异
 git checkout variants             # 查看脱敏/发布变体快照分支
 ```
+
+## 代码组织约定（增强逻辑）
+
+本项目由第三方快照重建，后续会持续合入上游新版本；而快照是**整包替换**的（141 升级就曾整包冲掉围栏判定层）。为降低合并冲突、避免增强被覆盖或遗漏，所有增强逻辑遵循以下约定：
+
+1. **一个功能一个文件**：新增功能优先放进**独立的新文件**，按职责拆分，不往既有大文件（`WebBridge.kt`、`BleScanService.kt`、`CarWidgetProvider.kt` 等）里堆叠。独立文件在整包替换后是"要么全在、要么全无"，合并时整文件拷回即可，不会出现逐行冲突。
+2. **改动集中且可识别**：确实不得不在既有文件里插入时，改动要小而集中，并用 `★` 注释标注用途和引入版本，合并时按标记快速定位、逐处核对。
+3. **取数与渲染分层**：车况取数统一收敛在 App 数据层（`CloudRoute` / `BydLocal`），桌面组件只读 `qinl_runtime/last_brief` 缓存做渲染，**不在 widget 侧另起一套取数**。需要定时刷新时，把定时逻辑加在 App 侧（如 `BleScanService` 心跳），落盘后由 `BleBriefSink.publishCloud` 统一推卡片——widget 保持零改动。
+4. **升级后逐项核对**：合入新版本后，按下方清单确认每个增强文件仍在、既有文件里的 `★` 改动仍在，尤其复查曾出过遗漏的链路（围栏展示、车型图、车名别名、桌面同源）。
+
+已按此约定拆出的主要增强模块：
+
+| 文件 | 职责 |
+|---|---|
+| `CarActionRunner.kt` | 控车动作统一入口（含智能一键锁车联动） |
+| `BleBriefSink.kt` | 车况落盘 → 桌面卡片 → 通知的统一出口 |
+| `CarStateGate.kt` | 控车前车况门控（新鲜度 / 开闭状态） |
+| `GeoFence.kt` / `GeoCoord.kt` | 围栏判定（141 曾整包丢失，已补回） |
+| `WifiRelock.kt` / `CloudAckConfirm.kt` / `MicroRemoteGate.kt` | WiFi 复锁 / 云端回执确认 / 微动判定 |
+| `AutoPause.kt` / `CarPrep.kt` / `LocationPullReceiver.kt` / `BootReceiver.kt` | 自动停采 / 用车预热 / 定时拉定位 / 开机自愈 |
+| `sign/SignInClient.kt`（+ `SignIn.java`） | 自动签到（挂心跳，每天首次触发） |
+| `DiagExport.kt` | 诊断包导出 |
+| `widget/WidgetCfg.kt` | 桌面组件配置（按钮定义 / 开关 / 车名同源） |
+
+> 新增增强时同样遵守：先问"能不能放进一个新文件"。能，就绝不塞进既有大文件。
