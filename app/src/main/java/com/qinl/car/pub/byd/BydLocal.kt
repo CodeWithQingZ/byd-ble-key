@@ -320,7 +320,7 @@ object BydLocal {
      *   最坏 20 秒才返回 —— 调用方必须在 IO 线程、且别放在 UI 刷新关键路径上死等。
      *   20 秒仍无数据 → 如实返回最后一帧（哪怕是全 0 空壳），**不伪造**。
      */
-    suspend fun brief(force: Boolean = false): Map<String, Any?> = withSession { cfg, s ->
+    suspend fun brief(force: Boolean = false, wake: Boolean = true): Map<String, Any?> = withSession { cfg, s ->
         // ⚠ 整段串行（见 [realtimeGate]）：并发触发会互相顶掉云端的 requestSerial。
         realtimeGate.withLock {
             val v = vin()
@@ -356,7 +356,10 @@ object BydLocal {
                 //     · 静默轮询（自动、每 1~20 秒一次）→ 仍守 5 分钟，防止请求放大被云端限流。
                 //   30 秒地板已经远高于 MIN_REFRESH_MS(8s)，连点/反复切前后台都不会打爆云端。
                 val gap = if (force) AWAKE_FORCE_GAP_MS else AWAKE_MIN_GAP_MS
-                if (now - lastAwakeAt >= gap) {
+                // ★ 3.26.141+ 省电：wake=false 时（后台静默取数）绝不唤醒车机。
+                //   仅靠 force=false 不够 —— 它只放宽地板到 5min，后台 15min 一拍必然越过，
+                //   车休眠时仍会每 15min 被叫醒一次（耗电+扰民）。这里直接短路唤醒分支。
+                if (wake && now - lastAwakeAt >= gap) {
                     lastAwakeAt = now
                     val woke = runCatching { BydCar.awake(http, cfg, s, v) }.getOrNull()
                     AppLog.add("车况：首轮无数据 → 唤醒车机（${if (woke?.get("sent") == true) "已发" else "失败"}）后再取一次")

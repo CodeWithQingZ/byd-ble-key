@@ -85,8 +85,9 @@ object CloudRoute {
         force: Boolean = false,
         minTimeMs: Long = 0L,
         pollMax: Int = 6,
+        wake: Boolean = true,   // ★ 3.26.141+：false=后台静默取数，绝不唤醒车机（账号线有效，扫码线忽略）
     ): Map<String, Any?> =
-        if (hasAccount()) BydLocal.brief(force)
+        if (hasAccount()) BydLocal.brief(force, wake)
         else WatchCloud.brief(minTimeMs, pollMax)
 
     /**

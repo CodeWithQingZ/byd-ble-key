@@ -27,8 +27,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   2. [onNetworkRestored] —— 网络恢复（WiFi 连上 / 移动数据回来）时立刻取一趟。
  *
  * ══ 省电 + 防打扰（务必保持）══
- *   · ★ 不唤醒车机：后台取数一律 `force=false`，绝不走 30s 唤醒地板去发 BydCar.awake()
- *     —— 唤醒车是耗电+扰民大头，只有"用户主动刷新要真值"才付这个代价；
+ *   · ★ 不唤醒车机：后台取数传 `wake=false`（经 CloudRoute→BydLocal），从根上短路 BydCar.awake()
+ *     —— 光 force=false 不够：它只把唤醒地板放宽到 5min，后台 15min 一拍必然越过，
+ *     车休眠时仍会每 15min 被叫醒一次。唤醒车是耗电+扰民大头，只留给用户主动刷新；
  *   · ★ 缓存新鲜就跳过：last_brief_at 距现在不到 [FRESH_SKIP_MS] 就一次网络都不打，
  *     避免刚点开 App / 刚控车刷过、心跳又重复打云；
  *   · 最小间隔节流：默认 [MIN_GAP_MS]，避免每次心跳都打云、撞 code=224 限频；
@@ -114,10 +115,11 @@ object BriefAutoSync {
         }
         scope.launch {
             try {
-                // ★ 省电② force=false：后台静默取数，绝不走 30s 唤醒地板去发 BydCar.awake()
-                //   —— 唤醒车机是耗电+扰民大头，只为用户主动刷新留；取不到就跳过，不为刷时间唤醒车。
+                // ★ 省电② wake=false：后台静默取数，从根上短路 BydCar.awake() 唤醒车机。
+                //   force=false 只放宽地板到 5min 挡不住 15min 周期，必须 wake=false 才彻底不唤醒；
+                //   取不到就跳过，绝不为刷个时间叫醒车（耗电+扰民大头）。
                 val map = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
-                    CloudRoute.brief(force = false)
+                    CloudRoute.brief(force = false, wake = false)
                 }
                 if (map.isNullOrEmpty()) {
                     log("自动刷新（$reason）：云端无车况，跳过")

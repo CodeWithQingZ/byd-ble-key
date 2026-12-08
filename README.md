@@ -55,7 +55,7 @@ git checkout variants             # 查看脱敏/发布变体快照分支
 3. **取数与渲染分层**：车况取数统一收敛在 App 数据层（`CloudRoute` / `BydLocal`），桌面组件只读 `qinl_runtime/last_brief` 缓存做渲染，**不在 widget 侧另起一套取数**。需要定时刷新时，把定时逻辑加在 App 侧（如 `BleScanService` 心跳），落盘后由 `BleBriefSink.publishCloud` 统一推卡片——widget 保持零改动。
 4. **升级后逐项核对**：合入新版本后，按下方清单确认每个增强文件仍在、既有文件里的 `★` 改动仍在，尤其复查曾出过遗漏的链路（围栏展示、车型图、车名别名、桌面同源）。
 5. **一切机制以省电为前提**：任何定时 / 轮询 / 唤醒 / 联网增强，先过省电这关，做不到就别加。具体红线：
-   - **不轻易唤醒车机**：后台静默取数一律 `CloudRoute.brief(force = false)`；`force = true` 会走 30s 唤醒地板触发 `BydCar.awake()`（耗电+扰民），只留给"用户主动刷新 / 控车后要真值"。
+   - **不轻易唤醒车机**：后台静默取数一律 `CloudRoute.brief(force = false, wake = false)`——`wake=false` 会一路透传到 `BydLocal.brief`，从根上短路 `BydCar.awake()`（耗电+扰民）。注意：光 `force=false` 只把唤醒地板从 30s 放宽到 5min，挡不住 15min 级别的后台周期，车休眠时仍会被叫醒；唤醒只留给"用户主动刷新 / 控车后要真值"（`wake=true`）。
    - **缓存新鲜就跳过**：联网前先判 `last_brief_at` 新鲜度（如 `BriefAutoSync` 的 5min 闸），不开无意义的网络往返。
    - **无卡片 / 无凭据不动作**：没放桌面组件、没登录就静默跳过，不花流量和电。
    - **闹钟用省电档**：定时一律 `setExactAndAllowWhileIdle` / `setAndAllowWhileIdle`，让 Doze 下系统批处理；不用 `setRepeating`。
