@@ -251,4 +251,110 @@ object AppLog {
         }
     }
 
+    // ==================================================================================
+    // ★★★ 2026-12-08（可观测化改造）：**吞异常记账**。
+    //
+    //   背景（客观指标，不是猜测）：全仓有 **1733** 处 `catch (_: Throwable)`，其中
+    //   749 处连体都是空的 `{}`。真连不上 / 云端返回空壳 / 解绑后仍提示成功 —— 这类
+    //   现场的异常一落地就被丢掉，日志里一个字都不留，每轮红蓝对抗只能临时加日志复现。
+    //
+    //   [swallow] 只做两件事：**计数 + 节流打印**。它不改变任何控制流 —— 调用方原来
+    //   返回什么兜底值还返回什么，原来不抛的现在也不抛。所以它可以机械地替换那些
+    //   「空体」catch 而不引入行为差异（其余带兜底逻辑的 catch 一处没动）。
+    //
+    //   两条硬约束（都是这个仓库已经踩过的坑）：
+    //     ① **必须节流**。相当多的 catch 是预期内分支（可选字段缺失、权限探测、解析
+    //        兜底），全打会把日志窗口刷爆，反而把真信号挤出去 —— [add] 上面那段注释
+    //        写的正是"日志密集导致主线程掉帧"。故按 `站点#异常类` 开 60s 窗口，
+    //        窗口内只累加，超窗打一条汇总；记录点总数封顶，防内存增长。
+    //     ② **必须脱敏**。异常 message 里可能带 VIN / 车机蓝牙 MAC / token，而这些日志
+    //        会被导出成诊断包外发。与 [maskId] 同一口径：**只脱敏进日志的那一份**。
+    // ==================================================================================
+
+    private const val SW_WINDOW_MS = 60_000L
+    private const val SW_MAX_KEYS = 128
+    private const val SW_SAMPLE_CHARS = 160
+
+    private class SwState(var windowStart: Long, var window: Int, var total: Int, val sample: String)
+    private val swLock = Any()
+    private val swRec = HashMap<String, SwState>()
+    private val swTotal = java.util.concurrent.atomic.AtomicLong(0)
+
+    private val SW_MAC_RE = Regex("([0-9A-Fa-f]{2}[:\\-]){5}[0-9A-Fa-f]{2}")
+    private val SW_VIN_RE = Regex("\\b[A-HJ-NPR-Z0-9]{17}\\b")
+    private val SW_HEX_RE = Regex("\\b[0-9a-fA-F]{16,48}\\b")
+    private val SW_PHONE_RE = Regex("\\b1[3-9]\\d{9}\\b")
+
+    /** 进日志前对 message 做标识符脱敏（MAC / VIN / 长 hex / 手机号），口径同 [maskId]。 */
+    fun redact(s: String?): String {
+        var v = s.orEmpty()
+        if (v.isEmpty()) return ""
+        try {
+            v = SW_MAC_RE.replace(v) { m -> maskId(m.value) }
+            v = SW_VIN_RE.replace(v) { m -> maskId(m.value) }
+            v = SW_HEX_RE.replace(v) { m -> maskId(m.value) }
+            v = SW_PHONE_RE.replace(v) { m -> maskId(m.value) }
+        } catch (_: Throwable) { }
+        return v
+    }
+
+    /**
+     * 异常被就地吞掉时调用。只记账、只节流打印，**绝不抛出**（记账自身出问题也不能
+     * 把业务带崩 —— 那正是这些 catch 存在的原始动机）。
+     *
+     * @param site 人话站点名，格式 `链路:行号`，如 `"ble.sess:3210"`
+     */
+    fun swallow(site: String, t: Throwable?) {
+        var pending: String? = null
+        try {
+            swTotal.incrementAndGet()
+            val cls = t?.javaClass?.simpleName ?: "null"
+            val key = site + "#" + cls
+            val now = System.currentTimeMillis()
+            synchronized(swLock) {
+                val old = swRec[key]
+                if (old == null) {
+                    if (swRec.size < SW_MAX_KEYS) {
+                        val s = redact(t?.message ?: "无信息").take(SW_SAMPLE_CHARS)
+                        swRec[key] = SwState(now, 1, 1, s)
+                        pending = "吞异常[$site] $cls: $s"
+                    }
+                } else {
+                    old.window++
+                    old.total++
+                    if (now - old.windowStart >= SW_WINDOW_MS) {
+                        pending = "吞异常[$site] $cls: ${old.sample}" +
+                            "（前 ${SW_WINDOW_MS / 1000}s 累计 ${old.window} 次，此点总计 ${old.total} 次）"
+                        old.windowStart = now
+                        old.window = 0
+                    }
+                }
+            }
+        } catch (_: Throwable) { }
+        // add() 持 lines 全局锁，刻意放到 swLock 外面调用，不让两把锁互相等。
+        val p = pending
+        if (p != null) { try { add(p) } catch (_: Throwable) { } }
+    }
+
+    /** 诊断包用：按累计次数倒序列出最能吞异常的点。 */
+    fun swallowStats(n: Int = 12): String {
+        return try {
+            val total = swTotal.get()
+            if (total == 0L) return "（本轮运行无吞异常记录）"
+            val rows = synchronized(swLock) {
+                val keys = swRec.size
+                val body = swRec.entries.sortedByDescending { it.value.total }.take(n).joinToString("\n") { e ->
+                    val at = e.key.indexOf('#')
+                    val siteName = if (at > 0) e.key.substring(0, at) else e.key
+                    val clsName = if (at > 0) e.key.substring(at + 1) else "?"
+                    "  [$siteName] $clsName ×${e.value.total}  ${e.value.sample}"
+                }
+                "吞异常总计 $total 次 / 记录点 $keys 个（显示累计最多的前 $n 个）：\n$body"
+            }
+            rows
+        } catch (_: Throwable) {
+            "（吞异常统计读取失败）"
+        }
+    }
+
 }

@@ -1,4 +1,5 @@
 package com.qinl.car.pub.bluetooth
+import com.qinl.car.pub.AppLog
 
 import android.os.Handler
 import android.os.SystemClock
@@ -220,7 +221,7 @@ class BleAuthSession(
         finished = false
         val sid = ++sessionId
 
-        try { BtJniUtils.clearVerifyCode() } catch (_: Throwable) {}
+        try { BtJniUtils.clearVerifyCode() } catch (swE: Throwable) { AppLog.swallow("ble.auth:224", swE) }
 
         val dkBlank = dk.isNullOrBlank()
         val newKey = authProto == 1 && authProtoState == 1 && !dkBlank

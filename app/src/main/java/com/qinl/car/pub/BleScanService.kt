@@ -237,7 +237,7 @@ class BleScanService : Service() {
             } catch (t: Throwable) {
                 AppLog.add("请求休眠失败（" + t.javaClass.simpleName + "）：" + (t.message ?: "") +
                     " → 排 1.5 秒后由系统闹钟拉起")
-                try { ServiceWatchdogReceiver.schedule(ctx, 1500L) } catch (_: Throwable) {}
+                try { ServiceWatchdogReceiver.schedule(ctx, 1500L) } catch (swE: Throwable) { AppLog.swallow("ble.scan:240", swE) }
             }
         }
 
@@ -303,7 +303,7 @@ class BleScanService : Service() {
                         System.currentTimeMillis() - svc.lastAnyCbAt < OFFLOAD_DEDUP_MS) return@post
                     svc.noteOffloadSample(results)
                     for (r in results) {
-                        try { svc.consumeScanResult(r) } catch (_: Throwable) {}
+                        try { svc.consumeScanResult(r) } catch (swE: Throwable) { AppLog.swallow("ble.scan:306", swE) }
                     }
                 }
                 return
@@ -392,6 +392,13 @@ class BleScanService : Service() {
          * 心跳 3 分钟一次，实际会在 4~7 分钟内收口。
          */
         private const val STUCK_ABSOLUTE_MS = 240_000L
+
+        /**
+         * ★★★ 3.26.169（QL-20261207-004 治本）：连续这么多次「强制重建 GATT」仍卡死
+         * （期间从未进 LIVE）⇒ 判服务实例级状态污染 → 心跳处自杀重建整个服务。
+         * 2 次 ≈ 两次 4 分钟兜底全部无效（总时长约 8~11 分钟）——远好于「卡死到进程被杀」。
+         */
+        private const val STUCK_SELFDESTRUCT_AFTER = 2
 
         /**
          * ★★★ 3.16.79：缺权限时的「复活探针」间隔（30 分钟）。
@@ -724,9 +731,9 @@ class BleScanService : Service() {
                     try {
                         AppLog.add("锁车冷却已清除（$why）—— 上次锁车 " +
                             ((System.currentTimeMillis() - had) / 1000) + "s 前")
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.scan:734", swE) }
                 }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:736", swE) }
         }
         /** ★ 3.14.35：服务实例被创建次数的持久化键（见 [bootCount]）。 */
         const val KEY_BOOT_COUNT = "ble_boot_count"
@@ -1376,7 +1383,7 @@ class BleScanService : Service() {
         var diagMode: Boolean = false
             set(value) {
                 field = value
-                try { diagSink?.invoke(value) } catch (_: Throwable) {}
+                try { diagSink?.invoke(value) } catch (swE: Throwable) { AppLog.swallow("ble.scan:1386", swE) }
             }
         /** 息屏取样本开关的持久化 key（值 "1"/"0"）。 */
         const val DIAG_MODE_KEY: String = "diag.scopeKeepAwake"
@@ -1530,6 +1537,32 @@ class BleScanService : Service() {
          *   用户原话：「不用 1 分钟。我们断档不会有那么长时间，只需要在 10 秒内我都感觉可以了。」
          */
         const val ABS_RELOCATE_MS: Long = 10_000L
+
+        /**
+         * ★★★ 3.26.151（用户 2026-12-07「补，但是不能误判」）：**归位后持续爬升补判**。
+         *
+         * 现场（QL-20261207-003 / diag 12:06）：
+         *   12:06:22 重连后首帧 -80 == 进阈值 -80 ⇒ 状态归位（原状态 FAR，只归位不动作）；
+         *   12:06:24 -72、12:06:25 -57、12:06:26 -67、12:06:27 -76 —— 人已经走到车边，
+         *   但 `crossedNear` 要求「上一帧在阈值下方」，归位后所有帧都在上方 ⇒ 永不再成立，
+         *   一次都没解锁。
+         *
+         * 与 3.24.99 删掉的那四条补判的区别（那四条被删是因为「只看位置、不看过程」）：
+         *   这一条**只认过程**，且过程必须同时满足：
+         *     · 归位后至少 [RELOC_CLIMB_MIN_N] 个**新帧**（不是一帧窜上来）；
+         *     · 相对归位点净升 ≥ [RELOC_CLIMB_DB]（不是站定抖动）；
+         *     · 中途最低点不得比归位点低 [RELOC_CLIMB_TOL] 以上（是"一路上来"不是"掉下去又弹回"）；
+         *     · 每一帧都过单步平滑闸（[smoothNear]，跳变不算）；
+         *     · 当前值必须 ≥ 进阈值（位置门不放松）；
+         *     · 只补一次（[relocFixUsed]），动作真发出后立刻作废。
+         *   再加两道来源门：只认「原状态 = FAR 的归位」（[relocatedFromFar]）且
+         *   不是非计划长空窗（[relocatedFromSuddenGap]）—— 冷启动/服务重建的"第一眼就在车边"
+         *   没有爬升过程，天然进不来。
+         */
+        const val RELOC_CLIMB_WIN_MS: Long = 8_000L
+        const val RELOC_CLIMB_MIN_N: Int = 3
+        const val RELOC_CLIMB_DB: Int = 6
+        const val RELOC_CLIMB_TOL: Int = 3
 
         /**
          * ★★★ 3.24.49（用户 2026-11-19「连续解锁 3 次」diag-20261119-214055）：
@@ -1827,7 +1860,7 @@ class BleScanService : Service() {
                     }
                 }
                 // ★ 3.16.12：媒体曲线读回段已删除（不再有 `media` 数组）。
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:1863", swE) }
         }
 
         /** WebBridge 拉取：把原生缓冲 + 触发标注整体给前端（重开 App 恢复波形用）。 */
@@ -2039,7 +2072,7 @@ class BleScanService : Service() {
                     val until = System.currentTimeMillis() + readyWaitMs
                     while (System.currentTimeMillis() < until && !BleDirectSession.isLive()) delay(120L)
                 }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:2075", swE) }
         }
 
         /** 蓝牙直控结束：把新鲜度基准重置为「现在」，并恢复判定。
@@ -2056,7 +2089,7 @@ class BleScanService : Service() {
             //   现在只确保**直连会话**活着（幂等）。
             try {
                 appCtx?.let { BleDirectSession.ensureStarted(it) }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:2092", swE) }
         }
 
         @Volatile
@@ -2125,6 +2158,28 @@ class BleScanService : Service() {
 
         @Volatile
         var relocatedFromSuddenGap: Boolean = false
+
+        /**
+         * ★★★ 3.26.151：**归位后爬升补判的过程记账**（见 [RELOC_CLIMB_WIN_MS]）。
+         *
+         * 归位那一刻记下当时的净化值 [relocFixRssi] 与时刻 [relocFixAt]；
+         * 之后每个新帧更新「累计帧数 [relocClimbN]」与「过程中的最低点 [relocClimbLow]」。
+         * 只补一次：[relocFixUsed] 置位后本段归位证据永久作废（下次归位才重置）。
+         */
+        @Volatile
+        var relocFixAt: Long = 0L
+
+        @Volatile
+        var relocFixRssi: Int = 0
+
+        @Volatile
+        var relocClimbN: Int = 0
+
+        @Volatile
+        var relocClimbLow: Int = 0
+
+        @Volatile
+        var relocFixUsed: Boolean = false
 
         /**
          * ★★★ 3.23.2（用户 2026-11-13 diag-20261113-114526「早上罚站」）：
@@ -2227,7 +2282,7 @@ class BleScanService : Service() {
             //     所以关采集只牺牲"后台自动"，不影响人在车前手动操作。
             if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) {
                 // 拒绝之前先重判一次（3.21.21 保留）：停采条件可能已经解除，只是没有事件通知我们。
-                try { com.qinl.car.pub.AutoPause.sync(ctx, "启动前校准") } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.sync(ctx, "启动前校准") } catch (swE: Throwable) { AppLog.swallow("ble.scan:2285", swE) }
             }
             if (com.qinl.car.pub.wui.BleRuntime.userPauseOn(ctx)) {
                 AppLog.add("拉起蓝牙服务被拒：后台采集总开关是关的（bg_pause=on）")
@@ -2260,13 +2315,13 @@ class BleScanService : Service() {
              */
             // ★ 3.14.30：用户主动关 → 打标记，onDestroy 里不再自动复活
             userStopped = true
-            try { com.qinl.car.pub.wui.BleRuntime.setBgPaused(ctx, true) } catch (_: Throwable) {}
+            try { com.qinl.car.pub.wui.BleRuntime.setBgPaused(ctx, true) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2318", swE) }
             try { ctx.stopService(Intent(ctx, BleScanService::class.java)) } catch (_: Throwable) {
             }
             // ★★★ 3.14.149：用户主动关时**必须撤掉已排的闹钟** —— 否则到点它会把服务
             //   违背用户意愿地又拉回来（这是"关了还自己起来"的成因）。
-            try { ServiceWatchdogReceiver.cancel(ctx) } catch (_: Throwable) {}
-            try { ServiceWatchdogReceiver.cancelLadder(ctx) } catch (_: Throwable) {}
+            try { ServiceWatchdogReceiver.cancel(ctx) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2323", swE) }
+            try { ServiceWatchdogReceiver.cancelLadder(ctx) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2324", swE) }
         }
 
         @Volatile
@@ -2481,13 +2536,13 @@ class BleScanService : Service() {
             handler.postDelayed({
                 judgeScheduled = false
                 lastJudgeAt = System.currentTimeMillis()
-                try { evaluateProximity() } catch (_: Throwable) {}
+                try { evaluateProximity() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2539", swE) }
             }, wait)
         } else {
             handler.post {
                 judgeScheduled = false
                 lastJudgeAt = System.currentTimeMillis()
-                try { evaluateProximity() } catch (_: Throwable) {}
+                try { evaluateProximity() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2545", swE) }
             }
         }
     }
@@ -2501,8 +2556,8 @@ class BleScanService : Service() {
      */
     private val scanWatchdog = object : Runnable {
         override fun run() {
-            try { ensureScanAlive() } catch (_: Throwable) {}
-            try { refreshNotification() } catch (_: Throwable) {}
+            try { ensureScanAlive() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2559", swE) }
+            try { refreshNotification() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2560", swE) }
             handler.postDelayed(this, SCAN_WATCHDOG_MS)
         }
     }
@@ -2734,16 +2789,16 @@ class BleScanService : Service() {
             // ★ 3.21.23：先把"刚插上"落成事实（系统电源状态要几秒才翻，见 BleRuntime.notePowerEvent）
             try {
                 com.qinl.car.pub.wui.BleRuntime.notePowerEvent(a == Intent.ACTION_POWER_CONNECTED)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:2792", swE) }
             log("🔌 $why → 现场立即重判停采条件")
-            try { com.qinl.car.pub.AutoPause.sync(this@BleScanService, why) } catch (_: Throwable) {}
+            try { com.qinl.car.pub.AutoPause.sync(this@BleScanService, why) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2794", swE) }
             // 保险：sync 有重入闸（另一条链路正在 sync 时本次直接 return）。
             // 这种情况下不能让"拔线"这个事件被吞掉，所以再独立确认一次 —— exitIdle 幂等。
             try {
                 if (!com.qinl.car.pub.wui.BleRuntime.bgPaused(this@BleScanService)) {
                     com.qinl.car.pub.BleScanService.exitIdle(this@BleScanService, "电池广播复核")
                 }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:2801", swE) }
         }
     }
 
@@ -2772,16 +2827,16 @@ class BleScanService : Service() {
         override fun onReceive(c: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_ON -> {
-                    try { BleDirectSession.onScreenState(true) } catch (_: Throwable) {}
+                    try { BleDirectSession.onScreenState(true) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2830", swE) }
                     // ★ 3.21.54：亮屏是最便宜的「人要用车了」信号 —— 系统投递这条广播时
                     //   会持自己的 wakelock，所以即便 CPU 在睡也能叫醒进程。
                     //   休眠期顺手重判一次停采条件，把「掏出手机」变成秒级恢复。
                     if (idleMode) {
-                        try { AutoPause.sync(this@BleScanService, "亮屏") } catch (_: Throwable) {}
+                        try { AutoPause.sync(this@BleScanService, "亮屏") } catch (swE: Throwable) { AppLog.swallow("ble.scan:2835", swE) }
                     }
                 }
                 Intent.ACTION_SCREEN_OFF -> {
-                    try { BleDirectSession.onScreenState(false) } catch (_: Throwable) {}
+                    try { BleDirectSession.onScreenState(false) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2839", swE) }
                 }
             }
         }
@@ -2793,12 +2848,12 @@ class BleScanService : Service() {
             when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
                 BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
                     log("⌁ 系统蓝牙已关闭 → 暂停连接请求与扫描，等用户重新打开")
-                    try { BleDirectSession.onSystemBluetoothOff() } catch (_: Throwable) {}
-                    try { scanJob?.cancel() } catch (_: Throwable) {}
+                    try { BleDirectSession.onSystemBluetoothOff() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2851", swE) }
+                    try { scanJob?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2852", swE) }
                     scanJob = null
                     try {
                         bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback)
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.scan:2856", swE) }
                     scanRegistered = false
                     offloadRegistered = false
                     // ★ 3.20.68：**把接近判定的中间状态作废**。
@@ -2812,7 +2867,7 @@ class BleScanService : Service() {
                     // 「本轮间隔」也清：Doze/蓝牙中断后再算就是几十秒，会被失联护栏当异常
                     lastTickAt = 0L
                     // 「蓝牙已关闭」这条通知文案是被动算出来的，不会自己刷新
-                    try { refreshNotification(force = true) } catch (_: Throwable) {}
+                    try { refreshNotification(force = true) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2870", swE) }
                 }
 
                 BluetoothAdapter.STATE_ON -> {
@@ -2827,13 +2882,13 @@ class BleScanService : Service() {
                     //   3 秒内只喂状态机、不执行自动锁车/解锁 —— 否则"开蓝牙"这一个动作就可能
                     //   当场触发一次误解锁或误锁。
                     rebuildSilentUntil = System.currentTimeMillis() + REBUILD_SILENT_MS
-                    try { BleDirectSession.onSystemBluetoothOn(this@BleScanService) } catch (_: Throwable) {}
+                    try { BleDirectSession.onSystemBluetoothOn(this@BleScanService) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2885", swE) }
                     // 广播扫描与托管扫描的注册都随蓝牙关闭被系统销毁 ⇒ 必须重挂。
                     // startScanning 自己幂等（scanJob 还活着就跳过）；ensureOffloadScan 同样幂等
                     // （注册还在时 startScan 回 ALREADY_STARTED，不会叠第二份）。
-                    try { startScanning() } catch (_: Throwable) {}
-                    try { bluetoothAdapter?.let { a -> ensureOffloadScan(a) } } catch (_: Throwable) {}
-                    try { refreshNotification(force = true) } catch (_: Throwable) {}
+                    try { startScanning() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2889", swE) }
+                    try { bluetoothAdapter?.let { a -> ensureOffloadScan(a) } } catch (swE: Throwable) { AppLog.swallow("ble.scan:2890", swE) }
+                    try { refreshNotification(force = true) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2891", swE) }
                 }
             }
         }
@@ -2849,7 +2904,7 @@ class BleScanService : Service() {
         //   WebBridge 从未创建过 ⇒ WatchCloud.appCtx 为 null ⇒ 云端通道直接抛错。
         //   服务是**常驻**的、且一定持有 applicationContext，所以在 onCreate 就 attach ——
         //   从此息屏自动控车的云端兜底不再依赖界面上一次打开过。
-        try { com.qinl.car.pub.cloud.WatchCloud.attach(applicationContext) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.cloud.WatchCloud.attach(applicationContext) } catch (swE: Throwable) { AppLog.swallow("ble.scan:2907", swE) }
         // ★★★ 3.21.74（用户 2026-11-09「APP 非常卡」）：**总开关关着 ⇒ onCreate 一律不装配。**
         //
         //   现场铁证（diag-20261109-073404，小米 24129PN74C）：
@@ -2879,7 +2934,7 @@ class BleScanService : Service() {
             try {
                 val ad = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
                 stopOffloadScan(ad)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:2937", swE) }
             // ★ 3.21.77：渠道兜底 —— 早退实例没走 createNotificationChannel，
             //   而 onStartCommand 的 userPauseOn 分支**必须**先 startForeground 再 stopSelf
             //   （5 秒契约）。渠道不存在时那条会抛 → 进程被打死，这里先把洞补上。
@@ -2899,9 +2954,9 @@ class BleScanService : Service() {
                「关掉后台采集了，还在采」（diag-20261127-080206 08:00~08:01 实证）。
 
                三个调用都自带幂等闸，真没在跑时零日志、零开销。 */
-            try { com.qinl.car.pub.bluetooth.BleDirectSession.stop() } catch (_: Throwable) {}
-            try { MotionGate.onMotion = null; MotionGate.stop() } catch (_: Throwable) {}
-            try { PocketSense.onFlip = null; PocketSense.stop() } catch (_: Throwable) {}
+            try { com.qinl.car.pub.bluetooth.BleDirectSession.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2957", swE) }
+            try { MotionGate.onMotion = null; MotionGate.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2958", swE) }
+            try { PocketSense.onFlip = null; PocketSense.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:2959", swE) }
             return
         }
         // ★★★ 3.16.x（用户定案「托管扫描」）：登记当前实例 —— 托管扫描结果经
@@ -2961,7 +3016,7 @@ class BleScanService : Service() {
                         }
                     }
                 }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3019", swE) }
         startMicroRemoteLoop()
         // ★★★ 3.15.44（用户：「划掉后台拉起后为什么会执行锁车或者解锁动作」）：
         //   ① 方案 A —— 读回上次的靠近状态，别让重建把「当前在不在车边」抹成 UNKNOWN；
@@ -2979,14 +3034,14 @@ class BleScanService : Service() {
         //   服务每次**创建**都记一笔 —— 这是"后台到底有没有保住"的**唯一判据**。
         //   ⚠ 服务已在跑时 startForegroundService 是幂等的、不会走 onCreate，
         //     所以这里记到的每一次都真的是"服务被重建"（不是 60 秒心跳闹钟的噪音）。
-        try { KeepAliveHelper.noteServiceLaunch(this) } catch (_: Throwable) {}
+        try { KeepAliveHelper.noteServiceLaunch(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3037", swE) }
         val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bm.adapter
         CredentialManager.init(this)
         // ★★★ 3.24.41（用户「桌面卡片亮屏的时候自动刷新」）：桌面的屏幕接收器在这里兜底挂载。
         //   原因：SCREEN_ON/OFF 是隐式广播，写进 AndroidManifest 在 Android 8+ 收不到
         //   （3.24.35 的亮屏节拍因此从未启动过）。本服务常驻，进程在 → 接收器就在。
-        try { com.qinl.car.pub.widget.CarWidgetProvider.ensureScreenReceiver(this) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.widget.CarWidgetProvider.ensureScreenReceiver(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3044", swE) }
         // ★★★ 3.20.68（用户 2026-10-30）：**系统蓝牙开关广播**（详见 [btSwitchReceiver]）。
         //   有它才能做到"用户手动关掉再打开，App 自己回来"—— 之前只能等 20 分钟兜底，
         //   而那个兜底在 phase 冻结于 LIVE 时连触发机会都没有。
@@ -3030,7 +3085,7 @@ class BleScanService : Service() {
                 try {
                     val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                     BleDirectSession.onScreenState(pm?.isInteractive == true, silent = true)
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:3088", swE) }
             } catch (t: Throwable) {
                 log("屏幕广播注册失败（${t.javaClass.simpleName}）→ 亮屏催连失效，只能等阶梯")
             }
@@ -3074,7 +3129,7 @@ class BleScanService : Service() {
                 .putInt(KEY_BOOT_COUNT, bootCount)
                 .putLong(KEY_LAST_START_AT, lastStartAt)
                 .apply()
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3132", swE) }
         log("服务创建（第 $bootCount 次）")
         // ★ 2026-09-29：结算上一段会话的保活在线率（服务重建 = 上一段会话结束）。
         //   与 bootCount 同一位置打点，两者合计就能看出「被杀得多不多、断了多久」。
@@ -3090,7 +3145,7 @@ class BleScanService : Service() {
                 CredentialManager.put(DIAG_MODE_KEY, "0")
                 log("诊断模式 ▶ 历史「息屏取样本」标记已清除（该开关已删除，不再恒扫）")
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3148", swE) }
         // ★★★ 3.15.91：恢复原生侧波形缓冲 + 触发标注（划掉后台不丢）。
         scopeLoad()
 
@@ -3110,7 +3165,7 @@ class BleScanService : Service() {
                 //   uid11 现由「扫码授权」时从扫码响应自身取（WatchQrService：键直取 + 全文正则候选），
                 //   不依赖任何账号输入；下面这行只负责老钥匙材料（pwd14/MAC）的自动补齐。
                 com.qinl.car.pub.byd.BydLoginKeyFetch.autoPrepareThrottled(force = false)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:3168", swE) }
         }
         // ★ 3.15.24（规格 v2 §3#3）：原「无条件校正协议开关」（reconcileProtoMode）已删除 ——
         //   统一走老钥匙后，"legacy" 是目标态，不需要再把它清掉。
@@ -3122,7 +3177,7 @@ class BleScanService : Service() {
             var n = 0
             while (n < 64) {
                 val r = pendingOffloadResults.poll() ?: break
-                try { consumeScanResult(r) } catch (_: Throwable) {}
+                try { consumeScanResult(r) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3180", swE) }
                 n++
             }
             pendingOffloadResults.clear()
@@ -3163,8 +3218,8 @@ class BleScanService : Service() {
         val guardMs = try { AdvancedConfig.long("pocket.guardMs") } catch (_: Throwable) { 3000L }
         pocketGuardUntil = now + maxOf(0L, guardMs)
 
-        try { rssiFilter.reset() } catch (_: Throwable) {}
-        try { sampleGrid.reset() } catch (_: Throwable) {}
+        try { rssiFilter.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3221", swE) }
+        try { sampleGrid.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3222", swE) }
         /* ★★★ 3.24.16（用户 2026-11-17）：**确认窗不再作废，改为冻结**。
            原来这里 `farSinceAt = 0` 是「开了口袋，自动锁车必失败」的直接原因：
            清零 ⇒ 静默 3s 后从头再攒 [FAR_CONFIRM_MS] ⇒ 建窗时才预热链路 ⇒
@@ -3270,7 +3325,7 @@ class BleScanService : Service() {
                 //   休眠期间人一动（在屋里走动也会计步）如果照旧拉直连，停采就等于没停。
                 //   这里只做一件事：让 AutoPause 按当前条件重判一次 —— 条件真解除了它会走 exitIdle。
                 if (idleMode) {
-                    try { com.qinl.car.pub.AutoPause.sync(this, "休眠期运动唤醒·重判") } catch (_: Throwable) {}
+                    try { com.qinl.car.pub.AutoPause.sync(this, "休眠期运动唤醒·重判") } catch (swE: Throwable) { AppLog.swallow("ble.scan:3328", swE) }
                     return@post
                 }
                 motionWakeCount++
@@ -3281,12 +3336,12 @@ class BleScanService : Service() {
                     val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qinl:motionWake")
                     wl?.setReferenceCounted(false)
                     wl?.acquire(MOTION_WAKE_LEASE_MS)
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:3339", swE) }
 
                 // ② 直连会话：没启动就起来（幂等）；启动了但不在 LINK 上 → 掐掉退避立刻重连。
                 val liveBefore = try { BleDirectSession.isLive() } catch (_: Throwable) { false }
-                try { BleDirectSession.ensureStarted(this@BleScanService) } catch (_: Throwable) {}
-                try { BleDirectSession.nudgeReconnect(why) } catch (_: Throwable) {}
+                try { BleDirectSession.ensureStarted(this@BleScanService) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3343", swE) }
+                try { BleDirectSession.nudgeReconnect(why) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3344", swE) }
 
                 // ③ 判定协程死了才拉活 —— 走既有 startScanning()，与「扫描自愈」同一条路径，
                 //    不新增任何扫描逻辑（已绑定时它内部本来就会停扫）。
@@ -3308,7 +3363,7 @@ class BleScanService : Service() {
                 }
             } catch (t: Throwable) {
                 // 唤醒逻辑绝不能把主线程搞崩
-                try { log("运动唤醒处理异常（已忽略）：" + (t.message ?: t.javaClass.simpleName)) } catch (_: Throwable) {}
+                try { log("运动唤醒处理异常（已忽略）：" + (t.message ?: t.javaClass.simpleName)) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3366", swE) }
             }
         }
     }
@@ -3352,7 +3407,7 @@ class BleScanService : Service() {
         //   「定时停扫」的**开始时刻**没有专门的闹钟，到点能不能停就靠这条：
         //   服务还在跑时心跳照常来 → sync 发现时段到了 → 把服务真停掉 + 排恢复闹钟。
         //   （sync 幂等，条件没变化时只读两次 prefs，零开销。）
-        try { com.qinl.car.pub.AutoPause.sync(this, "服务拉起校准") } catch (_: Throwable) {}
+        try { com.qinl.car.pub.AutoPause.sync(this, "服务拉起校准") } catch (swE: Throwable) { AppLog.swallow("ble.scan:3410", swE) }
 
         /* ★★★ 3.21.22：**显式休眠指令** —— 服务保持前台，只把采集停掉。
          *   到这里必须已经能进前台（被 startForegroundService 拉起时有 5 秒契约），
@@ -3364,7 +3419,7 @@ class BleScanService : Service() {
             !com.qinl.car.pub.wui.BleRuntime.userPauseOn(this)) {
             val why = intent.getStringExtra("why") ?: "外部请求"
             try { goForeground(notificationText()) } catch (_: Throwable) {
-                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (_: Throwable) {}
+                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3422", swE) }
             }
             isRunning = true
             enterIdleMode(why)
@@ -3393,7 +3448,7 @@ class BleScanService : Service() {
             //   （信号还没掉出门槛 / 或者用户总开关还关着）⇒ 重排下一颗，别让复核链断掉。
             //   ⚠ 必须在 stopSelf 之前排：stopSelf 之后进程可能随时被收走。
             if (intent?.action == ACTION_AUTO_RECHECK) {
-                try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(this) } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3451", swE) }
             }
             try {
                 startForeground(
@@ -3401,7 +3456,7 @@ class BleScanService : Service() {
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
             } catch (_: Throwable) {
-                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (_: Throwable) {}
+                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3459", swE) }
             }
             stopSelf()
             return START_NOT_STICKY
@@ -3411,7 +3466,7 @@ class BleScanService : Service() {
             val why = autoPauseWhy()
             log("⏸ 自动停采生效（$why）→ 服务常驻、采集休眠（条件解除后 1~3 秒恢复，不再冷启动）")
             if (intent?.action == ACTION_AUTO_RECHECK) {
-                try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(this) } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3469", swE) }
             }
             try {
                 startForeground(
@@ -3419,13 +3474,13 @@ class BleScanService : Service() {
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
             } catch (_: Throwable) {
-                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (_: Throwable) {}
+                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3477", swE) }
             }
             isRunning = true
             enterIdleMode(why)
             // ★ 3.21.23：休眠分支直接 return，正常流程那条"主 + 远期兜底"不会执行 ⇒ 这里补一条兜底，
             //   否则休眠期间主心跳链一断就彻底静默（休眠态本来就没有托管扫描帮忙拉起了）。
-            try { ServiceWatchdogReceiver.scheduleBackup(this, HEARTBEAT_IDLE_MS * 3) } catch (_: Throwable) {}
+            try { ServiceWatchdogReceiver.scheduleBackup(this, HEARTBEAT_IDLE_MS * 3) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3483", swE) }
             // ★ 3.21.22：**必须是 START_STICKY** —— 休眠态也要求系统在内存回收后把我们重建
             //   （重建后 onStartCommand 再读一次 bgPaused，自然回到休眠，行为闭合）。
             return START_STICKY
@@ -3450,9 +3505,27 @@ class BleScanService : Service() {
                 if (r.isNotEmpty()) {
                     log("直连卡死兜底：$r（最近广播 " +
                         (if (advAgo >= 0L) "${advAgo / 1000}s 前" else "无记录") + "）→ 已强制重建")
+                    /* ★★★ 3.26.169（QL-20261207-004 治本）：连续 2 次强制重建后仍卡死
+                       （期间从未进过 LIVE）⇒ 同进程怎么重建客户端都救不回来，是服务实例级
+                       状态污染（diag 实锤：重建 1451 次无效，服务 onDestroy/onCreate 一轮
+                       第一次 connectGatt 就成功）⇒ 服务自杀重建：先 startService 排队
+                       （stopSelf 后系统处理 pending start → onCreate 重建），再 stopSelf。
+                       只发生在失败恢复路径，正常连接/解锁节拍一个字没动。 */
+                    if (com.qinl.car.pub.bluetooth.BleDirectSession.stuckRebuildCount >= STUCK_SELFDESTRUCT_AFTER) {
+                        com.qinl.car.pub.bluetooth.BleDirectSession.resetStuckRebuildCount()
+                        log("直连卡死：连续 $STUCK_SELFDESTRUCT_AFTER 次强制重建仍卡死 → 服务自杀重建（实例级状态污染兜底）")
+                        try {
+                            startService(
+                                android.content.Intent(this, BleScanService::class.java)
+                                    .setAction(ServiceWatchdogReceiver.ACTION_HEARTBEAT)
+                            )
+                            stopSelf()
+                            return START_STICKY
+                        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3524", swE) }
+                    }
                 }
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3528", swE) }
 
         // ★ 3.16.x 耗电修复（心跳自适应）：本轮是否为「健康心跳」的两个证据位。
         //   hbServiceWasAlive = 心跳到达时服务本来就在跑（false = 本轮是闹钟拉起来的）；
@@ -3467,21 +3540,21 @@ class BleScanService : Service() {
         if (intent?.action == ACTION_KEEPALIVE_MUTE) {
             KeepAliveHelper.muteKeepAlive(this)
             log("保活提醒已静音 7 天（用户在通知栏点了「不再提醒」）")
-            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3543", swE) }
             return START_STICKY
         }
         /* ★ 3.24.19：临时下车通知栏的「结束」按钮。
            ⚠ 先 goForeground 再收尾：服务可能已被系统杀掉、这是 PendingIntent 重新拉起，
              不挂前台就 return 会触发 ForegroundServiceDidNotStartInTimeException。 */
         if (intent?.action == ACTION_TEMP_AWAY_END) {
-            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3550", swE) }
             val done = try {
                 com.qinl.car.pub.InCarProbe.cancelTempAway("通知栏「结束」")
             } catch (_: Throwable) { false }
             /* ★ 3.26.115：窗口已经不在（进程被杀后点旧通知）也要把残留通知撤掉，
                否则点「结束」只打一行日志、通知还挂着，看起来"点了没反应"。 */
             if (!done) {
-                try { com.qinl.car.pub.TempAwayNotify.dismiss(this) } catch (_: Throwable) {}
+                try { com.qinl.car.pub.TempAwayNotify.dismiss(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3557", swE) }
             }
             log(if (done) "临时下车已在通知栏结束" else "通知栏「结束」：临时下车本来就没开")
             return START_STICKY
@@ -3489,7 +3562,7 @@ class BleScanService : Service() {
         // ★★★ 3.15.88：切「媒体形态」开关后由 [requestNotifyRefresh] 补的这条 ——
         //   只刷通知（buildNotification 内部会按新开关删旧建新渠道），不做其它任何事。
         if (intent?.action == ACTION_NOTIFY_REFRESH) {
-            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3565", swE) }
             return START_STICKY
         }
         // ★ 3.20.51（用户）：通知栏「隐藏 / 显示」按钮 —— 翻转精简模式、立刻重刷。
@@ -3497,7 +3570,7 @@ class BleScanService : Service() {
             val now = !notifyHidden()
             setNotifyHidden(now)
             log("通知栏点了「${if (now) "隐藏" else "显示"}」→ 精简模式 ${if (now) "开" else "关"}")
-            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3573", swE) }
             return START_STICKY
         }
         // ★★★ 3.14.174（用户：「后台保活不住，华为用户居多」）：**记下"这次是被谁拉起来的"**。
@@ -3557,7 +3630,7 @@ class BleScanService : Service() {
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
             } catch (_: Throwable) {
-                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (_: Throwable) {}
+                try { startForeground(NOTIFICATION_ID, buildNotification(notificationText())) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3633", swE) }
             }
             stopSelf()
             // ★★★ 3.16.79（用户 2026-10-21「后台保护不稳定，没有之前的稳定」）：
@@ -3571,14 +3644,14 @@ class BleScanService : Service() {
             //   补一条 30 分钟后的探针：用户去授权了但没开 App，也能自动恢复。
             //   频率 30min 是刻意的 —— 缺权限时重试本身没有收益，绝不能回到
             //   3.14.152 之前那种 2 秒一轮、把进程反复打死又唤醒的自杀循环。
-            try { ServiceWatchdogReceiver.schedule(this, PERMISSION_RETRY_MS) } catch (_: Throwable) {}
+            try { ServiceWatchdogReceiver.schedule(this, PERMISSION_RETRY_MS) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3647", swE) }
             return START_NOT_STICKY
         }
         // ★★★ 3.16.x（用户定案「托管扫描」）：托管扫描由**系统按芯片命中**拉起服务 ——
         //   能走到这里就是「熄屏/进程不在时，托管通道真的把我们从系统拽起来」的实证。
         if (intent?.action == ACTION_OFFLOAD_SCAN) {
             log("★[托管扫描] 系统按蓝牙芯片命中唤醒服务（屏=${if (isScreenOn()) "亮" else "灭"}）")
-            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3654", swE) }
         }
         // ★★★ 3.14.149：心跳 / 看门狗闹钟到达（由 ServiceWatchdogReceiver 排）——
         //   服务是**被系统从闹钟拉起来**的，这条日志是「自愈真的生效了」的直接证据。
@@ -3589,12 +3662,12 @@ class BleScanService : Service() {
             //   真的是「拉起」（不健康）；服务本来活着 = 健康候选。
             hbServiceWasAlive = isRunning
             log("★[自愈] 看门狗闹钟拉起成功 → 服务已恢复（屏=${if (isScreenOn()) "亮" else "灭"}）")
-            try { goForeground(notificationText()) } catch (_: Throwable) {}
+            try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3665", swE) }
             /* ★ 3.26.65：服务被闹钟拉起来时，信标扫描可能还停在「bgScanning=true 但零投递」
                的僵尸态（10:20:15 拉起后 10:20:51 心跳仍是 0 帧）。亮屏 = 人在手机边，
                顺手按“最后收帧年龄”重建一次；熄屏不碰，交给 90 秒看门狗。 */
             if (isScreenOn()) {
-                try { com.qinl.car.pub.InCarProbe.onAppForeground("看门狗拉起服务") } catch (_: Throwable) {}
+                try { com.qinl.car.pub.InCarProbe.onAppForeground("看门狗拉起服务") } catch (swE: Throwable) { AppLog.swallow("ble.scan:3670", swE) }
             }
         }
         // ★★★ 3.14.155：这里原来还有一段「val ok = hasPermissions() → 缺权限就停」的**重复**判断
@@ -3621,14 +3694,14 @@ class BleScanService : Service() {
          *   参数落在 SharedPreferences；若之后 App 被系统回收、由前台服务独自拉起，
          *   而测试页再也没打开过 —— 不 init 的话 `enabled` 永远是字段初始值 false，
          *   抑制口静默失效。这正是"代码改了、用户那儿还是老样子"的经典死法。 */
-        try { com.qinl.car.pub.InCarProbe.init(this) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.InCarProbe.init(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3697", swE) }
         /* ★★★ 3.26.133：每日自动签到。心跳每 60s 一拍，这里只比一个日期字符串（不联网、
            不建闹钟、不额外耗电）；今天没签且账户可用才真正发一次请求，失败 10 分钟后重试。 */
-        try { com.qinl.car.pub.sign.SignInClient.tick(this) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.sign.SignInClient.tick(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3700", swE) }
         /* ★★★ 3.23.53：车内/车外状态机（磁力手势分流用）。同样是幂等 init + 落盘恢复 ——
            用户装完 App 重启、服务被系统单独拉起时，状态不能回到"未知"，
            否则车内碰磁铁会被当成解锁，把坐在车里的人锁在外面。 */
-        try { com.qinl.car.pub.CabinPresence.init(this) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.CabinPresence.init(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3704", swE) }
         scanWasAliveBeforeHeal = scanJob?.isActive == true
         // ★★★ 3.21.22：走到这里 = 采集应当正常工作。
         //   若上一轮处于休眠态（条件解除 / 用户下发 ACTION_IDLE_OFF），**先原地唤醒**：
@@ -3656,12 +3729,12 @@ class BleScanService : Service() {
         //   服务活着的时候，这一下只是"自证还活着"；真正需要高频的是"服务被杀之后"，
         //   那条路由托管扫描（芯片侧，进程死了也投递）+ START_STICKY + 远期兜底一起扛。
         val nextGap = if (idleMode) HEARTBEAT_IDLE_MS else HEARTBEAT_ALIVE_MS
-        try { ServiceWatchdogReceiver.schedule(this, nextGap) } catch (_: Throwable) {}
+        try { ServiceWatchdogReceiver.schedule(this, nextGap) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3732", swE) }
         // ★★★ 3.16.79（用户「后台保护不稳定」）：**远期兜底心跳** —— 主心跳是"续排单链"，
         //   任何一环丢了以后就再没有下一次（ROM 清理闹钟 / 排闹钟抛异常 / 系统丢弃 PendingIntent）。
         //   多排一条 3 倍间隔、不同 requestCode 的独立闹钟，最坏情况也能自己爬回来。
         //   服务活着时它到点只是多跑一次自检，零副作用；已被杀时它就是第二根救命线。
-        try { ServiceWatchdogReceiver.scheduleBackup(this, nextGap * 3) } catch (_: Throwable) {}
+        try { ServiceWatchdogReceiver.scheduleBackup(this, nextGap * 3) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3737", swE) }
         return START_STICKY
     }
 
@@ -3713,8 +3786,8 @@ class BleScanService : Service() {
             // 已经在休眠：只更新原因 + 刷一次通知（条件从"充电"变"充电+WiFi"这类无意义变化不重复刷步骤）
             // ⚠ 心跳链必须在这里续上：onStartCommand 的休眠分支会直接 return，
             //   不续排的话"每分钟/每 5 分钟一次自检"这根线在第二次休眠请求处就断了。
-            try { refreshNotification(force = true) } catch (_: Throwable) {}
-            try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_IDLE_MS) } catch (_: Throwable) {}
+            try { refreshNotification(force = true) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3789", swE) }
+            try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_IDLE_MS) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3790", swE) }
             // ★ 3.21.54：休眠期秒级轮询必须一直续上（否则第二次休眠请求会把这条线弄断）
             startIdlePoll()
             return
@@ -3723,36 +3796,36 @@ class BleScanService : Service() {
         idleMode = true
         svcIdleSince = System.currentTimeMillis()
         // ① 判定协程
-        try { scanJob?.cancel() } catch (_: Throwable) {}
+        try { scanJob?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3799", swE) }
         scanJob = null
         // ② 进程内扫描
-        try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Throwable) {}
+        try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3802", swE) }
         scanRegistered = false
         continuous = false
         continuousIdle = false
         continuousSparse = false
         // ③ 直连（会一并停掉认证 / RSSI 轮询 / 活性读表）
-        try { BleDirectSession.stop() } catch (_: Throwable) {}
+        try { BleDirectSession.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3808", swE) }
         // ④ 扫描看门狗
-        try { handler.removeCallbacks(scanWatchdog) } catch (_: Throwable) {}
+        try { handler.removeCallbacks(scanWatchdog) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3810", swE) }
         // ⑤b 托管扫描：**休眠必须注销**。
         //   现场（diag-215929）它每 2 秒投一批（0.54Hz），既持续唤醒进程，又会把直连重新拉起来。
         //   「被杀也能秒级」的价值只在**采集中**成立；休眠期本来就要求安静，
         //   条件解除有静态充电广播 / 定时恢复闹钟 / 心跳三条独立通道，不靠托管扫描。
-        try { stopOffloadScan(bluetoothAdapter) } catch (_: Throwable) {}
+        try { stopOffloadScan(bluetoothAdapter) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3815", swE) }
         // ⑥ 息屏保活锁（休眠态不该再持有 CPU 锁）
-        try { screenScanWakeLock?.release() } catch (_: Throwable) {}
+        try { screenScanWakeLock?.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3817", swE) }
         screenScanWakeLock = null
         // ⑦ 传感器（运动 / 口袋遮挡）——
         //   停采期间这两个监听交给 [MotionWake] 接管（它只用硬件 Trigger，成本更低）；
         //   不停的话同一颗传感器会挂两份监听，既费电又会让 AutoPause 的武装白做。
-        try { MotionGate.onMotion = null; MotionGate.stop() } catch (_: Throwable) {}
-        try { PocketSense.onFlip = null; PocketSense.stop() } catch (_: Throwable) {}
+        try { MotionGate.onMotion = null; MotionGate.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3822", swE) }
+        try { PocketSense.onFlip = null; PocketSense.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3823", swE) }
         // 通知立刻改文案
-        try { goForeground(notificationText()) } catch (_: Throwable) {}
+        try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3825", swE) }
         log("⏸ 进入休眠（$why）｜已停：判定协程 / 进程内扫描 / 直连" + (if (wasLive) "（原 LIVE）" else "") +
             " / 媒体探测 / 看门狗 / 息屏保活锁；保留：前台服务 + 条件轮询（${IDLE_POLL_MS}ms）")
-        try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_IDLE_MS) } catch (_: Throwable) {}
+        try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_IDLE_MS) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3828", swE) }
         /* ★ 3.21.54 / 3.24.56 / 3.24.67：开启休眠期条件轮询。
            ⚠ 不持 CPU 锁（3.24.56）；周期 2 分钟（3.24.67，与 HEARTBEAT_IDLE_MS 同频）。
            条件解除的主通道是广播，这里只是「CPU 恰好醒着就顺手看一眼」的兜底。 */
@@ -3785,26 +3858,26 @@ class BleScanService : Service() {
         try {
             handler.removeCallbacks(scanWatchdog)
             handler.postDelayed(scanWatchdog, SCAN_WATCHDOG_MS)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3861", swE) }
         // 判定协程 + 扫描
-        try { ensureScanAlive() } catch (_: Throwable) {}
+        try { ensureScanAlive() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3863", swE) }
         // 托管扫描重新挂回（休眠时注销掉了；已注册则系统回 ALREADY_STARTED，幂等）
-        try { bluetoothAdapter?.let { ensureOffloadScan(it) } } catch (_: Throwable) {}
+        try { bluetoothAdapter?.let { ensureOffloadScan(it) } } catch (swE: Throwable) { AppLog.swallow("ble.scan:3865", swE) }
         // ★ 立刻主动连接（3.21.20 起 autoConnect=false，connectGatt 当场发 LE_Create_Connection，
         //   1~2 秒必有结果；连上即服务发现 → 认证，再 1~2 秒）
-        try { BleDirectSession.ensureStarted(this) } catch (_: Throwable) {}
+        try { BleDirectSession.ensureStarted(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3868", swE) }
         // 传感器重新挂回（休眠时交出去的）
         try {
             MotionGate.onMotion = { w -> onMotionWake(w) }
             MotionGate.ensureStarted(this)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3873", swE) }
         try {
             PocketSense.onFlip = { inPocket -> handler.post { onPocketFlip(inPocket) } }
             PocketSense.ensureStarted(this)
-        } catch (_: Throwable) {}
-        try { goForeground(notificationText()) } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:3877", swE) }
+        try { goForeground(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3878", swE) }
         log("▶ 退出休眠（$why，休眠 ${idleMs / 1000}s）→ 已恢复采集 + 立即发起主动连接与认证")
-        try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_ALIVE_MS) } catch (_: Throwable) {}
+        try { ServiceWatchdogReceiver.schedule(this, HEARTBEAT_ALIVE_MS) } catch (swE: Throwable) { AppLog.swallow("ble.scan:3880", swE) }
     }
 
     /**
@@ -3818,7 +3891,7 @@ class BleScanService : Service() {
     private fun ensureScanAlive() {
         /* ★ 3.23.28：顺手看护信标常驻扫描（幂等）。信标判据是独立的一条 BLE 注册，
            本类这里只负责"定期叫它自检一次"，具体起停仍全在 InCarProbe 内决定。 */
-        try { com.qinl.car.pub.InCarProbe.syncBeaconScan() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.InCarProbe.syncBeaconScan() } catch (swE: Throwable) { AppLog.swallow("ble.scan:3894", swE) }
         /* ★★★ 3.16.44（用户「按用户体验优先级修复」#3）：**常连模式下不再做 stall 重建**。
            判据：SCAN_STALL_MS=10s 无任何扫描回调 ⇒ 「疑似被系统停掉」→ 强制重建。
            但常连模式的判定源 = GATT 探针的**连接态 RSSI**，广播扫描本来就不该有回调
@@ -3930,7 +4003,7 @@ class BleScanService : Service() {
                 (if (offloadAlive) "；托管通道仍在投递，判定链不断流" else ""))
             return
         }
-        try { scanJob?.cancel() } catch (_: Throwable) {}
+        try { scanJob?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.scan:4006", swE) }
         scanJob = null
         continuous = false
         continuousIdle = false
@@ -3958,7 +4031,7 @@ class BleScanService : Service() {
         }
         if (!stopped) {
             handler.postDelayed({
-                try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(old) } catch (_: Throwable) {}
+                try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(old) } catch (swE: Throwable) { AppLog.swallow("ble.scan:4034", swE) }
             }, 300L)
         }
         lastAnyCbAt = 0L
@@ -4006,13 +4079,13 @@ class BleScanService : Service() {
         log("App 已从后台划掉 → 蓝牙守护继续保持（纯直连常驻连接）")
         /* ★★★ 3.23.47：划掉这一刻是系统给的最后一个"还能跑"的机会 —— 立刻把最近 250 行落盘。
            很多机型（小米 HyperOS / 鸿蒙容器）连本回调都不派，那就是派到就赚到。 */
-        try { DeathSnapshot.save(this, "被从最近任务划掉（onTaskRemoved）") } catch (_: Throwable) {}
+        try { DeathSnapshot.save(this, "被从最近任务划掉（onTaskRemoved）") } catch (swE: Throwable) { AppLog.swallow("ble.scan:4082", swE) }
         // ★★★ 3.14.197（用户 2026-10-09：「APP 结束后台后，通知栏，强制通知 APP 保活状态」）：
         //   划掉后台这一刻**立刻**刷一次通知 —— 用户划完抬头看通知栏，
         //   那一刻的读数必须是最新的（默认 2 秒节流会让他看到划掉**之前**的旧状态）。
         //   ⚠ 实测部分 ROM（小米 HyperOS）划掉任务时连本回调都不派 ——
         //     那也没关系：心跳闹钟每 60 秒会走 onStartCommand，那边同样会刷新。
-        try { refreshNotification(force = true) } catch (_: Throwable) {}
+        try { refreshNotification(force = true) } catch (swE: Throwable) { AppLog.swallow("ble.scan:4088", swE) }
         try {
             // ★★★ 3.14.149（**恢复 3.14.125 删掉的原设计**）：划掉后台后把服务拉回来。
             //   这个闹钟是 AlarmManager → PendingIntent.getForegroundService **直指本服务**
@@ -4109,7 +4182,7 @@ class BleScanService : Service() {
                     }
                     // 巡检钩子（SimSignals）：模拟器无真蓝牙广播，认车走不通 ——
                     //   sim.mac 非空时直接以它进"已绑车"分支，让 500ms 判定 tick 跑起来
-                    //   （判定采样由 sim.rssi 设定；直连/扫描全部连不上是无妨的）。
+                    //   （判定采样由 sim.rssi 注入；直连/扫描全部连不上是无妨的）。
                     val mac = run {
                         val simMac = SimSignals.mac()
                         if (simMac.isNotBlank()) simMac
@@ -4341,7 +4414,7 @@ class BleScanService : Service() {
                            现在每轮都过一遍：挂不上会记日志，挂着就一直保持。
                            ⚠ 必须放在 ensureContinuousScan 之后 —— 托管要抢专属配额名额，
                              先让进程内那一次把普通额度用掉，别互相挤。 */
-                        try { ensureOffloadScan(adapter) } catch (_: Throwable) {}
+                        try { ensureOffloadScan(adapter) } catch (swE: Throwable) { AppLog.swallow("ble.scan:4417", swE) }
                         // ★★★ 3.14.144：量出「本轮距上一轮过了多久」再睡。
                         //   被 Doze 冻结时这个值会飙到几十秒 → evaluateProximity 靠它认出
                         //   「这不是车走了，是我刚被冻醒」（见那里的失联护栏）。
@@ -4353,9 +4426,9 @@ class BleScanService : Service() {
                         //   串行 ⇒ rssiFilter 始终单线程访问）。本轮的职责退化为「失联判锁 +
                         //   状态推送 + 扫描自愈」；新帧的即时判定由扫描回调触发。
                         handler.post {
-                            try { evaluateProximity(roundGapMs) } catch (_: Throwable) {}
+                            try { evaluateProximity(roundGapMs) } catch (swE: Throwable) { AppLog.swallow("ble.scan:4429", swE) }
                             // ★ 3.16.x 息屏保活：判定更新完 lastAdvHitAt 之后顺带维护 WakeLock
-                            try { updateScreenKeepAlive() } catch (_: Throwable) {}
+                            try { updateScreenKeepAlive() } catch (swE: Throwable) { AppLog.swallow("ble.scan:4431", swE) }
                             pushState()
                         }
                     }
@@ -4614,9 +4687,9 @@ class BleScanService : Service() {
                 log("🔒 息屏保活：持锁（屏灭+车在身边）")
             } else if (shouldHold && screenScanWakeLock?.isHeld != true) {
                 // ★ 3.16.x：租约到期滚动续租（主循环每轮检查，正常路径永不断）
-                try { screenScanWakeLock?.acquire(WAKELOCK_LEASE_MS) } catch (_: Throwable) {}
+                try { screenScanWakeLock?.acquire(WAKELOCK_LEASE_MS) } catch (swE: Throwable) { AppLog.swallow("ble.scan:4690", swE) }
             } else if (!shouldHold && screenScanWakeLock != null) {
-                try { screenScanWakeLock?.release() } catch (_: Throwable) {}
+                try { screenScanWakeLock?.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:4692", swE) }
                 screenScanWakeLock = null
                 log("🔓 息屏保活：释放（亮屏或车已远离）")
             }
@@ -4627,7 +4700,7 @@ class BleScanService : Service() {
                     diagWakeLock = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
                         ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qinl:diagScope")
                         ?.apply { setReferenceCounted(false); acquire(WAKELOCK_LEASE_MS) }
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:4703", swE) }
             }
         } catch (_: Throwable) {
             // 保活逻辑绝不能把主循环带崩
@@ -4768,7 +4841,7 @@ class BleScanService : Service() {
                     // 常量在 BluetoothDevice 里（PHY_LE_1M_MASK = 1）；ScanSettings 只提供
                     // PHY_LE_ALL_SUPPORTED 这一个「全都要」的别名，单 PHY 必须用 mask。
                     b.setPhy(android.bluetooth.BluetoothDevice.PHY_LE_1M_MASK)
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:4844", swE) }
             }
         }
         return b.build()
@@ -4995,7 +5068,7 @@ class BleScanService : Service() {
         continuousIdle = false
         continuousSparse = false
         scanRegistered = false          // ★ 3.14.35：停扫后注册即失效
-        try { adapter.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Throwable) {}
+        try { adapter.bluetoothLeScanner?.stopScan(scanCallback) } catch (swE: Throwable) { AppLog.swallow("ble.scan:5071", swE) }
         log("⏸ 持续扫描已退出（等待重挂）")
     }
 
@@ -5225,7 +5298,7 @@ class BleScanService : Service() {
         //
         //   现在无条件 stopScan：对不存在的注册是空操作，零副作用。
         offloadRegistered = false
-        try { adapter?.bluetoothLeScanner?.stopScan(offloadScanIntent) } catch (_: Throwable) {}
+        try { adapter?.bluetoothLeScanner?.stopScan(offloadScanIntent) } catch (swE: Throwable) { AppLog.swallow("ble.scan:5301", swE) }
     }
 
     // ═══════════ ★★★ 3.16.57-OFFLOAD：纯托管采样观测 ═══════════
@@ -5667,7 +5740,7 @@ class BleScanService : Service() {
             val still = try { AutoPause.active(this@BleScanService) } catch (_: Throwable) { true }
             if (!still) {
                 log("⚡ 休眠期轮询：停采条件已解除 → 立即恢复采集")
-                try { AutoPause.sync(this@BleScanService, "休眠期轮询") } catch (_: Throwable) {}
+                try { AutoPause.sync(this@BleScanService, "休眠期轮询") } catch (swE: Throwable) { AppLog.swallow("ble.scan:5743", swE) }
                 return
             }
             /* ★★★ 3.23.77：休眠期也要叫一次信标扫描自检 ——
@@ -5678,7 +5751,7 @@ class BleScanService : Service() {
                把一条 LOW_LATENCY 全量扫描一直撑到最后（整夜满速射频）；3.24.67 撤销豁免后
                休眠期 need=false ⇒ 本次调用把残留的扫描停掉，并保持停着。
                （恢复不靠这里 —— exitIdleMode → ensureScanAlive → syncBeaconScan 立刻重开。） */
-            try { com.qinl.car.pub.InCarProbe.syncBeaconScan() } catch (_: Throwable) {}
+            try { com.qinl.car.pub.InCarProbe.syncBeaconScan() } catch (swE: Throwable) { AppLog.swallow("ble.scan:5754", swE) }
             /* ★ 3.26.73：WiFi 停采期间 20 秒一轮，其余 2 分钟。 */
             handler.postDelayed(this, idlePollGap())
         }
@@ -5688,12 +5761,12 @@ class BleScanService : Service() {
         try {
             handler.removeCallbacks(idlePollTick)
             handler.postDelayed(idlePollTick, idlePollGap())
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:5764", swE) }
     }
 
     private fun stopIdlePoll() {
-        try { handler.removeCallbacks(idlePollTick) } catch (_: Throwable) {}
-        try { idlePollWakeLock?.release() } catch (_: Throwable) {}
+        try { handler.removeCallbacks(idlePollTick) } catch (swE: Throwable) { AppLog.swallow("ble.scan:5768", swE) }
+        try { idlePollWakeLock?.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:5769", swE) }
         idlePollWakeLock = null
     }
 
@@ -6181,7 +6254,7 @@ class BleScanService : Service() {
                 //   不再去撞控制器。**判定链不受影响**：下面 lastAdvRssi / lastAdvHitAt 照样写，
                 //   该判 FAR 判 FAR、该锁车锁车，只是不再拿它去发起连接。
                 if (rssi >= ADV_CONNECT_MIN_RSSI) {
-                    try { com.qinl.car.pub.bluetooth.BleDirectSession.onCarDiscovered(rssi) } catch (_: Throwable) {}
+                    try { com.qinl.car.pub.bluetooth.BleDirectSession.onCarDiscovered(rssi) } catch (swE: Throwable) { AppLog.swallow("ble.scan:6257", swE) }
                 }
                 // ★★★ 3.16.x 事件驱动：本车新帧 ⇒ 记帧时间（帧率诊断）+ **立即投递判定**
                 //   （不再等主循环 500ms 轮询；判定在被投递到主线程后执行）。
@@ -6206,7 +6279,7 @@ class BleScanService : Service() {
     private fun pushState() {
         persistProximityState()   // ★ 3.15.44：状态变化即落盘（方案 A）
         for (l in stateListeners) {
-            try { l(lastRssi, proximityState, handshakeVerified) } catch (_: Throwable) {}
+            try { l(lastRssi, proximityState, handshakeVerified) } catch (swE: Throwable) { AppLog.swallow("ble.scan:6282", swE) }
         }
         // ★ 3.14.31：顺手把前台通知也刷成最新实测值（2 秒节流）。
         //   这样「通知栏/锁屏上信号在跳」本身就是「后台真的在工作」的证据。
@@ -6279,7 +6352,7 @@ class BleScanService : Service() {
                 else -> "未知"
             }
             log("靠近状态已恢复：$currentState（保存于 ${age / 1000}s 前）")
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:6355", swE) }
     }
 
     /**
@@ -6304,7 +6377,7 @@ class BleScanService : Service() {
         val now = System.currentTimeMillis()
         val prev = nearLineAt
         nearLineAt = now
-        try { statePrefs.edit().putLong(KEY_NEAR_PROOF_AT, now).apply() } catch (_: Throwable) {}
+        try { statePrefs.edit().putLong(KEY_NEAR_PROOF_AT, now).apply() } catch (swE: Throwable) { AppLog.swallow("ble.scan:6380", swE) }
         /* ★★★ 3.26.93（工单 QL-20261127-007「微动解锁，方案2，云端，远离不锁车」）：
            **解锁方向：把卡在 FAR 的状态归位成 NEAR。**
 
@@ -6335,7 +6408,7 @@ class BleScanService : Service() {
             /* ★ 3.26.93：归位后 NEAR 会立刻满足断联判锁的前置 —— 而微动按压的常态
                就是车机掐链无帧。用按压时刻起算 8 秒抑制锁车，盖住「云端回包未归」的空窗。 */
             microFlipAt = now
-            try { persistProximityState() } catch (_: Throwable) {}
+            try { persistProximityState() } catch (swE: Throwable) { AppLog.swallow("ble.scan:6411", swE) }
         }
         /* 限频 30s：一次按压可能同时走 0x23 / 断链 两条路径，日志不必刷两遍。 */
         if (prev <= 0L || now - prev > 30_000L || flipped) {
@@ -6362,7 +6435,7 @@ class BleScanService : Service() {
             }
             if (at > nearLineAt) nearLineAt = at
             log("锁车位置前提已恢复：${age / 1000}s 前微动按压过（人在车边）→ 走远可以正常建远离确认窗")
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:6438", swE) }
     }
 
     /** ★★★ 3.15.44（方案 A）：把当前靠近状态 + 时刻落盘，供服务重建时读回。
@@ -6388,7 +6461,7 @@ class BleScanService : Service() {
                 .putString(KEY_PROX_STATE, name)
                 .putLong(KEY_PROX_STATE_AT, now)
                 .apply()
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:6464", swE) }
     }
 
     /**
@@ -6521,7 +6594,7 @@ class BleScanService : Service() {
 
         /* ★ sim 虚拟蓝牙信号（模拟器巡检专用，见 [SimSignals]）：sim.rssi ≠ 0 时
            本值就是本轮判定采样，且每轮都按"新帧"喂净化链（EMA/中位窗/坡度/滞回
-           全部真实工作）—— 这就是"虚拟蓝牙信号"的写入点。 */
+           全部真实工作）—— 这就是"虚拟蓝牙信号"的注入点。 */
         val simRssi = SimSignals.rssi()
         val simActive = simRssi != 0
         val bleValid = probeFresh || advFresh || simActive
@@ -6748,8 +6821,8 @@ class BleScanService : Service() {
         }
         if (sampleValid && srcNow >= 0 && srcNow != lastFusionSrc) {
             if (lastFusionSrc >= 0) {
-                try { rssiFilter.reset() } catch (_: Throwable) {}
-                try { sampleGrid.reset() } catch (_: Throwable) {}
+                try { rssiFilter.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:6824", swE) }
+                try { sampleGrid.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:6825", swE) }
                 lastFedBcnRaw = -1
                 log("采样源切换（$srcTag）→ 净化链与栅格作废重建（不跨设备取中位）")
             }
@@ -6903,8 +6976,8 @@ class BleScanService : Service() {
                后果：净化值/中位数被旧窗污染，坡度、弯折、跨步全是假的 —— 24 秒的空白被当成
                「信号在慢慢变强」。这里补一刀：**断档恢复即整条作废**，用当前帧重新起算，
                净化值直接等于原始值，不插值。中位窗同理（功率域平均会把 -82 和 -58 平均成 -70）。 */
-            try { rssiFilter.reset() } catch (_: Throwable) {}
-            try { sampleGrid.reset() } catch (_: Throwable) {}
+            try { rssiFilter.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:6979", swE) }
+            try { sampleGrid.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:6980", swE) }
             connWindow.clear()
             lastMedV = Int.MIN_VALUE
             log("空窗恢复（间隔 " + (frameGapMs / 1000) + "s）→ 净化链与中位窗已作废重建，" +
@@ -7068,7 +7141,7 @@ class BleScanService : Service() {
             while (pocketSamples.isNotEmpty() && now - pocketSamples.first().first > 15_000L) {
                 pocketSamples.removeFirst()
             }
-            try { maybeLearnPocket(now, judged) } catch (_: Throwable) {}
+            try { maybeLearnPocket(now, judged) } catch (swE: Throwable) { AppLog.swallow("ble.scan:7144", swE) }
         }
 
         // ★★★ 3.16.28 常连模式：**失联基准**也要跟着换源 —— 探针读数不写 lastAdvHitAt，
@@ -7589,6 +7662,36 @@ class BleScanService : Service() {
                 "远离方向 平滑穿越未成立（净化 $v1 → $judged 跨线）")
         }
         val nearHitAbs = crossedNear && smoothNear
+
+        /* ★★★ 3.26.151：**归位后持续爬升补判** —— 只补「有过程」的那一种。
+           背景与本条的防误判条件见 [RELOC_CLIMB_WIN_MS] 注释。
+           这里先累积过程证据，再判本条是否成立；不成立时不影响任何既有通路。 */
+        if (newFrame && judged != null && relocFixAt > 0L && !relocFixUsed) {
+            if (now - relocFixAt > RELOC_CLIMB_WIN_MS) {
+                relocFixAt = 0L          // 窗口过期，本段归位证据作废（下次归位重新记）
+            } else {
+                relocClimbN++
+                if (judged < relocClimbLow) relocClimbLow = judged
+            }
+        }
+        /* ★ 3.26.151：防误判第三道 —— 车况**明确**「已锁 + 未熄火」（人在车里 / 怠速）
+           就不补判。读到 null 一律放行：老钥匙不推锁态，不能因为读不到让人罚站
+           （3.24.75 的教训）。这里只在有明确反证时拦。 */
+        val cabinLockedEngineOn = try {
+            com.qinl.car.pub.CarStateGate.lockedMemo() == true &&
+                com.qinl.car.pub.CarStateGate.engineOffMemo() == false
+        } catch (_: Throwable) {
+            false
+        }
+        val relocClimbHit = !relocFixUsed && relocFixAt > 0L &&
+            now - relocFixAt <= RELOC_CLIMB_WIN_MS &&
+            relocatedFromFar && !relocatedFromSuddenGap &&
+            !cabinLockedEngineOn &&
+            relocClimbN >= RELOC_CLIMB_MIN_N &&
+            judged != null && judged >= enterThreshold &&
+            (judged - relocFixRssi) >= RELOC_CLIMB_DB &&
+            relocClimbLow >= relocFixRssi - RELOC_CLIMB_TOL &&
+            smoothNear
         /* ★★★ 3.24.05：趋势接管（trendTakeover）删除 —— trendOn 恒 false ⇒ 该值恒 false，
            下面 nearHit 一直是 else 分支在跑，留着只会误导。 */
         /* ★★★ 3.16.67（用户 2026-10-20）：「**明明上穿解锁线了，为什么不不解锁**」——
@@ -7741,7 +7844,7 @@ class BleScanService : Service() {
 
            ⚠ 代价：手机冷启动 / 长时间空窗恢复后，第一次走近可能要等信号
              真的从下方走上来才解锁（不再"开机就在车边直接开"）。这是用户要的方向。 */
-        val nearHit = nearHitAbs
+        val nearHit = nearHitAbs || relocClimbHit
 
         // ── 解锁：平滑上穿进入阈值（+ 两档归位补判）──
         /* ★★★ 3.24.73（用户 2026-11-21「从远距离靠近任何一个方向都能够解锁」）：
@@ -7852,6 +7955,8 @@ class BleScanService : Service() {
                     relocatedFromFar = false
                     relocatedFromSuddenGap = false
                     relocatedColdStrong = false
+                    relocFixUsed = true
+                    relocFixAt = 0L
                 } else {
                     unlockBlockAt = 0L
                     unlockBlockReason = ""
@@ -7885,6 +7990,9 @@ class BleScanService : Service() {
                 else if (coldRelocatedHit) "★3.23.2 冷启动归位补判（服务重启后第 " +
                     "${advFrameCount} 帧即在车边，归位 ${(now - relocAt) / 1000}s 前，" +
                     "持续 ≥ ${enterThreshold + COLD_RELOCATE_HOLD_DB}）"
+                else if (relocClimbHit) "★3.26.151 归位后持续爬升（归位 ${(now - relocAt) / 1000}s 前，" +
+                    "起点 $relocFixRssi → 本帧 $judged，$relocClimbN 帧平滑上行，" +
+                    "净升 ${judged - relocFixRssi}dB / 要求 ${RELOC_CLIMB_DB}dB）"
                 else "★归位补判（上穿被空窗吞掉：归位 ${(now - relocAt) / 1000}s 前，" +
                     "低于阈值 ${(now - seenLowAt) / 1000}s 前）"
             log(">>> 靠近（源=$srcTag 净化 $v1 → $judged $viaText，跨步=${dy}dB）→ " +
@@ -7902,6 +8010,8 @@ class BleScanService : Service() {
                 relocatedFromFar = false           // ★ 3.20.39：归位直通的证据用完即弃，不跨次复用
                 relocatedFromSuddenGap = false      // ★ 3.22.22：同上，长空窗的"不算走近"只用一次
                 relocatedColdStrong = false         // ★ 3.23.2：冷启动证据同样只用一次
+                relocFixUsed = true                 // ★ 3.26.151：爬升补判只给一次，动作发出后作废
+                relocFixAt = 0L
             } else {
                 /* ★★★ 3.24.43（用户 2026-11-19 diag-20261119-173500）：
                    **被「媒体蓝牙刚断开」挡下 ≠ 被临时闸挡下。**
@@ -7925,6 +8035,8 @@ class BleScanService : Service() {
                     relocatedFromFar = false
                     relocatedFromSuddenGap = false
                     relocatedColdStrong = false
+                    relocFixUsed = true
+                    relocFixAt = 0L
                     log("解锁证据作废：车本来就是解锁状态（不是走近，是多余动作）→ 不再补判")
                 } else {
                     log("解锁已判定但动作链被闸挡下 → 归位证据保留（3.24.39），闸放开后自动再判")
@@ -8254,6 +8366,13 @@ class BleScanService : Service() {
                它不构成"走近"的证据 ⇒ 后面所有归位直通/补判通路一并对它关门。
                窗口取 GAP_RECOVER_MS×2：空窗恢复首帧不会判穿越，归位就发生在它前后几秒内。 */
             relocatedFromSuddenGap = suddenGapAt > 0L && now - suddenGapAt <= GAP_RECOVER_MS * 2
+            /* ★★★ 3.26.151：记下这次归位的「起点」，供「归位后持续爬升」补判使用。
+               N 从 0 起算 —— 归位帧本身不算爬升过程，后续新帧才计数。 */
+            relocFixAt = relocatedNearAt
+            relocFixRssi = judged
+            relocClimbN = 0
+            relocClimbLow = judged
+            relocFixUsed = false
             /* ★★★ 3.23.2：冷启动归位 —— 原状态 UNKNOWN + 长期失联后的第一眼 + 远高于阈值。
                这不是"人走过来"的过程证据，而是"人在车边、刚恢复链路"的位置证据；
                补判另有 3 秒持续门，见 [relocatedColdStrong]。
@@ -8308,21 +8427,21 @@ class BleScanService : Service() {
      */
     private fun applyDiagMode(on: Boolean) {
         // ★★★ 3.15.9x：持久化 —— 划掉后台杀进程后，服务重建时据此恢复，而不是丢开关。
-        try { CredentialManager.put(DIAG_MODE_KEY, if (on) "1" else "0") } catch (_: Throwable) {}
+        try { CredentialManager.put(DIAG_MODE_KEY, if (on) "1" else "0") } catch (swE: Throwable) { AppLog.swallow("ble.scan:8430", swE) }
         if (on) {
             try {
                 diagWakeLock?.release()
                 diagWakeLock = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
                     ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qinl:diagScope")
                     ?.apply { setReferenceCounted(false); acquire(WAKELOCK_LEASE_MS) }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:8437", swE) }
             // ★ 3.15.93：不再 restartScanning —— 持续扫描本来就不断，重启只是白烧一次
             //   startScan 配额（服务重建恢复 diagMode 时正是配额风暴的一环）。
             // ★ 3.15.97：过滤器换成可 offload 的 UUID 组 ⇒ bump 纪元让主循环重挂（不重启扫描）。
             bumpScanFilterEpoch()
             log("诊断模式 ▶ 息屏取样本：持 WakeLock + 恒扫 + UUID 过滤（息屏可存活，已持久化）")
         } else {
-            try { diagWakeLock?.release() } catch (_: Throwable) {}
+            try { diagWakeLock?.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:8444", swE) }
             diagWakeLock = null
             bumpScanFilterEpoch()   // ★ 3.15.97：切回真身/MAC 过滤
             log("诊断模式 ■ 已关闭：恢复恒扫（已持久化）")
@@ -8526,9 +8645,9 @@ class BleScanService : Service() {
                 //   原来这里只写盘、指望 QinlApp 的 SP 监听器去推卡片 —— 后台/主线程忙时
                 //   监听器不是可靠通道（3.20.83 就是这么漏的）。改走 BleBriefSink.publishCloud：
                 //   **落盘 + 桌面卡片 + 通知一次做完**，不再依赖任何监听器。
-                try { com.qinl.car.pub.BleBriefSink.publishCloud(this@BleScanService, j) } catch (_: Throwable) {}
+                try { com.qinl.car.pub.BleBriefSink.publishCloud(this@BleScanService, j) } catch (swE: Throwable) { AppLog.swallow("ble.scan:8648", swE) }
             }
-        } catch (_: Throwable) { }
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:8650", swE) }
         return b
     }
 
@@ -8563,7 +8682,7 @@ class BleScanService : Service() {
                 rssi = rssiForLog(),
                 phone = CmdLogStore.phoneState(this),
             ))
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:8685", swE) }
     }
 
     /**
@@ -8621,7 +8740,7 @@ class BleScanService : Service() {
         if (microRemoteLoopOn) return
         /* ★ 服务重建时先把上一轮的「通道已点亮」清掉 —— 那个状态是绑在**上一条连接**上的，
            进程被杀没走 onDestroy 时会残留成 true ⇒ 新连接永远不重发 0x10，微动静默失效。 */
-        try { com.qinl.car.pub.MicroRemoteGate.reset() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.MicroRemoteGate.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:8743", swE) }
         microRemoteLoopOn = true
         handler.postDelayed(microRemoteTicker, MICRO_REMOTE_TICK_MS)
         log("微动·遥控通道：状态机已启动（${MICRO_REMOTE_TICK_MS}ms 一拍）")
@@ -8778,12 +8897,12 @@ class BleScanService : Service() {
         handler.postDelayed({
             try {
                 com.qinl.car.pub.bluetooth.BleDirectSession.queryCarConditionNow("微动进通道")
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:8900", swE) }
         }, 600L)
         handler.postDelayed({
             try {
                 com.qinl.car.pub.bluetooth.BleDirectSession.queryCarConditionNow("微动进通道·补")
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:8905", swE) }
         }, 1_800L)
     }
 
@@ -8833,6 +8952,31 @@ class BleScanService : Service() {
         val act = if (action == "lock") "lock" else "unlock"
         val actCn = if (act == "lock") "云端锁车" else "云端解锁"
         val failCn = if (act == "lock") "云端锁车失败" else "云端解锁失败"
+        /* ★★★ 3.26.142（QL-20261206-557 现场）：
+           用户把「微动发送通道」选成云端，而扫码授权会话早就 9002 失效 ——
+           指令照样 submit 出去，回来一句「已下发给云端」，紧接着红条报「登录失效」，
+           用户看到的就是「微动解锁后报 9003 / 云端登录已失效」。
+           ⇒ 扫码头已经明确失效时，**先在这里一次说清**：不发、也别让台账写"已下发"。
+             有账号线（BydLocal）时不走这条判断 —— 账号线与扫码会话是两套凭据。 */
+        if (com.qinl.car.pub.cloud.CloudRoute.label() == "watch" &&
+            com.qinl.car.pub.cloud.WatchCloud.isLoginLost()
+        ) {
+            val t = System.currentTimeMillis()
+            val phoneSt = try { CmdLogStore.phoneState(this) } catch (_: Throwable) { "" }
+            val rssiAt = rssiForLog()
+            val why = "扫码授权的登录已失效（云端不可用）→ 本次不发；到账户页「钥匙授权」重扫一次，" +
+                "或把「微动发送通道」改成蓝牙"
+            log("[微动·遥控] ✗ $failCn：$why")
+            try {
+                CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
+                    ts = t, action = act,
+                    cn = ActionFeedback.cn(act), via = "云端", ok = false,
+                    uncertain = false, detail = "微动发送失败：$why",
+                    costMs = 0L, trigger = "微动·把手", rssi = rssiAt, phone = phoneSt))
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:8976", swE) }
+            try { ActionFeedback.autoResult(this@BleScanService, act, false, "微动发送失败 · $why", sound = false) } catch (swE: Throwable) { AppLog.swallow("ble.scan:8977", swE) }
+            return
+        }
         log("[微动·遥控] $actCn 下发中…（$src）")
         /* ★★★ 3.24.92（用户 2026-11-22）：「**微动触发的，控制日志却没有显示，示波器也没有显示。
            这个也不对，这个应该要显示的**」。
@@ -8865,7 +9009,7 @@ class BleScanService : Service() {
                 log("[微动·遥控] ${if (ok) "✓ $actCn" else "✗ $failCn"}：$d（${costMs}ms）")
                 val good = ok && !cancelled
                 if (good) {
-                    try { scopeAddTrigger(t0, act) } catch (_: Throwable) {}
+                    try { scopeAddTrigger(t0, act) } catch (swE: Throwable) { AppLog.swallow("ble.scan:9012", swE) }
                 }
                 /* 控制台账：微动云端发送（触发来源写清「微动·把手」，不能混成「自动·走近」）。 */
                 try {
@@ -8876,14 +9020,14 @@ class BleScanService : Service() {
                         detail = if (good) "微动发送：$d" else "微动发送失败：$d",
                         costMs = if (costMs > 0) costMs else System.currentTimeMillis() - t0,
                         trigger = "微动·把手", rssi = rssiAt, phone = phoneSt))
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:9023", swE) }
                 try {
                     ActionFeedback.autoResult(
                         this@BleScanService, act, ok,
                         if (ok) "微动发送 · $d" else "微动发送失败 · $d",
                         sound = true,
                     )
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:9030", swE) }
             }
         })
     }
@@ -8929,13 +9073,13 @@ class BleScanService : Service() {
                 uncertain = false, detail = "微动直锁：$d",
                 costMs = 0L, trigger = "微动·直锁", rssi = rssiForLog(),
                 phone = try { CmdLogStore.phoneState(this) } catch (_: Throwable) { "" }))
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:9076", swE) }
         try {
             ActionFeedback.autoResult(this, "lock", ok, "微动直锁 · $d", sound = true)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:9079", swE) }
         /* ★ 3.26.31：锁车不联动关窗，改成「等认证稳定后补一帧关窗」。 */
         if (ok) {
-            try { com.qinl.car.pub.MicroRemoteGate.requestWindowCloseAfterLock() } catch (_: Throwable) {}
+            try { com.qinl.car.pub.MicroRemoteGate.requestWindowCloseAfterLock() } catch (swE: Throwable) { AppLog.swallow("ble.scan:9082", swE) }
         }
         return ok
     }
@@ -9022,7 +9166,7 @@ class BleScanService : Service() {
             handler.post {
                 /* ★ 3.24.92：示波器竖线补上 —— 台账由 autoAction 那条链写（trigger=微动·把手），
                    但竖线只在本文件的自动判定点打，微动这条不会经过它们。 */
-                if (ok) { try { scopeAddTrigger(t0, if (act == "lock") "lock" else "unlock") } catch (_: Throwable) {} }
+                if (ok) { try { scopeAddTrigger(t0, if (act == "lock") "lock" else "unlock") } catch (swE: Throwable) { AppLog.swallow("ble.scan:9169", swE) } }
                 com.qinl.car.pub.MicroRemoteGate.markBleUnlockResult(ok)
             }
         }
@@ -9276,7 +9420,7 @@ class BleScanService : Service() {
         else com.qinl.car.pub.wui.BleRuntime.autoLockCloudOnly(this)
         if (fromMag && !pureCloudAuto) {
             var live = false
-            try { live = BleDirectSession.isLive() } catch (_: Throwable) {}
+            try { live = BleDirectSession.isLive() } catch (swE: Throwable) { AppLog.swallow("ble.scan:9423", swE) }
             if (!live) {
                 log("磁力${if (action == "unlock") "解锁" else "上锁"} → 放弃：蓝牙未直连（只允许蓝牙，不走云端）")
                 logAutoSkipped(action, "mag_nolink",
@@ -9296,7 +9440,7 @@ class BleScanService : Service() {
                         if (fromMicro) "已上车（微动解锁命中）" else "已上车（自动解锁命中）")) {
                     log("临时下车 → 已取消：解锁判定命中，人已回到车边")
                 }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:9443", swE) }
         }
 
         // ★★★ 3.15.44（方案 B）：服务刚重建的静默期内**不执行自动控车**。
@@ -9320,7 +9464,7 @@ class BleScanService : Service() {
         // ★ 3.20.22：锁车方向一律撤防「拉门上电」—— 车都锁了，再拉门不该点火
         //   ★★★ 3.24.05：原来的 rememberLockRssi()（趋势解锁的「动态地板」基线）已随该通道删除。
         if (!isUnlock) {
-            try { DoorStartWatcher.disarm("自动锁车") } catch (_: Throwable) {}
+            try { DoorStartWatcher.disarm("自动锁车") } catch (swE: Throwable) { AppLog.swallow("ble.scan:9467", swE) }
         }
 
         /* ★★★ 3.22.18（用户 2026-11-12）「车内抑制自动功能」：车内判定**测试探针**的抑制口。
@@ -9375,6 +9519,7 @@ class BleScanService : Service() {
                     /* 顺手把「采集恢复直通」的证据清掉：人一直在车里，信号恒在解锁线上方，
                        不清的话这 60 秒窗口内每一帧都会重新判出走近、每帧刷一条日志。 */
                     resumeHitStreak = 0
+                    lastResumeHitAt = 0L   // ★ 3.26.143：连续性基准跟着一起清，别留跨恢复的旧时刻
                     collectResumeAt = 0L
                     resumeFromMediaLost = false
                     lastSkipUnlocked = true      // ★ 3.24.60：状态性闸，判定层读到就要作废证据
@@ -9542,7 +9687,7 @@ class BleScanService : Service() {
            ★ 3.26.119（用户 2026-12-04）：3.26.117 删掉这条是错的，已恢复 ——
            走近解锁是主线功能，解锁后拉主驾门上电必须跟着回来。 */
         if (isUnlock) {
-            try { DoorStartWatcher.arm(this, "自动解锁") } catch (_: Throwable) {}
+            try { DoorStartWatcher.arm(this, "自动解锁") } catch (swE: Throwable) { AppLog.swallow("ble.scan:9690", swE) }
         }
 
         // ★★★ 3.15.108（车内误锁实锤 09:32:45）：**自动锁车最小间隔**（prefs，跨重启/跨实例）。
@@ -9569,7 +9714,7 @@ class BleScanService : Service() {
         val prevDir = activeActionDir
         if (prevDir.isNotEmpty() && prevDir != action) {
             log("动作链转向：$prevDir → $action，取消上一条未完成的链")
-            try { activeActionJob?.cancel() } catch (_: Throwable) {}
+            try { activeActionJob?.cancel() } catch (swE: Throwable) { AppLog.swallow("ble.scan:9717", swE) }
             activeActionJob = null
             lastCloudActionAt = 0L               // 反方向是「最新意向」，旧冷却不再适用
             lastReportedStateClear()             // 让新方向不被「状态未变」挡下
@@ -9600,7 +9745,7 @@ class BleScanService : Service() {
                        else if (isUnlock) "自动·走近" else "自动·离开"
             /* ★★★ 3.23.53：自动动作是"人在车外"的强锚点 —— 走近才解锁、走远才锁车，
                两者都只可能从车外发起。磁力/微动/界面发起的动作**不在这里**（可能发生在车内）。 */
-            try { com.qinl.car.pub.CabinPresence.noteAutoAction(action, trig) } catch (_: Throwable) {}
+            try { com.qinl.car.pub.CabinPresence.noteAutoAction(action, trig) } catch (swE: Throwable) { AppLog.swallow("ble.scan:9748", swE) }
             val phoneSt = CmdLogStore.phoneState(this@BleScanService)
 
             /* ★★★ 3.21.17（用户 2026-11-04 指令「取消锁车前的车速判定」）：
@@ -9937,7 +10082,7 @@ class BleScanService : Service() {
                                 if (isUnlock) {
                                     try {
                                         DoorStartWatcher.onUnlockSent(this@BleScanService, "自动解锁")
-                                    } catch (_: Throwable) {}
+                                    } catch (swE: Throwable) { AppLog.swallow("ble.scan:10085", swE) }
                                 }
                             } else {
                                 // ★ 3.20.41：帧真没写出去也要如实记
@@ -10000,10 +10145,10 @@ class BleScanService : Service() {
                                                发出时重新计时** —— 蓝牙一直认证不过、由云端把车解开时，
                                                用户可能正走到门边，若沿用 08:46:23 那次 arm 的 30 秒窗，
                                                08:46:53 拉门时窗只剩 0 秒就白拉了。arm() 可重复调用、每次重算。 */
-                                            try { DoorStartWatcher.arm(this@BleScanService, "自动解锁·云端兜底") } catch (_: Throwable) {}
+                                            try { DoorStartWatcher.arm(this@BleScanService, "自动解锁·云端兜底") } catch (swE: Throwable) { AppLog.swallow("ble.scan:10148", swE) }
                                         }
                                     }
-                                } catch (_: Throwable) {}
+                                } catch (swE: Throwable) { AppLog.swallow("ble.scan:10151", swE) }
                             }
                         } else {
                             val oc = com.qinl.car.pub.bluetooth.BleLinkage
@@ -10282,7 +10427,7 @@ class BleScanService : Service() {
                                     minTimeMs = System.currentTimeMillis() - 120_000L,
                                     pollMax = 4)
                             }
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("ble.scan:10430", swE) }
                     }
                 )
             } catch (t: Throwable) {
@@ -10400,7 +10545,7 @@ class BleScanService : Service() {
                         trigger = "自动·复核", rssi = rssiForLog(),
                         phone = CmdLogStore.phoneState(this@BleScanService),
                         uncertain = uncertain))
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("ble.scan:10548", swE) }
             }
             /* ★★★ 3.24.17：复核窗口持一把 PARTIAL_WAKE_LOCK。
                现场（PLATE_0032）五次采样全在「屏=灭」区间 DNS 失败，屏一亮立刻成功 ——
@@ -10621,11 +10766,11 @@ class BleScanService : Service() {
                     try {
                         com.qinl.car.pub.BleBriefSink.onBleCondition(
                             bid.toString(), System.currentTimeMillis())
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.scan:10769", swE) }
                     /* ★ 3.20.70：0x3D 确认全达成 ⇒ 之前那两条"没锁上 / 锁车没做完"的报警一并解除。
                        原来只有云端成功分支会解除 lock_blocked，走 0x3D 快路径收工时报警会一直挂着。 */
-                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockBlocked) } catch (_: Throwable) {}
-                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockFailed) } catch (_: Throwable) {}
+                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockBlocked) } catch (swE: Throwable) { AppLog.swallow("ble.scan:10772", swE) }
+                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockFailed) } catch (swE: Throwable) { AppLog.swallow("ble.scan:10773", swE) }
                     return@launch
                 }
                 // ★★★ 3.20.69：云端 5 次都没拉到时，只要 0x3D 已经明确「有哪一步没达成」，
@@ -10716,7 +10861,7 @@ class BleScanService : Service() {
                                 "蓝牙锁车指令没发出去（链路/写通道被占），云端也连不上、无法复核 —— " +
                                     "请回首页手动锁一次。"
                             )
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("ble.scan:10864", swE) }
                     }
                     return@launch
                 }
@@ -10798,9 +10943,9 @@ class BleScanService : Service() {
                     ActionFeedback.autoResult(this@BleScanService, action, true, "车辆蓝牙锁车成功$extra")
                     /* ★ 客户需求（2026-10-29）：锁车**确认成功** ⇒ 上一次"车没锁上"的报警自动解除。
                        （只清报警不等于清台账 —— 台账是历史记录，各管各的。） */
-                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockBlocked) } catch (_: Throwable) {}
+                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockBlocked) } catch (swE: Throwable) { AppLog.swallow("ble.scan:10946", swE) }
                     // ★ 3.20.70：复核确认全达成 ⇒ 之前"锁车没做完"的报警也一并解除。
-                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockFailed) } catch (_: Throwable) {}
+                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockFailed) } catch (swE: Throwable) { AppLog.swallow("ble.scan:10948", swE) }
                     return@launch
                 }
                 if (unmet.isEmpty() && locked == null) {
@@ -10849,7 +10994,7 @@ class BleScanService : Service() {
                             lockFailTitle(unmetSteps),
                             "缺少：$unmetTxt。后备箱开着，已停止补发 —— 关好后回 App 首页点「锁车」补一次。"
                         )
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.scan:10997", swE) }
                     return@launch
                 }
                 // ★★★ 3.20.39：补发**只发失败的那几步**（`only = unmetSteps`），不做整链重发。
@@ -10897,7 +11042,7 @@ class BleScanService : Service() {
                 // ★★★ 3.20.70：补发结果与报警联动 —— 全成 ⇒ 解除；发了但没全成 ⇒ 报警。
                 //   `oc.total == 0` = 一条都没发出去（通道不可用）⇒ 属于**未确认**，不许报警。
                 if (lockFinalOk && allOk) {
-                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockFailed) } catch (_: Throwable) {}
+                    try { AlarmCenter.clear(this@BleScanService, AlarmCenter.alarmKeyLockFailed) } catch (swE: Throwable) { AppLog.swallow("ble.scan:11045", swE) }
                 } else if (oc.total > 0) {
                     try {
                         AlarmCenter.raise(
@@ -10905,7 +11050,7 @@ class BleScanService : Service() {
                             lockFailTitle(unmetSteps),
                             "缺少：$unmetTxt。已自动补发一次仍未成功（${oc.detail}）—— 请回 App 首页手动补一次。"
                         )
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("ble.scan:11053", swE) }
                 } else {
                     log("自动复核（锁车）：补发一条都没发出去（通道不可用）→ 属未确认，不报警")
                 }
@@ -10913,7 +11058,7 @@ class BleScanService : Service() {
                 log("自动复核异常（锁车）：" + (t.message ?: t.javaClass.simpleName))
             } finally {
                 // ★ 3.24.17：复核结束必放锁（带超时的锁到期也会自动放，这里只是提前收）
-                try { if (recheckWl?.isHeld == true) recheckWl.release() } catch (_: Throwable) {}
+                try { if (recheckWl?.isHeld == true) recheckWl.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:11061", swE) }
             }
         }
     }
@@ -11147,10 +11292,10 @@ class BleScanService : Service() {
 
     /** ★ 3.14.126：动作链转向时清掉「上次已上报状态」，避免新方向被「状态未变」护栏挡下。 */
     private fun lastReportedStateClear() {
-        try { statePrefs.edit().remove(KEY_LAST_REPORTED_STATE).commit() } catch (_: Throwable) {}
+        try { statePrefs.edit().remove(KEY_LAST_REPORTED_STATE).commit() } catch (swE: Throwable) { AppLog.swallow("ble.scan:11295", swE) }
         // ★ 3.15.108：动作链转向（如走近解锁）时一并清掉锁车冷却 ——
         //   「人走远→锁→人走近→解→人又走远」是完整的新意向，旧冷却不该挡住新的锁车。
-        try { statePrefs.edit().remove(KEY_LAST_AUTO_LOCK_AT).commit() } catch (_: Throwable) {}
+        try { statePrefs.edit().remove(KEY_LAST_AUTO_LOCK_AT).commit() } catch (swE: Throwable) { AppLog.swallow("ble.scan:11298", swE) }
     }
 
     /**
@@ -11164,7 +11309,7 @@ class BleScanService : Service() {
      * 一等就违背「立即反馈」）；帧没写出去时它就变成假状态，会把**下一次**走近判成「状态未变」跳过。
      */
     private fun rollbackReportedState() {
-        try { statePrefs.edit().remove(KEY_LAST_REPORTED_STATE).commit() } catch (_: Throwable) {}
+        try { statePrefs.edit().remove(KEY_LAST_REPORTED_STATE).commit() } catch (swE: Throwable) { AppLog.swallow("ble.scan:11312", swE) }
     }
 
     /**
@@ -11242,7 +11387,7 @@ class BleScanService : Service() {
 
     private fun markAutoLockAt() {        try {
             statePrefs.edit().putLong(KEY_LAST_AUTO_LOCK_AT, System.currentTimeMillis()).commit()
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:11390", swE) }
     }
 
     /**
@@ -11352,7 +11497,7 @@ class BleScanService : Service() {
                 ActionFeedback.autoResult(this@BleScanService, action, good, resultTxt, sound = true)
                 // ★ 3.24.14：云端这条也只在**受理成功**后才算「我们的解锁指令发出了」。
                 if (good && action == "unlock") {
-                    try { DoorStartWatcher.onUnlockSent(this@BleScanService, "自动解锁（云端）") } catch (_: Throwable) {}
+                    try { DoorStartWatcher.onUnlockSent(this@BleScanService, "自动解锁（云端）") } catch (swE: Throwable) { AppLog.swallow("ble.scan:11500", swE) }
                 }
             }
         }, guarded = true)   // ★ 3.14.104：**只有这条自动路径**受风控保护（手动 / 小爱不受）
@@ -11638,7 +11783,7 @@ class BleScanService : Service() {
         val now = System.currentTimeMillis()
         if (!force && now - lastNotifAt < NOTIF_REFRESH_MS) return
         lastNotifAt = now
-        try { updateNotification(notificationText()) } catch (_: Throwable) {}
+        try { updateNotification(notificationText()) } catch (swE: Throwable) { AppLog.swallow("ble.scan:11786", swE) }
     }
 
     private fun updateNotification(text: String) {
@@ -11821,7 +11966,7 @@ class BleScanService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             // ★ 3.23.8：媒体渠道已删，只剩普通渠道 CHANNEL_ID
             if (nm.getNotificationChannel(CHANNEL_ID) == null) createNotificationChannel()
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:11969", swE) }
     }
 
     private fun createNotificationChannel() {
@@ -11830,7 +11975,7 @@ class BleScanService : Service() {
             // ★ 3.14.30：把锁屏可见性升级成 PUBLIC；lockscreenVisibility 在不同 ROM 上
             //   「原地更新旧渠道」行为不一致，所以用换渠道 id 的方式切（**不是**删了重建同名 id：
             //   MIUI 会把那种情况当"更新已有渠道"，immutable 属性直接忽略 —— 见 CHANNEL_ID 注释）。
-            try { CHANNEL_ID_OLD.forEach { nm.deleteNotificationChannel(it) } } catch (_: Throwable) {}
+            try { CHANNEL_ID_OLD.forEach { nm.deleteNotificationChannel(it) } } catch (swE: Throwable) { AppLog.swallow("ble.scan:11978", swE) }
             /* ★★★ 3.24.76：**已存在就不动**。
                本函数在每次 onCreate 都会被调用，而服务会被频繁重建 —— 原来那样每启动一次
                就 delete+create 一遍，等于把用户在系统里对这个渠道的设置反复冲掉，而且
@@ -11860,13 +12005,13 @@ class BleScanService : Service() {
         isRunning = false
         // ★ 3.24.90：微动·遥控通道状态机随服务一起收掉，别留下孤儿 500ms 循环。
         microRemoteLoopOn = false
-        try { handler.removeCallbacks(microRemoteTicker) } catch (_: Throwable) {}
-        try { com.qinl.car.pub.MicroRemoteGate.reset() } catch (_: Throwable) {}
-        try { com.qinl.car.pub.MicroRemoteGate.sink = null } catch (_: Throwable) {}
+        try { handler.removeCallbacks(microRemoteTicker) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12008", swE) }
+        try { com.qinl.car.pub.MicroRemoteGate.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:12009", swE) }
+        try { com.qinl.car.pub.MicroRemoteGate.sink = null } catch (swE: Throwable) { AppLog.swallow("ble.scan:12010", swE) }
         /* ★★★ 3.23.47：服务被回收 / 被 stop 时也留一份现场。
            ⚠ 这里分不清"系统回收"与"用户主动停"，所以只写原因不做判断 ——
              下次启动看到「服务 onDestroy」就知道是这条路径，结合前后日志能分辨。 */
-        try { DeathSnapshot.save(this, "服务 onDestroy（系统回收或被停）") } catch (_: Throwable) {}
+        try { DeathSnapshot.save(this, "服务 onDestroy（系统回收或被停）") } catch (swE: Throwable) { AppLog.swallow("ble.scan:12014", swE) }
         /* ★★★ 3.21.51（用户 2026-11-07）：「**手动停止必须把前台通知也撤掉**」。
          *
          * 以前全项目没有任何一处 `stopForeground`（grep 0 结果），通知完全靠
@@ -11883,7 +12028,7 @@ class BleScanService : Service() {
                 @Suppress("DEPRECATION")
                 stopForeground(true)
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("ble.scan:12031", swE) }
         // ★★★ 3.21.74（用户 2026-11-09「APP 非常卡」）：**空壳实例的销毁走极简路径。**
         //   onCreate 早退（总开关关闭）时什么都没装配：没有 receiver、没有传感器、
         //   没有媒体会话、没有复活闹钟。这里再走完整清理只会产出两条无意义日志
@@ -11894,7 +12039,7 @@ class BleScanService : Service() {
             try {
                 val ad = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
                 stopOffloadScan(ad)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("ble.scan:12042", swE) }
             svcRef = null
             super.onDestroy()
             return
@@ -11908,32 +12053,32 @@ class BleScanService : Service() {
         svcIdleSince = 0L
         svcIdleReason = ""
         // ★ 3.20.68：反注册系统蓝牙开关监听（服务都没了，收到广播也没有可唤醒的对象）
-        try { unregisterReceiver(btSwitchReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(btSwitchReceiver) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12056", swE) }
         // ★ 3.21.52：反注册屏幕亮灭监听（同上）
-        try { unregisterReceiver(screenReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(screenReceiver) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12058", swE) }
         // ★ 3.21.22：反注册电池广播（动态注册；静态那条 ChargeReceiver 仍在，进程起来照样收）
-        try { unregisterReceiver(powerReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(powerReceiver) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12060", swE) }
         // ★★★ 3.16.86：运动唤醒随服务一起收（传感器监听挂在进程上，不停会泄漏 listener）
-        try { MotionGate.onMotion = null; MotionGate.stop() } catch (_: Throwable) {}
+        try { MotionGate.onMotion = null; MotionGate.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:12062", swE) }
         // ★ 3.20.62：口袋遮挡传感器随服务一起收（注销监听 + 补偿还原 0）
-        try { PocketSense.onFlip = null; PocketSense.stop() } catch (_: Throwable) {}
+        try { PocketSense.onFlip = null; PocketSense.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:12064", swE) }
         // ★★★ 3.16.69：直连常连会话随服务一起收（它自己也有重连循环，不主动停会一直重连）
-        try { BleDirectSession.stop() } catch (_: Throwable) {}
+        try { BleDirectSession.stop() } catch (swE: Throwable) { AppLog.swallow("ble.scan:12066", swE) }
         // ★ 3.16.70：GattProbe 已无启动点，onDestroy 里的 stop() 是 no-op，随残留清理一并删除。
         // ★ 3.15.88：释放媒体会话与封面（随服务销毁一并收，避免泄漏）
         // ★ 3.23.8：媒体卡片已删 —— 不再有 MediaSession / 封面位图需要释放
         diagSink = null
         diagMode = false
-        try { diagWakeLock?.release() } catch (_: Throwable) {}
+        try { diagWakeLock?.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:12072", swE) }
         diagWakeLock = null
         // ★ 3.16.x 息屏保活锁随服务销毁一并释放（防泄漏）
-        try { screenScanWakeLock?.release() } catch (_: Throwable) {}
+        try { screenScanWakeLock?.release() } catch (swE: Throwable) { AppLog.swallow("ble.scan:12075", swE) }
         screenScanWakeLock = null
         // ★ 3.21.54：休眠期秒级轮询与它的唤醒锁一并收掉
         stopIdlePoll()
         // 停掉扫描看门狗（Service 都没了，留着它没有意义）
         // ★ 3.16.70：这里原来还有一句「常连探针随服务销毁一并收（GattProbe.stop）」，已删（探针无启动点）。
-        try { handler.removeCallbacks(scanWatchdog) } catch (_: Throwable) {}
+        try { handler.removeCallbacks(scanWatchdog) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12081", swE) }
         // ★ 3.16.x：屏幕广播已不再注册（见 onCreate 的说明），这里也不再反注册。
         scanJob?.cancel()
         try { bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) {}
@@ -11988,13 +12133,13 @@ class BleScanService : Service() {
                 //   单发被 ROM 挡一次就彻底静默的情况太多了 —— 这里的 onDestroy 可能是**最后一次**
                 //   能排闹钟的机会（真被 kill -9 时连本方法都不执行，只剩心跳那两根线）。
                 log("服务被系统回收 → 排定自动复活（2 秒后）+ 阶梯重试（15/60/180s）")
-                try { ServiceWatchdogReceiver.schedule(this, 2000L) } catch (_: Throwable) {}
-                try { ServiceWatchdogReceiver.scheduleLadder(this) } catch (_: Throwable) {}
+                try { ServiceWatchdogReceiver.schedule(this, 2000L) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12136", swE) }
+                try { ServiceWatchdogReceiver.scheduleLadder(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12137", swE) }
             }
         } else {
             log("服务停止（${if (userStopped) "用户主动关闭" else "后台采集已关闭"}）→ 撤销自动复活闹钟")
-            try { ServiceWatchdogReceiver.cancel(this) } catch (_: Throwable) {}
-            try { ServiceWatchdogReceiver.cancelLadder(this) } catch (_: Throwable) {}
+            try { ServiceWatchdogReceiver.cancel(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12141", swE) }
+            try { ServiceWatchdogReceiver.cancelLadder(this) } catch (swE: Throwable) { AppLog.swallow("ble.scan:12142", swE) }
         }
         log("服务已停止")
         super.onDestroy()

@@ -81,9 +81,12 @@ object CarPrep {
         val wind: Int = 5,          // 0~7
         val cycle: Int = 1,         // 1 外 / 2 内
         val minutes: Int = 20,      // timeSpan（分钟）
-        val seatHeat: Int = 0,      // 0 关 / 1 高 / 2 低（命令侧 1=高 2=低 3=关）
-        val seatVent: Int = 0,      // 0 关 / 1 高 / 2 低
-        val swHeat: Int = 0,        // 0 关 / 1 高 / 2 低（方向盘加热）
+        /* ★ 3.26.147：值域是 0~3 —— 命令尺 **1=高 2=低 3=关 0=不参与**。
+           以前写「0 关 / 1 高 / 2 低」且 coerceIn(0,2)，把 3 砍成 2，
+           于是 UI 上根本没有「真关」这条路径（点关=不参与，什么都不发）。 */
+        val seatHeat: Int = 0,      // 0 不动 / 1 高 / 2 低 / 3 关
+        val seatVent: Int = 0,      // 0 不动 / 1 高 / 2 低 / 3 关
+        val swHeat: Int = 0,        // 0 不动 / 1 开 / 3 关（方向盘没有高低档）
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("temp", temp); put("wind", wind); put("cycle", cycle)
@@ -101,9 +104,9 @@ object CarPrep {
                     wind = o.optInt("wind", d.wind).coerceIn(1, 7),
                     cycle = if (o.optInt("cycle", d.cycle) == 2) 2 else 1,
                     minutes = o.optInt("minutes", d.minutes).coerceIn(1, 60),
-                    seatHeat = o.optInt("seatHeat", 0).coerceIn(0, 2),
-                    seatVent = o.optInt("seatVent", 0).coerceIn(0, 2),
-                    swHeat = o.optInt("swHeat", 0).coerceIn(0, 2),
+                    seatHeat = o.optInt("seatHeat", 0).coerceIn(0, 3),
+                    seatVent = o.optInt("seatVent", 0).coerceIn(0, 3),
+                    swHeat = o.optInt("swHeat", 0).coerceIn(0, 3),
                 )
             }
         }
@@ -682,10 +685,13 @@ object CarPrep {
        ══════════════════════════════════════════════════════════════════════ */
     private suspend fun sendSeatAndWheel(q: Params, tag: String): List<String> {
         val fail = mutableListOf<String>()
-        val seatVal = { v: Int -> if (v == 1) 1 else 2 }
-        val heat = if (q.seatHeat > 0) seatVal(q.seatHeat).toString() else "0"
-        val vent = if (q.seatVent > 0) seatVal(q.seatVent).toString() else "0"
-        val sw = if (q.swHeat > 0) "1" else "0"        // 方向盘只有 1=开 / 3=关 / 0=不参与
+        /* ★ 3.26.147：直接透传命令尺 —— **0 不参与 / 3 才是关**。
+           旧写法 `if (v == 1) 1 else 2` 把 3 折成 2（低），
+           方向盘 `if (v > 0) "1"` 更是把「关」折成「开」。 */
+        val seatVal = { v: Int -> when (v) { 1 -> 1; 2 -> 2; 3 -> 3; else -> 0 } }
+        val heat = seatVal(q.seatHeat).toString()
+        val vent = seatVal(q.seatVent).toString()
+        val sw = when (q.swHeat) { 1, 2 -> "1"; 3 -> "3"; else -> "0" }   // 1=开 3=关 0=不参与
         /* ★ 副驾不碰：`copilotHeat` 以前没显式传，落到 seatParams 的默认值 **3 = 关**，
            等于每开一次主驾就把副驾关一次。这里显式给 0（不参与）。 */
         val base = linkedMapOf(
@@ -693,9 +699,13 @@ object CarPrep {
             "copilotHeat" to "0", "copilotVent" to "0",
         )
 
-        if (q.seatHeat > 0 || q.seatVent > 0) {
-            val lv = if ((if (q.seatHeat > 0) q.seatHeat else q.seatVent) == 1) "高" else "低"
-            val nm = if (q.seatHeat > 0) "座椅加热" else "座椅通风"
+        /* ★ 3.26.147：`q.* > 0` 不能再用 —— 3（关）也 >0，必须发；0（不动）才不发。
+           三种意图分开：低/高=开、3=关、0=什么都不做。 */
+        if (q.seatHeat in 1..3 || q.seatVent in 1..3) {
+            val lv = when (if (q.seatHeat in 1..3) q.seatHeat else q.seatVent) {
+                1 -> "高"; 2 -> "低"; 3 -> "关"; else -> "不动"
+            }
+            val nm = if (q.seatHeat in 1..3) "座椅加热" else "座椅通风"
             val a = LinkedHashMap(base); a["chairType"] = "1"
             val r = viaQueue("seat_climate", a)
             if (!r.first) fail.add("$nm 失败（${r.second.ifBlank { "未知" }}）")
@@ -703,11 +713,11 @@ object CarPrep {
                 if (r.first) "成功（${r.second.ifBlank { "已下发" }}）"
                 else "失败：${r.second.ifBlank { "未知" }}")
         }
-        if (q.swHeat > 0) {
+        if (q.swHeat in 1..3) {
             val a = LinkedHashMap(base); a["chairType"] = "5"
             val r = viaQueue("seat_climate", a)
             if (!r.first) fail.add("方向盘加热 失败（${r.second.ifBlank { "未知" }}）")
-            AppLog.add("$tag：方向盘加热 下发（开 · chairType=5 · heat=$heat 原样带上，不按掉主驾）→ " +
+            AppLog.add("$tag：方向盘加热 下发（${if (sw == "3") "关" else "开"} · chairType=5 · heat=$heat 原样带上，不按掉主驾）→ " +
                 if (r.first) "成功（${r.second.ifBlank { "已下发" }}）"
                 else "失败：${r.second.ifBlank { "未知" }}")
         }
@@ -747,7 +757,10 @@ object CarPrep {
                        方向盘更特殊（协议 `StearingWheelHeat`）：
                          状态 **-1/2 = 开，1 = 关，0/3 = 无数据** —— 不是座椅那套高低档。 */
                     fun cmdSeat(v: Int): String = when (v) {
-                        1 -> "高(1)"; 2 -> "低(2)"; 0 -> "不参与(0)"; else -> v.toString()
+                        1 -> "高(1)"; 2 -> "低(2)"; 3 -> "关(3)"; 0 -> "不参与(0)"; else -> v.toString()
+                    }
+                    fun cmdSw(v: Int): String = when (v) {
+                        1, 2 -> "开(1)"; 3 -> "关(3)"; 0 -> "不参与(0)"; else -> v.toString()
                     }
                     fun stSeat(v: Int?): String = when (v) {
                         1 -> "关(1)"; 2 -> "低(2)"; 3 -> "高(3)"; 0 -> "无数据(0)"
@@ -761,7 +774,7 @@ object CarPrep {
                         "备车座椅回读（发=命令尺 1高2低3关 ｜ 回=状态尺 1关2低3高）：" +
                             "加热 发${cmdSeat(wantH)} → 车机${stSeat(gh)}｜" +
                             "通风 发${cmdSeat(wantV)} → 车机${stSeat(gv)}｜" +
-                            "方向盘 发${if (wantS > 0) "开(1)" else "不参与(0)"} → 车机${stSw(gs)}｜" +
+                            "方向盘 发${cmdSw(wantS)} → 车机${stSw(gs)}｜" +
                             "通道=" + com.qinl.car.pub.cloud.CloudRoute.label()
                     )
                 }

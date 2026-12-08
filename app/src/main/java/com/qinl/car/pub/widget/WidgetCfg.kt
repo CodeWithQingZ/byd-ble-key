@@ -106,7 +106,7 @@ object WidgetCfg {
      * （走近解锁 / 临时下车）。`cmd` 存的是 [com.qinl.car.pub.CarActionRunner] 的动作名，
      * 点击走 `CarActionRunner.run`（它内部对这几个动作是同步翻状态 + 记台账 + 弹反馈，不进云队列）。
      */
-    enum class Kind { FIXED, SMART_LOCK, SMART_AC, SMART_START, SMART_TRUNK, SMART_WINDOW, TOGGLE }
+    enum class Kind { FIXED, SMART_LOCK, SMART_AC, SMART_START, SMART_TRUNK, SMART_FRUNK, SMART_WINDOW, TOGGLE }
 
     /**
      * ★★★ 3.24.01：**已被合并掉的旧功能 id → 现在的智能项**。
@@ -178,6 +178,13 @@ object WidgetCfg {
            开后备箱 / 关后备箱两颗并成**智能后备箱** —— 车况 `trunk_open` 决定点下去是开还是关。
            原来的 `trunk` / `trunk_close` 从可选列表删除，老配置走 [LEGACY_ALIAS] 自动升级。 */
         BtnDef("smart_trunk", "智能后备箱", R.drawable.ic_w_trunk, Kind.SMART_TRUNK),
+        /* ★★★ 3.26.146（用户 2026-12-06「在桌面卡片上加这个前备箱按钮开关」）：
+           **前备箱**。与 smart_trunk 同一套语义 —— 车况 `frunk_open`（云端 forehold）决定方向：
+             前备箱开着 → 画关盖图标（点它=关）；关着 / 没上报 → 画开盖图标（点它=开）。
+           ⚠ 这台车很可能根本没有前备箱（65 份诊断包里 `forehold` 恒为 0）——
+             所以**不叫「智能」**：它不是"按车况变方向"的智能项，而是"这台车有没有"都待实测的动作。
+             点了云端不认会如实报错误码，那本身就是探测结果。 */
+        BtnDef("frunk", "前备箱", R.drawable.ic_w_frunk, Kind.SMART_FRUNK),
         BtnDef("find", "闪灯鸣笛", R.drawable.ic_w_find, Kind.FIXED, "find"),
         /* ★ 同上：只闪灯不鸣笛的 `flash` 并入 find —— 两个都在列表里时，
            ic_w_flash（0≡ 形状）和 ic_w_find（喇叭+波）在 13dp 下分不清。 */
@@ -304,8 +311,11 @@ object WidgetCfg {
     /** 这一项是不是「智能」项（按车况自动选方向）—— 设置页据此打「智能」角标 */
     fun isSmart(id: String): Boolean {
         val k = (byId(id) ?: return false).kind
+        /* ★ 3.26.147：SMART_FRUNK 要算 —— 它的**行为**确实是按车况翻转
+           （forehold=开 → 画关盖/点它=关）。名字里不带「智能」只是因为
+           「这台车有没有前备箱」还没证实，不该拿来当卖点，不代表它不是智能项。 */
         return k == Kind.SMART_LOCK || k == Kind.SMART_AC || k == Kind.SMART_START ||
-            k == Kind.SMART_TRUNK || k == Kind.SMART_WINDOW
+            k == Kind.SMART_TRUNK || k == Kind.SMART_FRUNK || k == Kind.SMART_WINDOW
     }
 
     /**
@@ -354,6 +364,9 @@ object WidgetCfg {
            `byCmd` 反查不到 ⇒ 必须在这里显式给名字，否则卡片上会直接打出英文命令。 */
         "trunk_open" -> "开后备箱"
         "trunk_close" -> "关后备箱"
+        /* ★ 3.26.146：前备箱（智不智能都要给名字，否则卡片上直接打出英文命令）。 */
+        "frunk_open" -> "开前备箱"
+        "frunk_close" -> "关前备箱"
         /* ★ 3.24.13：车窗两颗已并进智能项，同样必须显式给名字，否则卡片上打出英文命令。 */
         "windows" -> "关车窗"
         "air_vent" -> "车窗透气"

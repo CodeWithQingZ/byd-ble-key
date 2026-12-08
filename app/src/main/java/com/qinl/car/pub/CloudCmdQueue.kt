@@ -259,6 +259,15 @@ object CloudCmdQueue {
                                 WatchQrService.clearSession()
                                 detail = "扫码授权已被其他设备顶掉，请到账户页「钥匙授权」重新扫码"
                             }
+                            /* ★ 3.26.142（QL-20261206-557）：9002/9003 是扫码会话**过期失效**，
+                               与"被别的设备顶掉"不同 —— 会话记录还在，只是云端不认了。
+                               这里不清凭据（重扫会覆盖），但必须一句话说清：要重扫、蓝牙不受影响。
+                               以前落到 else，界面显示「登录失效，请重新扫码登录」但没有主语，
+                               用户以为是自己控车操作被拒（现场就是"微动解锁后报 9003"）。 */
+                            msg.contains("code=9002") || msg.contains("code=9003") -> {
+                                detail = "扫码授权的登录已失效（云端要重新扫码），蓝牙通道不受影响；" +
+                                    "到账户页「钥匙授权」重扫一次即可恢复云端兜底与锁车复核"
+                            }
                             msg.contains("timeout", true) || msg.contains("超时") -> {
                                 cancelled = true
                                 detail = CANCEL_TEXT
@@ -271,7 +280,7 @@ object CloudCmdQueue {
                         try {
                             AppLog.add("控车失败[$action]：$detail")
                             AppLog.add("↳ 原始异常：" + FriendlyError.detail(rawEx))
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("cloud.queue:283", swE) }
                     }
                     cb.onDone(id, ok, note, detail, cancelled, cost)
                     // ★★★ 3.20.11：台账已经在调用方的 onDone 里落盘了 → 立刻挂后台「结果确认」。
@@ -288,7 +297,7 @@ object CloudCmdQueue {
                 try {
                     AppLog.add("控车异常[$action]：" + FriendlyError.fromException(t))
                     AppLog.add("↳ 原始异常：" + FriendlyError.detail(t))
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("cloud.queue:300", swE) }
                 cb.onDone(id, false, "", FriendlyError.fromException(t), false, 0L)
             }
         }

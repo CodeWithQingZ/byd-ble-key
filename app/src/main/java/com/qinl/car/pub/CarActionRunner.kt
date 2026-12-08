@@ -196,6 +196,15 @@ object CarActionRunner {
         }
         /* ★ 3.26.77：记下「这次上电是自己发的」—— CarStateGate 的「上电⇒车内」要排除。 */
         if (action == "start") noteSelfStart()
+        /* ★★★ 3.26.152：**App 发起的解锁都要建立「拉门上电」窗。**
+           以前只有 WebBridge（App 界面手动解锁）和 BleScanService（走近自动解锁）两处 arm；
+           桌面小部件 / 锁屏卡 / 通知走的是本执行器，从不布防 —— 12-02 工单
+           QL-20261202-014 实测「App 后台 + 小部件解锁 → 拉门不动作」。
+           放在发指令之前：窗从「解锁意向」开始算，与手动解锁同口径。
+           ⚠ 走近自动解锁不走本执行器（自带 arm），不会重复。 */
+        if (action == ACTION_UNLOCK) {
+            try { DoorStartWatcher.arm(app, "${trigger}解锁") } catch (_: Throwable) {}
+        }
         if (action == ACTION_AUTO) {
             val on = BleRuntime.setAutoAll(app, !BleRuntime.autoAll(app))
             AppLog.add("$trigger：自动化 → ${if (on) "开" else "关"}（走近解锁 + 离开锁车）")
@@ -263,7 +272,7 @@ object CarActionRunner {
             BleRuntime.setDoorStart(app, on)
             val cmdCn = BleRuntime.doorStartCmdCn(BleRuntime.doorStartCmd(app))
             val detail = if (on)
-                "已开启（解锁后 60 秒内拉主驾门 → 自动$cmdCn）" else "已关闭（拉门不再自动$cmdCn）"
+                "已开启（解锁后 30 秒内拉主驾门 → 自动$cmdCn）" else "已关闭（拉门不再自动$cmdCn）"
             AppLog.add("$trigger：拉门自动上电 → ${if (on) "开" else "关"}（指令=$cmdCn）")
             CmdLogStore.add(app, CmdLogStore.Item(
                 ts = System.currentTimeMillis(), action = ACTION_DOOR_START, cn = "拉门自动上电",
@@ -754,6 +763,16 @@ object CarActionRunner {
      *      不清零、不回退 —— 停在旧状态才是用户重复操作的根源。
      */
     private fun refreshStateAfterAction(action: String, ctx: android.content.Context? = null) {
+        /* ★ 3.26.152：解锁确实发出去了 ⇒ 补「解锁上电」的发送时机。
+           小部件 / 锁屏卡 / 通知走本执行器，以前这条路从不调 onUnlockSent，
+           开了「解锁即上电」也不会发（只在 WebBridge / 自动解锁两处有）。
+           内部自带开关判断与 5 秒防抖，非「解锁上电」模式是空转。 */
+        if (action == ACTION_UNLOCK) {
+            val c = ctx ?: QinlApp.appContext
+            if (c != null) {
+                try { DoorStartWatcher.onUnlockSent(c, "解锁（执行器）") } catch (_: Throwable) {}
+            }
+        }
         // ① 先本地改，让卡片立刻有反馈
         try {
             CarStateGate.markLocal(action)

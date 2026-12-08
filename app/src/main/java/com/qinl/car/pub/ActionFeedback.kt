@@ -109,6 +109,9 @@ object ActionFeedback {
         "lock", "far" -> "锁车"
         "trunk_open" -> "开后备箱"
         "trunk_close" -> "关后备箱"
+        // ★ 3.26.146：前备箱
+        "frunk_open" -> "开前备箱"
+        "frunk_close" -> "关前备箱"
         // ★ 3.24.36：预约充电（账户域设置型动作，不走 CloudCmdQueue）
         "charge_booking" -> "预约充电"
         "find", "findcar" -> "寻车"
@@ -341,6 +344,8 @@ object ActionFeedback {
         "off" -> "off"
         "trunk_open" -> "trunk_open"
         "trunk_close" -> "trunk_close"
+        // ★ 3.26.146：前备箱用后备箱同一段提示音（三连短音），不新增音色
+        "frunk_open", "frunk_close" -> "trunk_open"
         // ★ 3.24.19：临时下车提示音（进/出共用同一个 act，用户只选一段声）
         "temp_away" -> "temp_away"
         else -> null
@@ -1039,7 +1044,7 @@ object ActionFeedback {
                         beep(ToneGenerator.TONE_PROP_BEEP2, 120)
                         beep(ToneGenerator.TONE_PROP_BEEP, 220, 80)
                     }
-                    "trunk_open", "trunk_close" -> {  // 后备箱：三连短音
+                    "trunk_open", "trunk_close", "frunk_open", "frunk_close" -> {  // 后备箱/前备箱：三连短音
                         repeat(3) { beep(ToneGenerator.TONE_CDMA_PIP, 90, 110) }
                     }
                     "ac_on", "ac_off" -> { // 空调：长确认音

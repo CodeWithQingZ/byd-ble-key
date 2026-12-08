@@ -747,7 +747,9 @@
        · 账户页（底部第 4 格）：账号登录 / 操作日志；
        · 设置页（顶栏 ⚙️ 进入）：自动化 / 自动控车 / 保活。
        各页只加载自己那部分，避免进来就全量读一遍。 */
-    try { if (id === 'account') { loadConfig(); loadCmdLog(); } } catch (e) { warn('loadConfig/loadCmdLog', e); }
+    try { if (id === 'account') { loadConfig(); loadCmdLog(); cbRefreshSnap(); gpsQuery(false); } } catch (e) { warn('loadConfig/loadCmdLog', e); }
+    /* ★ 3.26.159：进首页也要拉一次位置（行卡自动点亮；60s 节流由 gpsQuery 自己管） */
+    try { if (id === 'home') gpsQuery(false); } catch (e) {}
     /* ★★★ 3.15.83：设置页也要填「关于」版本号 + 「更新日志」——
        这两张卡在设置页（page-settings），而填充代码原本只挂账户页分支。 */
     try { if (id === 'settings') { renderAboutChangelog(); loadKeepAlive(); try { iconInit(); } catch (e2) {} } } catch (e) { warn('loadKeepAlive', e); }
@@ -886,13 +888,26 @@
   /* ═══════════ 车况 ═══════════ */
   var lastBrief = null;
 
-  /* ★★★ 3.15.40：纯电判定（供「纯电车隐藏燃油类数据」用）。
-     口径：油量 / 燃油续航 / HEV 里程**没有任何一项 > 0** ⇒ 视为纯电。
-     混动车（含 DM-i）只要油量或 HEV 里程有值就 >0，因此不会误判成纯电。
-     ⚠ 完全没数据（全 null）时也判为"纯电" ⇒ 首屏空白期会短暂隐藏油量格，
-       这与 kvHev / kvCoolant「无数就不显示」的口径一致：宁可少显示，也不摆假 "--"。 */
+  /* ★★★ 3.26.144（QL-20261206-011 宋Pro 燃油「油量，电量，续航等信息不显示」）：
+     旧口径「油量/燃油续航/HEV 里程 都没有 >0 ⇒ 纯电」在燃油车上会翻车 ——
+     燃油车云端回的是 `elecPercent=0 / enduranceMileage=0`，只要油量这一轮没带上来，
+     就被判成纯电 ⇒ **油量 / 燃油续航两格被隐藏**，只剩「电量 0% · 纯电续航 0km」。
+
+     现在两路证据任一成立就不是纯电：
+       ① 云端报文里真的出现过 oilPercent / oilEndurance（原生 brief 的 oil_known，
+          纯电车这两键根本不存在；-1 哨兵已在原生归一成 null）；
+       ② 车型名里写明「燃油」（宋Pro 燃油 / 唐 燃油 …），这类车根本没有电池数据。
+     ⚠ 全 null 时仍按纯电处理（首屏空白期不摆假 "--"）——oil_known=false 且车型无「燃油」
+       的沉默状态与旧行为一致。 */
+  function isFuelCar(b) {
+    b = b || lastBrief || {};
+    var m = String((b.model || (lastBrief && lastBrief.model) || ''));
+    return /燃油|汽油/.test(m);
+  }
   function isPureEv(b) {
     b = b || lastBrief || {};
+    if (isFuelCar(b)) return false;
+    if (b.oil_known === true) return false;
     var fuel = enNum(b, 'fuel', 'fuel');
     var fr = enNum(b, 'fuel_range', 'fuel_range');
     var hev = enNum(b, 'hev_mileage', 'hev_mileage');
@@ -1011,11 +1026,22 @@
               ② 指标行由 4 列改 2 列（#heroMetric.ev），两格居中撑满、不留空档。
        混动车（任一燃油/HEV 数据 >0）照旧 4 列全显。 */
     var pureEv = isPureEv(b);
+    var fuelCar = isFuelCar(b);
+    var _hmBatteryItem = $('hmBatteryItem'), _hmEvRangeItem = $('hmEvRangeItem');
     var _hmFuelItem = $('hmFuelItem'), _hmFuelRangeItem = $('hmFuelRangeItem');
+    /* ★ 3.26.144：三种布局，各显各的，绝不留空档也不摆假数
+         · 纯电  ：只显示 电量 / 纯电续航（2 列）
+         · 燃油  ：只显示 油量 / 燃油续航（2 列）—— 燃油车没有电池数据，电量 0% 是噪音
+         · 混动  ：四项全显示（4 列） */
+    if (_hmBatteryItem) _hmBatteryItem.style.display = fuelCar ? 'none' : '';
+    if (_hmEvRangeItem) _hmEvRangeItem.style.display = fuelCar ? 'none' : '';
     if (_hmFuelItem) _hmFuelItem.style.display = pureEv ? 'none' : '';
     if (_hmFuelRangeItem) _hmFuelRangeItem.style.display = pureEv ? 'none' : '';
     var _heroMetric = $('heroMetric');
-    if (_heroMetric) _heroMetric.classList.toggle('ev', pureEv);
+    if (_heroMetric) {
+      _heroMetric.classList.toggle('ev', pureEv);
+      _heroMetric.classList.toggle('fuel', fuelCar);
+    }
 
     // ★★★ 3.15.30（用户：「状态描述做好」）：在线**三态**改用 online_known。
     //   online 是布尔，无法表达"字段根本没给"；以前缺失时显示"离线"——而"没取到"≠"离线"。
@@ -2273,7 +2299,15 @@
        这条尺子还没被实车核实过（备车面板「云端核实」就是干这个的），所以拿不准时
        显示原始数字而不是硬翻成文字 —— 宁可难看一点，也不给错结论。
      ⚠ 读不到一律「--」，绝不把 null 写成「关」。车辆熄火时官方接口这三个字段全是 null。 */
-  var AC_SEAT_CN = { 0: '无此功能', 1: '关', 2: '低', 3: '高' };
+  /* 座椅状态尺（协议 SeatHeatVentState）：1=关 2=低 3=高；0/缺 = 这次没数据。
+     ★ 3.26.145：0 原来翻成「无此功能」—— 错。协议里 0 只是"本帧没给这一路"，
+       不代表这台车没这个模块（硬件有没有由 seat_type 能力位回答）。 */
+  var AC_SEAT_CN = { 0: '未上报', 1: '关', 2: '低', 3: '高' };
+  /* ★★★ 3.26.145：**方向盘是另一套尺子，不能拿座椅表翻**。
+     协议 StearingWheelHeat：状态 **-1 / 2 = 开，1 = 关，0 / 3 = 无数据**。
+     旧版共用一个表，于是 -1 原样显示成「-1」、1 显示「关」碰巧对、2 显示「低」、3 显示「高」
+     —— 用户看到的全是错的（方向盘根本没有高低档）。 */
+  var SW_HEAT_CN = { '-1': '开', '1': '关', '2': '开', '0': '未上报', '3': '未上报' };
 
   /* ★★★ 3.22.11（2026-11-11 用户「座椅通风不支持的，为什么不写：没有此功能 方向盘不支持的写了」）：
      先把事实说清楚 ——
@@ -2307,7 +2341,10 @@
   function acSeatCellText(v, ability) {
     if (v != null) {
       var txt = acSeatTxt(v);
-      return { t: txt, on: (txt !== '关' && txt !== '无此功能' && txt !== '--') };
+      /* ★ 3.26.147：**只有「低/高」算点亮**。3.26.145 把 0 的文案从「无此功能」改成「未上报」后，
+         这里的旧排除表（关/无此功能/--）不再覆盖它 ⇒「没数据」会被画成"开启"高亮。
+         反过来只认低/高，任何新增的中性文案都不会再误点亮。 */
+      return { t: txt, on: (txt === '低' || txt === '高') };
     }
     return ability === 'has'
       ? { t: '未上报', on: false }
@@ -2345,8 +2382,15 @@
     var ability = acMainSeatAbility(b);
     var sh = acSeatCellText(b.seat_heat, ability);
     var sv = acSeatCellText(b.seat_vent, ability);
-    var swTxt = (b.sw_heat != null) ? acSeatTxt(b.sw_heat) : '未上报';
-    var swOn = (b.sw_heat != null) && swTxt !== '关' && swTxt !== '无此功能';
+    /* ★ 3.26.145：方向盘单独翻（-1/2=开 1=关 0/3=无数据），不再套座椅的高低档表 */
+    var swTxt, swOn = false;
+    if (b.sw_heat == null) {
+      swTxt = '未上报';
+    } else {
+      var swk = String(Number(b.sw_heat));
+      swTxt = SW_HEAT_CN[swk] || String(b.sw_heat);
+      swOn = (swTxt === '开');
+    }
     cell('座椅加热', sh.t, sh.on);
     cell('座椅通风', sv.t, sv.on);
     cell('方向盘加热', swTxt, swOn);
@@ -2887,7 +2931,7 @@
       if (_lockAlarmVib) _lockAlarmVib.classList.toggle('on', vib);
       if (_lockAlarmHint) {
         if (!on) {
-          _lockAlarmHint.textContent = '已关闭：锁车没锁好走系统默认报警提示音。';
+          _lockAlarmHint.textContent = '已关闭：这条报警不出声（通知和首页提示照常）。';
         } else {
           /* ★ 3.24.41：内置音效的名字只存在本地 prefs，AdvancedConfig 里可能还是旧的 ——
              两处取到哪个用哪个，避免「明明选了却显示没选」。 */
@@ -2895,7 +2939,7 @@
           var nm = String(st.lockAlarmSoundName || _lcfg.name || '');
           _lockAlarmHint.textContent = nm
             ? ('当前铃声：' + nm + '（再点「选择音效」可更换）')
-            : '已开启，但还没选音效 —— 点「选择音效」挑一段音频。';
+            : '已开启，还没选铃声 —— 会播系统默认铃声。点「选择音效」可以换成你喜欢的。';
         }
       }
     }
@@ -4128,6 +4172,150 @@
     });
   });
 
+  /* ★★★ 3.26.148（用户 2026-12-06）：**预约充电入口挂回**。
+     3.24.61 删的只是界面入口（当时是扫码版，扫码域 smartCharge 从未证实）；
+     原生桥 chargeBookingSet / Get / Pref 一直在，3.24.36 起账户域端点实测可用。
+     现在账户登录是主通道，这里直接走账户域。
+
+     · 保存 / 启停：chargeBookingSet（异步，结果走通知 + 台账）
+     · 读取：chargeBookingGet（同步返回上次快照，同时后台按 10s 节流拉 homePage）
+     · 参数记忆：chargeBookingPref（原生落盘的回显）
+     ⚠ 严禁在 cbRefreshSnap 里自调 setTimeout —— 3.24.37 事故：homePage 8 分钟被拉 233 次。
+     ⚠ 两种快照模型都要解析：账户域 smartChargeDto 用 startChargeTime/endChargeTime "HH:MM" 字符串；
+       watch 域受理响应顶层平铺 int（chargeStartTimeHour/fullChargeState/fullHour/soc）。 */
+  function cbCollect(on) {
+    var s = $('cbStart'), e = $('cbEnd'), w = $('cbWay');
+    return JSON.stringify({
+      start: String((s || {}).value || '').trim(),
+      end: String((e || {}).value || '').trim(),
+      way: String((w || {}).value || 's'),
+      on: on ? '1' : '0'
+    });
+  }
+  function cbHm(h, m) {
+    if (h == null || h < 0) return null;
+    var hh = (h < 10 ? '0' : '') + h;
+    var mm = (m == null || m < 0) ? '00' : ((m < 10 ? '0' : '') + m);
+    return hh + ':' + mm;
+  }
+  /* 只由「进入账户页」和「保存后 1.8s」两个调用方各触发一次，函数体内绝不自调。 */
+  function cbRefreshSnap() {
+    var hint = $('cbHint'), tag = $('cbTag');
+    if (!hint) return;
+    var snap = call('chargeBookingGet');
+    if (!snap) { hint.textContent = '云端状态：--'; return; }
+    var s = json(snap, null);
+    if (!s) return;
+    if (s.err) {
+      hint.textContent = '云端状态：' + s.err;
+      if (tag) tag.textContent = '读取失败';
+      return;
+    }
+    var d = s.smartChargeDto ||
+      ((s.chargeStartTimeHour != null || s.fullChargeState != null) ? s : null);
+    var on = null;
+    if (d && typeof d.startChargeTime === 'string' && d.startChargeTime) {
+      /* 账户域：HH:MM 字符串模型 */
+      on = String(d.status) === '1';
+      hint.textContent = '云端计划：' + d.startChargeTime + ' ~ ' +
+        (d.endChargeTime === 'full' ? '充到满' : (d.endChargeTime || '--')) +
+        ' · ' + (on ? '已启用' : '已停用');
+      var si = $('cbStart');
+      if (si && !si.value) si.value = d.startChargeTime;
+      var ei = $('cbEnd');
+      if (ei && !ei.value && d.endChargeTime && d.endChargeTime !== 'full') ei.value = d.endChargeTime;
+      if (tag) tag.textContent = on ? '已启用' : '已停用';
+    } else if (d && (d.chargeStartTimeHour != null || d.fullChargeState != null)) {
+      /* 扫码域：顶层平铺 int 模型 */
+      var st = cbHm(d.chargeStartTimeHour, d.chargeStartTimeMinute);
+      var en = null;
+      if (String(d.fullChargeState) === '1') en = '充到满';
+      else if (d.fullHour != null && d.fullHour >= 0) en = cbHm(d.fullHour, d.fullMinute);
+      else if (d.soc != null && d.soc > 0) en = '充到 ' + d.soc + '%';
+      if (st || en) {
+        hint.textContent = '云端计划：' + (st || '--') + ' ~ ' + (en || '--') +
+          ' · ' + (String(d.status) === '1' ? '已启用' : (String(d.status) === '0' ? '已停用' : ''));
+        if (st) { var si2 = $('cbStart'); if (si2 && !si2.value) si2.value = st; }
+        if (tag) tag.textContent = String(d.status) === '1' ? '已启用' : '已设置';
+      } else {
+        hint.textContent = '云端当前没有预约充电计划。';
+        if (tag) tag.textContent = '未设置';
+      }
+    } else {
+      hint.textContent = '云端当前没有预约充电计划。';
+      if (tag) tag.textContent = '未设置';
+    }
+    /* 开关以云端真实状态为准（没有明确 status 就不动，别覆盖用户刚点的） */
+    var sw = $('swChargeBook');
+    if (sw && on !== null) sw.classList.toggle('on', on);
+  }
+  (function cbInit() {
+    var sw = $('swChargeBook');
+    if (!sw) return;
+    var p = json(call('chargeBookingPref'), null);
+    if (p) {
+      var cbS = $('cbStart'); if (cbS && !cbS.value && p.start) cbS.value = p.start;
+      var cbE = $('cbEnd'); if (cbE && !cbE.value && p.end && p.end !== 'full') cbE.value = p.end;
+      var cbW = $('cbWay'); if (cbW && p.way) cbW.value = p.way;
+      sw.classList.toggle('on', p.on === '1');
+    }
+    /* ★ 3.26.148 审计补：Android 数字键盘没有「:」—— inputmode=numeric 下
+       用户根本敲不出 22:30。这里把「连续 4 位数字」自动折成 HH:MM
+       （2230→22:30、0730→07:30）；粘贴带冒号的原文不动。 */
+    (function cbBindTime() {
+      ['cbStart', 'cbEnd'].forEach(function (id) {
+        var el = $(id);
+        if (!el) return;
+        el.addEventListener('input', function () {
+          var d = String(this.value || '').replace(/[^0-9]/g, '');
+          if (d.length === 4 && this.value.indexOf(':') < 0) {
+            this.value = d.slice(0, 2) + ':' + d.slice(2);
+          }
+          /* ★ 3.26.158：失焦把 "9:15" 这类单位数小时补成 "09:15"（原生侧同款规范化兜底），
+             显示与下发同源，用户看到的就是上云的。 */
+          if (this.value.indexOf(':') > 0) {
+            var p = this.value.split(':');
+            if (p.length === 2 && p[0].length === 1 && /^\d$/.test(p[0]) && /^\d{2}$/.test(p[1])) {
+              this.value = '0' + p[0] + ':' + p[1];
+            }
+          }
+        });
+      });
+    })();
+    /* ★ 3.26.148 审计补：连点保护 —— 每次点击都是一条独立 saveOrUpdate（新 serial），
+       3 秒内重复点会把同一份计划下发多遍、几条轮询互相覆盖。 */
+    var cbSentAt = 0;
+    function cbSend(args) {
+      var t = Date.now();
+      if (t - cbSentAt < 3000) { toast('刚发过，等云端回执'); return false; }
+      cbSentAt = t;
+      call('chargeBookingSet', args);
+      return true;
+    }
+    /* 开关 = 用当前输入启用 / 停用计划。停用也要带原计划的开始时间（协议必填），
+       所以没填时间时不动开关、直接提示 —— 原版这里会谎报「停用请求已发出」。 */
+    sw.addEventListener('click', function () {
+      var wantOn = !this.classList.contains('on');
+      var args = cbCollect(wantOn);
+      var a = json(args, null);
+      if (!a || !a.start) { toast('先填开始时间（格式 22:30）'); return; }
+      if (!cbSend(args)) return;
+      this.classList.toggle('on', wantOn);
+      haptic(wantOn ? 'light' : 'medium');
+      toast(wantOn ? '启用中…结果看通知' : '停用中…结果看通知');
+      setTimeout(cbRefreshSnap, 4000);
+    });
+    var btn = $('btnChargeSave');
+    if (btn) btn.addEventListener('click', function () {
+      var args = cbCollect(true);
+      var a = json(args, null);
+      if (!a || !a.start) { toast('开始时间必填（格式 22:30）'); return; }
+      if (!cbSend(args)) return;
+      toast('保存中…结果看通知');
+      setTimeout(cbRefreshSnap, 4000);
+    });
+  })();
+
   /* ★★★ 3.20.22（用户 2026-10-25 定案）：**拉门自动上电** —— 开关 + 指令 2 选 1。
      · 开关单独绑（不塞进上面那个 forEach）：它还要连带显隐「拉门后发送」下拉与说明，
        并且要给一句人话提示，让用户知道选中的是哪条指令。
@@ -4167,7 +4355,7 @@
         call('setDoorStart', on ? '1' : '0');
         if (on && swU) swU.classList.remove('on');   // 互斥：原生已关掉解锁上电，UI 同步
         show();
-        toast(on ? ('已开启：解锁后 60 秒内拉门 → ' + cmdCn() + '（' + chanCn() + '）；已关闭「解锁上电」')
+        toast(on ? ('已开启：解锁后 30 秒内拉门 → ' + cmdCn() + '（' + chanCn() + '）；已关闭「解锁上电」')
                  : '拉门上电已关闭');
       });
     }
@@ -4544,6 +4732,216 @@
       setTimeout(function () { busy(self, false); loadSign(); }, 5000);
     });
   })();
+
+  /* ★★★ 3.26.158 建 / 3.26.159 重构 / 3.26.160 修 / 3.26.161 坐标系定案
+     （用户 2026-12-08「解析的位置严重错误」「地图老旧信息少」「解析慢」）：
+     · ★坐标系定案（卫星瓦片实测）：比亚迪云端 GPS 是 **WGS84 原始坐标**。
+       旧版当 GCJ02 直画 → 地图落点系统性偏 ~300m（落到马路空地）；
+       旧 gcj2wgs 公式残缺（缺椭球归一化，偏 ~150km）→ 逆地理查询点跑到邻省 = 「解析严重错误」真因。
+       现在：瓦片绘制用 wgs2gcj 正确转换；逆地理直接用原始 WGS84 查询（Nominatim/BDC 都是 WGS84 服务）。
+       若实车再验出偏差，把 COORD_WGS 改 false 走旧口径一行切换。
+     · 逆地理：Nominatim 与 BigDataCloud **并发竞速**（谁先回用谁，5s 超时），不再串行等慢源；
+     · 地图：默认**卫星混合层**（真实影像+路名注记），可一键切标准矢量层（wprd 新版渲染）；
+     · 统一状态 gpsState：首页行卡 + 账户页卡 + 地图弹层三方共用；
+       拖动只改视口中心 MAP.vc，车辆坐标 gpsState 只认云端回执（拖图不改定位）。 */
+  var gpsState = { lat: null, lng: null, ts: null, spd: null, dir: null, addr: '', addrBusy: false, busy: false, at: 0, ever: false,
+    fixAt: null, online: null, stale: false };
+  var COORD_WGS = true;   /* 云端坐标 = WGS84（2026-12-08 卫星瓦片实测定案：恒大御景天下小区楼群命中） */
+  var gpsAddrCache = {};
+
+  /* 正确版 GCJ02↔WGS84（eviltransform 标准公式，含椭球归一化）。
+     旧版 *0.006 近似公式数学残缺，偏移能到 1~2 度（150km+），已废弃。 */
+  function wgsDelta(lat, lng) {
+    function tLat(x, y) {
+      var r = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+      r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+      r += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
+      r += (160 * Math.sin(x / 12 * Math.PI) + 320 * Math.sin(x * Math.PI / 30)) * 2 / 3;
+      return r;
+    }
+    function tLng(x, y) {
+      var r = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+      r += (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3;
+      r += (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3;
+      r += (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x * Math.PI / 30)) * 2 / 3;
+      return r;
+    }
+    var a = 6378245, ee = 0.00669342162296594;
+    var radLat = lat / 180 * Math.PI;
+    var magic = 1 - ee * Math.sin(radLat) * Math.sin(radLat);
+    var sq = Math.sqrt(magic);
+    var dLat = tLat(lng - 105, lat - 35) * 180 / ((a * (1 - ee)) / (magic * sq) * Math.PI);
+    var dLng = tLng(lng - 105, lat - 35) * 180 / (a / sq * Math.cos(radLat) * Math.PI);
+    return { dLat: dLat, dLng: dLng };
+  }
+  function wgs2gcj(lat, lng) { var d = wgsDelta(lat, lng); return { lat: lat + d.dLat, lng: lng + d.dLng }; }
+  function gcj2wgs(lat, lng) { var d = wgsDelta(lat, lng); return { lat: lat - d.dLat, lng: lng - d.dLng }; }
+  /* 云端坐标 → 高德瓦片坐标（GCJ02 网格）。COORD_WGS=false 时视为已是 GCJ02 直用。 */
+  function coordConv(lat, lng) { return COORD_WGS ? wgs2gcj(lat, lng) : { lat: lat, lng: lng }; }
+  /* 云端坐标 → 逆地理查询坐标（Nominatim/BDC 均为 WGS84 服务）。 */
+  function coordGeo(lat, lng) { return COORD_WGS ? { lat: lat, lng: lng } : gcj2wgs(lat, lng); }
+
+  function gpsQuery(force) {
+    if (gpsState.busy) return;
+    if (!force && gpsState.at && (Date.now() - gpsState.at) < 60000) return;
+    gpsState.busy = true; gpsState.at = Date.now();
+    paintHomeGps();
+    try { call('gps'); } catch (e) { gpsState.busy = false; }
+  }
+
+  function paintHomeGps() {
+    var el = $('gpsHomeAddr'); if (!el) return;
+    if (gpsState.lat == null) { el.textContent = gpsState.busy ? '查询中…' : '点击查询'; return; }
+    if (gpsState.addr) {
+      el.textContent = gpsState.addr;
+      /* ★ 3.26.165：新鲜度——onlineStatus<0 或 GPS 定位时刻超 10 分钟 = 车离线时的旧位置，
+         不是刚定位（参照 BYD·云钥 stale 语义）。行卡文字不动，title 里说明。 */
+      var card = $('gpsHomeCard');
+      if (card) {
+        var bits = [];
+        if (gpsState.stale) bits.push('车离线时的旧位置');
+        if (gpsState.fixAt) {
+          var age = Date.now() - gpsState.fixAt;
+          if (age > 60000) bits.push('定位于' + gpsRelAge(age));
+        }
+        if (gpsState.spd != null && Number(gpsState.spd) > 0) bits.push('车速 ' + gpsState.spd + 'km/h');
+        card.title = bits.length ? bits.join(' · ') + ' · 点击打开地图' : '';
+      }
+      return;
+    }
+    /* ★ 3.26.160：地址没解析出来时显示短坐标兜底（不再是「已定位」这种没信息的话） */
+    el.textContent = gpsState.addrBusy ? '解析地址中…'
+      : gpsState.lat.toFixed(4) + ', ' + gpsState.lng.toFixed(4);
+  }
+
+  /* ★ 3.26.165：定位时刻相对时间（参照 BYD·云钥 gpsRelTime）。 */
+  function gpsRelAge(ms) {
+    if (!isFinite(ms) || ms < 0) return '';
+    if (ms < 60000) return '刚刚';
+    var m = Math.floor(ms / 60000);
+    if (m < 60) return m + '分钟前';
+    var h = Math.floor(m / 3600000);
+    if (h < 24) return h + '小时前';
+    return '较旧';
+  }
+
+  /* ★ 3.26.162：繁→简。逆地理源（OSM/BDC）的中文语料多为港台，回的地名常带繁体；
+     地址文本有限，内置常用字映射表在出口统一转换（简体字不在表中，原样通过，幂等）。 */
+  var T2S_MAP = {
+    '蘭':'兰','慶':'庆','陽':'阳','陰':'阴','溝':'沟','灣':'湾','嶺':'岭','東':'东','貝':'贝','營':'营',
+    '農':'农','場':'场','廠':'厂','園':'园','區':'区','縣':'县','鎮':'镇','鄉':'乡','莊':'庄','灘':'滩',
+    '壩':'坝','窪':'洼','臺':'台','門':'门','關':'关','閣':'阁','樓':'楼','廟':'庙','牆':'墙','邊':'边',
+    '內':'内','裏':'里','舊':'旧','長':'长','銀':'银','銅':'铜','鐵':'铁','鋼':'钢','樹':'树','楊':'杨',
+    '棗':'枣','龍':'龙','鳳':'凤','馬':'马','雞':'鸡','鶴':'鹤','鷹':'鹰','鷗':'鸥','鵬':'鹏','獅':'狮',
+    '駱':'骆','駝':'驼','驛':'驿','興':'兴','達':'达','豐':'丰','華':'华','寧':'宁','順':'顺','祿':'禄',
+    '壽':'寿','財':'财','貴':'贵','榮':'荣','賢':'贤','輝':'辉','雲':'云','風':'风','電':'电','億':'亿',
+    '萬':'万','號':'号','頭':'头','隊':'队','連':'连','礦':'矿','開':'开','務':'务','員':'员','會':'会',
+    '辦':'办','處':'处','車':'车','業':'业','醫':'医','學':'学','範':'范','賓':'宾','館':'馆','鋪':'铺',
+    '產':'产','網':'网','訊':'讯','紅':'红','綠':'绿','黃':'黄','藍':'蓝','潤':'润','漢':'汉','漣':'涟',
+    '濱':'滨','峽':'峡','徑':'径','圍':'围','廈':'厦','軒':'轩','觀':'观','齊':'齐','魯':'鲁','晉':'晋',
+    '陝':'陕','閩':'闽','粵':'粤','瓊':'琼','隴':'陇','遼':'辽','贛':'赣','蘇':'苏','嶽':'岳','崗':'岗',
+    '嶼':'屿','島':'岛','橋':'桥','澗':'涧','窯':'窑','濤':'涛','聖':'圣','檢':'检','據':'据','噸':'吨',
+    '畝':'亩','麼':'么','雙':'双','對':'对','們':'们','來':'来','時':'时','間':'间','問':'问','點':'点',
+    '線':'线','體':'体','動':'动','話':'话','語':'语','讀':'读','寫':'写','譯':'译','賣':'卖','飛':'飞',
+    '樂':'乐','雜':'杂','難':'难','養':'养','畫':'画','圖':'图','環':'环','歷':'历','鐘':'钟','權':'权',
+    '靈':'灵','煙':'烟','鎖':'锁','鑰':'钥','碼':'码','頻':'频','計':'计','劃':'划','劇':'剧','廳':'厅',
+    '涇':'泾','灃':'沣','滻':'浐','匯':'汇','堖':'垴'
+  };
+  function t2s(s) {
+    if (!s) return s;
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i);
+      out += T2S_MAP[c] || c;
+    }
+    return out;
+  }
+
+  function gpsAddrDone(addr) {
+    gpsState.addr = t2s(addr || ''); gpsState.addrBusy = false;
+    paintHomeGps();
+  }
+
+  function fetchAddr() {
+    if (gpsState.lat == null || gpsState.addrBusy) return;
+    var pt = coordGeo(gpsState.lat, gpsState.lng);
+    var key = pt.lat.toFixed(3) + ',' + pt.lng.toFixed(3);
+    if (gpsAddrCache[key] != null) { gpsAddrDone(gpsAddrCache[key]); return; }
+    gpsState.addrBusy = true; paintHomeGps();
+    /* ★ 3.26.161：Nominatim 与 BigDataCloud 并发竞速（谁先回用谁，5s 超时），
+       不再串行等慢源——国内访问 Nominatim 动辄 5~10 秒是「解析慢」主因。
+       两路都回空才放弃（显示坐标兜底）。 */
+    var doneF = false, gotN = 0;
+    function finish(addr) {
+      gotN++;
+      if (doneF) return;
+      if (addr) { doneF = true; gpsAddrCache[key] = addr; gpsAddrDone(addr); return; }
+      if (gotN >= 2) { doneF = true; gpsAddrCache[key] = ''; gpsAddrDone(''); }
+    }
+    function getJson(url, ms, cb) {
+      var ok = false;
+      var t = setTimeout(function () { if (!ok) { ok = true; cb(null); } }, ms);
+      fetch(url).then(function (r) { return r.json(); })
+        .then(function (j) { if (!ok) { ok = true; clearTimeout(t); cb(j); } })
+        .catch(function () { if (!ok) { ok = true; clearTimeout(t); cb(null); } });
+    }
+    function clip(s) { if (s && s.length > 36) return s.slice(0, 36) + '…'; return s || ''; }
+    getJson('https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=' + pt.lat + '&lon=' + pt.lng + '&zoom=18&accept-language=zh-CN', 5000, function (j) {
+      if (j && (j.display_name || j.name)) {
+        var ad = j.address || {};
+        var s2 = [ad.road, ad.neighbourhood || ad.suburb, ad.city || ad.town || ad.county, ad.state]
+          .filter(function (x) { return x; }).join('');
+        var a = j.name || '';
+        if (a && s2 && s2.indexOf(a) >= 0) a = '';
+        finish(clip((a ? a + '·' : '') + s2 || j.display_name || ''));
+        return;
+      }
+      finish('');
+    });
+    getJson('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + pt.lat + '&longitude=' + pt.lng + '&localityLanguage=zh', 5000, function (j2) {
+      if (j2) {
+        var u = [], seen = {};
+        [j2.principalSubdivision, j2.city, j2.locality].forEach(function (p) {
+          p = String(p || '').trim(); if (p && !seen[p]) { seen[p] = 1; u.push(p); }
+        });
+        finish(clip(u.join('·')));
+        return;
+      }
+      finish('');
+    });
+  }
+
+  /* ── 地图（现成的）──────────────────────────────
+     ★ 3.26.162（用户 2026-12-08「用现成的地图」）：自绘瓦片全删。
+     弹层 = 原生 Dialog + WebView 加载高德官方 regeo/marker 页（免 key，
+     完整地图 UI + 官方地址文字，返回键关闭）。App 内打开，不外跳浏览器。
+     坐标传 GCJ02（coordConv：云端 WGS84 → 高德网格，3.26.161 定案）。 */
+  function mapOpen() {
+    if (gpsState.lat == null) { gpsQuery(true); return; }
+    /* ★ 3.26.165（参照 BYD·云钥）：优先拉起本机已装的高德/百度地图 App——
+       导航/卫星/搜索全是真地图能力。坐标 WGS84：高德 dev=0 / 百度 coord_type=wgs84。
+       没装或拉起失败再回退 App 内 WebView 弹层（高德官方 regeo 页，3.26.162 方案保留）。 */
+    try {
+      var ra = json(call('openMapApp', gpsState.lat, gpsState.lng, '车辆位置'), null);
+      if (ra && ra.ok) return;
+      if (ra && ra.error) AppLog.add('[定位] 本机地图拉起失败：' + ra.error + ' → 回退 WebView 弹层');
+    } catch (e) {}
+    var c = coordConv(gpsState.lat, gpsState.lng);
+    var u = 'https://uri.amap.com/marker?position=' + c.lng.toFixed(6) + ',' + c.lat.toFixed(6)
+      + '&name=' + encodeURIComponent('车辆位置') + '&src=qinlcar&callnative=0';
+    try { call('openMap', u); } catch (e) { warn('openMap', e); }
+  }
+
+  (function mapBind() {
+    var homeCard = $('gpsHomeCard');
+    if (homeCard) homeCard.addEventListener('click', function () {
+      haptic('light');
+      if (gpsState.lat == null) gpsQuery(true); else mapOpen();
+    });
+  })();
+
+  /* 启动即查一次（首页默认页不经过 showPage）：1.2s 后如果还在首页就拉位置 */
+  setTimeout(function () { if (typeof curPage === 'undefined' || curPage === null || curPage === 'home') gpsQuery(false); }, 1200);
 
   /* 移除授权：清本机蓝牙钥匙材料（车机 MAC / 账号 / VIN 不动），之后需重新扫码。 */
   if ($('btnWqRemove')) $('btnWqRemove').addEventListener('click', function () {
@@ -5165,6 +5563,30 @@
         td.className = 'kv-v';
       }
     }
+    /* ★ 3.26.154：本地账目（最近 7 天）。成功显示 +N，重复显示「已签」，失败显示「未签（原因）」。
+       服务没跑的日子这里就是空的 —— 用户一眼能看出是哪天漏了。 */
+    var lg = $('signLedger');
+    if (lg) {
+      var arr = Array.isArray(r.ledger) ? r.ledger : [];
+      if (!arr.length) {
+        lg.textContent = '最近签到：暂无记录（每天自动记一笔）';
+      } else {
+        var parts = [];
+        for (var i = 0; i < arr.length && i < 7; i++) {
+          var it = arr[i] || {};
+          var d = String(it.d || '');
+          var md = d.length >= 10 ? d.slice(5) : d;
+          var mark;
+          if (String(it.ok) === '1') {
+            mark = String(it.dup) === '1' ? '已签' : ('+' + (it.gain == null ? 0 : it.gain));
+          } else {
+            mark = '未签';
+          }
+          parts.push(md + ' ' + mark);
+        }
+        lg.textContent = '最近签到：' + parts.join(' · ');
+      }
+    }
   }
 
   function loadConfig() {
@@ -5355,6 +5777,28 @@
   };
   bindEye('cfPinEye', 'cfPin');
   bindEye('cfPassEye', 'cfPass');
+
+  /* ★★★ 3.26.157（工单 QL-20261207-006，用户拍板 2026-12-07）：密码/PIN 的「✕ 删除」。
+     诉求原话：「账户页面里保存的账户密码和控制码保存后无法去掉，可以把信息隐藏或者删掉」。
+     隐藏早已满足（type=password + 眼睛）；「删掉」没有入口 —— 空提交保留原值是防误清定案
+     （3.14.189 静默清 PIN 制造过 code=780 事故），不能反过来当删除用；已登录的「清除凭据」
+     又是连账号带会话一起退。现在给两格各加一颗 ✕：只删库里那一项，不动账号、不动会话。
+     原生侧 saveConfig 收到 {clear:'byd_pass'|'byd_pin'} 直接删库值并立即返回。 */
+  var bindClear = function (xId, inputId, what, clearKey) {
+    var x = $(xId), box = $(inputId), hint = $('cfgHint');
+    if (!x || !box) return;
+    x.addEventListener('click', function () {
+      var r = json(call('saveConfig', JSON.stringify({ clear: clearKey })), {}) || {};
+      if (r.ok === false) { toast(r.msg || '删除失败', 'err'); return; }
+      box.value = '';
+      var msg = r.msg || (what + '已删除');
+      toast(msg, 'ok');
+      if (hint) { hint.className = 'hint'; hint.textContent = msg; }
+      haptic('light');
+    });
+  };
+  bindClear('cfPassClear', 'cfPass', '账户密码', 'byd_pass');
+  bindClear('cfPinClear', 'cfPin', '控制 PIN', 'byd_pin');
 
   /* ★ 3.20.51（用户）：后台自动停扫的两行输入 —— 失焦即存即生效。
      原生 saveConfig 收到键后会立刻 AutoPause.sync：填了家里的 WiFi 且此刻正连着
@@ -7082,6 +7526,8 @@
     onStatus: function (s) {
       var r = json(s, {}) || {};
       refreshDone();                       // ★ 3.14.23：无论成败，先把"刷新中"收掉
+      /* ★ 3.26.169：每轮车况喂给原生充电通知（原生按档位变化去重，重复喂无害） */
+      if (r.ok && r.brief) { try { call('chargeNotif', JSON.stringify(r.brief)); } catch (_e) {} }
       if (r.ok && r.brief) {
         // ★ 3.14.63：静默轮询回推的是**同一份缓存**，指纹没变就不重绘 ——
         //   否则界面每隔几秒整页闪一次（用户：「界面刷新太频繁」）。
@@ -7331,6 +7777,48 @@
       showEnergy();
       renderEnergy();
     },
+    /* ★ 3.26.162：云端定位回执（WebBridge.gps → push onGps）。
+       首页行显示具体地址；地址优先级（3.26.165 起）：云端 address 字段 → 原生系统 Geocoder
+       （geoAddr，零网络零 key）→ OSM/BDC 双源竞速。失败如实显示（车库无卫星是暂态）。
+       ★ 新鲜度（参照 BYD·云钥 stale 语义）：fixAt = GPS 定位时刻（区分「刚定位」和
+       「车离线时的旧位置」）；onlineStatus<0 或 fixAt 超 10 分钟 → stale。 */
+    onGps: function (s) {
+      var r = json(s, {}) || {};
+      gpsState.busy = false;
+      if (!r.ok) {
+        gpsState.lat = null; gpsState.lng = null; gpsState.addr = ''; gpsState.addrBusy = false;
+        gpsState.fixAt = null; gpsState.online = null; gpsState.stale = false;
+        paintHomeGps();
+        return;
+      }
+      var d = r.data || {};
+      var lat = Number(d.latitude), lng = Number(d.longitude);
+      if (isNaN(lat) || isNaN(lng)) {
+        gpsState.lat = null; gpsState.lng = null; gpsState.addrBusy = false;
+        paintHomeGps();
+        return;
+      }
+      gpsState.lat = lat; gpsState.lng = lng;
+      gpsState.ts = (d.gpsTimeStamp != null ? d.gpsTimeStamp : d.gps_timestamp);
+      gpsState.spd = d.speed; gpsState.dir = d.direction;
+      /* ★ 3.26.165：fixAt 秒→ms 归一化 + 在线状态 → stale 判定 */
+      var fix = Number(gpsState.ts);
+      gpsState.fixAt = isFinite(fix) && fix > 0 ? (fix < 1e12 ? fix * 1000 : fix) : null;
+      var on = Number(d.onlineStatus != null ? d.onlineStatus
+        : (d.onlineState != null ? d.onlineState : (d.online_state != null ? d.online_state : NaN)));
+      gpsState.online = isFinite(on) ? on : null;
+      gpsState.stale = (gpsState.online != null && gpsState.online < 0)
+        || (gpsState.fixAt != null && Date.now() - gpsState.fixAt > 10 * 60 * 1000);
+      gpsState.ever = true;
+      paintHomeGps();
+      /* 官方现成地址优先：locationRequestService 的 data 里若带 address/addr/addrName
+         直接用（不依赖第三方逆地理）；透传全字段（fetchGps 不过滤），真车日志可证。 */
+      var cloudAddr = d.address || d.addr || d.addrName || d.positionName || '';
+      if (cloudAddr) { gpsAddrDone(t2s(String(cloudAddr))); return; }
+      /* ★ 3.26.165：原生系统 Geocoder 顺路反查的结果（零网络零 key，国内 ROM 快且稳） */
+      if (r.geoAddr) { gpsAddrDone(t2s(String(r.geoAddr))); return; }
+      fetchAddr();
+    },
     // ★ 3.12.7：保存配置后的真实结果（上传 + 登录比亚迪自检）
     onSync: function (s) {
       var r = json(s, {}) || {};
@@ -7524,7 +8012,11 @@
     /* ★ 3.26.133：签到结果（手动 / 自动都推）。 */
     onSign: function (s) {
       var r = json(s, {}) || {};
-      if (r.ok) toast('签到成功' + (r.gain ? '，+' + r.gain + ' 积分' : ''), 'ok');
+      /* ★ 3.26.149（UID 564 dcwxt 实报）：重复签到云端照样回 ok=true，
+         原来看见 ok 就报「签到成功，+1 积分」，用户以为天天加、其实只有第一次加。
+         原生已经算好 duplicate/msg，前端按它分开说。 */
+      if (r.ok && r.duplicate) toast(r.msg || '今天已签过，本次不增加积分', 'warn');
+      else if (r.ok) toast('签到成功' + (r.gain ? '，+' + r.gain + ' 积分' : ''), 'ok');
       else toast('签到未成功：' + (r.msg || '未知原因'), 'warn');
       try { loadSign(); } catch (e) {}
     },
@@ -10711,6 +11203,89 @@
         if (sp.parentNode) sp.parentNode.removeChild(sp);
       }, 520);
     }, { passive: true });
+  })();
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     ★★★ 3.26.151（用户 2026-12-07）：「订阅放开关 …… 让用户自定义开关订阅，
+     关闭之后相对应的车况逻辑也要关闭。」
+
+     四条车况订阅通道各一个开关，用于排查「订阅导致车端蓝牙 / NFC 失效」——
+     用户已确认是订阅引起，但确定不了是哪一条，所以逐条关、逐条试。
+
+     回显读 _advDumpLast（onAdvParams 异步回推）；点完 3 秒内不抢视觉，
+     否则 advSet 还没回推时会被旧值闪回去（与 3.20.72 同一处理）。
+     ═══════════════════════════════════════════════════════════════════════ */
+  (function initSubChannels() {
+    var DEFS = [
+      { id: 'swSub23', key: 'ble.stateSub23', tag: '0x23' },
+      { id: 'swSub28', key: 'ble.stateSub28', tag: '0x28' },
+      { id: 'swSub32', key: 'ble.stateSub32', tag: '0x32' },
+      { id: 'swSub36', key: 'ble.stateSub36', tag: '0x36' }
+    ];
+    var els = [];
+
+    function advVal(key) {
+      var r = json(_advDumpLast, {}) || {};
+      var v = null;
+      (r.groups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it && it.key === key && it.value != null) v = it.value;
+        });
+      });
+      return v;
+    }
+
+    function paint(force) {
+      var on = [];
+      var now = Date.now();
+      DEFS.forEach(function (d, i) {
+        var el = els[i];
+        if (!el) return;
+        if (!force && el._pendAt && now - el._pendAt < 3000) {
+          /* 还在等回推：先按用户点的那一版统计 */
+          if (el.classList.contains('on')) on.push(d.tag);
+          return;
+        }
+        el._pendAt = 0;
+        var v = advVal(d.key);
+        var isOn = (v == null) ? true : String(v) === '1';
+        el.classList.toggle('on', isOn);
+        if (isOn) on.push(d.tag);
+      });
+      var tag = $('subFaceTag');
+      if (tag) {
+        tag.textContent = on.length === 4 ? '全开'
+          : (on.length === 0 ? '全关' : '关 ' + (4 - on.length) + ' 条');
+      }
+      var tip = $('subFaceHint');
+      if (tip) {
+        tip.textContent = on.length === 4
+          ? '默认全开。若出现靠近不解锁 / NFC 刷不开，逐条关掉试。'
+          : ('当前开启：' + (on.join(' / ') || '无') +
+             '。关掉的那条：收到的帧已丢弃，重新连接后也不再下发；对应车况停止更新。');
+      }
+    }
+
+    DEFS.forEach(function (d) {
+      var el = $(d.id);
+      els.push(el);
+      if (!el) return;
+      el.classList.add('on');       // dump 未回来前先按默认「开」画
+      el.addEventListener('click', function () {
+        var wantOn = !el.classList.contains('on');
+        el.classList.toggle('on', wantOn);
+        el._pendAt = Date.now();
+        try { call('advSet', d.key, wantOn ? '1' : '0'); } catch (e) {}
+        try { haptic(wantOn ? 'light' : 'medium'); } catch (e) {}
+        toast(wantOn ? (d.tag + ' 订阅已开（重新连接后下发）')
+          : (d.tag + ' 订阅已关（对应车况停止更新）'));
+        paint(true);
+      });
+    });
+
+    setInterval(function () { paint(false); }, 3000);
+    setTimeout(function () { try { call('advParams'); } catch (e) {} }, 600);
+    setTimeout(function () { paint(true); }, 1500);
   })();
 
 })();

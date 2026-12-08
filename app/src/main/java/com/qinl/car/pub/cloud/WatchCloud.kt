@@ -62,6 +62,9 @@ object WatchCloud {
         "start" to "RUNENGINENODRIVE",
         "trunk_open" to "OPENTRUNK",
         "trunk_close" to "CLOSETRUNK",
+        // ★ 3.26.146：前备箱（官方 dex 真名，见 BydCar.CMDS 注释）。扫码域与账户域同源全集。
+        "frunk_open" to "FRONTHATCH",
+        "frunk_close" to "CLOSEFRONTHATCH",
         "booking_air" to "BOOKINGAIR",
         "BOOKINGAIR" to "BOOKINGAIR",
         // ★★★ 3.22.03（用户「检查方向盘加热 座椅功能 是否也对齐了」）：
@@ -158,10 +161,17 @@ object WatchCloud {
             put("lrSeatVentilationState", v("lrVent"))
             put("rrSeatHeatState", v("rrHeat"))
             put("rrSeatVentilationState", v("rrVent"))
+            /* ★ 3.26.145：第三排四路—— 协议表有、实车实现带、我们以前漏发。
+               "整包下发"要求所有座位字段一次带全，缺这几个就是残包。固定 0（不参与）。 */
+            put("lrThreeRowSeatHeatState", 0)
+            put("lrThreeRowSeatVentilationState", 0)
+            put("rrThreeRowSeatHeatState", 0)
+            put("rrThreeRowSeatVentilationState", 0)
             /* ★ 3.24.54：区分「没传」和「传了 0」——
                没传 ⇒ 3（参考实现的默认：关）；传 0 ⇒ 0（这一路不参与，别动它）。
-               以前一律 `>0 ? 1 : 3`，于是「只开主驾座椅」那条命令会顺手把方向盘关掉。 */
-            put("steeringWheelHeatState", a("swHeat")?.let { if (it > 0) 1 else 0 } ?: 3)
+               以前一律 `>0 ? 1 : 3`，于是「只开主驾座椅」那条命令会顺手把方向盘关掉。
+               ★ 3.26.145：默认再从 3 改 0（不参与）—— 3 会真的关方向盘，通用入口没绕开。 */
+            put("steeringWheelHeatState", a("swHeat")?.let { if (it > 0) 1 else 0 } ?: 0)
         }.toString()
     }
 
@@ -327,6 +337,21 @@ object WatchCloud {
             val o = JSONObject(js)
             o.optString("sign_token", "").isNotEmpty() && o.optString("encry_token", "").isNotEmpty()
         } catch (_: Throwable) { false }
+    }
+
+    /**
+     * ★★★ 3.26.142 起 / 3.26.143 提升为 object 级（工单 QL-20261206-557 实证）：
+     * 扫码会话失效（9002/9003）是**端点级、不可自愈**的错误码 —— 再打多少次也不会变好。
+     * diag-20261206-171422 现场：17:09:18→17:09:49 每 1 秒一条「第 N 次触发失败：code=9002」，
+     * 连打 30 次、刷了 30 行日志，用户界面上也就看到 30 次「云端登录已失效」。
+     * ⇒ 任何「每 N 秒重试」的循环遇到这两个码都必须**当场收工**，由调用方给出一次结论。
+     *
+     * ★ 3.26.143：原先是 [awaitDriverDoorOpen] 的局部函数，只救了拉门判据；
+     *   `awaitState`（锁车复核，10 秒 × 1 秒一轮）同样在失效后空转，改为共用本判据。
+     */
+    fun sessionDeadOf(e: Throwable): Boolean {
+        val m = e.message ?: return false
+        return m.contains("code=9002") || m.contains("code=9003")
     }
 
     /** 从托管会话（加密落盘的 ble_watch_session）恢复一个可直接打端点的客户端。 */
@@ -565,7 +590,13 @@ object WatchCloud {
             val b = try {
                 // pollMax=2：只取最新一份，不为了"等齐"耗掉整个超时窗
                 brief(minTimeMs = System.currentTimeMillis() - 2_000L, pollMax = 2)
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                /* ★ 3.26.143：会话已失效 ⇒ 立刻收工（原先是吞掉异常、每秒重试到 10s 超时）。
+                   返回 false 的语义与「超时未达成」一致，调用方无需改；只是不再空打云端。 */
+                if (sessionDeadOf(e)) {
+                    AppLog.add("[$TAG] 锁车复核：扫码会话已失效（${e.message?.take(50)}）→ 立即中止本轮")
+                    return@withContext false
+                }
                 null
             }
 
@@ -752,6 +783,10 @@ object WatchCloud {
 
         fun msgOf(e: Throwable) = e.message?.take(70) ?: e.javaClass.simpleName
 
+        /* ★ 3.26.143：`sessionDead` 已提升为 object 级（[sessionDeadOf]）——
+           `awaitState` 那条「锁车复核」轮询同样是 9002/9003 后每秒空转，
+           必须共用同一个判据，不能只修拉门这一条。 */
+
         while (poll < maxPolls) {
             if (poll > 0) delay(intervalMs)
             poll++
@@ -767,6 +802,13 @@ object WatchCloud {
                         c.vehicleRealTimeRequest(vin, vb.energyType, version, vb.tboxVersion)
                     }.optString("requestSerial", "")
                 } catch (e: Throwable) {
+                    if (sessionDeadOf(e)) {
+                        AppLog.add(
+                            "[$TAG] 拉门判据：扫码会话已失效（${msgOf(e)}）→ 立即中止本轮" +
+                                "（第 $poll 次；不再逐秒重试）"
+                        )
+                        return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, null, poll)
+                    }
                     AppLog.add("[$TAG] 拉门判据·第 $poll 次触发失败：${msgOf(e)}")
                     ""
                 }
@@ -788,6 +830,13 @@ object WatchCloud {
                     )
                 }
             } catch (e: Throwable) {
+                if (sessionDeadOf(e)) {
+                    AppLog.add(
+                        "[$TAG] 拉门判据：扫码会话已失效（${msgOf(e)}）→ 立即中止本轮" +
+                            "（第 $poll 次；不再逐秒重试）"
+                    )
+                    return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, null, poll)
+                }
                 // 单次失败不打断整条判据：还有下一次机会（最常见是息屏瞬间的 DNS/超时）
                 AppLog.add("[$TAG] 拉门判据·第 $poll 次取车况失败：${msgOf(e)}")
                 continue

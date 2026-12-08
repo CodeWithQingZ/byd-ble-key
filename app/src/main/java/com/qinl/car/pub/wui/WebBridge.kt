@@ -231,12 +231,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         ui.post {
             try {
                 web.evaluateJavascript("window.Q&&window.Q.$fn&&window.Q.$fn($lit);", null)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:234", swE) }
         }
     }
 
     fun destroy() {
-        try { scope.cancel() } catch (_: Throwable) {}
+        try { scope.cancel() } catch (swE: Throwable) { AppLog.swallow("web.bridge:239", swE) }
         // ★ 3.20.12：主界面销毁 → 摘掉静态引用，别让后台确认往一个死 WebView 推。
         if (live === this) live = null
         // ★ 3.20.66：台账监听也一起摘掉，否则 CmdLogStore（object，活到进程结束）
@@ -267,12 +267,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
            evaluateJavascript）。界面没有日志面板就不挂这条监听。
            ⚠ 将来恢复日志面板：把下面这行 addLogListener 放开即可，其余不用动。 */
         // try { com.qinl.car.pub.BleScanService.addLogListener(bleLogListener) } catch (_: Throwable) {}
-        try { com.qinl.car.pub.BleScanService.addStateListener(bleStateListener) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.BleScanService.addStateListener(bleStateListener) } catch (swE: Throwable) { AppLog.swallow("web.bridge:270", swE) }
     }
 
     fun detachBleLog() {
-        try { com.qinl.car.pub.BleScanService.removeLogListener(bleLogListener) } catch (_: Throwable) {}
-        try { com.qinl.car.pub.BleScanService.removeStateListener(bleStateListener) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.BleScanService.removeLogListener(bleLogListener) } catch (swE: Throwable) { AppLog.swallow("web.bridge:274", swE) }
+        try { com.qinl.car.pub.BleScanService.removeStateListener(bleStateListener) } catch (swE: Throwable) { AppLog.swallow("web.bridge:275", swE) }
     }
 
     /** 界面回到前台时推一次最新状态 */
@@ -288,7 +288,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         val _nowMs = android.os.SystemClock.uptimeMillis()
         if (_nowMs - lastPushBleAt < minGapMs) return
         lastPushBleAt = _nowMs
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:291", swE) }
     }
 
     /** ★ 3.23.75：pushBleState 的去重时间戳（uptimeMillis），两条触发路径共用。 */
@@ -296,7 +296,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /** 原生侧统一日志（同时进 AppLog，供「导出日志」用） */
     private fun nativeLog(msg: String) {
-        try { AppLog.add("[界面] " + msg) } catch (_: Throwable) {}
+        try { AppLog.add("[界面] " + msg) } catch (swE: Throwable) { AppLog.swallow("web.bridge:299", swE) }
     }
 
     /**
@@ -386,7 +386,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 "start" -> BleRuntime.noteBleStartResult(act, ok)
                 "off" -> BleRuntime.noteBleOffResult(act, ok)
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:389", swE) }
     }
 
     /** Unix 秒 → HH:mm（预约台账的时间显示） */
@@ -665,7 +665,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // 云会话 + 车牌 / 车型缓存（clearSession 自带，见其注释）
             BydLocal.clearSession()
             AppLog.add("退出账户：已清除账号凭据 + 断开网络（蓝牙钥匙数据保持不动）")
-            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:668", swE) }
             JSONObject().put("ok", true).put("msg", "已退出账户（蓝牙钥匙已保留）").toString()
         } catch (t: Throwable) {
             JSONObject().put("ok", false)
@@ -721,7 +721,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             val now = System.currentTimeMillis()
             if (now - pocketReprobeAt > 15_000L) {
                 pocketReprobeAt = now
-                try { com.qinl.car.pub.PocketSense.refresh(act) } catch (_: Throwable) {}
+                try { com.qinl.car.pub.PocketSense.refresh(act) } catch (swE: Throwable) { AppLog.swallow("web.bridge:724", swE) }
             }
         }
         JSONObject()
@@ -812,7 +812,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     curUnknown = true
                 }
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:815", swE) }
         val wm = try {
             act.applicationContext.getSystemService(android.content.Context.WIFI_SERVICE)
                 as? android.net.wifi.WifiManager
@@ -826,7 +826,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 val s = (c.SSID ?: "").removeSurrounding("\"")
                 if (s.isNotEmpty()) { add(s, "已保存"); savedN++ }
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:829", swE) }
         // ③ 周边扫描
         var scanN = 0
         try {
@@ -836,7 +836,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 val s = (r.SSID ?: "").removeSurrounding("\"")
                 if (s.isNotEmpty()) { add(s, "周边"); scanN++ }
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:839", swE) }
         val n = arr.length()
         out.put("ok", n > 0)
         out.put("cur", cur)
@@ -846,7 +846,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             val link = BleRuntime.wifiLink(act)
             out.put("rssi", link?.rssi ?: -127)
             out.put("thr", BleRuntime.bgWifiRssi(act))
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:849", swE) }
         out.put("list", arr)
         if (n == 0) {
             out.put("why", if (curUnknown)
@@ -880,7 +880,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /** 前端那颗「重试」：触发一次后台拉取，立刻返回；结果要等下一次 docs() 才看得到。 */
     @JavascriptInterface
     fun refreshDocs(): String {
-        try { com.qinl.car.pub.DocsStore.refreshAll(act, "界面重试") } catch (_: Throwable) {}
+        try { com.qinl.car.pub.DocsStore.refreshAll(act, "界面重试") } catch (swE: Throwable) { AppLog.swallow("web.bridge:883", swE) }
         return "ok"
     }
 
@@ -1031,11 +1031,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
         /* ★ 3.26.108：场景门槛是判定的直接输入 —— 改完不能还拿 3 秒缓存里的旧信号判一次，
            否则「改完门槛 → 界面结论没变」又要被当成"设置不起作用"。 */
-        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
-        try { com.qinl.car.pub.AutoPause.sync(act, "改停扫场景") } catch (_: Throwable) {}
-        try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(act) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (swE: Throwable) { AppLog.swallow("web.bridge:1034", swE) }
+        try { com.qinl.car.pub.AutoPause.sync(act, "改停扫场景") } catch (swE: Throwable) { AppLog.swallow("web.bridge:1035", swE) }
+        try { com.qinl.car.pub.AutoPause.scheduleWifiRecheck(act) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1036", swE) }
         // 配置变了要进存档（清数据后能拿回来）
-        try { confArchive() } catch (_: Throwable) {}
+        try { confArchive() } catch (swE: Throwable) { AppLog.swallow("web.bridge:1038", swE) }
         bgScenes()
     } catch (t: Throwable) {
         JSONObject().put("ok", false).put("msg", "保存失败：" + (t.message ?: t.javaClass.simpleName)).toString()
@@ -1061,7 +1061,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try {
             act.getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
                 .edit().putString("web_theme", if (dark == "1") "dark" else "light").apply()
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:1064", swE) }
         ui.post {
             try {
                 val win = act.window
@@ -1074,7 +1074,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 c.isAppearanceLightStatusBars = !isDark
                 c.isAppearanceLightNavigationBars = !isDark
                 web.setBackgroundColor(if (isDark) 0xFF080C14.toInt() else 0xFFF0F3F8.toInt())
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:1077", swE) }
         }
     }
 
@@ -1094,7 +1094,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun signSetAuto(v: String?): String {
         val on = (v ?: "").trim() == "1"
-        try { com.qinl.car.pub.sign.SignInClient.setAuto(act, on) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.sign.SignInClient.setAuto(act, on) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1097", swE) }
         AppLog.add("[签到] 每日自动签到 → ${if (on) "开" else "关"}")
         return if (on) "1" else "0"
     }
@@ -1103,7 +1103,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun signNow() {
         com.qinl.car.pub.sign.SignInClient.signNow(act) { r ->
-            try { push("onSign", r.toString()) } catch (_: Throwable) {}
+            try { push("onSign", r.toString()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1106", swE) }
         }
     }
 
@@ -1159,6 +1159,31 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun saveConfig(jsonStr: String): String {
         return try {
             val o = JSONObject(jsonStr.ifBlank { "{}" })
+            // ★★★ 3.26.157（工单 QL-20261207-006，用户拍板 2026-12-07）：显式清除入口。
+            //   诉求：「保存的账户密码和控制码保存后无法去掉」。空提交保留原值是防误清定案
+            //   （3.14.189 静默清 PIN 制造过 code=780），不能动；已登录的「清除凭据」又是
+            //   连账号带会话一起退。所以真正的删除走这里的 clear 标记 —— 界面 ✕ 只删库里
+            //   那一项（byd_pass / byd_pin），不动账号、不动会话，删完立即返回不走登录链。
+            //   ⚠ 删 PIN 的后果要写在回话里：远程控车会提示未配置控制密码（云端 code=780）。
+            if (o.has("clear")) {
+                val what = o.optString("clear").trim()
+                val msg = when (what) {
+                    "byd_pass" -> {
+                        CredentialManager.put(CredentialManager.BYD_PASSWORD, "")
+                        AppLog.add("账户密码：用户主动删除已保存的登录密码（账号与会话保留）")
+                        "账户密码已删除（下次登录需重新填写）"
+                    }
+                    "byd_pin" -> {
+                        CredentialManager.put(CredentialManager.BYD_PIN, "")
+                        AppLog.add("控制 PIN：用户主动删除已保存的控制密码（账号与会话保留）")
+                        "控制 PIN 已删除（远程控车会提示未设置控制密码，需要时重新填写）"
+                    }
+                    else -> null
+                }
+                if (msg != null) {
+                    return JSONObject().put("ok", true).put("msg", msg).toString()
+                }
+            }
             // ★★★ 3.14.189：本轮是否真的「换账号」（用户名变成了另一个）。
             //   下面 PIN 的写入据此判断"提交上来的是不是上一账号的旧值" —— 见那里的说明。
             var accountChanged = false
@@ -1173,17 +1198,17 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   就马上停；清空了就恢复），不用等下一次心跳/网络事件。
             if (o.has("bg_wifi")) {
                 BleRuntime.setBgWifiSsids(act, o.optString("bg_wifi").trim())
-                try { com.qinl.car.pub.AutoPause.sync(act, "改 WiFi 停扫名单") } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.sync(act, "改 WiFi 停扫名单") } catch (swE: Throwable) { AppLog.swallow("web.bridge:1201", swE) }
             }
             // ★ 3.23.97：「不限 WiFi 名」开关。切完立刻校准一次 ——
             //   打开时不管有没有场景都要停（只要连着 WiFi），关掉时按场景重新判。
             if (o.has("bg_wifi_any")) {
                 BleRuntime.setBgWifiAny(act, o.optString("bg_wifi_any").trim() == "1")
-                try { com.qinl.car.pub.AutoPause.sync(act, "改 WiFi 停扫判据") } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.sync(act, "改 WiFi 停扫判据") } catch (swE: Throwable) { AppLog.swallow("web.bridge:1207", swE) }
             }
             if (o.has("bg_sched")) {
                 BleRuntime.setBgSchedOff(act, o.optString("bg_sched").trim())
-                try { com.qinl.car.pub.AutoPause.sync(act, "改定时停扫时段") } catch (_: Throwable) {}
+                try { com.qinl.car.pub.AutoPause.sync(act, "改定时停扫时段") } catch (swE: Throwable) { AppLog.swallow("web.bridge:1211", swE) }
             }
             // ★★★ 2026-10-12（用户要求）：账户页「登录时获取蓝牙钥匙」勾选态 ——
             //   '1' = 勾选（默认，登录后自动取钥匙）；'0' = 取消（只登录账户，钥匙改走「扫码授权」）。
@@ -1263,8 +1288,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 scope.launch {
                     try {
                         withContext(Dispatchers.IO) { BydLoginKeyFetch.autoPrepareThrottled(force = true) }
-                    } catch (_: Throwable) {}
-                    try { push("onBleState", bleState()) } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("web.bridge:1291", swE) }
+                    try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1292", swE) }
                 }
             }
             // ★★★ 3.14.189：**换账号这一轮，不认"跟库里存着的那条一模一样"的 PIN。**
@@ -1357,7 +1382,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   与云会话无关，不该互相牵连，否则改一格设置就要重新登录一次。
             val bydCredChanged = o.has("byd_user") || o.has("byd_pass") ||
                 o.has("byd_pin") || o.has("byd_vin")
-            if (bydCredChanged) { try { BydLocal.clearSession() } catch (_: Throwable) {} }
+            if (bydCredChanged) { try { BydLocal.clearSession() } catch (swE: Throwable) { AppLog.swallow("web.bridge:1385", swE) } }
             val okJson = JSONObject().put("ok", true)
             // ★ 客户需求（2026-10-29）：留空的项明确回话，别让用户以为"清空=已删除"。
             if (keptEmpty.isNotEmpty()) {
@@ -1428,7 +1453,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 )
                 try {
                     com.qinl.car.pub.LogUploader.autoUploadOnFailure("登录失败", "login")
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:1456", swE) }
             }
             val msg = when {
                 allOk -> "校验完成，四步全部就绪"
@@ -1438,7 +1463,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             push("onLoginDone", JSONObject().put("ok", cloudOk).put("msg", msg).toString())
             // 兼容旧前端事件（沿用原「保存并测试」的回执名）
             push("onSync", JSONObject().put("ok", cloudOk).put("msg", msg).toString())
-            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1466", swE) }
         }
     }
 
@@ -1679,7 +1704,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     // ★★★ 3.15.29（用户 2026-10-10）：登记给控车前门控用 —— 只有**真刷新成功**
                     //   的车况才登记（冷启动 loadBrief() 读回的旧数据不登记，免得拿几小时前的
                     //   状态去判"要不要控车"）。判据见 CarStateGate。
-                    try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, lastBriefAt) } catch (_: Throwable) {}
+                    try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, lastBriefAt) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1707", swE) }
+                    // ★★★ 3.26.169：充电中 → 通知栏常驻（充电结束自动撤）。云端车况真到达时喂。
+                    try { com.qinl.car.pub.ChargeNotif.check(act, brief) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1709", swE) }
                 } else {
                     // ★★★ 3.16.70：云端回的是**空壳**（全 0、onlineStatus=-1，没载荷），
                     //   而本轮蓝牙车况已经推上去了 ⇒ **不要把界面刷成空壳**。
@@ -1809,7 +1836,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     //   不让蓝牙快照把它顶掉（否则车速会在数字与 "--" 之间跳）。
                     cloudBriefOkAt = lastBriefAt
                     saveBrief(lastBriefJson)  // 落盘：下次冷启动先顶上
-                    try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, lastBriefAt) } catch (_: Throwable) {}
+                    try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, lastBriefAt) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1839", swE) }
+                    // ★★★ 3.26.169：充电中 → 通知栏常驻（充电结束自动撤）。云端车况真到达时喂。
+                    try { com.qinl.car.pub.ChargeNotif.check(act, brief) } catch (swE: Throwable) { AppLog.swallow("web.bridge:1841", swE) }
                 } else if (blePushed) {
                     // ★★★ 3.16.70：扫码线也回空壳 → 保留本轮蓝牙车况，不刷空壳
                     bleHandled = true
@@ -2025,7 +2054,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             lastBriefAt = now
             cloudBriefOkAt = now          // 云端刚成功 → 2 分钟内以云端为准（同 doStatus）
             saveBrief(lastBriefJson)
-            try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, now) } catch (_: Throwable) {}
+            try { com.qinl.car.pub.CarStateGate.record(lastBriefJson, now) } catch (swE: Throwable) { AppLog.swallow("web.bridge:2057", swE) }
             push("onStatus", JSONObject().apply { put("ok", true); put("brief", jo) }.toString())
             AppLog.add(
                 "云控确认：车况已推给主界面（锁车=${jo.opt("locked")} 空调=${jo.opt("air_on")} " +
@@ -2174,7 +2203,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   门控 / 行程 / 落盘 / 控车路径全部保持同步不动（不影响自动解锁上锁）。
             pokeStatusUi()
             // 控车前门控要的是"刚刚真的读到过车况" —— 这份合并体里动作态字段正是蓝牙刚读的
-            try { com.qinl.car.pub.CarStateGate.record(s, bleAt) } catch (_: Throwable) {}
+            try { com.qinl.car.pub.CarStateGate.record(s, bleAt) } catch (swE: Throwable) { AppLog.swallow("web.bridge:2206", swE) }
             s
         } catch (t: Throwable) {
             AppLog.add("[车况] 蓝牙读数并入快照失败：" + (t.message ?: t.javaClass.simpleName))
@@ -2193,8 +2222,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try {
             val c = com.qinl.car.pub.QinlApp.appContext ?: act.applicationContext
             com.qinl.car.pub.widget.CarWidgetProvider.updateAll(c)
-        } catch (_: Throwable) {}
-        try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:2225", swE) }
+        try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (swE: Throwable) { AppLog.swallow("web.bridge:2226", swE) }
     }
 
     private fun pokeStatusUi() {
@@ -2454,7 +2483,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     private fun saveBrief(json: String) {
         try { briefPrefs().edit().putString("last_brief", json).putLong("last_brief_at", System.currentTimeMillis()).apply() }
-        catch (_: Throwable) {}
+        catch (swE: Throwable) { AppLog.swallow("web.bridge:2486", swE) }
         // ★★★ 2026-10-16（用户「再搞一个安卓卡片」）：桌面小组件与本界面**车况同源** ——
         //   App 每刷到一次车况，顺手推一次小组件重渲染（只读缓存 + RemoteViews，不联网；
         //   没有 widget 实例时内部直接返回，零开销）。
@@ -2463,7 +2492,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         try {
             val c = com.qinl.car.pub.QinlApp.appContext ?: act.applicationContext
             com.qinl.car.pub.widget.CarWidgetProvider.updateAll(c)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:2495", swE) }
     }
 
     private fun loadBrief(): String {
@@ -2502,15 +2531,15 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         lastBriefAt = 0L
         // ★ 3.15.29：控车前门控的缓存与车况缓存同寿 —— 换账号/换车必须一起清，
         //   否则会拿"上一辆车"的状态去判"这一辆车要不要控"。
-        try { com.qinl.car.pub.CarStateGate.clear() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.CarStateGate.clear() } catch (swE: Throwable) { AppLog.swallow("web.bridge:2534", swE) }
         lastFetchAt = 0L
         lastStatusError = ""
         statusBackoffMs = 0L
         statusBackoffUntil = 0L
         try {
             briefPrefs().edit().remove("last_brief").remove("last_brief_at").apply()
-        } catch (_: Throwable) {}
-        try { OccupancyCache.clear() } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:2541", swE) }
+        try { OccupancyCache.clear() } catch (swE: Throwable) { AppLog.swallow("web.bridge:2542", swE) }
     }
 
     /**
@@ -2538,7 +2567,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE, "")
             CredentialManager.put(CredentialManager.BLE_WATCH_PHONE_CANDS, "")
             if (clearMac) CredentialManager.put(CredentialManager.BLE_TARGET_MAC, "")
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:2570", swE) }
     }
 
     /**
@@ -2546,12 +2575,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      * 是**云端压根没给数**（触发后车机没上报，回的是 114 字段全 0 的壳）。
      * 判据故意取得很粗：真车不可能同时满足这三条。
      */
-    private fun isEmptyShell(b: JSONObject): Boolean {
-        val mileage = b.optDouble("mileage", 0.0)
-        val battery = b.optDouble("battery", 0.0)
-        val online = b.optBoolean("online", false)
-        return mileage <= 0.0 && battery <= 0.0 && !online
-    }
+    private fun isEmptyShell(b: JSONObject): Boolean = com.qinl.car.pub.BriefJudge.isEmptyShell(b)
 
     /** 从缓存的车况里取一个布尔字段；取不到返回 null（不猜） */
     private fun briefBool(key: String): Boolean? {
@@ -2624,6 +2648,217 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     }
 
     /**
+     * 云端车辆定位 → 前端 `window.Q.onGps`。
+     *
+     * ★ 3.26.158（用户 2026-12-07「先把云端位置正常显示」）：数据源见 [BydLocal.gps]
+     *   （`/vehicleInfo/gps/locationRequestService`，中国区单请求）。
+     *   ① 异步 + push（同 [energy]：同步 runBlocking 会卡死 WebView JS 线程）；
+     *   ② **不进轮询** —— 只在用户主动点「查询位置」时按需拉一次，定位是车上报，云端可能要等几秒；
+     *   ③ 失败如实报 —— 车库无卫星（6051）是暂态，不落盘停用（与能耗 404 永久停用不同性质）。
+     */
+    @JavascriptInterface
+    fun gps() {
+        scope.launch {
+            val out = JSONObject()
+            try {
+                val m = withContext(Dispatchers.IO) { BydLocal.gps() }
+                // pybyd_china GpsInfo 同款语义：云端把字段嵌在 data 里，拍平给前端
+                val flat = linkedMapOf<String, Any?>()
+                for ((k, v) in m) if (v != null && k != "data") flat[k.toString()] = v
+                (m["data"] as? Map<*, *>)?.forEach { (k, v) -> if (v != null) flat[k.toString()] = v }
+                if (flat.isEmpty()) {
+                    out.put("ok", false).put("msg", "云端没有返回定位数据（车辆可能停在无卫星处，稍后再试）")
+                    AppLog.add("[定位] 空响应（顶层键=" + m.keys.sorted().joinToString(",") + "）")
+                } else {
+                    // 原始字段名进运行日志：键名若与预期不同，靠这一行核对
+                    AppLog.add("[定位] 字段=" + flat.keys.sorted().joinToString(","))
+                    out.put("ok", true).put("data", JSONObject(flat))
+                    /* ★ 3.26.165（参照 BYD·云钥 GpsRuntime）：顺路做一次**系统 Geocoder** 逆地理。
+                       零网络请求、零 key（国内 ROM 内置国内服务实现），比 OSM/BDC 网络竞速快且稳。
+                       坐标口径：云端 = WGS84（3.26.161 卫星瓦片实测定案），系统 Geocoder 本来就按
+                       WGS84 查询 —— 天然一致，直查不转（云钥认为云端是 GCJ02 所以先转一道，我们实测
+                       是 WGS84，不学它）。失败返回空，前端回退 OSM/BDC。 */
+                    val gLat = flat["latitude"]?.let { (it as? Number)?.toDouble() ?: (it as? String)?.toDoubleOrNull() }
+                    val gLng = flat["longitude"]?.let { (it as? Number)?.toDouble() ?: (it as? String)?.toDoubleOrNull() }
+                    if (gLat != null && gLng != null && gLat != 0.0 && gLng != 0.0) {
+                        val addr = withContext(Dispatchers.IO) { geoResolve(gLat, gLng) }
+                        if (addr.isNotEmpty()) out.put("geoAddr", addr)
+                    }
+                }
+            } catch (e: Throwable) {
+                val msg = bydFriendly(e)
+                out.put("ok", false).put("msg", msg)
+                AppLog.add("[定位] 取失败：" + msg.take(80))
+            }
+            push("onGps", out.toString())
+        }
+    }
+
+    /** ★ 3.26.165：系统 Geocoder 逆地理。地址裁到「县/区/旗」起（对齐官方 App 显示口径）。 */
+    private fun geoResolve(lat: Double, lng: Double): String = try {
+        val list = android.location.Geocoder(act, java.util.Locale.CHINA).getFromLocation(lat, lng, 1)
+        if (list.isNullOrEmpty()) "" else trimGeoAddr(list[0])
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** Geocoder 结果裁剪：从「县/区/旗」开始截，保留镇/街道/路/POI；行卡一行放不下，越短越好。 */
+    private fun trimGeoAddr(a: android.location.Address): String {
+        val lines = try {
+            (0..a.maxAddressLineIndex).mapNotNull { a.getAddressLine(it) }.joinToString("").trim()
+        } catch (_: Throwable) { "" }
+        if (lines.isNotEmpty()) {
+            val county = Regex("([\\u4e00-\\u9fa5]{1,10}(?:县|区|旗))").find(lines)?.range?.first
+            if (county != null && county > 0) return lines.substring(county).trim()
+            val city = (a.locality ?: "").trim()
+            val ci = if (city.isNotEmpty()) lines.indexOf(city) else -1
+            if (ci > 0) return lines.substring(ci).trim()
+            return lines
+        }
+        val county = (a.subAdminArea ?: "").trim()
+        val city = (a.locality ?: "").trim()
+        val parts = mutableListOf<String>()
+        for (v in listOf(county.ifBlank { city }, a.subLocality, a.thoroughfare, a.featureName)) {
+            val t = (v ?: "").trim()
+            if (t.isEmpty()) continue
+            if (parts.none { it == t || it.contains(t) || t.contains(it) }) parts.add(t)
+        }
+        return parts.joinToString("")
+    }
+
+    /**
+     * 用系统浏览器打开外部链接（地图等）—— WebView 内 target=_blank 不响应，走原生。
+     * ★ 3.26.158：位置卡「打开地图」用。只放行 http/https。
+     */
+    @JavascriptInterface
+    fun openUrl(url: String?) {
+        val u = url?.trim() ?: return
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return
+        try {
+            act.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u)))
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:2744", swE) }
+    }
+
+    /**
+     * ★ 3.26.162（用户「用现成的地图，别自己画」）：App 内打开地图。
+     * 高德官方 regeo/marker 页（uri.amap.com 302 → ditu.amap.com/regeo，免 key，
+     * 自带完整地图 UI + 该坐标的官方地址文字）。为什么不用 iframe：
+     * 主 WebView 的 shouldOverrideUrlLoading 会把 https 导航全部外跳（安全审计 3.14.73），
+     * iframe 加载必被顶到系统浏览器 —— 所以用独立 Dialog + WebView 承载。
+     * 返回键 / 点外部关闭，关闭时销毁内嵌 WebView。
+     */
+    @JavascriptInterface
+    fun openMap(url: String?) {
+        val u = url?.trim() ?: return
+        if (!u.startsWith("https://")) return
+        act.runOnUiThread {
+            try {
+                val wv = android.webkit.WebView(act)
+                wv.settings.javaScriptEnabled = true
+                wv.settings.domStorageEnabled = true
+                wv.settings.useWideViewPort = true
+                wv.settings.loadWithOverviewMode = true
+                wv.webViewClient = object : android.webkit.WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: android.webkit.WebView?, link: String?): Boolean {
+                        val l = link ?: return false
+                        /* ★ 3.26.167：页内 http(s) 自己加载；非 http(s) scheme（高德页里的
+                           「打开App导航」按钮发 amapuri:// / androidamap://）→ 拉本机地图 App。
+                           以前恒 false = scheme 也让 WebView 自己加载 = 没人接 = 点了没反应。 */
+                        if (l.startsWith("http://") || l.startsWith("https://")) return false
+                        return try {
+                            act.startActivity(
+                                android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(l))
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            true
+                        } catch (_: Throwable) {
+                            true // 没人接收也吞掉，避免 WebView 加载 scheme 白屏
+                        }
+                    }
+                }
+                val dlg = android.app.Dialog(act)
+                dlg.addContentView(
+                    wv,
+                    android.view.ViewGroup.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                dlg.window?.setLayout(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                dlg.setCancelable(true)
+                dlg.setOnDismissListener { wv.destroy() }
+                dlg.show()
+                wv.loadUrl(u)
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:2800", swE) }
+        }
+    }
+
+    /**
+     * ★ 3.26.165（参照 BYD·云钥 GpsRuntime.openMap）：优先拉起**本机已装**的高德/百度地图 App
+     * —— 导航/卫星/搜索全是真地图能力，不内嵌 SDK、不开网页。都没装返回 ok=false，
+     * 前端回退 [openMap]（WebView 弹层高德官方页）。
+     * 坐标口径：云端 = WGS84（3.26.161 卫星瓦片实测定案）。
+     *  · 高德 `dev=0`：声明 WGS84，高德自行转 GCJ-02 显示；
+     *  · 百度 `coord_type=wgs84`：百度自行转 BD-09。
+     * （云钥认为云端是 GCJ02 却传 dev=0 自相矛盾；我们实测 WGS84 与 dev=0 语义正好吻合。）
+     */
+    @JavascriptInterface
+    fun openMapApp(lat: Double, lng: Double, label: String?): String {
+        val out = JSONObject()
+        if (lat == 0.0 || lng == 0.0) return out.put("ok", false).put("error", "没有可用位置").toString()
+        val title = android.net.Uri.encode((label ?: "").ifBlank { "车辆位置" })
+        val gaoUri =
+            android.net.Uri.parse("androidamap://viewMap?sourceApplication=qinlcar&poiname=$title&lat=$lat&lon=$lng&dev=0")
+        val baiUri =
+            android.net.Uri.parse("baidumap://map/marker?location=$lat,$lng&title=$title&content=$title&coord_type=wgs84&src=com.qinl.car.pub")
+        /* ★ 3.26.166：Android 11+ 包可见性（<queries> 已在 manifest 声明）。探测结果只当
+           **优先级**不当硬门 —— 个别 ROM 的 queries 仍可能失效，而 startActivity 的 scheme
+           解析由系统完成、不受可见性限制 ⇒ 探测不到的高德/百度也兜底各试一次。 */
+        val seenG = pkgInstalled("com.autonavi.minimap")
+        val seenB = pkgInstalled("com.baidu.BaiduMap")
+        val order = mutableListOf<Pair<String, android.net.Uri>>()
+        if (seenG) order.add("gaode" to gaoUri)
+        if (seenB) order.add("baidu" to baiUri)
+        if (!seenG) order.add("gaode" to gaoUri)
+        if (!seenB) order.add("baidu" to baiUri)
+        var lastErr = ""
+        for ((app, uri) in order) {
+            try {
+                act.startActivity(
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                return out.put("ok", true).put("app", app).toString()
+            } catch (t: Throwable) {
+                lastErr = t.message ?: t.javaClass.simpleName
+            }
+        }
+        return out.put("ok", false).put("error", "地图打开失败：" + lastErr).toString()
+    }
+
+    private fun pkgInstalled(pkg: String): Boolean = try {
+        act.packageManager.getPackageInfo(pkg, 0)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * ★★★ 3.26.169：app.js onStatus 每轮把 brief 喂给原生 —— 充电通知的第二喂数点
+     * （第一点在云端轮询落盘处）。原生 ChargeNotif 内部按档位变化去重，重复喂无害。
+     */
+    @JavascriptInterface
+    fun chargeNotif(briefJson: String?) {
+        try {
+            val b = JSONObject(briefJson ?: return)
+            com.qinl.car.pub.ChargeNotif.check(act, b)
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:2863", swE) }
+    }
+
+    /**
      * 读出本机运行日志（给设置页「读取 / 复制」用）。
      *
      * ★ 本地化：日志落在 App 私有目录；默认**完全不出手机**，
@@ -2639,13 +2874,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      */
     @JavascriptInterface
     fun jsLog(msg: String) {
-        try { AppLog.add("[界面] " + msg.take(400)) } catch (_: Throwable) {}
+        try { AppLog.add("[界面] " + msg.take(400)) } catch (swE: Throwable) { AppLog.swallow("web.bridge:2882", swE) }
     }
 
-    // ──────────── 模拟器巡检：虚拟信号写入（sim.* 键，界面无任何入口，见 [SimSignals]） ────────────
+    // ──────────── 模拟器巡检：虚拟信号注入（sim.* 键，界面无任何入口，见 [SimSignals]） ────────────
 
     /**
-     * 写一个 sim.* 配置键。只接受 sim 前缀；value 空串 = 清除该键（回到真实逻辑）。
+     * 写一个 sim.* 注入键。只接受 sim 前缀；value 空串 = 清除该键（回到真实逻辑）。
      * 键位一览见 [SimSignals] 类头注释。
      */
     @JavascriptInterface
@@ -2662,7 +2897,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
     }
 
-    /** 一次清掉全部设定（巡检结束复位，避免带着假信号真用车）。 */
+    /** 一次清掉全部注入（巡检结束复位，避免带着假信号真用车）。 */
     @JavascriptInterface
     fun simReset(): String {
         SimSignals.resetAll()
@@ -2712,13 +2947,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                否则布防永远「无新鲜车况帧」，拉门上电整条链在模拟器上测不了。 */
             try {
                 com.qinl.car.pub.bluetooth.BleDirectSession.simInjectCondition(st, now)
-            } catch (_: Throwable) {}
-            try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:2955", swE) }
+            try { com.qinl.car.pub.CabinPresence.onCarCondition(st) } catch (swE: Throwable) { AppLog.swallow("web.bridge:2956", swE) }
             // ★ 3.24.91：微动判定已删，这里只更新锁位记忆（notify 与否不影响结果）。
             try {
                 com.qinl.car.pub.MicroSwitchGate.noteCondition(st, now, st.carStatus.toInt() and 0xFF)
-            } catch (_: Throwable) {}
-            try { com.qinl.car.pub.DoorStartWatcher.onCondition(act, st, now) } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:2960", swE) }
+            try { com.qinl.car.pub.DoorStartWatcher.onCondition(act, st, now) } catch (swE: Throwable) { AppLog.swallow("web.bridge:2961", swE) }
             AppLog.add("(sim) 模拟车况帧 0x3D：" + st.toChineseSummary() + "（notify=$notify）")
             JSONObject().put("ok", 1).toString()
         } catch (t: Throwable) {
@@ -2818,13 +3053,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 val k = it.next()
                 args[k] = o.optString(k)
             }
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:3061", swE) }
 
 
         /* ★ 3.26.77：首页「启动/上电」也是本 App 自己发的 —— 记下来，
            CarStateGate 的「上电⇒车内」硬沿要排除它（人可能还在车外）。 */
         if (action == "start") {
-            try { com.qinl.car.pub.CarActionRunner.noteSelfStart() } catch (_: Throwable) {}
+            try { com.qinl.car.pub.CarActionRunner.noteSelfStart() } catch (swE: Throwable) { AppLog.swallow("web.bridge:3067", swE) }
         }
 
         val tStart = System.currentTimeMillis()
@@ -2839,7 +3074,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     put("action", action)
                     put("ts", tStart)
                 }.toString())
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:3082", swE) }
 
             // ★★★ 3.15.29（用户 2026-10-10）——**控车前车况门控**（见 CarStateGate）：
             //   ① 锁车时「车门 / 后备箱没关好」→ 拒绝；
@@ -2884,7 +3119,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                             put("text", (if (bw.contains("后备箱")) "后备箱没关好" else "有车门没关好") +
                                 " → 正在等你关好，最多等 30 秒")
                         }.toString())
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("web.bridge:3127", swE) }
                     val res = try {
                         com.qinl.car.pub.CarStateGate.awaitDoorsClosed(
                             stepMs = 2_000L,
@@ -2910,7 +3145,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                                             lastBriefJson = jo.toString()
                                             lastBriefAt = at
                                             com.qinl.car.pub.CarStateGate.record(lastBriefJson, at)
-                                        } catch (_: Throwable) {}
+                                        } catch (swE: Throwable) { AppLog.swallow("web.bridge:3153", swE) }
                                     }
                                 }
                             }
@@ -2935,7 +3170,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                    自动锁车被拦仍由 AlarmCenter.lock_blocked 自己响，不会双响。 */
                 try {
                     ActionFeedback.blocked(act, action, "车况门控", why, sound = true)
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:3178", swE) }
                 push("onCmd", JSONObject().apply {
                     put("action", action); put("ok", false); put("detail", why)
                 }.toString())
@@ -3192,9 +3427,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                                 //   （用户解锁拿完东西再离开，是全新的锁车意向，不许被"还剩 XXs"挡）
                                 com.qinl.car.pub.BleScanService.clearAutoLockCooldown("手动解锁成功")
                                 // ★ 3.20.22：手动解锁也布防「拉门上电」（点完解锁就上车，同理要上电）
-                                try { com.qinl.car.pub.DoorStartWatcher.arm(act, "手动解锁") } catch (_: Throwable) {}
+                                try { com.qinl.car.pub.DoorStartWatcher.arm(act, "手动解锁") } catch (swE: Throwable) { AppLog.swallow("web.bridge:3435", swE) }
                                 // ★ 3.24.14：解锁帧已写出 ⇒ 此刻才是「解锁上电」的发送时机（先解锁后上电）
-                                try { com.qinl.car.pub.DoorStartWatcher.onUnlockSent(act, "手动解锁") } catch (_: Throwable) {}
+                                try { com.qinl.car.pub.DoorStartWatcher.onUnlockSent(act, "手动解锁") } catch (swE: Throwable) { AppLog.swallow("web.bridge:3437", swE) }
                                 ActionFeedback.report(act, action, true, "蓝牙直控",
                                     "RSSI $rssiTxt ｜ 指令已发出")
                                 CmdLogStore.add(act, CmdLogStore.Item(
@@ -3422,11 +3657,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         if (good) note.ifBlank { detail } else why)
                     // ★ 3.16.54：手动云端解锁成功 ⇒ 上一次锁车的防重复冷却作废（同蓝牙直控）
                     if (good && action == "unlock") {
-                        try { com.qinl.car.pub.BleScanService.clearAutoLockCooldown("手动控车后校准") } catch (_: Throwable) {}
+                        try { com.qinl.car.pub.BleScanService.clearAutoLockCooldown("手动控车后校准") } catch (swE: Throwable) { AppLog.swallow("web.bridge:3665", swE) }
                         // ★ 3.20.22：云端解锁成功同样布防「拉门上电」
-                        try { com.qinl.car.pub.DoorStartWatcher.arm(act, "手动解锁（云端）") } catch (_: Throwable) {}
+                        try { com.qinl.car.pub.DoorStartWatcher.arm(act, "手动解锁（云端）") } catch (swE: Throwable) { AppLog.swallow("web.bridge:3667", swE) }
                         // ★ 3.24.14：云端解锁已受理 ⇒ 「解锁上电」此刻发（与蓝牙路径同一时机）
-                        try { com.qinl.car.pub.DoorStartWatcher.onUnlockSent(act, "手动解锁（云端）") } catch (_: Throwable) {}
+                        try { com.qinl.car.pub.DoorStartWatcher.onUnlockSent(act, "手动解锁（云端）") } catch (swE: Throwable) { AppLog.swallow("web.bridge:3669", swE) }
                     }
 
                     // ★ 2026-09-29：控制日志（用户要求）—— 每一条都进台账，界面能翻
@@ -3473,7 +3708,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                                 if (cancelled) "云端解锁取消（30 秒无结果）" else "云端解锁失败",
                                 "cloud"
                             )
-                        } catch (_: Throwable) {}
+                        } catch (swE: Throwable) { AppLog.swallow("web.bridge:3716", swE) }
                     }
                 }
             }
@@ -3944,7 +4179,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             val _line = "[慢·bleState] 总 ${_tEnd - _t0}ms｜构造 ${_tBuilt - _t0}ms｜" +
                 "序列化 ${_tEnd - _tBuilt}ms｜triggers ${com.qinl.car.pub.BleScanService.scopeTriggerCount()} 条｜" +
                 "长度 ${_s.length} 字符"
-            try { AppLog.add(_line) } catch (_: Throwable) {}
+            try { AppLog.add(_line) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4187", swE) }
         }
         _s
     } catch (_: Throwable) {
@@ -3992,10 +4227,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun keeperStop() {
         try {
-            try { com.qinl.car.pub.bluetooth.BleDirectSession.stop() } catch (_: Throwable) {}
+            try { com.qinl.car.pub.bluetooth.BleDirectSession.stop() } catch (swE: Throwable) { AppLog.swallow("web.bridge:4235", swE) }
             com.qinl.car.pub.BleScanService.stop(act)
             ui.postDelayed({ push("onBleState", bleState()) }, 500)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:4238", swE) }
     }
 
     // ── ★★★ 3.20.64：桌面图标（三套内置，设置页可换）────────────────────
@@ -4037,10 +4272,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
         val ok = try { com.qinl.car.pub.IconSwitcher.apply(act, id) } catch (_: Throwable) { false }
         // 图标选择也是"用户配置"⇒ 让存档/本地备份跟着更新（改完立刻清数据也不丢）
-        if (ok) try { confArchive() } catch (_: Throwable) {}
+        if (ok) try { confArchive() } catch (swE: Throwable) { AppLog.swallow("web.bridge:4280", swE) }
         // ★ 3.20.68：换完立刻重刷常驻通知 —— 通知里的 small/large 图标都要当场跟上，
         //   不能等下一轮 2 秒心跳（隐藏/静音渠道下那一轮可能根本不重建）。
-        if (ok) try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
+        if (ok) try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (swE: Throwable) { AppLog.swallow("web.bridge:4283", swE) }
         val name = com.qinl.car.pub.IconSwitcher.ALL.firstOrNull { it.id == id }?.name
             ?: if (id == com.qinl.car.pub.IconSwitcher.CUSTOM) "自定义图片" else id
         return try {
@@ -4089,13 +4324,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         }
         try {
             latch.await(120, java.util.concurrent.TimeUnit.SECONDS)
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:4332", swE) }
         iconLatch = null
         val ok = iconPicked
         // ★ 3.20.68：用户刚选完图 —— 通知里的图标当场换成新图（不等心跳）
         if (ok) {
-            try { confArchive() } catch (_: Throwable) {}
-            try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (_: Throwable) {}
+            try { confArchive() } catch (swE: Throwable) { AppLog.swallow("web.bridge:4337", swE) }
+            try { com.qinl.car.pub.BleScanService.requestNotifyRefresh() } catch (swE: Throwable) { AppLog.swallow("web.bridge:4338", swE) }
         }
         return try {
             JSONObject()
@@ -4145,8 +4380,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         //   但服务其实还停着，要等到下一次网络事件才对齐（看着像没生效）。
         if (ok && key.startsWith("bgstop.")) {
             // ★ 3.26.108：同上 —— 门槛改完必须用**最新**信号重判，不吃 3 秒缓存。
-            try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (_: Throwable) {}
-            try { com.qinl.car.pub.AutoPause.sync(act, "改停扫门槛") } catch (_: Throwable) {}
+            try { com.qinl.car.pub.wui.BleRuntime.invalidateWifiCache() } catch (swE: Throwable) { AppLog.swallow("web.bridge:4388", swE) }
+            try { com.qinl.car.pub.AutoPause.sync(act, "改停扫门槛") } catch (swE: Throwable) { AppLog.swallow("web.bridge:4389", swE) }
         }
         // ★ 3.20.64：高级参数（含媒体卡片四键、阈值、锁车次序…）也是"自定义配置"，
         //   改完必须进存档 —— 原来这里一片空白，清数据后这些自然回不来。
@@ -4212,21 +4447,34 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun chargeBookingSet(argsJson: String): String {
         val args = try { org.json.JSONObject(argsJson) } catch (_: Throwable) { return "0" }
-        val start = args.optString("start").trim()
+        val startRaw = args.optString("start").trim()
         val endRaw = args.optString("end").trim()
         val way = args.optString("way").trim()
         val on = args.optString("on", "1") == "1"
-        val hm = Regex("^([01]?\\d|2[0-3]):[0-5]\\d$")
-        // 校验：开始时间必填 HH:MM；结束时间 HH:MM 或 "full"（充到满）；way 白名单
-        if (!hm.matches(start)) return "0"
-        val end = if (endRaw == "full" || endRaw.isEmpty()) "full" else endRaw
-        if (end != "full" && !hm.matches(end)) return "0"
+        /* ★★★ 3.26.158（用户 2026-12-07「充电预约时间有问题·对照官方细查」）：
+         *   旧正则 `[01]?\d` 允许 "9:15" 这种**单位数小时**原样穿透上云 —— 官方若严格按
+         *   "HH:MM" 两位解析就会错位（这正是「时间不对」的典型形态）。现在把
+         *   "9:15" → "09:15" 规范化后再校验、再落记忆、再下发，**不再拒绝也不放行怪格式**。
+         *   timeZone 空串维持不变（海外域实车验证过的形态，国内无实测反证，不动）。 */
+        val hm = Regex("^(\\d{1,2}):(\\d{2})$")
+        fun normHm(s: String): String? {
+            val m = hm.find(s) ?: return null
+            val h = m.groupValues[1].toIntOrNull() ?: return null
+            val mm = m.groupValues[2].toIntOrNull() ?: return null
+            if (h !in 0..23 || mm !in 0..59) return null
+            return "%02d:%02d".format(h, mm)
+        }
+        val start = normHm(startRaw) ?: return "0"
+        val end = if (endRaw == "full" || endRaw.isEmpty()) "full" else (normHm(endRaw) ?: return "0")
         if (way != "s" && way != "e" && way != "0,1,2,3,4") return "0"
         // 参数记忆（回显用，先落再发 —— 发送失败记忆也保留，用户改完再存即可）
         cbPrefs().edit()
             .putString("charge_booking_pref", org.json.JSONObject()
                 .put("start", start).put("end", end).put("way", way)
                 .put("on", if (on) "1" else "0").toString())
+            /* ★ 3.26.148 审计补：给 chargeBookingGet 留一个「刚保存过」的时间戳，
+               保存后的第一次读取要能穿透 10 秒节流（否则返回的是保存前旧快照）。 */
+            .putLong("charge_booking_save_at", System.currentTimeMillis())
             .apply()
         scope.launch {
             val t0 = System.currentTimeMillis()
@@ -4251,7 +4499,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         cbPrefs().edit().putString("charge_booking_json",
                             org.json.JSONObject(resp as Map<*, *>).toString()).apply()
                     }
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:4507", swE) }
                 val txt = when {
                     ok -> "预约充电已保存（$start ~ ${if (end == "full") "充到满" else end}）"
                     unconfirmed -> "预约充电已下发，云端未回终态 —— 请稍后在比亚迪 App 确认"
@@ -4281,7 +4529,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                    高频调用时后台拉取直接跳过，同步返回的快照照旧。 */
                 val now = System.currentTimeMillis()
                 val last = cbPrefs().getLong("charge_booking_pull_at", 0L)
-                if (now - last < 10_000L) return@launch
+                /* ★ 3.26.148 审计补：保存后的第一次读取必须穿透 10s 节流。
+                   「进账户页 → 填时间 → 保存」通常 <10s，此时 4s 后的刷新会被下面
+                   直接 return 掉，前端拿到的还是**保存前的旧计划**，用户以为没保存。
+                   条件写成「上次拉取早于本次保存」⇒ 每次保存只多放行一次，
+                   不会退化成 3.24.37 那种狂拉（那次是自调 setTimeout 死循环）。 */
+                val savedAt = cbPrefs().getLong("charge_booking_save_at", 0L)
+                val afterSave = savedAt > last && now - savedAt < 60_000L
+                if (!afterSave && now - last < 10_000L) return@launch
                 cbPrefs().edit().putLong("charge_booking_pull_at", now).apply()
                 /* ★★★ 3.24.37：账户域已配置走账户域，否则扫码域直发（同 save 分派口径）。 */
                 val acct = try { com.qinl.car.pub.byd.BydLocal.isConfigured() } catch (_: Throwable) { false }
@@ -4339,7 +4594,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         keys.joinToString(" ") { k -> "$k=${dto[k]}" }
                     } else "raw=" + (r["raw"]?.toString()?.take(180) ?: r.toString().take(180))
                     nativeLog("预约充电快照 ▶ $brief")
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:4602", swE) }
             } catch (e: Throwable) {
                 /* ★ 3.24.53：失败必须留一条诊断行 —— 以前只写进 charge_booking_json，
                    扫码用户点开预约页没数据时，日志里**一个字都没有**，无从查因。 */
@@ -4366,8 +4621,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun setCabinGuard(v: String): String {
         val on = v.trim() == "1"
-        try { com.qinl.car.pub.CabinPresence.setInterceptOn(on) } catch (_: Throwable) {}
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.CabinPresence.setInterceptOn(on) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4629", swE) }
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4630", swE) }
         AppLog.add("车内判定拦截 → 请求 " + (if (on) "开" else "关"))
         return try {
             if (com.qinl.car.pub.CabinPresence.isInterceptOn()) "1" else "0"
@@ -4384,8 +4639,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun setEngineGuard(v: String): String {
         val on = v.trim() == "1"
-        try { com.qinl.car.pub.wui.BleRuntime.setEngineGuardLock(act, on) } catch (_: Throwable) {}
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.wui.BleRuntime.setEngineGuardLock(act, on) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4647", swE) }
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4648", swE) }
         AppLog.add(
             "车辆启动拦截 → 已" + (if (on)
                 "打开（车未熄火时不自动锁车；熄火后自动恢复）"
@@ -4536,14 +4791,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             .edit().putBoolean(BleRuntime.AUTO_NEAR, v == "1").apply()
         // ★ 3.20.31：桌面卡片可能把这枚开关摆在「车控功能 1~4」上（图标亮=开/淡=关），
         //   在 App 里改了开关，卡片得当场跟上，而不是等下一次刷车况。
-        try { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(act.applicationContext) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(act.applicationContext) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4799", swE) }
     }
 
     @JavascriptInterface
     fun setAutoFar(v: String) {
         act.getSharedPreferences(BleRuntime.PREFS, android.content.Context.MODE_PRIVATE)
             .edit().putBoolean(BleRuntime.AUTO_FAR, v == "1").apply()
-        try { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(act.applicationContext) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.widget.CarWidgetProvider.updateAll(act.applicationContext) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4806", swE) }
     }
 
     /**
@@ -4569,7 +4824,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         "还没配 WiFi：请先到「WiFi 停扫」里设一个 WiFi（或勾选「不限 WiFi 名」），补锁才知道该在哪个 WiFi 下触发",
                         android.widget.Toast.LENGTH_LONG
                     ).show()
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:4832", swE) }
             }
         }
     }
@@ -4605,14 +4860,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         val on = v == "1"
         BleRuntime.setDoorStart(act, on)
         if (!on) {
-            try { com.qinl.car.pub.DoorStartWatcher.disarm("用户关开关") } catch (_: Throwable) {}
+            try { com.qinl.car.pub.DoorStartWatcher.disarm("用户关开关") } catch (swE: Throwable) { AppLog.swallow("web.bridge:4868", swE) }
         }
         nativeLog(
             if (on) "拉门自动上电：已开启（解锁后 ${BleRuntime.DOOR_START_WINDOW_MS / 1000}s 内拉门 → " +
                 "${BleRuntime.doorStartCmdCn(BleRuntime.doorStartCmd(act))}；已自动关闭「解锁上电」）"
             else "拉门自动上电：已关闭"
         )
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4875", swE) }
     }
 
     /**
@@ -4627,17 +4882,17 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         val on = v == "1"
         BleRuntime.setUnlockStart(act, on)
         if (!on) {
-            try { com.qinl.car.pub.DoorStartWatcher.disarm("用户关解锁上电") } catch (_: Throwable) {}
+            try { com.qinl.car.pub.DoorStartWatcher.disarm("用户关解锁上电") } catch (swE: Throwable) { AppLog.swallow("web.bridge:4890", swE) }
         } else {
             // 打开「解锁上电」⇒「拉门上电」被自动关掉，可能残留的布防窗一起撤掉
-            try { com.qinl.car.pub.DoorStartWatcher.disarm("切到解锁上电") } catch (_: Throwable) {}
+            try { com.qinl.car.pub.DoorStartWatcher.disarm("切到解锁上电") } catch (swE: Throwable) { AppLog.swallow("web.bridge:4893", swE) }
         }
         nativeLog(
             if (on) "解锁即上电：已开启（解锁 → " +
                 "${BleRuntime.doorStartCmdCn(BleRuntime.doorStartCmd(act))}；已自动关闭「拉门自动上电」）"
             else "解锁即上电：已关闭"
         )
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4900", swE) }
     }
 
     /**
@@ -4649,9 +4904,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun setBrakeStart(v: String) {
         val on = v == "1"
-        try { AdvancedConfig.set("micro.brakePower", if (on) "1" else "0") } catch (_: Throwable) {}
+        try { AdvancedConfig.set("micro.brakePower", if (on) "1" else "0") } catch (swE: Throwable) { AppLog.swallow("web.bridge:4912", swE) }
         nativeLog("刹车上电：已${if (on) "开启（老钥匙熄火踩刹车 → 发遥控启停上电）" else "关闭"}")
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4914", swE) }
     }
 
     /**
@@ -4664,7 +4919,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setDoorStartCmd(v: String) {
         BleRuntime.setDoorStartCmd(act, v)
         nativeLog("拉门后发送：" + BleRuntime.doorStartCmdCn(BleRuntime.doorStartCmd(act)))
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4927", swE) }
     }
 
     /**
@@ -4682,7 +4937,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun setDoorStartSource(v: String) {
         BleRuntime.setDoorStartSource(act, v)
-        try { com.qinl.car.pub.DoorStartWatcher.disarm("切换判据来源") } catch (_: Throwable) {}
+        try { com.qinl.car.pub.DoorStartWatcher.disarm("切换判据来源") } catch (swE: Throwable) { AppLog.swallow("web.bridge:4945", swE) }
         nativeLog(
             "拉门判据：" + BleRuntime.doorStartSourceCn(act) +
                 if (BleRuntime.doorStartSource(act) == BleRuntime.DOOR_START_SOURCE_CLOUD)
@@ -4696,7 +4951,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         "${BleRuntime.doorStartCloudMaxPolls()} 次）"
                 else "（0x3D 车况帧：左前门 关→开）"
         )
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:4959", swE) }
     }
 
     /* ★★★ 3.20.31（用户 2026-10-27）：「云端开门上电窗口期 60 秒，延迟 3 秒固定，
@@ -4893,13 +5148,13 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     try {
                         com.qinl.car.pub.ActionFeedback.playOfficial(
                             act, aNow.ifEmpty { "unlock" }, true)
-                    } catch (_: Throwable) {}
+                    } catch (swE: Throwable) { AppLog.swallow("web.bridge:5156", swE) }
                 }
                 if (started) {
-                    try { Thread.sleep(holdMs) } catch (_: Throwable) {}
+                    try { Thread.sleep(holdMs) } catch (swE: Throwable) { AppLog.swallow("web.bridge:5159", swE) }
                 }
                 com.qinl.car.pub.ActionFeedback.endCustomSound(mp)
-                try { mp?.release() } catch (_: Throwable) {}
+                try { mp?.release() } catch (swE: Throwable) { AppLog.swallow("web.bridge:5162", swE) }
             }
             return "ok"
         } catch (_: Throwable) {
@@ -5081,7 +5336,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         )
                     }
                 }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:5344", swE) }
         }
     }
 
@@ -5261,20 +5516,38 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // 档位 → (加热回读, 通风回读, 方向盘回读)
             val got = LinkedHashMap<Int, Triple<Int?, Int?, Int?>>()
             try {
-                AppLog.add("══ 云端核实 ▸ 开始：加热/通风/方向盘 三通道依次发 1→2→3，" +
-                    "每档等 12 秒从云端读回状态 ══")
+                AppLog.add("══ 云端核实 ▸ 开始：主驾座椅（加热/通风）依次发 1→2→3；" +
+                    "方向盘另发 1(开)/3(关)；每档等 12 秒从云端读回状态 ══")
                 for (v in intArrayOf(1, 2, 3)) {
                     val args = linkedMapOf(
                         "chairType" to "1",
                         "heat" to v.toString(),
                         "vent" to v.toString(),
-                        "swHeat" to v.toString(),
+                        /* ★ 3.26.147：主驾这条**显式不碰方向盘**（0=不参与）。
+                           旧写法把 swHeat=v 塞进 chairType=1 的命令 ——
+                           方向盘要么根本没被改到（chairType 只认一个座位），
+                           要么被整包处理顺手改掉，两种都不是我们要测的。 */
+                        "swHeat" to "0",
                     )
-                    AppLog.add("云端核实 ▸ 发 heat=$v vent=$v swHeat=$v")
+                    AppLog.add("云端核实 ▸ 发 heat=$v vent=$v（chairType=1，方向盘不动）")
                     val r = awaitCloud("seat_climate", args)
                     if (!r.first) {
                         AppLog.add("云端核实 ✗ 第 $v 档发送失败：" + r.second)
                         continue
+                    }
+                    /* ★ 3.26.147：方向盘单独发一条 chairType=5 —— 它只有 1=开 / 3=关，
+                       2（低）这一档对方向盘没有意义，跳过。以前探针从没真正发过方向盘，
+                       结论里却让人"对照车机面板"，那个方向永远测不出来。 */
+                    val swCmd = when (v) { 1 -> "1"; 3 -> "3"; else -> null }
+                    if (swCmd != null) {
+                        val swArgs = linkedMapOf(
+                            "chairType" to "5",
+                            "heat" to "0", "vent" to "0", "swHeat" to swCmd,
+                            "copilotHeat" to "0", "copilotVent" to "0",
+                        )
+                        val rs = awaitCloud("seat_climate", swArgs)
+                        AppLog.add("云端核实 ▸ 发 方向盘 swHeat=$swCmd（chairType=5）→ " +
+                            if (rs.first) "已下发" else "失败：" + rs.second)
                     }
                     delay(12_000L)
                     val f = try {
@@ -5296,7 +5569,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     val ts = (f["fetch_ts"] as? Number)?.toLong() ?: 0L
                     val age = if (ts > 0L) (System.currentTimeMillis() - ts) / 1000 else -1L
                     AppLog.add("云端核实 ◂ 第 $v 档回读：加热=" + seatShow(gh) +
-                        " 通风=" + seatShow(gv) + " 方向盘=" + seatShow(gs) +
+                        " 通风=" + seatShow(gv) + " 方向盘=" + swShow(gs) +
                         "（数据龄 " + (if (age in 0..600) age.toString() + "s" else "未知") + "）")
                     // 空调现状顺带记一次（纯读，不额外发指令）—— 用户同一句里也问了空调数据
                     if (v == 1) {
@@ -5317,13 +5590,22 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         return org.json.JSONObject().put("ok", true).toString()
     }
 
-    /** 档位值的人话（回读尺：1=关 2=低 3=高，0=无此功能；null=未上报）。 */
+    /** 座椅档位的人话（回读尺：1=关 2=低 3=高；0/-1=这一帧没数据）。 */
     private fun seatShow(v: Int?): String = when (v) {
         null -> "未上报"
-        0 -> "0(无此功能)"
+        0, -1 -> "$v(未上报)"
         1 -> "1(关)"
         2 -> "2(低)"
         3 -> "3(高)"
+        else -> v.toString()
+    }
+
+    /** ★ 3.26.145：方向盘是另一套尺子（协议 StearingWheelHeat）：-1/2=开，1=关，0/3=无数据。 */
+    private fun swShow(v: Int?): String = when (v) {
+        null -> "未上报"
+        -1, 2 -> "$v(开)"
+        1 -> "1(关)"
+        0, 3 -> "$v(未上报)"
         else -> v.toString()
     }
 
@@ -5345,7 +5627,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      *   其它                        ⇒ 无规律，再核实一轮（可能赶上旧快照）。
      */
     private fun seatVerdict(got: Map<Int, Triple<Int?, Int?, Int?>>): String {
-        fun judge(axis: String, pick: (Triple<Int?, Int?, Int?>) -> Int?): String {
+        fun judge(
+            axis: String, show: (Int?) -> String, steering: Boolean = false,
+            pick: (Triple<Int?, Int?, Int?>) -> Int?,
+        ): String {
             if (got.isEmpty()) return "· $axis：一档都没读回来（发送全失败或车况取不到）"
             val a = got[1]?.let(pick)
             val b = got[2]?.let(pick)
@@ -5353,9 +5638,16 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             if (a == null && b == null && c == null) {
                 return "· $axis：车机完全不上报这一路（云端车况里没有该字段）⇒ 只能靠体感/看面板"
             }
+            /* ★ 3.26.145：方向盘只有开/关（1=开 3=关），没有高低档，不能套座椅的反向/同向判定。
+               这里只把三档读数并排打出来，由人对照车机面板确认。 */
+            if (steering) {
+                return "· $axis（开/关，无高低档）：发 1(开)→" + show(a) +
+                    " ｜发 3(关)→" + show(c) +
+                    "（2 档对方向盘无意义、不发，回读是上一步旧值 " + show(b) + "）"
+            }
             if (a == null || b == null || c == null) {
-                return "· $axis：部分档位没读到（1→" + seatShow(a) + " 2→" + seatShow(b) +
-                    " 3→" + seatShow(c) + "）⇒ 数据不足，再核实一轮"
+                return "· $axis：部分档位没读到（1→" + show(a) + " 2→" + show(b) +
+                    " 3→" + show(c) + "）⇒ 数据不足，再核实一轮"
             }
             return when {
                 a == 3 && b == 2 && c == 1 ->
@@ -5364,16 +5656,16 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     "· $axis：**同向**（发1→回1、发3→回3）⇒ 状态侧不是 1关/2低/3高，" +
                         "命令侧映射要整体翻转（1 其实是关）"
                 a == c && b == c ->
-                    "· $axis：三档回读完全相同（都是 " + seatShow(c) +
+                    "· $axis：三档回读完全相同（都是 " + show(c) +
                         "）⇒ 这一路没生效，或车机不按档上报"
                 else ->
-                    "· $axis：1→" + seatShow(a) + " 2→" + seatShow(b) + " 3→" + seatShow(c) +
+                    "· $axis：1→" + show(a) + " 2→" + show(b) + " 3→" + show(c) +
                         " ⇒ 不符合任何已知尺子，再跑一轮确认（可能刚好读到旧快照）"
             }
         }
-        return judge("座椅加热") { it.first } + "\n" +
-            judge("座椅通风") { it.second } + "\n" +
-            judge("方向盘加热") { it.third }
+        return judge("座椅加热", ::seatShow) { it.first } + "\n" +
+            judge("座椅通风", ::seatShow) { it.second } + "\n" +
+            judge("方向盘加热", ::swShow, steering = true) { it.third }
     }
 
 
@@ -5404,7 +5696,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             if (on) "常驻扫描档：开 —— 3.15 方式，进程内 LOW_LATENCY 广播扫描常驻；扫到本车即建直连，之后走直连，0.5 秒内生效"
             else "常驻扫描档：关 —— 恢复按需稀疏采样（直连不可用时才挂 LOW_POWER 一路），0.5 秒内生效"
         )
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:5704", swE) }
     }
 
     /**
@@ -5427,7 +5719,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             if (on) "连接加速：开 —— 常驻快扫 + 重连 0.8s + 版本帧多试 1 轮（耗电会上升），0.5 秒内生效"
             else "连接加速：关 —— 恢复正常节拍（按需稀疏采样 / 重连 1.2s / 版本帧 1 轮）"
         )
-        try { push("onBleState", bleState()) } catch (_: Throwable) {}
+        try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:5727", swE) }
     }
 
     /**
@@ -5456,7 +5748,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             AppLog.add("蓝牙手机号已手填（车主号）= ${AppLog.maskId(p)} —— 老钥匙 uid11 首选，立即重连")
             try {
                 com.qinl.car.pub.bluetooth.BleDirectSession.nudgeReconnect("手填车主手机号")
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:5756", swE) }
             "1"
         }
     } catch (_: Throwable) { "0" }
@@ -5705,7 +5997,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     if (com.qinl.car.pub.InCarProbe.cancelTempAway("已上车（手动解锁）")) {
                         nativeLog("临时下车 → 已取消：手动解锁，人已在车边")
                     }
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:6005", swE) }
             }
             // ★ 2026-09-26：失败必须带原因。原来只打「失败」两个字，
             //   用户发回来的日志里 9 条「蓝牙解锁 → 失败」全无信息量，只能靠猜。
@@ -5755,7 +6047,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     /** 用户关掉授权窗口 → 停止出码轮询。 */
     @JavascriptInterface
     fun watchQrCancel() {
-        try { WatchQrService.cancel() } catch (_: Throwable) {}
+        try { WatchQrService.cancel() } catch (swE: Throwable) { AppLog.swallow("web.bridge:6055", swE) }
     }
 
     /**
@@ -5790,7 +6082,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }
         }
         // 来源标记归位（无钥匙）
-        try { CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "未授权（已移除）") } catch (_: Throwable) {}
+        try { CredentialManager.put(com.qinl.car.pub.wui.BleRuntime.KEY_SRC, "未授权（已移除）") } catch (swE: Throwable) { AppLog.swallow("web.bridge:6090", swE) }
         AppLog.add("移除授权：本机蓝牙钥匙材料已清（${cleared.size} 项）—— 需重新扫码授权才能恢复蓝牙控车")
         return try {
             JSONObject().put("ok", true).put("cleared", cleared.size).toString()
@@ -5867,8 +6159,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     "onLegacyPrepare",
                     JSONObject().put("ok", !msg.startsWith("✗")).put("msg", msg).toString()
                 )
-            } catch (_: Throwable) {}
-            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6167", swE) }
+            try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:6168", swE) }
         }
     }
 
@@ -5907,8 +6199,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         .put("msg", "✓ 本机已有蓝牙钥匙授权，直接复用（无需再扫码，也无需重新取）")
                         .toString()
                 )
-            } catch (_: Throwable) {}
-            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6207", swE) }
+            try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:6208", swE) }
             return
         }
         if (!BydLocal.isConfigured()) {
@@ -5920,7 +6212,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         .put("msg", "✗ 本机还没登录比亚迪账户：请先在账户页填账号 / 密码并保存，或用主账户扫码授权")
                         .toString()
                 )
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6220", swE) }
             return
         }
         scope.launch {
@@ -5947,8 +6239,8 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         .put("msg", msg.replace("[SCAN]", ""))
                         .toString()
                 )
-            } catch (_: Throwable) {}
-            try { push("onBleState", bleState()) } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6247", swE) }
+            try { push("onBleState", bleState()) } catch (swE: Throwable) { AppLog.swallow("web.bridge:6248", swE) }
         }
     }
 
@@ -6057,7 +6349,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun setChargePause(on: String): String = try {
         val v = on == "1" || on == "true"
         BleRuntime.setChargePauseOn(act, v)
-        try { com.qinl.car.pub.AutoPause.sync(act.applicationContext, "界面切换充电停采：${if (v) "开" else "关"}") } catch (_: Throwable) {}
+        try { com.qinl.car.pub.AutoPause.sync(act.applicationContext, "界面切换充电停采：${if (v) "开" else "关"}") } catch (swE: Throwable) { AppLog.swallow("web.bridge:6357", swE) }
         "1"
     } catch (_: Throwable) {
         "0"
@@ -6135,7 +6427,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             try {
                 com.qinl.car.pub.cloud.ConfFile.save(app, com.qinl.car.pub.cloud.ConfSnapshot.snapshotJson(app))
                 AppLog.add("配置备份：已按新通道重写一份（所有文件访问）")
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6435", swE) }
         }, "conf-resave").start()
         "1"
     } catch (_: Throwable) {
@@ -6204,7 +6496,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 // ★3.14.46：手动点过也记一笔（用户又主动设了一次），保证之后不再自动弹
                 KeepAliveHelper.markBatteryPrompted(act)
                 KeepAliveHelper.requestIgnoreBatteryOptimizations(act)
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6504", swE) }
         }
     }
 
@@ -6349,7 +6641,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                             .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, act.packageName)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     )
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:6649", swE) }
             }
         }
     }
@@ -6387,7 +6679,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 when (kind) {
                     "notif" -> a.requestNotifPermissions()
                 }
-            } catch (_: Throwable) {}
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6687", swE) }
         }
     }
 
@@ -6431,7 +6723,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun openKeepAliveFix() {
         ui.post {
-            try { KeepAliveHelper.openFixSettings(act) } catch (_: Throwable) {}
+            try { KeepAliveHelper.openFixSettings(act) } catch (swE: Throwable) { AppLog.swallow("web.bridge:6731", swE) }
         }
     }
 
@@ -6498,9 +6790,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         act,
                         com.qinl.car.pub.cloud.ConfSnapshot.snapshotJson(act)
                     )
-                } catch (_: Throwable) {}
+                } catch (swE: Throwable) { AppLog.swallow("web.bridge:6798", swE) }
             }, "conf-file").start()
-        } catch (_: Throwable) {}
+        } catch (swE: Throwable) { AppLog.swallow("web.bridge:6800", swE) }
     }
 
     /* ★★★ 3.20.67（用户 2026-10-30）：「**手动备份的这个按钮删除。修改完自动保存备份**」。
@@ -6520,7 +6812,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      */
     @JavascriptInterface
     fun putLsSnapshot(json: String) {
-        try { com.qinl.car.pub.cloud.ConfSnapshot.putLsSnapshot(act, json) } catch (_: Throwable) {}
+        try { com.qinl.car.pub.cloud.ConfSnapshot.putLsSnapshot(act, json) } catch (swE: Throwable) { AppLog.swallow("web.bridge:6820", swE) }
     }
 
     // ───────────────────────── 保活：无障碍 ─────────────────────────

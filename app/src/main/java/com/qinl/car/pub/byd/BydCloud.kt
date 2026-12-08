@@ -108,6 +108,14 @@ internal object BydCloud {
     /** ★ 3.15.17（#226）：车辆能耗（电耗/油耗 + 7 天曲线）—— 见 [BydCar.fetchEnergy]。 */
     const val EP_ENERGY_CONSUMPTION = "/vehicleInfo/vehicle/getEnergyConsumption"
 
+    /** ★★★ 3.26.158（用户 2026-12-07「先把云端位置正常显示」）：云端车辆定位。
+     *   中国区是**单请求**（触发+结果一体）—— pybyd_china 客户端实证（client.py get_gps_info
+     *   中国分支只打这一个端点），官方 APK dex 字符串交叉验证（/gps/locationRequestService）。
+     *   海外区才是 getGpsInfo / getGpsInfoResult 触发+轮询两步，国内不用。
+     *   返回 data 嵌套：latitude / longitude / speed / direction / gpsTimeStamp。
+     *   code 6051 = 车辆无卫星定位（停地库），属正常暂态，不落盘停用。 */
+    const val EP_GPS_LOCATION = "/vehicleInfo/gps/locationRequestService"
+
     // ★★★ 3.24.36：智能充电 / 预约充电（账户域）。端点与参数结构照海外域参考实现（实车验证，
     //   国内官方 App 同有「预约充电」设置、车况 bookingChargeState 字段可证）—— 国内路径按同族
     //   端点命名直发，云端不认会回明确错误码 = 探测反馈，失败如实报。
@@ -674,10 +682,27 @@ internal object BydCloud {
                 //   ⚠ 控车链路**不写**这条记忆（理由见上）。
                 setIdt2Preference(true)
             }
-            if (from240 || retryOk) {
+            /* ★★★ 3.26.142（工单 QL-20261206-007 实证）：
+               原来 `from240 || retryOk` ⇒ **240 时无条件采纳重发结果**，于是
+               `240(该功能需要车主认证) → idt=2 → code=3/16(密码错)` 就把原 240 顶掉了。
+               后果有两层：
+                 ① `BydCar.sendCommand` 看不到 240，走不到既有的 `bypassed_240` 放行
+                    ⇒ 直接抛 code=3，UI 报「这个账号的远程控制密码不对」（误判）；
+                 ② 云端把这次 idt=2 计入当日配额（diag-20261206-181420：还有3次→2次）。
+               现改为：**只有重发真的成功（code=0 / 安全通知码）才采纳**；
+               重发失败一律保留原 240 与原响应，让上层按「端点要求车主认证」放行，
+               真正的 PIN 判定交给 remoteControl（官方 `BydControl.send()` 也是这个次序）。
+               ⚠ 只影响 240 这一档；224 仍按原逻辑（重发成功才采纳）。 */
+            if (retryOk) {
                 pair = retryPair
                 response = retryResponse
                 code = retryCode
+            } else if (from240) {
+                AppLog.add(
+                    "[云] ↻ idt=2 也被拒（code=$retryCode）→ **保留原 240**：" +
+                        "控车链路按「该端点要求车主认证」继续下发，PIN 真假由 remoteControl 判定" +
+                        "（不再把 240 误报成「控制密码不正确」）"
+                )
             }
 
             // ★★★ 3.26.134（用户 2026-12-06 diag-20261206-121405 定案）：
@@ -697,6 +722,28 @@ internal object BydCloud {
                     setIdt1Preference(true)
                     pair = p1; response = r1; code = c1
                 }
+            }
+        }
+
+        // ★★★ 3.26.168（工单 QL-20261208-002 实锤，用户「账户登录有问题」）：
+        //   上面 idt=1 的兜底只嵌在「240/224 → idt=2 被拒」这条链里 —— 但授权账号
+        //   记忆档 idt=2 在会话老化/隔夜后首发会**直接回 247**（没有 240 入口），
+        //   外层条件不成立 ⇒ 整个降级块跳过 ⇒ idt=1 一次都没试过。
+        //   用户 3.26.156：403 次 code=247、idt=1 零次，车况整天冻结在缓存，
+        //   「重登账户正常了、第二天又拒」＝重登清了 idt 记忆重新探到 2，隔夜又 247。
+        //   现在：非控车链路首发 247 且没发过 idt=1 → 直接试 idt=1（perm_probe 实测
+        //   该端点 idt=1 → code=0），成功落盘记忆，下次首发就走 1，不再死循环。
+        if (code == "247" && !controlPath && idtUsed != 1 && config.isChinaRegion) {
+            AppLog.add("[云] ⚠ code=247（非法用户请求）→ 直接试 identifierType=1（授权账号车况第二档）")
+            val p1 = buildCnTokenOuterEnvelope(config, session, inner, nowMs, 1, serviceTimeMs)
+            val r1 = postSecure(http, config, endpoint, p1.first)
+            val c1 = BydJson.str(r1, "code")
+            tr("   idt=1 直试响应：code=$c1 msg=${BydJson.str(r1, "message")}")
+            AppLog.add("[云] ↻ idt=1 重发结果：code=$c1 msg=" +
+                BydJson.str(r1, "message").ifEmpty { "(无)" })
+            if (c1 == "0" || c1 in SECURITY_NOTIFY_CODES) {
+                setIdt1Preference(true)
+                pair = p1; response = r1; code = c1
             }
         }
 
@@ -729,6 +776,12 @@ internal object BydCloud {
                 "respondData=${if (rd.isEmpty()) "无" else "${rd.length}字符"}" +
                 (decrypted?.let { " 明文=${it.replace("\n", " ").take(300)}" } ?: ""))
             tr("   ❌ 抛错 code=$code")
+            /* ★★★ 3.26.169（QL-20261208-002 收口）：账号线 9002/9003 = 登录失效端点级
+               不可自愈 → 登记 CloudRoute.accountLost，ready() 随即翻 false，
+               全工程不再对死会话空跑（自愈 = 重新登录后任一请求 code=0）。 */
+            if (code == "9002" || code == "9003") {
+                try { com.qinl.car.pub.cloud.CloudRoute.markAccountLost() } catch (swE: Throwable) { AppLog.swallow("cloud.http:783", swE) }
+            }
             throw BydException(
                 code, endpoint,
                 "$endpoint 失败：code=$code message=${msg.ifEmpty { "云端未给 message" }}"
@@ -744,7 +797,10 @@ internal object BydCloud {
          *
          *   账号线拿到 code=0 = 云端此刻确实是通的，这是最硬的证据 ⇒ 清一次。
          *   clearLoginLost 内部只在"有过提示"时才动，不会每次成功都刷日志。 */
-        try { com.qinl.car.pub.cloud.WatchCloud.clearLoginLost() } catch (_: Throwable) {}
+        try { com.qinl.car.pub.cloud.WatchCloud.clearLoginLost() } catch (swE: Throwable) { AppLog.swallow("cloud.http:800", swE) }
+        /* ★ 3.26.169：走到这里 = code=0 / 安全通知码（含带载荷的 22）—— 账号线此刻是通的。
+           失效登记即解除（9002/9003 判死后的唯一自愈通道）。 */
+        try { com.qinl.car.pub.cloud.CloudRoute.markAccountOk() } catch (swE: Throwable) { AppLog.swallow("cloud.http:803", swE) }
 
         // ★★★ 3.14.81（用户 2026-10-01：「后台强行结束一次之后它显示的是已登录，
         //   但是他们没有下发成功」）—— 根因就在这里。
@@ -973,7 +1029,7 @@ internal object BydCloud {
 
     /** 写一行流水（只有诊断期间挂了 [trace] 才有输出，平时零开销） */
     fun tr(s: String) {
-        try { trace?.invoke(s) } catch (_: Throwable) {}
+        try { trace?.invoke(s) } catch (swE: Throwable) { AppLog.swallow("cloud.http:1032", swE) }
     }
 
     /** 解 respondData（AES-CBC + contentKey → JSON）。缺失/空 → null。 */

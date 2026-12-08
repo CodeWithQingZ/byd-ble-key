@@ -38,6 +38,32 @@ import com.qinl.car.pub.byd.BydLocal
  */
 object CloudRoute {
 
+    /**
+     * ★★★ 3.26.169（用户拍板「做下」）：**账号线会话失效登记**（9002/9003 收口的账号线半边）。
+     * 9002/9003 是**端点级、不可自愈**的「登录失效，请重新登录」——再打多少次都不会变好
+     * （扫码线同款语义 3.24.16 已登记进 [WatchCloud.isLoginLost]，账号线一直没登记）。
+     * 登记后 [ready] 立即翻 false：所有「要不要跳云端」的路径不再空跑。
+     * 自愈唯一途径 = 一条 code=0 的成功响应（重新登录后第一个请求即清）。
+     */
+    @Volatile private var accountLostAt: Long = 0L
+
+    fun markAccountLost() {
+        if (accountLostAt == 0L) {
+            accountLostAt = System.currentTimeMillis()
+            com.qinl.car.pub.AppLog.add("[云] ⚠ 账号线会话失效（9002/9003）→ 云端通道判定收口：不再跳云端，直到重新登录成功")
+        }
+    }
+
+    fun markAccountOk() {
+        if (accountLostAt != 0L) {
+            accountLostAt = 0L
+            com.qinl.car.pub.AppLog.add("[云] ✓ 账号线请求成功 → 会话失效解除")
+        }
+    }
+
+    /** 账号线是否处于「已判失效」状态。 */
+    fun accountLost(): Boolean = accountLostAt > 0L
+
     /** 账号直连是否可用（用户名 + 密码都齐）。 */
     fun hasAccount(): Boolean = try {
         BydLocal.isConfigured()
@@ -56,13 +82,18 @@ object CloudRoute {
      * 云端任意通道可用 —— **这是全工程唯一应该用来判断"要不要跳云端"的入口**。
      *
      * 旧代码里的 `CredentialManager.get(BYD_USERNAME).isNotBlank()` 必须全部换成它。
+     *
+     * ★★★ 3.26.169：ready() 从「凭据在不在」升级为「凭据在不在 **且该线没被判失效**」。
+     * 两条线各自独立判死：账号失效不影响扫码、扫码失效不影响账号（2026-12-06 请示、
+     * 2026-12-08 用户拍板）。失效后这里直接 false，调用方不再发起注定失败的云端往返。
      */
-    fun ready(): Boolean = hasAccount() || hasWatch()
+    fun ready(): Boolean =
+        (hasAccount() && !accountLost()) || (hasWatch() && !WatchCloud.isLoginLost())
 
     /** 当前实际会走哪条：`account` / `watch` / `none`。只用于日志。 */
     fun label(): String = when {
-        hasAccount() -> "account"
-        hasWatch() -> "watch"
+        hasAccount() && !accountLost() -> "account"
+        hasWatch() && !WatchCloud.isLoginLost() -> "watch"
         else -> "none"
     }
 
@@ -86,12 +117,13 @@ object CloudRoute {
         minTimeMs: Long = 0L,
         pollMax: Int = 6,
     ): Map<String, Any?> =
-        if (hasAccount()) BydLocal.brief(force)
+        if (hasAccount() && !accountLost()) BydLocal.brief(force)
         else WatchCloud.brief(minTimeMs, pollMax)
 
     /** 下发一条云端指令。两条线的 `command` 签名一致（name + args）。 */
     suspend fun command(action: String, args: Map<String, String>): Map<String, Any?> =
-        if (hasAccount()) BydLocal.command(action, args) else WatchCloud.command(action, args)
+        if (hasAccount() && !accountLost()) BydLocal.command(action, args)
+        else WatchCloud.command(action, args)
 
     /**
      * 等车况到达目标状态。
@@ -108,6 +140,6 @@ object CloudRoute {
         timeoutMs: Long = 10_000L,
         intervalMs: Long = 1_000L
     ): Boolean =
-        if (hasAccount()) BydLocal.awaitState(what, timeoutMs, intervalMs)
+        if (hasAccount() && !accountLost()) BydLocal.awaitState(what, timeoutMs, intervalMs)
         else WatchCloud.awaitState(what, timeoutMs, intervalMs)
 }

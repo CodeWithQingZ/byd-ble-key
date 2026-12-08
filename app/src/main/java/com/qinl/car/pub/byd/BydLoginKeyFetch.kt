@@ -121,7 +121,20 @@ internal object BydLoginKeyFetch {
                 BydCar.verifyPin(http, cfg, session, vin0, BydCar.commandPwd(pin) ?: pin)
                 "已开启 · PIN 正确"
             } catch (t: Throwable) {
-                "校验未通过 —— " + friendly(t)
+                /* ★★★ 3.26.155（用户 2026-12-07「用户明明什么都是输入正确的，你给人家报一堆错误」）：
+                   240/246 = 授权账户对这个端点没有权限（车主认证），**与 PIN 对不对无关**。
+                   旧行为一律写「校验未通过 —— (code=240)该功能需要车主认证」，
+                   授权账户用户 PIN 明明是对的，却看到一句像「密码错了」的报错
+                   （QL-20261207-005 截图里就是这一行）。现在按码分档：
+                     · 240 / 246 → 中性说明（不是错误，不影响登录与控车）；
+                     · code=3   → 才是 PIN 真不对，如实说；
+                     · 其它     → 原样回显。 */
+                val code = (t as? BydException)?.code?.trim().orEmpty()
+                when (code) {
+                    "240", "246" -> "授权账户无法在线校验远程控制密码（code=$code）—— 不影响登录与控车，PIN 是否正确由控车时云端自行校验"
+                    "3" -> "远程控制密码不对（code=3）—— 请核对设置里的控制密码" + (t.message?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
+                    else -> "校验未通过 —— " + friendly(t)
+                }
             }
         }
         emit(1, "账户校验", true, "账户凭据可用（$maskedUser）· 远程控制密码：$pinStatus")
@@ -135,7 +148,16 @@ internal object BydLoginKeyFetch {
         val step2Msg = when (probe2) {
             is OwnerPhoneProbe.Got -> "授权账户（车主号 ${maskPhone(probe2.phone)}）"
             is OwnerPhoneProbe.Primary -> "主账户（车主本人）"
-            is OwnerPhoneProbe.Failed -> "挖号失败（${probe2.diag}）—— 无法判定主/授权账户，钥匙可能需重试"
+            is OwnerPhoneProbe.Failed -> {
+                /* ★★★ 3.26.155（用户 2026-12-07「获取不到主账户的不要报错，弹出主账户的输入框
+                   让用户手动输入，手机号码不就解决了吗」）：挖号失败不再是干巴巴一行字 ——
+                   复用 3.24.75 车机拒号（code=40）那套「补填车主手机号」弹层，让用户直接手填。 */
+                promptOwnerPhoneManually(probe2.diag)
+                /* ★ 3.26.155 审计补：界面不在前台时只落标记（下次进 App 补弹），
+                   不能说「已弹窗」——按 promptOwnerPhoneManually 的实际结果措辞。 */
+                "挖号失败（${probe2.diag}）—— 已请求弹出「补填主账户手机号」：" +
+                    "填好主账户手机号后蓝牙钥匙与控车即可认这台车"
+            }
         }
         emit(2, "账户身份", true, step2Msg)
 
@@ -172,6 +194,34 @@ internal object BydLoginKeyFetch {
         val e = t as? BydException
         val msg = e?.message ?: t.message ?: t.javaClass.simpleName
         return if (e != null && e.code.isNotBlank()) "（code=${e.code}）$msg" else msg
+    }
+
+    /** 「补填车主手机号」弹层的节流（重连循环/反复登录会反复撞同一个失败）。 */
+    @Volatile
+    private var lastOwnerPromptAt = 0L
+
+    /**
+     * ★★★ 3.26.155：挖不到车主（主账户）手机号时，**别让用户对着一行报错干瞪眼** ——
+     * 直接弹「补填车主手机号」窗（3.24.75 为车机 code=40 建的同一条路）：
+     *   · 置 [CredentialManager.BLE_OWNER_PHONE_NEED] 持久标记 → 主界面不在时下次进 App 补弹；
+     *   · 主界面在线 → [WebBridge.pushLegacyPhoneNeed] 立即弹；
+     *   · 手填走 [WebBridge.setLegacyPhone] → 写 BLE_WATCH_PHONE（uid11 首选）+ 催重连。
+     * 10 分钟节流，与 BleDirectSession 的 code=40 弹层同口径。
+     */
+    private fun promptOwnerPhoneManually(diag: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastOwnerPromptAt < AUTO_RETRY_GAP_MS) return
+        lastOwnerPromptAt = now
+        try { CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "1") } catch (_: Throwable) {}
+        val msg = "这个账户（多半是授权账户）没有挖到车主（主账户）手机号（$diag）。" +
+            "可以直接填主账户的手机号，填好后蓝牙钥匙与控车就能认这台车。"
+        val shown = try {
+            com.qinl.car.pub.wui.WebBridge.pushLegacyPhoneNeed(msg)
+        } catch (_: Throwable) { false }
+        AppLog.add(
+            "[账户登录] 车主号挖取失败 → 已弹「补填主账户手机号」" +
+                if (shown) "（主界面在线，立即弹出）" else "（主界面不在，已记在本机：下次打开 App 自动弹出）"
+        )
     }
 
     /** 进程内节流：距上次自动尝试不足 10 分钟就不重跑（服务重启 ⇒ 归零 ⇒ 再试一次，合理）。 */
@@ -536,6 +586,9 @@ internal object BydLoginKeyFetch {
                 AppLog.add("[蓝牙直连] ✗ 车主号挖取失败（${probe.diag}）→ 不擅自用账户手机号代替；" +
                     (if (beforePhone.isNotEmpty()) "沿用已存车主号 ${maskPhone(beforePhone)}"
                      else "本机无已存车主号，请检查网络后重试，钥匙暂不就绪"))
+                /* ★ 3.26.155：本机连一个已存车主号都没有 → 弹「补填主账户手机号」，
+                   别让用户在「钥匙暂不就绪」后面干等（登录流程第②步已弹过的话，10 分钟节流会跳过）。 */
+                if (beforePhone.isEmpty()) promptOwnerPhoneManually(probe.diag)
                 beforePhone
             }
         }

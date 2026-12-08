@@ -55,6 +55,15 @@ import kotlinx.coroutines.launch
  */
 object DoorStartWatcher {
 
+    /**
+     * ★ 3.26.163：**下车冷却期**——熄火沿后这段时间内不布防（见 [arm] 内注释）。
+     * ★ 3.26.164（用户 2026-12-08「15分钟改成3分钟就行」）：15 分钟 → **3 分钟**。
+     * 3 分钟：只覆盖「下车即走 / 接送上下客」的最短下车时长——误上电链（行车落锁
+     * 开门解联翻转 0x32 → 被当外部解锁 → 拉门命中）就发生在熄火后头几秒到几十秒；
+     * 停 3 分钟以上回来，「熄火沿」早已超出冷却窗，正常布防上电不受影响。
+     */
+    private const val PARK_COOLDOWN_MS: Long = 3 * 60_000L
+
     private const val DOOR_CLOSED = 1
     private const val DOOR_OPEN = 2
 
@@ -126,6 +135,14 @@ object DoorStartWatcher {
     @Volatile private var lastUnlockFireAt = 0L
 
     /**
+     * ★ 3.26.152：**上一次「我们 App 自己发起」的解锁时刻**。
+     *
+     * [arm] / [onUnlockSent] 都会写它。用途只有一个：0x32 观察到「已上锁 → 已解锁」时，
+     * 用它排除「这次解锁是我们自己发的」—— 那条路已经布防过了，不能再按外部解锁布防一次。
+     */
+    @Volatile private var lastSelfUnlockAt = 0L
+
+    /**
      * ★★★ 3.24.75（用户 2026-11-21）：「**他俩不能同时发，不然车机只能认一个**」。
      *
      * ## 为什么必须留这个间隔
@@ -145,6 +162,13 @@ object DoorStartWatcher {
      * · 比它更长（3 秒+）会让「拉门」和「上电」两个动作在时间上撞到一起，反而更乱。
      */
     private const val UNLOCK_START_DELAY_MS = 1_500L
+
+    /**
+     * ★ 3.26.152：外部解锁观察的「自己人」豁免窗。
+     * App 手动解锁 → 车机回推 0x32 通常 1~2 秒，5 秒足够覆盖；超过 5 秒的「锁→解」
+     * 只可能是 NFC / 实体钥匙 / 车机按键，属于真正的外部解锁。
+     */
+    private const val SELF_UNLOCK_GRACE_MS = 5_000L
 
     /** 等 [UNLOCK_START_DELAY_MS] 的那一发（可被撤防 / 新的解锁 / 锁车取消）。 */
     @Volatile private var pendingUnlockStart: Runnable? = null
@@ -198,6 +222,7 @@ object DoorStartWatcher {
      */
     fun onUnlockSent(ctx: Context, why: String) {
         val app = ctx.applicationContext
+        lastSelfUnlockAt = System.currentTimeMillis()
         if (!BleRuntime.unlockStart(app)) return
         val now = System.currentTimeMillis()
         // 走近判据会连着命中好几次（同一次靠近重复判定），防抖 5 秒，避免 0x02 连发。
@@ -242,8 +267,12 @@ object DoorStartWatcher {
      *   3.26.117 曾只留手动解锁，导致「靠近解锁后拉门不上电」的功能退化，已恢复。
      *
      * @param why 触发来源，只用于日志（「手动解锁」/「自动解锁」/「自动解锁·云端兜底」等）。
+     * @param fromExternal ★ 3.26.155：**外部解锁（NFC/钥匙）专用** —— 解锁到我们看到 0x32
+     *   锁态翻转有 0.5~2s 延迟，这时用户多半已经把门拉开了；「布防时门已开」在 App 解锁
+     *   路径意味着「门本来就开着（人在车内）」，在外部解锁路径恰恰意味着「用户已拉门」。
+     *   为 true 且门已开时**直接上电**（不再拒绝布防）。App 解锁路径保持 false，判据一字不动。
      */
-    fun arm(ctx: Context, why: String) {
+    fun arm(ctx: Context, why: String, fromExternal: Boolean = false) {
         val app = ctx.applicationContext
         /* ★★★ 3.24.14（用户 2026-11-17）：**arm 只管「拉门上电」**。
            「解锁上电」不走这里 —— 它是「我们的解锁指令发出去之后立刻上电」，
@@ -251,10 +280,38 @@ object DoorStartWatcher {
            否则顺序会变成「先上电后解锁」，而且解锁失败也照样上电。 */
         if (!BleRuntime.doorStart(app)) return
 
+        /* ★★★ 3.26.163（用户 2026-12-08「为什么下车拉门也会上电了？」）：**下车冷却期**。
+           现场链路：车开了「行车自动落锁」→ 熄火停车后拉内把手开门 → 车辆开门解联
+           （P/N 挡自动解锁）→ 0x32「已锁→已解锁」翻转 → [onExternalUnlock] 布防
+           (fromExternal=true) → 此时主驾门已开 → 3.26.155 的 immediate-fire 直接上电。
+           拉门上电的场景定义是「车停了很久、人回来上车」—— 熄火后几分钟内出现的
+           锁态翻转 / 门开沿只可能是「下车开门解联」。⇒ 熄火沿（电源 ON→OFF，
+           [CarStateGate.engineOffSinceAt]）后冷却期内一律不布防，五条入口在这里
+           一处收口（onCondition 门沿 / immediate-fire 都以 armedAt=0 为前提）。
+           ⚠ 冷启动首帧就是熄火不记沿（engineOff null→true 无翻转），所以
+             「停车几小时后打开 App 回来上车」不受冷却期影响。 */
+        run {
+            val offSince = try { CarStateGate.engineOffSinceAt() } catch (_: Throwable) { 0L }
+            val nowGate = System.currentTimeMillis()
+            if (offSince > 0L && nowGate - offSince < PARK_COOLDOWN_MS) {
+                AppLog.add(
+                    "拉门上电：熄火后 $((nowGate - offSince) / 60_000L) 分钟（下车冷却期内）" +
+                        "→ 本次「$why」不布防（防下车开门解联被当成拉门上电）"
+                )
+                cancelDeadline()
+                cloudJob?.cancel()
+                cloudJob = null
+                armedAt = 0L
+                deadline = 0L
+                return
+            }
+        }
+
         /* ★ 3.26.70：原「媒体蓝牙刚断开 10 秒内不布防」闸随媒体链路删除。
            熄火下车的时序改由车况帧（电源 OFF / 门位）在动作链前置判断。 */
 
         val now = System.currentTimeMillis()
+        lastSelfUnlockAt = now
 
         cancelDeadline()
         armedAt = now
@@ -357,6 +414,25 @@ object DoorStartWatcher {
          *   能命中这条的只剩「门本来就开着」一种情况。
          *   从此判定只认**布防后本窗内的「关→开」沿**，不认任何"布防时已经开着"的单点。
          */
+        if (fromExternal && lf0 == DOOR_OPEN) {
+            /* ★★★ 3.26.155（外部解锁·门已开 = 用户已拉门）：NFC/钥匙解锁 → 我们隔 0.5~2s
+               才从 0x32 看到锁态翻转，这期间用户通常已经拉门 —— lf0=开在 App 解锁路径
+               意味着「门本来就开着」（3.24.14 删 R3 的理由），在外部解锁路径却正是
+               「拉门上电」的目标场景本身。12-02 工单四种组合里 NFC 两种全不动作，
+               3.26.152 补了布防入口后仍可能被这道闸拦死：布防时门已开 ⇒ 放弃。
+               现在外部解锁 + 门已开（lf0 已含 0x3D 新鲜基线与 0x23 实时帧两个来源）⇒
+               直接上电；已上电闸在 [fire] 里还有一道，双保险不变。 */
+            AppLog.add(
+                "拉门上电：外部解锁时主驾门已开（LF=2，其它门开=$others0Open，熄火=${stalledTxt(stalled0)}）" +
+                    "→ 用户已拉门，立即上电"
+            )
+            /* ★ 3.26.155 审计补：云端判据在 arm 前半已启动（cloudMode → armCloud），
+               直接上电后必须一并取消，否则云轮询还会空转满窗（与下方「放弃」路径同口径）。 */
+            cloudJob?.cancel()
+            cloudJob = null
+            fire(app, "拉门上电（外部解锁·门已开）")
+            return
+        }
         if (fresh && lf0 == DOOR_OPEN) {
             AppLog.add(
                 "拉门上电：布防时主驾门已开（LF=2，其它门开=$others0Open，熄火=${stalledTxt(stalled0)}）" +
@@ -397,6 +473,50 @@ object DoorStartWatcher {
     }
 
     /**
+     * ★★★ 3.26.152：**外部解锁观察** —— NFC 卡 / 实体钥匙 / 车机按键解锁都**不经过 App**，
+     * 以前这种解锁不会建立「拉门上电」窗。12-02 工单 QL-20261202-014 实测四种组合：
+     *   · App 前台 + App 解锁   → 成功（WebBridge 自己 arm）
+     *   · App 前台 + NFC 解锁   → 不动作
+     *   · App 后台 + 小部件解锁 → 不动作（那时执行器也不 arm，3.26.152 一并补上）
+     *   · App 后台 + NFC 解锁   → 不动作
+     * 用户当前正是用 NFC 解锁 → 拉门不上电。
+     *
+     * ## 判据（由 0x32 锁态帧「已上锁 → 已解锁」跳变触发）
+     * 通过 [onLockFrame][com.qinl.car.pub.CarStateGate.onLockFrame] 的返回值进来，
+     * 这里只做四道否决，剩下全部交给 [arm]：
+     *   ① 拉门上电开关没开 → 不布防（[arm] 里也有，这里提前返回省日志）；
+     *   ② 最近 [SELF_UNLOCK_GRACE_MS] 内我们自己发过解锁 → 已有窗，不重复；
+     *   ③ 蓝牙车况明确「已上电」→ 不布防（人在车内解锁下车，车还着着，不该再点火）；
+     *   ④ 车内外判定明确「车内」→ 不布防（信标/车况给的硬结论，同上）。
+     * 判不出（③④ 都是 null / 空）**放行** —— 与「拿不到数据不罚站」同一口径；
+     * ★ 3.26.155：arm 带 [fromExternal=true] —— 「布防时主驾门已开」在外部解锁场景
+     *   意味着用户已经拉门（解锁到看到锁态翻转有 0.5~2s 延迟），直接上电而不是放弃；
+     *   只认主驾门「关→开」沿的原始判据仍保留，覆盖「解锁后隔一会儿才拉门」的情形。
+     */
+    fun onExternalUnlock(ctx: Context) {
+        val app = ctx.applicationContext
+        if (!BleRuntime.doorStart(app)) return
+        val now = System.currentTimeMillis()
+        if (now - lastSelfUnlockAt < SELF_UNLOCK_GRACE_MS) return
+
+        val powered = try { CarStateGate.poweredFresh(5_000L) } catch (_: Throwable) { null }
+        if (powered == true) {
+            AppLog.add("拉门上电：外部解锁（NFC/钥匙），但蓝牙车况显示已上电 → 不布防（防车内解锁下车误点火）")
+            return
+        }
+        val cabin = try { InCarProbe.inCarStateCode() } catch (_: Throwable) { "" }
+        if (cabin == "in") {
+            AppLog.add("拉门上电：外部解锁（NFC/钥匙），但车内外判定=车内 → 不布防（防车内开门下车误点火）")
+            return
+        }
+        AppLog.add(
+            "拉门上电：检测到外部解锁（NFC/钥匙）→ 布防｜车内外=" +
+                (if (cabin == "out") "车外" else "判不出（按车外放行）")
+        )
+        arm(app, "外部解锁（NFC/钥匙）", fromExternal = true)
+    }
+
+    /**
      * ★★★ 3.20.26（用户 2026-10-26）：**云端判据**的布防。
      *
      * 用户原话：「如果选云端，就让用户自定义解锁后延迟多少秒开始调取云端车况，默认3秒，
@@ -427,6 +547,22 @@ object DoorStartWatcher {
      *   日志如实写"没读到"，不写"没开门" —— 不能拿推断冒充事实。
      */
     private fun armCloud(app: Context, why: String, cmd: String) {
+        /* ★★★ 3.26.142（QL-20261206-557）：扫码会话已明确失效时不要布防 ——
+           否则这一窗 60 秒里只会打出 30 条「拉门判据·第 N 次触发失败：code=9002」，
+           既白耗云端配额，也把「登录失效」刷成用户视角的"微动/拉门报错"。
+           蓝牙帧判据（if 分支）不受影响，仍会布防。
+           ★ 3.26.143 补：`isLoginLost` 是**扫码线**的状态，只有当前真的走扫码线
+           （有账号时 CloudRoute 走 account）才适用。否则「扫码线残留失效 + 已切账号线」
+           会把账号线用户的上电布防也一起拒掉 —— 与 BleScanService.microRemoteCloud 同口径。 */
+        if (com.qinl.car.pub.cloud.CloudRoute.label() == "watch" &&
+            com.qinl.car.pub.cloud.WatchCloud.isLoginLost()
+        ) {
+            AppLog.add(
+                "拉门上电：扫码登录已失效 → 本次不布防云端判据（到「账户 / 钥匙授权」扫一次即恢复）" +
+                    "；本次只靠蓝牙车况帧"
+            )
+            return
+        }
         val delayMs = BleRuntime.doorStartCloudDelayMs()
         // ★★★ 3.20.31（用户 2026-10-27）：窗 = **固定 60 秒**（与蓝牙判据同一口径）。
         //   旧版是「延迟 + 5×间隔 + 2s = 9s」，读完 5 次就 armedAt=0 彻底放弃 ——
@@ -662,7 +798,7 @@ object DoorStartWatcher {
      * 两个来源谁先推谁更新，判定逻辑只有一份：
      *   · 布防中（[armedAt] > 0、未 fire、非云端判据、窗内）；
      *   · 主驾门本帧「关→开」沿（[lastDoors][0] == 关 && 本帧 == 开）；
-     *   · 安全闸：0x23 i1 电源挡位 ≥ 2（ON/START）= 已上电，不发。
+     *   · 安全闸：0x23 i1 电源挡位按标定查表；未标定时 ≥ 2（ON/START）= 已上电，不发。
      *     （i1=1 是熄火态，与「刹车自动上电」的 powerGear==1 同口径。）
      *
      * ⚠ 0x23 只有主驾门位图（bit0），没有其它三门 → [otherDoorEdge] 那套
@@ -700,8 +836,12 @@ object DoorStartWatcher {
         /* 主驾门「关→开」沿 —— 与 [onCondition] 同判据。 */
         if (!(prevLf == DOOR_CLOSED && lfRaw == DOOR_OPEN)) return
 
-        /* 安全闸：0x23 i1 ≥ 2 = 已上电（ON/START）→ 不发（与 0x3D 的 powerGear==3 同意图）。 */
-        if (gear >= 2) {
+        /* 安全闸：0x23 i1 ≥ 2 = 已上电（ON/START）→ 不发（与 0x3D 的 powerGear==3 同意图）。
+           ★ 3.26.152：与 [CarStateGate.poweredFresh] 同口径 —— 标定页量过本车的电源挡位
+           就按标定查表（`CabinCalib.mapPower`），否则「本车 1=上电 / 3=熄火」这类编码
+           会被 >=2 判反：该拦的不拦、不该拦的（拉门时刚好挂在 ACC/ON 编码不同）被拦死。 */
+        val gearCal = try { CabinCalib.mapPower(gear) } catch (_: Throwable) { null }
+        if (gearCal == true || (gearCal == null && gear >= 2)) {
             if (!loggedPowered) {
                 loggedPowered = true
                 AppLog.add(
