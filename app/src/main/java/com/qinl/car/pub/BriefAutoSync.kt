@@ -26,22 +26,33 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   1. [onHeartbeatTick] —— 挂在 `BleScanService` 心跳（2~3 分钟一拍），按间隔节流后取一趟；
  *   2. [onNetworkRestored] —— 网络恢复（WiFi 连上 / 移动数据回来）时立刻取一趟。
  *
- * ══ 防打扰（务必保持）══
+ * ══ 省电 + 防打扰（务必保持）══
+ *   · ★ 不唤醒车机：后台取数一律 `force=false`，绝不走 30s 唤醒地板去发 BydCar.awake()
+ *     —— 唤醒车是耗电+扰民大头，只有"用户主动刷新要真值"才付这个代价；
+ *   · ★ 缓存新鲜就跳过：last_brief_at 距现在不到 [FRESH_SKIP_MS] 就一次网络都不打，
+ *     避免刚点开 App / 刚控车刷过、心跳又重复打云；
  *   · 最小间隔节流：默认 [MIN_GAP_MS]，避免每次心跳都打云、撞 code=224 限频；
  *   · 空壳 / stale 不落：[publishCloud] 自带判断，不拿"云端没上报"盖掉好数据；
  *   · 无凭据静默跳过：账户 / 扫码都没有就不发请求；
  *   · 全局互斥：上一趟没回来不重复发；硬超时防挂死；
  *   · 只在有桌面卡片时取数：没放卡片就不花这份流量和电（与亮屏刷新同口径）。
+ *
+ *   心跳本身是 60s 固定一拍（[BleScanService.kt] HEARTBEAT_INTERVAL_MS），
+ *   Doze 下被系统 Alarm 批处理延迟 —— 天然省电，15min 节流只是再压一层。
  */
 object BriefAutoSync {
 
     /** 两次自动刷新的最小间隔（毫秒）—— 默认 15 分钟。
-     *  比官方 30 分钟系统兜底积极，但远低于限频阈值，且心跳是 2~3 分钟一拍，够用。 */
+     *  比官方 30 分钟系统兜底积极，但远低于限频阈值，且心跳 60s 一拍，够用。 */
     private const val MIN_GAP_MS = 15 * 60 * 1000L
 
     /** 网络恢复这条路的独立节流（比定时短）—— 1 分钟。
      *  防止 WiFi 抖动 / 网络反复可用导致短时间连打云端。 */
     private const val NET_GAP_MS = 60 * 1000L
+
+    /** ★ 省电：缓存新鲜度闸。车况刚落过盘（用户刚开 App / 刚控车）就跳过，不重复打云。
+     *  比 widget 亮屏刷新的 60s 闸放宽到 5min，避免定时/网络恢复/前台刷新三者叠加。 */
+    private const val FRESH_SKIP_MS = 5 * 60 * 1000L
 
     /** 单趟云端取数的硬超时 */
     private const val FETCH_TIMEOUT_MS = 25 * 1000L
@@ -74,6 +85,15 @@ object BriefAutoSync {
     private fun trigger(ctx: Context, reason: String, gapMs: Long) {
         if (running) return
         val app = ctx.applicationContext ?: ctx
+
+        // ★ 省电① 缓存新鲜就跳过：车况刚落过盘（开 App / 控车 / 上一趟自动刷过），
+        //   一次网络往返都不打 —— 与 widget 亮屏刷新同口径，只是放宽到 5 分钟。
+        val freshAt = try {
+            app.getSharedPreferences("qinl_runtime", android.content.Context.MODE_PRIVATE)
+                .getLong("last_brief_at", 0L)
+        } catch (_: Throwable) { 0L }
+        if (freshAt > 0L && System.currentTimeMillis() - freshAt < FRESH_SKIP_MS) return
+
         // 没放桌面卡片就不花流量/电（与亮屏刷新同口径）
         val placed = try {
             val mgr = android.appwidget.AppWidgetManager.getInstance(app)
@@ -94,8 +114,10 @@ object BriefAutoSync {
         }
         scope.launch {
             try {
+                // ★ 省电② force=false：后台静默取数，绝不走 30s 唤醒地板去发 BydCar.awake()
+                //   —— 唤醒车机是耗电+扰民大头，只为用户主动刷新留；取不到就跳过，不为刷时间唤醒车。
                 val map = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
-                    CloudRoute.brief(force = true)
+                    CloudRoute.brief(force = false)
                 }
                 if (map.isNullOrEmpty()) {
                     log("自动刷新（$reason）：云端无车况，跳过")
