@@ -1,0 +1,152 @@
+package com.qinl.car.pub
+
+import android.content.Context
+import com.qinl.car.pub.cloud.CloudRoute
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * ★★★ 3.26.141+（2026-12-08 用户）——**后台自动取车况落盘**（桌面卡片时间不再停在旧值）。
+ *
+ * ══ 为什么需要这个文件 ══
+ *   桌面卡片只读 `qinl_runtime/last_brief` 缓存渲染，自己不联网（见 README 代码组织约定）。
+ *   卡片上那个 HH:mm 取的是 `last_brief_at` = **缓存落盘时刻**。以前缓存只在三种情况更新：
+ *     ① 点开 App 强制刷新；② 点卡片刷新钮；③ 控车完成复核。
+ *   人离开车、又不点开 App 时，这三样都不会发生 ⇒ 车况缓存不动 ⇒ 卡片时间停在几小时前。
+ *
+ *   官方 App 有一条 `AlarmManager` 精确定时取数的通道（见 wb-skills/BYDOFFICIAL_WIDGET_REVERSE.md）。
+ *   本文件就是对齐这条：**在 App 侧（不是 widget 侧）定时取一趟车况并落盘**；
+ *   落盘走 [BleBriefSink.publishCloud] —— 它已经包办了「写盘 → 推卡片 → 刷通知」，
+ *   widget 无需任何改动，时间自然往前走。
+ *
+ * ══ 两个触发源 ══
+ *   1. [onHeartbeatTick] —— 挂在 `BleScanService` 心跳（2~3 分钟一拍），按间隔节流后取一趟；
+ *   2. [onNetworkRestored] —— 网络恢复（WiFi 连上 / 移动数据回来）时立刻取一趟。
+ *
+ * ══ 防打扰（务必保持）══
+ *   · 最小间隔节流：默认 [MIN_GAP_MS]，避免每次心跳都打云、撞 code=224 限频；
+ *   · 空壳 / stale 不落：[publishCloud] 自带判断，不拿"云端没上报"盖掉好数据；
+ *   · 无凭据静默跳过：账户 / 扫码都没有就不发请求；
+ *   · 全局互斥：上一趟没回来不重复发；硬超时防挂死；
+ *   · 只在有桌面卡片时取数：没放卡片就不花这份流量和电（与亮屏刷新同口径）。
+ */
+object BriefAutoSync {
+
+    /** 两次自动刷新的最小间隔（毫秒）—— 默认 15 分钟。
+     *  比官方 30 分钟系统兜底积极，但远低于限频阈值，且心跳是 2~3 分钟一拍，够用。 */
+    private const val MIN_GAP_MS = 15 * 60 * 1000L
+
+    /** 网络恢复这条路的独立节流（比定时短）—— 1 分钟。
+     *  防止 WiFi 抖动 / 网络反复可用导致短时间连打云端。 */
+    private const val NET_GAP_MS = 60 * 1000L
+
+    /** 单趟云端取数的硬超时 */
+    private const val FETCH_TIMEOUT_MS = 25 * 1000L
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile private var running = false
+    @Volatile private var lastAt = 0L
+
+    /**
+     * 心跳驱动：每 [MIN_GAP_MS] 取一趟。
+     * 由 `BleScanService` 心跳每拍调用；内部自行节流，调用方无需判断。
+     */
+    fun onHeartbeatTick(ctx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastAt < MIN_GAP_MS) return
+        trigger(ctx, "心跳定时", MIN_GAP_MS)
+    }
+
+    /**
+     * 网络恢复驱动：立刻取一趟（独立 1 分钟节流，不受 15 分钟定时节流影响）。
+     * 由 `QinlApp` 的 ConnectivityManager.NetworkCallback.onAvailable 调用。
+     */
+    fun onNetworkRestored(ctx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastAt < NET_GAP_MS) return
+        trigger(ctx, "网络恢复", NET_GAP_MS)
+    }
+
+    private fun trigger(ctx: Context, reason: String, gapMs: Long) {
+        if (running) return
+        val app = ctx.applicationContext ?: ctx
+        // 没放桌面卡片就不花流量/电（与亮屏刷新同口径）
+        val placed = try {
+            val mgr = android.appwidget.AppWidgetManager.getInstance(app)
+            mgr != null && mgr.getAppWidgetIds(
+                android.content.ComponentName(app, com.qinl.car.pub.widget.CarWidgetProvider::class.java)
+            ).isNotEmpty()
+        } catch (_: Throwable) { false }
+        if (!placed) return
+        // 无凭据静默跳过
+        val hasAny = try {
+            CloudRoute.hasAccount() || com.qinl.car.pub.cloud.WatchCloud.hasSession()
+        } catch (_: Throwable) { false }
+        if (!hasAny) return
+
+        if (!running) {
+            running = true
+            lastAt = System.currentTimeMillis()   // 先占位，失败也不回退（靠下次心跳/网络事件重试）
+        }
+        scope.launch {
+            try {
+                val map = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
+                    CloudRoute.brief(force = true)
+                }
+                if (map.isNullOrEmpty()) {
+                    log("自动刷新（$reason）：云端无车况，跳过")
+                    return@launch
+                }
+                val at = System.currentTimeMillis()
+                val brief = BleBriefSink.mapToJson(map)
+                val ok = BleBriefSink.publishCloud(app, brief, at)
+                log("自动刷新（$reason）：${if (ok) "已落盘并推卡片" else "空壳/stale，未落盘"}")
+            } catch (t: Throwable) {
+                log("自动刷新（$reason）失败：" + (t.message ?: t.javaClass.simpleName))
+            } finally {
+                running = false
+            }
+        }
+    }
+
+    /**
+     * 注册**默认网络**恢复监听（WiFi + 移动数据都覆盖）。
+     * 由 `QinlApp.onCreate` 调一次；监听对象由本文件自持，QinlApp 无需持有的引用。
+     * 只在"从无网到有网"的那一刻触发（用 available 标志去重），网络抖动不刷。
+     */
+    fun installNetworkObserver(ctx: Context) {
+        try {
+            val app = ctx.applicationContext ?: ctx
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE)
+                as? android.net.ConnectivityManager ?: return
+            // 只关心"有网"能力的默认网络，WiFi / 蜂窝都算
+            val req = android.net.NetworkRequest.Builder()
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                .build()
+            cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                // ★ 用 INIT 态区分"注册时本来就有网"与"真·从无网恢复"：
+                //   Android 会在 registerDefaultNetworkCallback 时**立即**回调一次当前网络，
+                //   那不算"恢复"。只有先 onLost 过（或显式经历无网）再 onAvailable 才算。
+                @Volatile private var everLost = false
+                override fun onAvailable(network: android.net.Network) {
+                    if (everLost) {
+                        everLost = false
+                        onNetworkRestored(app)
+                    }
+                }
+                override fun onLost(network: android.net.Network) {
+                    everLost = true
+                }
+            })
+        } catch (_: Throwable) {}
+    }
+
+    private fun log(msg: String) {
+        try { AppLog.add("[自动刷新] $msg") } catch (_: Throwable) {}
+    }
+}

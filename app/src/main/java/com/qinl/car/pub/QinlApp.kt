@@ -265,6 +265,9 @@ class QinlApp : Application() {
             }
         } catch (_: Throwable) {
         }
+        // ★★★ 3.26.141+：网络恢复（WiFi / 蜂窝，从无网到有网）主动取一趟车况落盘，
+        //   让桌面卡片在无网→有网后第一时间跟上。逻辑全在独立的 BriefAutoSync.kt，这里只挂一行。
+        try { com.qinl.car.pub.BriefAutoSync.installNetworkObserver(this) } catch (_: Throwable) {}
         try {
             AutoPause.sync(this, "进程启动校准")
         } catch (_: Throwable) {

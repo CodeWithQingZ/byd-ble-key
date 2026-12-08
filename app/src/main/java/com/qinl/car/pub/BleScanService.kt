@@ -3625,6 +3625,10 @@ class BleScanService : Service() {
         /* ★★★ 3.26.133：每日自动签到。心跳每 60s 一拍，这里只比一个日期字符串（不联网、
            不建闹钟、不额外耗电）；今天没签且账户可用才真正发一次请求，失败 10 分钟后重试。 */
         try { com.qinl.car.pub.sign.SignInClient.tick(this) } catch (_: Throwable) {}
+        /* ★★★ 3.26.141+：后台定时取车况落盘（桌面卡片时间不再停在旧值）。
+           逻辑全在独立的 BriefAutoSync.kt；心跳每拍调一下，内部按 15 分钟节流，
+           无卡片 / 无凭据 / 上一趟没回来都会静默跳过，零额外负担。 */
+        try { com.qinl.car.pub.BriefAutoSync.onHeartbeatTick(this) } catch (_: Throwable) {}
         /* ★★★ 3.23.53：车内/车外状态机（磁力手势分流用）。同样是幂等 init + 落盘恢复 ——
            用户装完 App 重启、服务被系统单独拉起时，状态不能回到"未知"，
            否则车内碰磁铁会被当成解锁，把坐在车里的人锁在外面。 */
