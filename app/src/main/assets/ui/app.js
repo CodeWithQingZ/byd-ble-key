@@ -620,7 +620,21 @@
          ——「示波器不收」。整卡一律常驻展开，不再按标签折叠。 */
       /* ★ 3.21.79：抑制标签平铺了原 bgstop 子页的五张卡（WiFi/定时/充电/车机蓝牙/现在），
          切进来就拉一次场景数据 —— 不再依赖"先点过打开设置"那条旧链路。 */
-      if (name === 'misc') { try { bgLoad(); } catch (e) {} try { window.geoLoad && window.geoLoad(); } catch (e) {} }
+      if (name === 'misc') {
+        try { bgLoad(); } catch (e) {}
+        try { window.geoLoad && window.geoLoad(); } catch (e) {}
+        /* ★★★ 2026-12-09（用户反馈「围栏距离经常不显示，要手动点同步车机位置」）：
+           进围栏页自动拉一次车机位置——合并 170 时这段被前端重写冲掉，只剩失败重置标志的残骸，
+           导致 gLoc 恒为空、距离恒显示 '--'，只有点「重新同步」才取到。补回一次性自动拉取：
+           __geoAutoPulled 保证每次进页/失败后只打一次云端（失败由 locPaint 置回 false 下次重试）。
+           ⚠ 升级必查点：确认这段还在，否则围栏距离又不显示。 */
+        try {
+          if (!window.__geoAutoPulled) {
+            window.__geoAutoPulled = true;
+            call('vehicleLocation');
+          }
+        } catch (e) {}
+      }
       /* ★★★ 3.23.10：「车内判定」页签已删除，信标/临停两张卡留在本页。
          进本页 = 1 秒轮询；切走停掉（省电）。
          ★ 3.23.11：信标已独立成页，进「信标」同样要跑这一套；临时下车搬到「离开锁车」。 */

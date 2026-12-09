@@ -58,6 +58,7 @@ ls app/src/main/java/com/qinl/car/pub/GeoFence.kt app/src/main/java/com/qinl/car
 grep -n "locationRequestService" app/src/main/java/com/qinl/car/pub/byd/BydCloud.kt
 ```
 - [ ] 围栏卡 DOM 六件套齐全；`initGeoFenceUI` IIFE 在；进抑制页调 `window.geoLoad()`
+- [ ] **进页自动拉车机位置**：`show('misc')` 里 `if (!window.__geoAutoPulled) { __geoAutoPulled = true; call('vehicleLocation'); }` 在（2026-12-09 补回，否则距离恒 `--` 必须手点同步）
 - [ ] 停采码 `geofence` 在**四处**映射都在：`_rsCn`、`PAUSE_CN`、`_pauseCn`、`BG.stat.geofence`
 - [ ] `GeoFence.kt`/`GeoCoord.kt` 存在；端点 `/vehicleInfo/gps/locationRequestService`
 
@@ -109,6 +110,7 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 | 易错点 | 现象 | 根因 | 判据 / 预防 |
 |---|---|---|---|
 | **围栏 UI + 停采码被冲掉** | 围栏卡消失、角标空白 | 141 / 170 整包替换前端重写，`app.js`/`index.html` 定制层被覆盖 | 按 ③ 六件套 + 四处 `geofence` grep；这是丢过两次的头号高危 |
+| **围栏距离恒 `--`、要手点同步** | 距离不显示，必须点「重新同步车机位置」才有数 | 170 冲掉了 `show('misc')` 里进页自动 `call('vehicleLocation')`，只剩 `__geoAutoPulled` 失败重置的残骸，`gLoc` 恒空 | 按 ③ 查 `show('misc')` 的 `__geoAutoPulled` 自动拉取；已加进 ui-check（进页自动拉≥1 次） |
 | **双击钥匙类型不复制 token** | 点了没反应 | 原生 `copyLocalToken()` 在，但前端双击绑定被 170 冲掉；JSI 差集测不出（前端没调用≠Kotlin缺失） | 按 ⑥ grep `app.js` 的 `copyLocalToken`；已加进 ui-check 专项 |
 | **车型图变蓝唐 / 没图** | 车名图错乱 | 141 升级整包冲掉账号域取图层；或只搜车辆记录漏读顶层 `autoPicConfigResultList` | 按 ④ grep `scorePick`/`autoPicConfigResultList` |
 | **桌面时间停旧值** | 卡片时间不更新 | widget 侧另起取数 / 后台不落盘 | 确认 widget 只读缓存、`BriefAutoSync` 在、Manifest 有 `BriefSyncAlarm` |
