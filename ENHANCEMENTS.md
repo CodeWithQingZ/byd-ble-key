@@ -97,8 +97,10 @@ grep -n "fun copyLocalToken" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt
 cd /workspace/wb-skills/skills/ui-check
 python3 ui_check.py --repo /workspace/byd-ble-key
 ```
-覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路**。结论必须是
-`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token链路）`，`前端调用但 Kotlin 缺失: 无`。
+覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路** / 停采原因文案静态检查。结论必须是
+`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token + 停采原因链路）`，`前端调用但 Kotlin 缺失: 无`。
+⚠ **ui-check 必须是 touch 模式（`has_touch/is_mobile`）+ 走真机路径**：token 测试进 account 页 tap 左侧 label。
+早期桌面模式 + `dispatchEvent` 直打元素是**假绿**——测不出热区/触摸问题（复制 token 因此真机错了三次）。
 
 最后再强制全量编译一次，排除缓存假象：
 ```bash
@@ -112,6 +114,7 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 
 | 易错点 | 现象 | 根因 | 判据 / 预防 |
 |---|---|---|---|
+| **ui-check 测试假绿（元教训）** | 测试全绿但真机功能不行 | 桌面模式 + `dispatchEvent(MouseEvent('dblclick'))` 直打元素，绕过了真机的触摸、事件冒泡、热区、页面可见性——复制 token 因此真机错了三次都没测出来 | ui-check 必须 touch 模式（`has_touch/is_mobile`）+ 真机路径（进正确页面、tap 用户真实会点的元素）；新交互加测试时先问"真机手指会怎么点到它" |
 | **围栏 UI + 停采码被冲掉** | 围栏卡消失、角标空白 | 141 / 170 整包替换前端重写，`app.js`/`index.html` 定制层被覆盖 | 按 ③ 六件套 + 四处 `geofence` grep；这是丢过两次的头号高危 |
 | **围栏距离恒 `--`、要手点同步** | 距离不显示，必须点「重新同步车机位置」才有数 | 170 冲掉了 `show('misc')` 里进页自动 `call('vehicleLocation')`，只剩 `__geoAutoPulled` 失败重置的残骸，`gLoc` 恒空 | 按 ③ 查 `show('misc')` 的 `__geoAutoPulled` 自动拉取；已加进 ui-check（进页自动拉≥1 次） |
 | **双击钥匙类型不复制 token** | 点了没反应 | 两层原因：① 170 合并冲掉前端绑定（已补回）；② 真机三次反馈的真根因——双击只绑在右侧值(42px)，用户点左侧「钥匙类型」文字不冒泡，永远打不中。桌面 `dispatchEvent` 测试是假绿 | 按 ⑥ grep `_kfRow` 双击打整行 `.kv`（不是 `_kfEl`）；ui-check 已改真机 touch+tap label 路径 |
