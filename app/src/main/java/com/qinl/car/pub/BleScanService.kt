@@ -11571,7 +11571,21 @@ class BleScanService : Service() {
         //   现在服务常驻、通知一直在，如果不改文案，他会以为采集还在跑（其实已经停了）。
         //   这一行同时承担"反过来"的告知：服务还活着、只是没在采，条件解除会自己回来。
         if (idleMode) {
-            val r = svcIdleReason.ifBlank { "自动停采" }
+            var r = svcIdleReason.ifBlank { "自动停采" }
+            /* ★★★ 2026-12-09（用户反馈「添加了 WiFi 停采，通知栏还是显示地理围栏停采」）：
+               通知栏文案走的是 svcIdleReason（进入休眠时调用方随手写的自由文本 why），
+               和角标用的 stopReasonCode 短路链是两条独立链路。GMS 围栏 EXIT 事件会
+               safeSync(ctx,"离开地理围栏") 把 svcIdleReason 覆盖成围栏，即使此刻 WiFi 停采
+               已生效（WiFi 优先级更高、GeoFence.suppresses() 已因此 return false）。
+               这里按现有短路链校正：svcIdleReason 声称围栏原因、但 stopReasonCode 说当前
+               真正生效的是更高优先级（wifi/sched/charge/manual）时，改用 autoPauseWhy()
+               （同样 WiFi 优先、带 verdict 的现成文案）。复用现有口径，不自造文案。 */
+            try {
+                if (r.contains("围栏") &&
+                    com.qinl.car.pub.AutoPause.stopReasonCode(this) != "geofence") {
+                    r = autoPauseWhy()
+                }
+            } catch (_: Throwable) {}
             return "⏸ 已暂停采集 · " + (if (r.length > 12) r.take(12) + "…" else r)
         }
         // ★★ 3.14.32 显示层兜底：`ifBlank` 挡不住「未知」（它不是空串）——
