@@ -3001,7 +3001,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         scope.launch {
             val out = JSONObject()
             try {
-                val m = withContext(Dispatchers.IO) { BydLocal.gps() }
+                // ★ 收敛（见 VehicleLocation）：账号/watch 通道选择与去重缓存上移唯一内核。
+                //   force=true —— 用户主动点「查询位置」要最新坐标，跳过去重窗。
+                //   返回原始 Map，下面的拍平 + 逆地理逻辑保持官方 170 原样不动。
+                val m = withContext(Dispatchers.IO) { com.qinl.car.pub.VehicleLocation.fetch(force = true) }
                 // pybyd_china GpsInfo 同款语义：云端把字段嵌在 data 里，拍平给前端
                 val flat = linkedMapOf<String, Any?>()
                 for ((k, v) in m) if (v != null && k != "data") flat[k.toString()] = v

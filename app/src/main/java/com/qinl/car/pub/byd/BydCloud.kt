@@ -208,7 +208,9 @@ internal object BydCloud {
      *       gpsTs 秒级会自动 ×1000。解密链在 postSecure（Wbsk.decode）+ decodeRespondData
      *       （contentKey）里已全现成，改这一个路径即可通。
      */
-    const val EP_VEHICLE_LOCATION = "/vehicleInfo/gps/locationRequestService"
+    // ★★★ 收敛：与 EP_GPS_LOCATION 是同一端点，改为别名保持单一真相源。
+    //   端点若变更只需改 EP_GPS_LOCATION 一处；本别名仅为兼容历史诊断文档字符串保留。
+    const val EP_VEHICLE_LOCATION = EP_GPS_LOCATION
 
     /**
      * ★ 3.14.90：原厂 fetchViaPostSecure 的**完整端点顺序**（逐字对齐）。

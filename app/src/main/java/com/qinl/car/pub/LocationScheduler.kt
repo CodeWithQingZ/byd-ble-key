@@ -105,7 +105,7 @@ object LocationScheduler {
         pulling = true
         scope.launch {
             try {
-                doPull(ctx, reason)
+                doPull(ctx, reason, force)
             } finally {
                 pulling = false
             }
@@ -113,15 +113,13 @@ object LocationScheduler {
     }
 
     /** 异步只读拉取 + 判挪位 + 推界面 + 失败退避，全程 fail-open。 */
-    private suspend fun doPull(ctx: Context, reason: String) {
+    private suspend fun doPull(ctx: Context, reason: String, force: Boolean) {
         try {
             val m = withContext(Dispatchers.IO) {
-                // ★★★ 2026-12-07：账号域优先（与车况线 CloudRoute 同口径）。
-                //   旧版「watch 优先、失败回退账号域」对账户登录主线不利：账户用户没有扫码
-                //   会话 ⇒ watch 必失败一次才回退。现统一走 CloudRoute.vehicleLocation()：
-                //   有账户走账号域 BydLocal.vehicleLocation()，无账户老扫码用户才走 watch 兜底。
-                //   返回 Map 键名已对齐（latitude/longitude/gpsTimeStamp），解析无需改。
-                com.qinl.car.pub.cloud.CloudRoute.vehicleLocation()
+                // ★★★ 收敛（见 VehicleLocation）：通道选择已上移唯一内核，本处退化为薄转发。
+                //   有账户走账号域官方 gps()、无账户走 watch 兜底，键名已对齐无需改解析。
+                //   force=true（手动同步）跳过去重窗；普通事件复用 8s 窗消除与 UI 查询的双发。
+                com.qinl.car.pub.cloud.CloudRoute.vehicleLocation(force)
             }
             val lat = num(m?.get("latitude")) ?: num(m?.get("lat"))
             val lng = num(m?.get("longitude")) ?: num(m?.get("lng"))

@@ -632,14 +632,8 @@ object BydLocal {
      *     能力永远判不出来 ⇒ `power_trunk` 恒缺 ⇒ 前端 `b.power_trunk === true` 恒假。
      *   现在：异常记一条（类型 + message，message 里带云端响应片段），并做 10 分钟失败退避。
      */
-    /**
-     * ★★★ 车辆位置（地理围栏数据源）：`/vehicleInfo/gps/locationRequestService`。
-     *   复用 [withSession]（自动登录 / VIN / 会话过期重登），不新写会话逻辑。
-     *   ⚠ 必须在 IO 线程调用。响应原样返回，字段解析交给上层（DEX 未暴露字段名）。
-     */
-    suspend fun vehicleLocation(): Map<String, Any?> = withSession { cfg, s ->
-        BydCar.fetchVehicleLocation(http, cfg, s, vin())
-    }
+    // ★★★ 收敛：原 vehicleLocation()（与 gps() 逐字等价）已删除，统一走
+    //   com.qinl.car.pub.VehicleLocation.fetch() —— 有账户复用本文件 gps()，无账户走 watch 兜底。
 
     private suspend fun ensureCapabilities(cfg: BydConfig, s: BydSession, v: String) {
         if (v.isBlank()) return
