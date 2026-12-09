@@ -118,10 +118,29 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 | **位置取数复活第二套** | 收敛白做、重复请求 | 升级带回上游的 `fetchVehicleLocation` / `BydLocal.vehicleLocation()`，与 `VehicleLocation` 并存 | 按 ② 确认旧函数只剩注释、无真实调用 |
 | **后台刷新唤醒车机** | 车休眠被叫醒、扰民耗电 | 只传了 `force=false`（唤醒地板 5min），没传 `wake=false` | `BriefAutoSync` 一律 `wake=false`；`BydLocal.brief` 短路 `BydCar.awake()` |
 | **app.js 行尾** | 误报大段 diff | 与 styles.css 相反，`app.js`/`index.html` 是 **LF** | 编辑前用 `python3 -c` 确认行尾，别想当然 |
+| **微动解锁 byFinger 注释误导** | 看注释以为 byFinger 被 170 关了，想去"恢复"反而搞乱 | `BleDirectSession.kt` 文件头注释还写"byFinger 已置 false"（描述官方 3.26.130 原始状态），但 2026-12-06 已按用户要求恢复：`MicroRemoteGate.kt` 的 `val byFinger` 是**活的**、参与 `byFinger \|\| byDrop` 判定 | 以 `MicroRemoteGate.kt:894` 代码为准，别信 `BleDirectSession` 的过时注释；170 基线本就带 `MicroRemoteGate`，微动从未丢 |
 
 ---
 
-## 四、升级标准流程（照做一遍，不用重新补）
+## 四、其他功能核对（2026-12-09 全量回溯 30 项确认在）
+
+这些不在 6 大类里、但用户反馈过或常混淆，升级时也顺手 grep：
+
+| 功能 | 特征串 → 文件 | 状态 |
+|---|---|---|
+| 自动签到 | `signIn` / `积分` → `sign/SignInClient.kt`；`signState()` → `WebBridge.kt` | ✅ 在，挂心跳每天首次 + 签到成功顺手刷积分 |
+| 积分首次登录 | key 探测逻辑（superId vs 手机号会员）→ `SignInClient.kt:409` | ✅ 在 |
+| 熄火候选 vs 熄火 | `ac_off" to "熄火候选"` → `DiagExport.kt:804` | ✅ 在 |
+| 检查更新 / 关于源码 | `updateUrls` / `"has"` → `UpdateChecker.kt`；`btnCheckUpdate` → `app.js`+`index.html` | ✅ 在 |
+| WiFi 复锁 / 云端回执 | `WifiRelock.kt`、`CloudAckConfirm.kt` | ✅ 在 |
+| 开机自愈 / 服务看门狗 | `BootReceiver.kt`、`ServiceWatchdogReceiver.kt`、`QinlApp.kt` | ✅ 在 |
+| 诊断导出 | `DiagExport.kt` | ✅ 在 |
+
+> 2026-12-09 用 30 项特征串脚本全量核对，零遗漏（2 项初判"缺失"是特征串放错文件/写错格式，复核后功能都在：`pickImage` 在 `WebBridge.kt:661`、`scorePick` 在 `CarImageStore.kt:263`、`"has"` 在 `UpdateChecker.kt:203`）。
+
+---
+
+## 五、升级标准流程（照做一遍，不用重新补）
 
 1. 切到 `main`，拉最新上游源码；基于它建 `release` 工作分支。
 2. 按 **第二节** 六类逐段 grep（复制命令块直接跑），缺哪条补哪条——优先从 `release` 旧提交整文件拷回独立文件。
