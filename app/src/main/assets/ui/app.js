@@ -3773,12 +3773,19 @@
     /* ★★★ 2026-12-07（用户要求）：双击「钥匙类型」→ 复制云端请求所需的全套 token 到剪贴板，
        供脚本测试接口用。原生 copyLocalToken() 早已写好（2026-12-01），但前端一直没绑双击，
        等于功能不存在。这里补上绑定：token 明文只进系统剪贴板，toast 只显示脱敏条数。
-       ⚠ 合并 170 时这段随前端重写被冲掉（2026-12-09 反馈"点击不复制"再次补回）——升级必查点。 */
-    if (_kfEl && !_kfEl._tokenDbl) {
-      _kfEl._tokenDbl = true;
-      _kfEl.style.cursor = 'pointer';
-      _kfEl.title = '双击复制云端请求 token（脚本测试接口用）';
-      _kfEl.addEventListener('dblclick', function (e) {
+       ⚠ 合并 170 时这段随前端重写被冲掉（2026-12-09 反馈"点击不复制"再次补回）——升级必查点。
+       ⚠ 2026-12-09 三次反馈根因：绑定只在右侧值 #kvKeyFamily（真机仅 42px、无提示），
+         用户点的「钥匙类型」四个字是 .kv-k 兄弟节点、事件不冒泡 ⇒ 双击永远打不中。
+         改为绑整行 .kv（标签+值都可双击），问号 qmark 除外（它单击弹 tip）。 */
+    var _kfRow = _kfEl ? _kfEl.closest('.kv') : null;
+    if (_kfRow && !_kfRow._tokenDbl) {
+      _kfRow._tokenDbl = true;
+      _kfRow.style.cursor = 'pointer';
+      _kfRow.title = '双击「钥匙类型」整行复制云端请求 token（脚本测试接口用）';
+      if (_kfEl) _kfEl.style.cursor = 'pointer';
+      _kfRow.addEventListener('dblclick', function (e) {
+        // 问号是单击弹说明，别让双击它触发复制
+        if (e.target && (e.target.id === 'qKeyFamily' || e.target.closest('#qKeyFamily'))) return;
         e.preventDefault();
         e.stopPropagation();  // 别让 heroCard 的 dblclick 顺手还原背景图
         var r = {};

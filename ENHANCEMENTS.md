@@ -84,9 +84,12 @@ ls app/src/main/res/drawable/ic_w_smart_far_lock.xml
 ### ⑥ 双击钥匙类型复制 token（本次新补，极易丢）
 ```bash
 grep -n "copyLocalToken" app/src/main/assets/ui/app.js        # 前端双击绑定（曾丢失）
+grep -n "_kfRow._tokenDbl\|_kfRow.addEventListener('dblclick'" app/src/main/assets/ui/app.js  # ★ 绑定必须打在整行 .kv
 grep -n "fun copyLocalToken" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt  # 原生实现
 ```
-- [ ] **`app.js` 里 `_kfEl.addEventListener('dblclick', ... call('copyLocalToken'))` 必须在** —— 原生 `copyLocalToken()` 一直在，但 170 合并冲掉了前端绑定，导致"点了没反应"，2026-12-09 补回
+- [ ] **`app.js` 里整行 `.kv` 的 `dblclick → call('copyLocalToken')` 必须在** —— 原生 `copyLocalToken()` 一直在，但 170 合并冲掉过前端绑定（2026-12-09 补回）
+- [ ] ⚠ **绑定热区必须是整行 `.kv`（`_kfRow`），不能只绑右侧值 `_kfEl`** —— 三次反馈"丢了"的真正根因：绑定只在 `#kvKeyFamily`（真机仅 42px、无提示），用户点的「钥匙类型」四个字是 `.kv-k` 兄弟节点、事件不冒泡，永远打不中；问号 `qKeyFamily` 需排除（单击弹 tip）
+- [ ] 测试必须用**真机路径**：touch 模式 + 进 account 页 + tap 左侧 label（旧测试桌面 `dispatchEvent` 打值元素是假绿，测不出热区问题）
 - [ ] 原生 `WebBridge.copyLocalToken()` 返回脱敏 msg（`已复制 N 项`）
 
 ### 自动核对（推荐）
@@ -111,7 +114,7 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 |---|---|---|---|
 | **围栏 UI + 停采码被冲掉** | 围栏卡消失、角标空白 | 141 / 170 整包替换前端重写，`app.js`/`index.html` 定制层被覆盖 | 按 ③ 六件套 + 四处 `geofence` grep；这是丢过两次的头号高危 |
 | **围栏距离恒 `--`、要手点同步** | 距离不显示，必须点「重新同步车机位置」才有数 | 170 冲掉了 `show('misc')` 里进页自动 `call('vehicleLocation')`，只剩 `__geoAutoPulled` 失败重置的残骸，`gLoc` 恒空 | 按 ③ 查 `show('misc')` 的 `__geoAutoPulled` 自动拉取；已加进 ui-check（进页自动拉≥1 次） |
-| **双击钥匙类型不复制 token** | 点了没反应 | 原生 `copyLocalToken()` 在，但前端双击绑定被 170 冲掉；JSI 差集测不出（前端没调用≠Kotlin缺失） | 按 ⑥ grep `app.js` 的 `copyLocalToken`；已加进 ui-check 专项 |
+| **双击钥匙类型不复制 token** | 点了没反应 | 两层原因：① 170 合并冲掉前端绑定（已补回）；② 真机三次反馈的真根因——双击只绑在右侧值(42px)，用户点左侧「钥匙类型」文字不冒泡，永远打不中。桌面 `dispatchEvent` 测试是假绿 | 按 ⑥ grep `_kfRow` 双击打整行 `.kv`（不是 `_kfEl`）；ui-check 已改真机 touch+tap label 路径 |
 | **实时结论行不显示围栏停采原因** | 围栏停了但"现在那行"不写"离开地理围栏"，用户以为没工作 | `paintBgWifiSig()` 里 `if (r.geofence) txt += '（离开地理围栏）'` 这行在 141、170 两次整包替换都丢过（本身就是 12-07 补 141 遗漏时加的） | grep `app.js` 的 `Number(r.geofence \|\| 0) === 1` + `离开地理围栏`；已加进 ui-check 静态检查。⚠ `r.geofence` 来自 `bgStopStat.geofence`（WiFi 命中短路为 0），故 WiFi 优先时不会误报围栏，不要自己造 `wifiPause`/`outsideShown` 字段——复用现有短路链口径 |
 | **车型图变蓝唐 / 没图** | 车名图错乱 | 141 升级整包冲掉账号域取图层；或只搜车辆记录漏读顶层 `autoPicConfigResultList` | 按 ④ grep `scorePick`/`autoPicConfigResultList` |
 | **桌面时间停旧值** | 卡片时间不更新 | widget 侧另起取数 / 后台不落盘 | 确认 widget 只读缓存、`BriefAutoSync` 在、Manifest 有 `BriefSyncAlarm` |
