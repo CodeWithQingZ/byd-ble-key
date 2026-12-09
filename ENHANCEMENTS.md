@@ -1,0 +1,129 @@
+# release 分支增强功能清单 + 升级检查点
+
+> 本文件回答三个问题：**我们做了哪些加强**、**升级后怎么逐项核对**、**哪些点最容易在整包替换时丢**。
+> 背景：本项目基于第三方快照重建，上游每次升级都是**整包替换**（141、170 都曾整包冲掉定制层）。这份清单的目的就是让升级后"照着 grep 一遍"即可确认无遗漏，不靠记忆。
+> 配合 README 的《代码组织约定》一起看：新增功能优先独立文件；不得已在既有文件插入时，用小改动 + `★` 注释标注。
+
+---
+
+## 一、功能加强总览（6 大类）
+
+| 类 | 解决什么 | 核心文件（独立文件优先） |
+|---|---|---|
+| ① 后台取数与桌面卡片刷新 | 卡片时间停旧值：App 侧定时落盘 + widget 只读缓存；失败三重兜底、不唤醒车机 | `BriefAutoSync.kt`、`BriefSyncAlarm.kt`、`BleBriefSink.kt` |
+| ② 车辆位置 | 取数收敛为唯一内核，8s 去重 / VIN 失效 / 失败不缓存，对 170 改动最小 | `VehicleLocation.kt`、`LocationScheduler.kt`、`LocationPullReceiver.kt` |
+| ③ 地理围栏 | 围栏判定 + 停采码全链路 + 围栏 UI；端点纠正 | `GeoFence.kt`、`GeoCoord.kt`、`AutoPause.kt`、`app.js`/`index.html` |
+| ④ 车型图与车名显示 | 账号域取时光灰实车图（pickImage/score 兜底、防蓝唐覆盖）、别名优先、车名同源、顶栏按别名隐藏年款 | `CarImageStore.kt`、`WebBridge.kt`、`CarWidgetProvider.kt` |
+| ⑤ 桌面组件交互 / 控车快捷键 | 智能一键锁车（解锁+联动锁车二合一）、按钮/图标/布局 | `CarActionRunner.kt`、`WidgetCfg.kt`、`drawable/ic_w_smart_far_lock.xml` |
+| ⑥ 稳定性 / 诊断 / 双击复制 token | 诊断导出、失败原因落盘、自愈；双击钥匙类型复制全套 token | `DiagExport.kt`、`WebBridge.kt:copyLocalToken`、`app.js` |
+
+架构红线（贯穿①）：车况取数统一在 App 数据层（`CloudRoute`/`BydLocal`），widget 只读 `qinl_runtime/last_brief` 渲染，widget 侧零取数。所有定时/唤醒/联网机制先过省电关。
+
+---
+
+## 二、升级后核对清单（照此 grep，缺一即补）
+
+在仓库根目录执行。每条给出**特征串 → 应在的文件**，全命中才算这个增强没丢。
+
+### ① 后台取数与兜底
+```bash
+ls app/src/main/java/com/qinl/car/pub/BriefAutoSync.kt \
+   app/src/main/java/com/qinl/car/pub/BriefSyncAlarm.kt
+grep -n "RETRY_GAP_MS\|FRESH_SKIP_MS\|wake = false\|setExactAndAllowWhileIdle" \
+   app/src/main/java/com/qinl/car/pub/BriefAutoSync.kt
+grep -n "auto_refresh_fail_streak\|失败原因\|DNS" app/src/main/java/com/qinl/car/pub/BriefAutoSync.kt
+```
+- [ ] `BriefAutoSync.kt` 存在；`RETRY_GAP_MS=2min`、`FRESH_SKIP_MS=5min`、`wake=false` 透传、闹钟 `setExactAndAllowWhileIdle`
+- [ ] 失败原因分类落盘 `auto_refresh_fail_streak` 在
+- [ ] `AndroidManifest.xml` 含 `<receiver android:name=".BriefSyncAlarm">`
+
+### ② 车辆位置（收敛内核）
+```bash
+ls app/src/main/java/com/qinl/car/pub/VehicleLocation.kt
+grep -n "VehicleLocation.fetch" app/src/main/java/com/qinl/car/pub/cloud/CloudRoute.kt \
+   app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt
+grep -n "EP_VEHICLE_LOCATION = EP_GPS_LOCATION" app/src/main/java/com/qinl/car/pub/byd/BydCloud.kt
+```
+- [ ] `VehicleLocation.kt` 存在；`CloudRoute.vehicleLocation` / `WebBridge.gps()` 都走 `VehicleLocation.fetch`
+- [ ] `EP_VEHICLE_LOCATION = EP_GPS_LOCATION`（单一真相源）
+- [ ] 已删的 `BydCar.fetchVehicleLocation` / `BydLocal.vehicleLocation()` 只剩注释，**无真实调用**（收敛后不能复活第二套取数）
+
+### ③ 地理围栏（最高危，丢过两次）
+```bash
+grep -n "initGeoFenceUI\|window.geoLoad" app/src/main/assets/ui/app.js
+grep -n "swGeoOn\|kvGeoRadius\|btnGeoSyncCar\|rowLocDist\|tagGeoLocType\|geoHint" \
+   app/src/main/assets/ui/index.html
+grep -n "geofence" app/src/main/assets/ui/app.js   # _rsCn / PAUSE_CN / _pauseCn / BG.stat.geofence 四处
+ls app/src/main/java/com/qinl/car/pub/GeoFence.kt app/src/main/java/com/qinl/car/pub/GeoCoord.kt
+grep -n "locationRequestService" app/src/main/java/com/qinl/car/pub/byd/BydCloud.kt
+```
+- [ ] 围栏卡 DOM 六件套齐全；`initGeoFenceUI` IIFE 在；进抑制页调 `window.geoLoad()`
+- [ ] 停采码 `geofence` 在**四处**映射都在：`_rsCn`、`PAUSE_CN`、`_pauseCn`、`BG.stat.geofence`
+- [ ] `GeoFence.kt`/`GeoCoord.kt` 存在；端点 `/vehicleInfo/gps/locationRequestService`
+
+### ④ 车型图与车名
+```bash
+grep -n "scorePick\|pickImage\|picMain\|\"45\"\|autoPicConfigResultList" \
+   app/src/main/java/com/qinl/car/pub/CarImageStore.kt
+grep -n "autoAlias\|小灰灰\|不显示24款\|vinYearOf" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt
+grep -n "brief.model\|autoAlias" app/src/main/java/com/qinl/car/pub/widget/CarWidgetProvider.kt
+```
+- [ ] `CarImageStore.kt` 的 `scorePick` / `picMain[45]` / `pickImage` / 账号域 `autoPicConfigResultList` 在
+- [ ] `WebBridge.kt` 顶栏"别名时不显示 VIN 年款"（`小灰灰` 注释）在
+- [ ] widget 车名同源：优先 `brief.model`（已含 autoAlias）
+
+### ⑤ 桌面组件快捷键
+```bash
+grep -n "smart_far_lock\|ACTION_LOCK_CHAIN" app/src/main/java/com/qinl/car/pub/widget/WidgetCfg.kt \
+   app/src/main/java/com/qinl/car/pub/CarActionRunner.kt
+ls app/src/main/res/drawable/ic_w_smart_far_lock.xml
+```
+- [ ] 智能一键锁车：按钮 `smart_far_lock` + 动作 `ACTION_LOCK_CHAIN` + 专属图标在
+
+### ⑥ 双击钥匙类型复制 token（本次新补，极易丢）
+```bash
+grep -n "copyLocalToken" app/src/main/assets/ui/app.js        # 前端双击绑定（曾丢失）
+grep -n "fun copyLocalToken" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt  # 原生实现
+```
+- [ ] **`app.js` 里 `_kfEl.addEventListener('dblclick', ... call('copyLocalToken'))` 必须在** —— 原生 `copyLocalToken()` 一直在，但 170 合并冲掉了前端绑定，导致"点了没反应"，2026-12-09 补回
+- [ ] 原生 `WebBridge.copyLocalToken()` 返回脱敏 msg（`已复制 N 项`）
+
+### 自动核对（推荐）
+```bash
+cd /workspace/wb-skills/skills/ui-check
+python3 ui_check.py --repo /workspace/byd-ble-key
+```
+覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路**。结论必须是
+`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token链路）`，`前端调用但 Kotlin 缺失: 无`。
+
+最后再强制全量编译一次，排除缓存假象：
+```bash
+export JAVA_HOME=/root/.sdkman/candidates/java/current
+/opt/gradle/gradle-8.7/bin/gradle :app:compileReleaseKotlin --rerun-tasks --no-daemon
+```
+
+---
+
+## 三、易错点（血泪史，升级必查）
+
+| 易错点 | 现象 | 根因 | 判据 / 预防 |
+|---|---|---|---|
+| **围栏 UI + 停采码被冲掉** | 围栏卡消失、角标空白 | 141 / 170 整包替换前端重写，`app.js`/`index.html` 定制层被覆盖 | 按 ③ 六件套 + 四处 `geofence` grep；这是丢过两次的头号高危 |
+| **双击钥匙类型不复制 token** | 点了没反应 | 原生 `copyLocalToken()` 在，但前端双击绑定被 170 冲掉；JSI 差集测不出（前端没调用≠Kotlin缺失） | 按 ⑥ grep `app.js` 的 `copyLocalToken`；已加进 ui-check 专项 |
+| **车型图变蓝唐 / 没图** | 车名图错乱 | 141 升级整包冲掉账号域取图层；或只搜车辆记录漏读顶层 `autoPicConfigResultList` | 按 ④ grep `scorePick`/`autoPicConfigResultList` |
+| **桌面时间停旧值** | 卡片时间不更新 | widget 侧另起取数 / 后台不落盘 | 确认 widget 只读缓存、`BriefAutoSync` 在、Manifest 有 `BriefSyncAlarm` |
+| **styles.css 伪 diff** | 整文件 6527 行变更 | Python 文本模式把 CRLF 写成 LF（或反之） | 该文件是 **CRLF**；改它用二进制方式 `newline=''`，或编辑后核对 `file` 行尾 |
+| **位置取数复活第二套** | 收敛白做、重复请求 | 升级带回上游的 `fetchVehicleLocation` / `BydLocal.vehicleLocation()`，与 `VehicleLocation` 并存 | 按 ② 确认旧函数只剩注释、无真实调用 |
+| **后台刷新唤醒车机** | 车休眠被叫醒、扰民耗电 | 只传了 `force=false`（唤醒地板 5min），没传 `wake=false` | `BriefAutoSync` 一律 `wake=false`；`BydLocal.brief` 短路 `BydCar.awake()` |
+| **app.js 行尾** | 误报大段 diff | 与 styles.css 相反，`app.js`/`index.html` 是 **LF** | 编辑前用 `python3 -c` 确认行尾，别想当然 |
+
+---
+
+## 四、升级标准流程（照做一遍，不用重新补）
+
+1. 切到 `main`，拉最新上游源码；基于它建 `release` 工作分支。
+2. 按 **第二节** 六类逐段 grep（复制命令块直接跑），缺哪条补哪条——优先从 `release` 旧提交整文件拷回独立文件。
+3. `git diff` 复查既有大文件里的 `★` 注释改动是否还在（用 `git log -S"<特征串>"` 定位引入提交）。
+4. 跑 **自动核对**（ui-check + 强制全量编译）。
+5. 打包签名，确认包内 `initGeoFenceUI` / `swGeoOn` / `copyLocalToken` 特征串在。
+6. 更新本文件顶部的版本/日期，把这次新踩的坑补进第三节。
