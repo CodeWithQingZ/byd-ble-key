@@ -54,12 +54,18 @@ grep -n "initGeoFenceUI\|window.geoLoad" app/src/main/assets/ui/app.js
 grep -n "swGeoOn\|kvGeoRadius\|btnGeoSyncCar\|rowLocDist\|tagGeoLocType\|geoHint" \
    app/src/main/assets/ui/index.html
 grep -n "geofence" app/src/main/assets/ui/app.js   # _rsCn / PAUSE_CN / _pauseCn / BG.stat.geofence 四处
+grep -n "Number(r.geofence || 0) === 1" app/src/main/assets/ui/app.js  # 实时结论行围栏原因
 ls app/src/main/java/com/qinl/car/pub/GeoFence.kt app/src/main/java/com/qinl/car/pub/GeoCoord.kt
 grep -n "locationRequestService" app/src/main/java/com/qinl/car/pub/byd/BydCloud.kt
+# ★ 通知栏必须 WiFi 优先（两条独立链路，别只查角标就以为没事）
+grep -n "stopReasonCode(this) != \"geofence\"\|r = autoPauseWhy()" \
+   app/src/main/java/com/qinl/car/pub/BleScanService.kt
 ```
 - [ ] 围栏卡 DOM 六件套齐全；`initGeoFenceUI` IIFE 在；进抑制页调 `window.geoLoad()`
 - [ ] **进页自动拉车机位置**：`show('misc')` 里 `if (!window.__geoAutoPulled) { __geoAutoPulled = true; call('vehicleLocation'); }` 在（2026-12-09 补回，否则距离恒 `--` 必须手点同步）
 - [ ] 停采码 `geofence` 在**四处**映射都在：`_rsCn`、`PAUSE_CN`、`_pauseCn`、`BG.stat.geofence`
+- [ ] **实时结论行**列围栏原因：`Number(r.geofence || 0) === 1` + `离开地理围栏` 在（141/170 丢过两次）
+- [ ] **通知栏 WiFi 优先校正**：`notificationText()` 休眠分支里 `svcIdleReason` 含围栏但 `stopReasonCode(this) != "geofence"` 时用 `autoPauseWhy()` 覆盖（2026-12-09 补，否则 WiFi 停采仍显示"地理围栏停采"）
 - [ ] `GeoFence.kt`/`GeoCoord.kt` 存在；端点 `/vehicleInfo/gps/locationRequestService`
 
 ### ④ 车型图与车名
@@ -81,7 +87,7 @@ ls app/src/main/res/drawable/ic_w_smart_far_lock.xml
 ```
 - [ ] 智能一键锁车：按钮 `smart_far_lock` + 动作 `ACTION_LOCK_CHAIN` + 专属图标在
 
-### ⑥ 双击钥匙类型复制 token（本次新补，极易丢）
+### ⑥ 双击钥匙类型复制 token（极易丢，真机错过三次）
 ```bash
 grep -n "copyLocalToken" app/src/main/assets/ui/app.js        # 前端双击绑定（曾丢失）
 grep -n "_kfRow._tokenDbl\|_kfRow.addEventListener('dblclick'" app/src/main/assets/ui/app.js  # ★ 绑定必须打在整行 .kv
@@ -97,8 +103,9 @@ grep -n "fun copyLocalToken" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt
 cd /workspace/wb-skills/skills/ui-check
 python3 ui_check.py --repo /workspace/byd-ble-key
 ```
-覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路** / 停采原因文案静态检查。结论必须是
-`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token + 停采原因链路）`，`前端调用但 Kotlin 缺失: 无`。
+覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路** / 停采原因文案静态检查（实时结论行围栏原因 + 通知栏 WiFi 优先校正）。结论必须是
+`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token + 停采原因链路）`，`前端调用但 Kotlin 缺失: 无`；
+报告里 `实时结论行列出围栏停采(离开地理围栏): True`、`通知栏WiFi优先校正(不误报围栏): True` 两项都要为 True。
 ⚠ **ui-check 必须是 touch 模式（`has_touch/is_mobile`）+ 走真机路径**：token 测试进 account 页 tap 左侧 label。
 早期桌面模式 + `dispatchEvent` 直打元素是**假绿**——测不出热区/触摸问题（复制 token 因此真机错了三次）。
 
@@ -154,5 +161,6 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 2. 按 **第二节** 六类逐段 grep（复制命令块直接跑），缺哪条补哪条——优先从 `release` 旧提交整文件拷回独立文件。
 3. `git diff` 复查既有大文件里的 `★` 注释改动是否还在（用 `git log -S"<特征串>"` 定位引入提交）。
 4. 跑 **自动核对**（ui-check + 强制全量编译）。
-5. 打包签名，确认包内 `initGeoFenceUI` / `swGeoOn` / `copyLocalToken` 特征串在。
-6. 更新本文件顶部的版本/日期，把这次新踩的坑补进第三节。
+5. 打包签名，确认包内前端特征串在：`initGeoFenceUI` / `swGeoOn` / `copyLocalToken` / `__geoAutoPulled = true`。
+   Kotlin 侧修复（如通知栏 WiFi 校正）打进 classes2.dex，`unzip ... | strings` 抓不到方法名属正常，改用 ui-check 静态检查 + 源码 grep 核对，别误判"没打进"。
+6. 更新本文件顶部的版本/日期，把这次新踩的坑补进第三节易错点表，**并同步补进第二节对应类的核对清单**（check 与易错两处都要更新，别只写一处）。
