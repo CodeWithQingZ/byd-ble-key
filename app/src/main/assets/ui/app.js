@@ -1357,7 +1357,7 @@
     clearTimeout(statusWatchdog);
   }
 
-  function refreshStatus(silent, fresh) {
+  function refreshStatus(silent, fresh, first) {
     fresh = (fresh !== false);          // 不传 = 主动刷新（要新数据）
     lastManual = !silent;
     if (fresh) {
@@ -1373,7 +1373,12 @@
         refreshing = false;
       }, 80000);
       // 老版本原生层没有 statusFresh → 退回普通 status，别让界面卡在"正在要最新车况"
-      if (B && typeof B.statusFresh === 'function') {
+      // ★★★ 2026-12-12：首屏（boot 那一次）走 statusFirst —— 原生打云前先把缓存推出来秒显，
+      //   治「进程活着、WebView 重建时首屏空白干等云端」。新前端配旧 APK 没 statusFirst →
+      //   退回 statusFresh（行为同改动前，不倒退）。其余刷新点(控车后/下拉)不传 first，不受影响。
+      if (first && B && typeof B.statusFirst === 'function') {
+        call('statusFirst');
+      } else if (B && typeof B.statusFresh === 'function') {
         call('statusFresh');
       } else {
         call('status');
@@ -8488,7 +8493,7 @@
     } catch (e) { cloudCfg = false; }
     if (B) {
       // ★★★ 3.15.36：未配置比亚迪账号时**一次云端车况都不拉**（首屏也不打）。
-      if (cloudCfg) { toast('正在连接比亚迪云…'); refreshStatus(false, true); }
+      if (cloudCfg) { toast('正在连接比亚迪云…'); refreshStatus(false, true, true); }
       setTimeout(loadBle, 900);
       // ★★★ 3.15.40：首屏不再读空调预约台账（功能已删）。
     } else {

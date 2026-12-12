@@ -1722,6 +1722,21 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun statusFresh() { doStatus(fresh = true) }
 
     /**
+     * ★★★ 2026-12-12（诊断包「后台为什么被杀」暴露的 bug）：**首屏秒显**专线。
+     *   现象：进程活着（实测存活 11h46m）但 WebView 重建（回前台/切账号等）时，
+     *   `lastBriefJson` 内存有值、`coldCache=false`，12-06 那段秒显逻辑不触发，
+     *   全新前端一片空白，只能干等云端往返（实测首屏先回 114 字段全 0 空壳，
+     *   3 秒后才回 118 字段真数据）——用户看到的就是「打开 app 不用缓存、拉取后才显示」。
+     *
+     *   做法：与 statusFresh() 唯一区别是多带 `firstScreen=true`，让 doStatus 在打云之前
+     *   无条件先 pushCached 一次（复用现有缓存+stale 标记，云端回来自动覆盖）。只推一次、
+     *   不碰任何节流闸/空壳判定/蓝牙优先——那些保护逻辑原样保留。进程真被杀的冷启动场景
+     *   仍由 12-06 的 coldCache 分支覆盖；这里补的是「进程活着、界面重建」那半边。
+     */
+    @JavascriptInterface
+    fun statusFirst() { doStatus(fresh = true, firstScreen = true) }
+
+    /**
      * ★★★ 3.14.71 —— **回前台强制刷**（用户 2026-10-01：「APP 后台待了一段时间，
      *   切回前台获取不到车况了，一直是处于 20 分钟前的」）。
      *
@@ -1741,7 +1756,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     @JavascriptInterface
     fun statusResume() { doStatus(fresh = true, force = true) }
 
-    private fun doStatus(fresh: Boolean, force: Boolean = false) {
+    private fun doStatus(fresh: Boolean, force: Boolean = false, firstScreen: Boolean = false) {
         // ★★★ 3.16.70（用户：「车况获取，如果蓝牙是连接的，优先蓝牙」）：
         //   **第一步就问蓝牙**。蓝牙在线（已认证）就立刻把蓝牙车况推给界面 ——
         //   不受网络、云端风控、登录状态影响，车库/地下停车场照样有数。
@@ -1760,7 +1775,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
            · 不 return、不碰任何节流闸 —— 打云流程照走，这一帧只是先垫上，绝不挡新数据。 */
         val coldCache = lastBriefJson.isBlank()
         if (coldCache) lastBriefJson = loadBrief()
-        if (coldCache && lastBriefJson.isNotBlank() && !blePushed) pushCached(true)
+        // ★★★ 2026-12-12：首屏（界面重建但进程还活着）也先推一次缓存秒显。
+        //   原判据只看 coldCache=内存空，进程活着时恒 false ⇒ 全新 WebView 空白干等云端。
+        //   firstScreen 由 statusFirst() 置位；与 coldCache 共用同一 pushCached(true) 通道，
+        //   仍守 !blePushed（蓝牙已推实时数据时让位）、不落盘、不碰节流，云端回来自动覆盖。
+        if ((coldCache || firstScreen) && lastBriefJson.isNotBlank() && !blePushed) pushCached(true)
 
         // ★★★ 3.15.36（用户 2026-10-10）：「云端功能默认全部禁止…禁止 = 不参加任何耗电活动」。
         //   未配置比亚迪账号（默认态）时，云端车况这条线**整条不走**：不读盘、不切线程、不打网络、不写日志。

@@ -15,7 +15,7 @@
 | ③ 地理围栏 | 围栏判定 + 停采码全链路 + 围栏 UI；端点纠正 | `GeoFence.kt`、`GeoCoord.kt`、`AutoPause.kt`、`app.js`/`index.html` |
 | ④ 车型图与车名显示 | 账号域取时光灰实车图（pickImage/score 兜底、防蓝唐覆盖）、别名优先、车名同源、顶栏按别名隐藏年款 | `CarImageStore.kt`、`WebBridge.kt`、`CarWidgetProvider.kt` |
 | ⑤ 桌面组件交互 / 控车快捷键 | 智能一键锁车（解锁+联动锁车二合一）、按钮/图标/布局 | `CarActionRunner.kt`、`WidgetCfg.kt`、`drawable/ic_w_smart_far_lock.xml` |
-| ⑥ 稳定性 / 诊断 / 双击复制 token | 诊断导出、失败原因落盘、自愈；双击钥匙类型复制全套 token | `DiagExport.kt`、`WebBridge.kt:copyLocalToken`、`app.js` |
+| ⑥ 稳定性 / 诊断 / 双击复制 token / 首屏秒显 | 诊断导出、失败原因落盘、自愈；双击钥匙类型复制全套 token；首屏车况先推缓存不空等云端 | `DiagExport.kt`、`WebBridge.kt:copyLocalToken/statusFirst`、`app.js` |
 
 架构红线（贯穿①）：车况取数统一在 App 数据层（`CloudRoute`/`BydLocal`），widget 只读 `qinl_runtime/last_brief` 渲染，widget 侧零取数。所有定时/唤醒/联网机制先过省电关。
 
@@ -98,14 +98,26 @@ grep -n "fun copyLocalToken" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt
 - [ ] 测试必须用**真机路径**：touch 模式 + 进 account 页 + tap 左侧 label（旧测试桌面 `dispatchEvent` 打值元素是假绿，测不出热区问题）
 - [ ] 原生 `WebBridge.copyLocalToken()` 返回脱敏 msg（`已复制 N 项`）
 
+### ⑦ 首屏车况秒显（进程活着、WebView 重建时最易漏）
+```bash
+grep -n "fun statusFirst" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt    # 首屏专线 JSI
+grep -n "firstScreen: Boolean" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt
+grep -n "coldCache || firstScreen" app/src/main/java/com/qinl/car/pub/wui/WebBridge.kt  # ★ 判据必须两路都推缓存
+grep -n "refreshStatus(false, true, true)\|call('statusFirst')" app/src/main/assets/ui/app.js  # boot 首屏走 statusFirst
+```
+- [ ] ⚠ **秒显判据必须是 `(coldCache || firstScreen)`，不能只看 `coldCache`** —— 12-06 原逻辑只看 `coldCache=lastBriefJson.isBlank()`，进程被杀的冷启动能覆盖；但进程活着（实测存活 11h46m）而 WebView 重建（回前台/切账号）时内存有值 → `coldCache=false` → 不推缓存 → 全新前端空白干等云端（首屏先回 114 字段全 0 空壳、3 秒后才出真数据）。这就是 2026-12-12 诊断包「后台为什么被杀」暴露的 bug
+- [ ] 复用现有 `pushCached(true)` 通道（带 stale 标记、云端回来自动覆盖），**不要另写缓存推送函数**；仍守 `!blePushed`（蓝牙已推实时数据让位）、不落盘、不碰节流闸、不动空壳判定
+- [ ] 前端 boot 那一次调 `refreshStatus(false, true, true)` → `statusFirst`；其余刷新点（控车后/下拉）不传第三参，走 `statusFresh`，不受影响；对旧 APK 无 `statusFirst` 时回退 `statusFresh`
+- [ ] 兼容扫码会话线：`doStatusWatch` 同样经 `doStatus` 入口首屏逻辑，不用单独改
+
 ### 自动核对（推荐）
 ```bash
 cd /workspace/wb-skills/skills/ui-check
 python3 ui_check.py --repo /workspace/byd-ble-key
 ```
-覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路** / 停采原因文案静态检查（实时结论行围栏原因 + 通知栏 WiFi 优先校正）。结论必须是
-`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token + 停采原因链路）`，`前端调用但 Kotlin 缺失: 无`；
-报告里 `实时结论行列出围栏停采(离开地理围栏): True`、`通知栏WiFi优先校正(不误报围栏): True` 两项都要为 True。
+覆盖：4 页渲染 / JS 错误 / JSI 差集（前端调用但 Kotlin 缺失）/ 车辆位置链路 / 围栏链路 / **双击复制 token 链路** / 停采原因文案静态检查（实时结论行围栏原因 + 通知栏 WiFi 优先校正）/ **首屏秒显静态检查**（前端 boot 走 statusFirst + Kotlin `coldCache || firstScreen` 判据）。结论必须是
+`✓ UI 测试通过（含车辆位置 + 地理围栏 + 复制token + 停采原因 + 首屏秒显链路）`，`前端调用但 Kotlin 缺失: 无`；
+报告里 `实时结论行列出围栏停采(离开地理围栏): True`、`通知栏WiFi优先校正(不误报围栏): True`、`前端boot首屏走statusFirst: True`、`Kotlin statusFirst+firstScreen判据: True` 四项都要为 True。
 ⚠ **ui-check 必须是 touch 模式（`has_touch/is_mobile`）+ 走真机路径**：token 测试进 account 页 tap 左侧 label。
 早期桌面模式 + `dispatchEvent` 直打元素是**假绿**——测不出热区/触摸问题（复制 token 因此真机错了三次）。
 
@@ -134,6 +146,7 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 | **后台刷新唤醒车机** | 车休眠被叫醒、扰民耗电 | 只传了 `force=false`（唤醒地板 5min），没传 `wake=false` | `BriefAutoSync` 一律 `wake=false`；`BydLocal.brief` 短路 `BydCar.awake()` |
 | **app.js 行尾** | 误报大段 diff | 与 styles.css 相反，`app.js`/`index.html` 是 **LF** | 编辑前用 `python3 -c` 确认行尾，别想当然 |
 | **微动解锁 byFinger 注释误导** | 看注释以为 byFinger 被 170 关了，想去"恢复"反而搞乱 | `BleDirectSession.kt` 文件头注释还写"byFinger 已置 false"（描述官方 3.26.130 原始状态），但 2026-12-06 已按用户要求恢复：`MicroRemoteGate.kt` 的 `val byFinger` 是**活的**、参与 `byFinger \|\| byDrop` 判定 | 以 `MicroRemoteGate.kt:894` 代码为准，别信 `BleDirectSession` 的过时注释；170 基线本就带 `MicroRemoteGate`，微动从未丢 |
+| **首屏不用缓存、拉取后才显示**（2026-12-12 诊断包暴露） | 打开 App 第一屏一片空白，先显示全 0（电量/里程 0），3 秒后云端才出真数据；桌面卡片却有数 | 12-06 的冷启动秒显判据只看 `coldCache=lastBriefJson.isBlank()`，只覆盖"进程被杀"；进程活着（实测 11h46m）但 WebView 重建（回前台/切账号）时内存有值 → `coldCache=false` → 不推缓存 → 新前端空白干等云端往返 | 判据改成 `(coldCache \|\| firstScreen)`，新增 `statusFirst()` JSI（前端 boot 首屏调），复用 `pushCached(true)` 秒显、不另造函数、不碰节流/空壳/蓝牙优先。按 ⑦ grep 四项 + ui-check 静态检查两项都为 True。**别重新实现一套缓存推送，也别把判据退回只看 coldCache** |
 
 ---
 
