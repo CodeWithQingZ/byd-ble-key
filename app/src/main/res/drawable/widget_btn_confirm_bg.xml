@@ -2,20 +2,22 @@
 <!-- ★ 3.21.45 小组件控车按钮底（待确认 / 防误触第二下）。
      用户开「防误触」后，卡片上点第一下就换成这个底，同时露出「再点一次」小字；
      3 秒内再点同一颗才真执行，超时自动退回 widget_btn_bg。
-     ★★★ 3.26.209+（修正方案）：neon 详情/宽屏/单行版 w_card 左右下 padding=0、
-     按钮行贴卡片外框底边，且 launcher 会对 widget 二次裁剪圆角（system_app_widget_background_radius
-     比 26dp 小）。曾试过把贴边按钮下角设 26dp 去"贴合外框"，结果淡绿底反而沿外框弧线溢出，
-     在左下/右下露出一小条绿月牙（用户反馈"小绿角、问题更多了"）。
-     根治：整块淡绿底用 inset 内缩（左右1.5dp/上1dp/下1.5dp），四周留一丝缝，不碰外框弧线；
-     圆角统一 12dp、无描边。这样仍是整颗高亮，但任何裁剪半径下都不会溢出绿角。
+     ★★★ 3.26.209+（第3次修正·几何根治绿月牙）：
+     真因不是圆角数值，而是 w_card 圆角背景只画在 26dp 圆角内、圆角外的矩形区是透明的，
+     而 LinearLayout 不把子 View 裁到圆角 —— 按钮背景的角伸进透明区，在壁纸衬托下成淡绿月牙。
+     · 方案A(下角设26dp贴合)被 launcher 二次裁剪切出月牙；
+     · 第2次(inset1.5dp/圆角12dp)那个角仍落在弧线切除区，挡不住。
+     根治：整块淡绿底大幅内缩成居中胶囊（左右10dp/上6dp/下10dp，圆角9dp）。
+     几何：卡片圆心(26,26)半径26，淡绿底左下角顶点(10,10)满足 16²+16²=512 < 26²，
+     稳在卡片白色区内，任何系统裁剪半径都不溢出。中间按钮同样内缩，视觉统一。
      颜色走 values/values-night 的 w_btn_confirm_bg。 -->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:insetLeft="1.5dp"
-    android:insetRight="1.5dp"
-    android:insetTop="1dp"
-    android:insetBottom="1.5dp">
+    android:insetLeft="10dp"
+    android:insetRight="10dp"
+    android:insetTop="6dp"
+    android:insetBottom="10dp">
     <shape android:shape="rectangle">
         <solid android:color="@color/w_btn_confirm_bg" />
-        <corners android:radius="12dp" />
+        <corners android:radius="9dp" />
     </shape>
 </inset>

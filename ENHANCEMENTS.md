@@ -87,16 +87,16 @@ grep -n "brief.model\|autoAlias" app/src/main/java/com/qinl/car/pub/widget/CarWi
 grep -n "smart_far_lock\|ACTION_LOCK_CHAIN" app/src/main/java/com/qinl/car/pub/widget/WidgetCfg.kt \
    app/src/main/java/com/qinl/car/pub/CarActionRunner.kt
 ls app/src/main/res/drawable/ic_w_smart_far_lock.xml
-# ★ 3.26.209+ 修正方案：确认态底内缩、无描边、无按位置分档（别让淡绿底沿外框弧线溢出"绿月牙"）
-grep -n "<inset\|insetLeft=\"1.5dp\"\|android:radius=\"12dp\"" \
+# ★ 3.26.209+ 几何根治方案：确认态底大幅内缩成胶囊、无描边、无按位置分档（根治淡绿"小月牙"）
+grep -n "<inset\|insetLeft=\"10dp\"\|insetBottom=\"10dp\"\|android:radius=\"9dp\"" \
    app/src/main/res/drawable/widget_btn_confirm_bg.xml
 ls app/src/main/res/drawable/widget_btn_confirm_bg.xml   # 只有这一个，_bl/_br 已删
 grep -n "fun btnConfirmBgRes(ctx: Context): Int" app/src/main/java/com/qinl/car/pub/widget/WidgetCfg.kt
 grep -n "btnConfirmBgRes(ctx)" app/src/main/java/com/qinl/car/pub/widget/CarWidgetProvider.kt   # 无 edge 参数
 ```
 - [ ] 智能一键锁车：按钮 `smart_far_lock` + 动作 `ACTION_LOCK_CHAIN` + 专属图标在
-- [ ] 确认态底：`widget_btn_confirm_bg.xml` 用 `<inset>` 四周内缩 1.5dp（左右1.5/上1/下1.5）+ 圆角12dp + **无 stroke**；Kotlin `btnConfirmBgRes(ctx)` 单档无参数
-- [ ] ⚠ 不要按按钮位置分 drawable（`BtnEdge`/`_bl`/`_br` 已回退删除）—— 贴边按钮把下角设 26dp 去"贴合外框"会在 launcher 二次裁剪（比 26dp 小）时溢出绿月牙，实测更糟；内缩才是任何裁剪半径都不溢出的解法
+- [ ] 确认态底：`widget_btn_confirm_bg.xml` 用 `<inset>` 左右10dp/上6dp/下10dp + 圆角9dp + **无 stroke**（居中胶囊）；Kotlin `btnConfirmBgRes(ctx)` 单档无参数
+- [ ] ⚠ 真因是 w_card 圆角背景只画在 26dp 弧内、圆角外矩形区透明，而 LinearLayout 不裁剪子 View，按钮背景角伸进透明区成绿月牙。**内缩量必须够大**：淡绿底左下角顶点 (10,10) 满足 16²+16²=512 < 26² 才稳在白色区内。1.5dp 内缩/12dp 圆角都不够（角仍落弧线切除区），实测"还是有"。别按位置设大圆角贴合外框（BtnEdge/_bl/_br 已回退删除），也别只微调圆角数值
 
 ### ⑥ 双击钥匙类型复制 token（极易丢，真机错过三次）
 ```bash
@@ -160,7 +160,7 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 | **首屏不用缓存、拉取后才显示**（2026-12-12 诊断包暴露） | 打开 App 第一屏一片空白，先显示全 0（电量/里程 0），3 秒后云端才出真数据；桌面卡片却有数 | 12-06 的冷启动秒显判据只看 `coldCache=lastBriefJson.isBlank()`，只覆盖"进程被杀"；进程活着（实测 11h46m）但 WebView 重建（回前台/切账号）时内存有值 → `coldCache=false` → 不推缓存 → 新前端空白干等云端往返 | 判据改成 `(coldCache \|\| firstScreen)`，新增 `statusFirst()` JSI（前端 boot 首屏调），复用 `pushCached(true)` 秒显、不另造函数、不碰节流/空壳/蓝牙优先。按 ⑦ grep 四项 + ui-check 静态检查两项都为 True。**别重新实现一套缓存推送，也别把判据退回只看 coldCache** |
 | **三方合并解冲突漏了方法闭合 `}`**（2026-12-17 升级 209 踩到） | 全量编译报 `CarActionRunner.kt Missing '}'` 并级联一串 Unresolved reference | 解 CarActionRunner 冲突时，HEAD 侧 `runLockChainManual` 的 `scope.launch{}` 闭合在，但**方法体本身的 `}` 被 git 归到了冲突另一侧**，取 HEAD 时漏掉。特征串核对/ui-check 全绿都测不出——只有编译能发现 | 解完 Kotlin 冲突后数大括号配平；**必须强制全量编译** `:app:compileReleaseKotlin --rerun-tasks`（不是 assemble 缓存）。补回方法闭合 `}` 后编译 SUCCESSFUL |
 | **整文件级冲突别贸然取官方版**（2026-12-17 CarWidgetProvider） | 取官方版会丢 brief.model 车名同源/autoAlias/smart_far_lock 智能锁车 | CarWidgetProvider 冲突标记横跨整个文件（几百行），官方 209 版没有我们的增强 | **优先整文件取 release 版保增强**，把官方新增（209 的 `door_open_n` 车门数 / `wavePctOf` 水位跟随格配置）登记为"本次未吸收"已知差异；拿不准不移植，避免冒险。已在本节末"官方新增未吸收清单"登记 |
-| **桌面组件确认态"小绿角"（2026-12-17，方案A翻车后修正）** | 点底部按钮后，淡绿确认底沿卡片左下/右下外框弧线溢出一小条绿月牙；比原来 16dp 独立描边更难看 | neon 详情/宽屏/单行版 `w_card` 左右下 padding=0、按钮行贴外框底边，且 launcher 二次裁剪圆角比 26dp 小。方案A想"用 26dp 下角贴合外框"——按钮行高才 34dp、26dp 半径几乎撑满，系统按更小的弧切 → 淡绿底弹出绿月牙。**根子：只要淡绿底铺满贴边按钮就必溢出，调圆角数值治标不治本** | 修正：淡绿底用 `<inset>` 四周内缩 1.5dp（左右1.5/上1/下1.5）+ 圆角12dp + 无描边，根本不碰外框弧线；`BtnEdge`/`_bl`/`_br` 三档全回退删除，`btnConfirmBgRes(ctx)` 回到单档。⚠ 别再试"按位置设大圆角贴合外框"；RemoteViews 不能用 HTML，只能 `res/drawable` inset+shape。已加进 ui-check 静态检查 `widget_confirm_static`（查 inset/无描边/无分档/无残留） |
+| **桌面组件确认态"小绿角/小月牙"（2026-12-17，方案A+1.5dp内缩均翻车后几何根治）** | 点底部按钮后，淡绿确认底沿卡片左下/右下外框弧线溢出一小条绿月牙；比原来 16dp 独立描边更难看，两次修正用户仍反馈"还是有" | **真因**：w_card 圆角背景只画在 26dp 圆角内，圆角外的矩形区是透明的，而 LinearLayout 不把子 View 裁剪到圆角 —— 按钮背景的角伸进透明区，在深色壁纸衬托下就是淡绿月牙。方案A"下角设26dp贴合外框"被 launcher 二次裁剪切出月牙；第2次 inset1.5dp/圆角12dp 那个角仍落在弧线切除区，都挡不住。**根子：内缩量不够，角还压在弧线上，调圆角数值治标不治本** | 几何根治：淡绿底用 `<inset>` 左右10dp/上6dp/下10dp + 圆角9dp + 无描边（居中胶囊），左下角顶点 (10,10) 满足 16²+16²=512 < 26²，稳在卡片白色区内，任何裁剪半径都不溢出；`BtnEdge`/`_bl`/`_br` 三档全回退删除，`btnConfirmBgRes(ctx)` 单档。⚠ 别再试"按位置设大圆角贴合外框"，也别把内缩量缩太小；RemoteViews 不能用 HTML，只能 `res/drawable` inset+shape。已加进 ui-check 静态检查 `widget_confirm_static`（查 inset胶囊/无描边9dp/无分档/无残留） |
 
 ### 官方新特性吸收/未吸收清单（2026-12-17 升级 209）
 
