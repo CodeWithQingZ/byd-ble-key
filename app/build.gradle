@@ -102,19 +102,19 @@ android {
         //          createAuthenticationFrame -> 20B ✅ / createAppRndFrame -> 20B ✅ /
         //          parseVehicleRndFrame 取到 mCarRandomData ✅ / 控车帧生成 ✅。
         //        经 ELF 复算确认：原始 so 的 .dynamic 在 linker 的映射路径（PT_LOAD p_offset→p_vaddr）下
-        //          完全有效（30 个 entry，DT_NEEDED/SONAME/DT_INIT 齐全），**它根本没加壳**；
+        //          完全有效（30 个 entry，DT_NEEDED/SONAME/DT_INIT 齐全），**它根本明文镜像**；
         //          而 3.9.39 手工 dump 出来的那份在 va 0xb2ef0 处全零 → 才是真正加载不了的坏件。
         //        ⇒ 本版把 jniLibs 恢复为原厂原始 so（libJniBtLib.so md5=4557131f…，680160B；
         //          libwbsk_crypto_tool.so md5=099b7b20…，452008B），代码回到 3.9.38 基线。
         //        另加固 userId 读取：SP 里非 18 位纯数字的脏值（旧版误存的 "10"）自动清除并回落官方
         //          identifier，避免默认值被脏值顶掉、密钥派生继续用错盐。
-        //        ★ 3.9.43（破案44，btsnoop 实证）—— 2bd8 60 的直接根因已定位：
+        //        ★ 3.9.43（破案44，链路日志 实证）—— 2bd8 60 的直接根因已定位：
         //          官方握手是「反复发 AppRnd，直到车机回 2ad6 data[4]=01+8B vRnd，随后立刻发控制帧」；
         //          旧版收到 2ad6 00（车机"本轮未就绪"）就 finishOnce 判失败终止，永远走不到成功分支。
-        //          实证 btsnoop_260919_035449：AppRnd→00, AppRnd→00, AppRnd→01+vRnd, CTRL→2bd8 01 ✓。
+        //          实证 链路日志_260919_035449：AppRnd→00, AppRnd→00, AppRnd→01+vRnd, CTRL→2bd8 01 ✓。
         //          ⇒ 本版改为：2ad6 00 → 150ms 后重发 AppRnd（上限 8 轮）；1.2s 无应答 → 同样重发；
         //            拿到 01+vRnd 立刻发控制帧（不插任何帧）。
-        //        ★ 3.9.44：加「离线复现实验」按钮 —— 抓包 11 组官方样本喂本机 so 复现控制帧，
+        //        ★ 3.9.44：加「离线复现实验」按钮 —— 采集 11 组官方样本喂本机 so 复现控制帧，
         //          判定 2bd8 60 到底是"so/材料不匹配"还是"运行时状态/时序"问题（无需真车）。
         //        ★ 3.9.45（破案45）：内置 spVehiclieBtDKs 换成手表 App 当前最新值，
         //          旧的保留为候选#1；离线复现实验改为遍历全部候选 × userId × cmdCode。
@@ -225,7 +225,7 @@ android {
         //          · 前端抽 toMs()，改按**数值量级**判断（< 1e11 视为秒）——
         //            与字符串形态彻底解耦，且字符串数字也能正确解析；
         //            fmtTime 与 fmtTimeSec 共用它（原实现把这个坏判据抄了两份）。
-        //          · 服务器 fetch_ts 改 int(now())，避免其它消费方（curl / 抓包 / 第三方脚本）
+        //          · 服务器 fetch_ts 改 int(now())，避免其它消费方（curl / 采集 / 第三方脚本）
         //            再踩一次同样的坑。纯 UI 层修复，其余行为不变。
         // 3.14.45：★★★ 修「每次开 App 都弹系统关联框」（用户 2026-09-29 报）★★★
         //        现象：每次打开 App，顶部弹一次「正在寻找附近的设备…」，紧跟着弹系统的
@@ -695,7 +695,7 @@ android {
         //   本版三件事（**全部是加法，不改任何协议字段**）：
         //     ① **送验诊断**：verify 前记一行 `[PIN] 送验：len=… 纯半角数字=… 含非ASCII=…
         //        含全角=… md5前8=…`（md5 不可逆、不含明文）—— 下次出问题一眼定案：
-        //        与官方抓包一致 ⇒ 我们发得没错；不一致 ⇒ 用户输入的字面量与我们理解不同。
+        //        与官方采集一致 ⇒ 我们发得没错；不一致 ⇒ 用户输入的字面量与我们理解不同。
         //     ② **全角→半角归一化**（`BydCar.commandPwd`）：中文输入法在密码框里打出的
         //        全角数字（１２３４５６）肉眼与半角无异、md5 却完全不同 —— 这是"官方能过、
         //        我们不能"最典型的一类。**未检测到全角时逐字不变**，对已正常使用的用户零影响。
@@ -1594,7 +1594,7 @@ android {
         //           （日志实证：用户ID帧 / 口令帧 / 0x21E2 / isUserInfoAuthPass 次数**全为 0**）。
         //         ⇒ 修复：不再拦截 —— checkIkeyValid 仅记一行日志；setSocG2 保留（喂会话 G_dh 必需），
         //           随后照常发 UserId/Pwd 帧，**以车机应答为唯一判据**（isUserInfoAuthPass==1）。
-        //         ⇒ 依据 3.15.83：老钥匙链 `BydBleSignClient.kt:1521 legacyRunLocked` 的 `feedKa()`
+        //         ⇒ 依据 3.15.83：老钥匙链 `BydBleSignClient.kt legacyRunLocked` 的 `feedKa()`
         //           只做 clearVerifyCode + parseG2 + parseVerifyCode + setSocG2，全程不调 checkIkeyValid；
         //           其 `app/build.gradle:177-179` 原文：「checkIkeyValid 的 crc(-842905528) 只对内置钥匙
         //           有效 → 真实钥匙下**跳过该本地自检**（它本来就不阻断流程）」。
@@ -2244,7 +2244,7 @@ android {
         // ── 3.21.97（用户 2026-11-10「空调温度生效 时长没有生效」）──
         //   温度已验证通过（3.21.96 的 Double → "28.0" 修复成立）。
         //   时长仍无效，因为 `WatchCloud.airParams` 里 `timeSpan` **写死 1**，
-        //   而官方手表域构造（WatchCloud.kt:87 注释，17 参）第 14 位也是常量 1 ——
+        //   而官方手表域构造（WatchCloud.kt 注释，17 参）第 14 位也是常量 1 ——
         //   官方 OPENAIR 从来不带自定义时长，时长/循环只存在于 BOOKINGAIR 预约
         //   （官方「新建预约」页才有 25 分钟 + 内循环）。
         //   本版是一次**单变量试探**：timeSpan 改发用户选的分钟数，其余 16 个字段
@@ -2502,7 +2502,7 @@ android {
 
            根因已核实（diag-20261111-194400），不是操作问题：
              · 面板「夏/冬」只存 localStorage（app.js SEASON_KEY），是纯 UI 记忆；
-             · 执行读的是**计划自己的 season**（CarPrep.kt:407 `p.isSummer()`）；
+             · 执行读的是**计划自己的 season**（CarPrep.kt `p.isSummer()`）；
              · 两者从来不同步 —— 用户点「夏」看到通风行、选好档位，
                已保存的那条计划 season 仍是 winter，到点就发座椅加热。
 
@@ -3360,9 +3360,9 @@ android {
            一、核对 —— 14 次「主线程已连续阻塞 3000~3317ms」，栈**全部**落在 bleState() 内，
                  且**全部**由 MainActivity.onResume → pushBleState() 触发（没有一次来自
                  示波器的 200ms 循环）：
-                   · WebBridge.kt:3587  JSONArray(scopeTriggersJson()) 解析   6 次
-                   · WebBridge.kt:3595  JSONObject.toString() 序列化          6 次
-                   · WebBridge.kt:219   push() 里的 JSONObject.quote         2 次
+                   · WebBridge.kt  JSONArray(scopeTriggersJson()) 解析   6 次
+                   · WebBridge.kt  JSONObject.toString() 序列化          6 次
+                   · WebBridge.kt   push() 里的 JSONObject.quote         2 次
                  同一时段 18:15~18:35 有 6 次「MainActivity 已创建」+ 多次「屏幕点亮」，
                  即 onResume 被反复触发，每次都在主线程完整构造一遍 120 字段的 bleState。
 
@@ -3505,7 +3505,7 @@ android {
            到 00:43:50 导出 **仍是一帧回调都没有**。既然过滤已经不存在了，那问题就不在过滤，
            在扫描本身没被系统投递。
            ⇒ SCAN_MODE_BALANCED（扫 2s / 停 3s，占空比 4 成）叠厂商省电压制，
-             稀疏广播经常一整个窗口撞不上 —— 车钥匙广播那边 BleScanService.kt:3973
+             稀疏广播经常一整个窗口撞不上 —— 车钥匙广播那边 BleScanService.kt
              早就踩过同一个坑并靠 LOW_LATENCY 解决，信标参照同一结论。
            同时加 60 秒心跳日志（任意广播 N 帧 / 命中配置信标 M 帧），
            把"扫描被压制""MAC 不匹配""链路正常只是门槛高"三种情况一次分开。 */
@@ -5421,7 +5421,7 @@ android {
                 本车实测 0x28 大面积 `0xFF`（tcpState=07 失联、tcpMode/infoNotice/
                 pauseReason/keyLocation 全 FF），0x36 同字段干净（tcpState=00 待机）
                 ⇒ 本车是域控车，0x36 才是权威帧，0x28 只是双发兼容帧。
-              · 0x27 三次抓包 0 帧、车机 0 次拒绝 ⇒ 固件不支持。
+              · 0x27 三次采集 0 帧、车机 0 次拒绝 ⇒ 固件不支持。
               · 两条的**解析代码保留**（车机仍会自发推，白拿的数据不丢）。
            ② **新订 0x32**：锁态 `p[2]`（00=上锁 / 0F=解锁，协议标定）+ 车窗 `p[3]`。
               3.26.21 之前它一直落进 `else -> 忽略`。落库走 `CarStateGate.recordLockWindow`，
@@ -6628,9 +6628,106 @@ android {
            ② 可观测化：AppLog.swallow 接管 386 处空体 catch（带文件行号，不碰有意义的兜底），
               诊断导出附吞异常计数。
            ③ 真实报文回放测试 BriefReplayTest（10 份实车 dump / 17 用例，锁 toAppBrief
-              输出契约与空壳判定）。三块均不动业务控制流。 */
-        versionCode 1121
-        versionName "3.26.171"
+              输出契约与空壳判定）。三块均不动业务控制流。
+           ★ 3.26.172(1122)（用户 2026-12-08「云端优先走账户线路…没登录账户再降级手表端」
+             ＋诊断 拉门-20261208-174835「拉门没反应」）：
+           ① 拉门判据通道收口到 CloudRoute.awaitDriverDoorOpen：登录账户即走账户线
+              （BydLocal.awaitDriverDoorOpenAccount，realtime 触发+换串号轮询、只认关→开沿、
+              陈旧 30s 不采信），没账户才降级扫码线（WatchCloud）。
+              改前硬绑扫码线：账户好着、扫码会话一过期（code=9003）就整条判据自杀。
+           ② 根因修复：DoorProbeResult 增 aborted——云端「通道失效」不再被当成
+              「整窗读完没命中」。原来 17:44:23 一失败就 armedAt=0，把同一窗里
+              已经布防的蓝牙 0x23/0x3D 门沿一起撤了，17:44:26 真拉门没人看。
+              现在只停云端这一路，蓝牙撑满窗口；日志分开写「第 N 次中止」/「整窗未命中」。
+           ③ 界面车况刷新（WebBridge）从写死 WatchCloud.brief() 改走 CloudRoute.brief()，
+              账户登录用户不再恒失败。 */
+           /* ★ 3.26.179(1129)（QL-20261210-012 宋Pro 燃油「不识别油量油耗」续报，3.26.144 没修干净）：
+           ① 前端 enPowerType() 车型名含燃油/汽油一律走 '2' 混动合并视图 —— 旧逻辑只看
+              fuel/fuel_range>0，车机没实时上报油量的轮次（云端 -1 哨兵）被当纯电视图，
+              能耗接口只回电耗腿 ⇒ 油耗恒空。同车 11-01 实证 '2' 视图油耗正常。
+           ② 前端 hero 油量/燃油续航格：fuel 有值写进按车牌的 localStorage 缓存；
+              fuel 空窗且是燃油车 ⇒ 显示缓存里的上次云端真值，不再闪 "--"
+              （同车 11-01 oilPercent=94/oilEndurance=681，12-10 报文油量段为哨兵）。
+           ★ 3.26.180(1130)（QL-20261210-014 PLATE_0045「手动熄火不成功」）：off 前置拉 hvac，
+           空调开先 CLOSEAIR 再发下电（后续 181 改为不发下电，见下）。 */
+           /* ★ 3.26.181(1131)（用户定案「云端熄火指令全部换成关空调，关空调本来就会熄火」）：
+           账户域 off：空调开着 → 只发 CLOSEAIR 等 status 真关就收工，**不再发 REMOTEPOWER**
+           （远程启动会话关空调=车端自动下电；3.26.180 的「先关空调再发 off」还会撞被拒）。
+           空调关/判不出 → 照发 REMOTEPOWER（怠速发电态兜底不变）。返回带 _off_mode，
+           CloudCmdQueue→CloudAckConfirm 复核按实际指令判：closeair 只认 air_on
+           （下电有延迟拿 engine_on 判必误报），文案「空调已关（车端将自动熄火）」。 */
+           /* ★ 3.26.182(1132)（用户定案「布防只认 App 自己发出的解锁，非 App 解锁取消布防」）：
+           拉门上电外部解锁入口（onExternalUnlock，3.26.152 加）整条停用——0x32 锁→解翻转
+           只留日志不布防。原链「车内熄火按解锁/开门解联 → 布防 → 门已开 → immediate-fire
+           上电」正是「熄火后开门又重新上电」的根；冷却期/车内外/已上电三道闸都判得出才拦。
+           arm 的 fromExternal 参数与 immediate-fire 块、lastSelfUnlockAt/SELF_UNLOCK_GRACE_MS
+           随入口一并删除。代价：NFC/钥匙解锁拉门不上电（3.26.152 诉求退回），用户接受。 */
+           /* ★ 3.26.183(1133)（用户追问「主页手动熄火为什么不改」）：熄火不走蓝牙 0x09。
+           181 只改了云端腿（BydLocal），但主页 WebBridge.cmd 与卡片/锁屏 CarActionRunner
+           在蓝牙 LIVE 时仍优先发 0x09 真熄火码——车机本地指令，绕过空调门闩，两条链分裂。
+           现在手动熄火（主页/卡片/锁屏）一律走云端关空调，与其他熄火入口完全同路。 */
+           /* ★ 3.26.184(1134)（用户「地图获取位置文字偏差很大，好像反着来了，高德定位也不对」）：
+           git show b064ac0 核实：3.26.167 commit message 声称 viewMap→route，实际 diff
+           只改了 WebView 外跳——amapuri route 从未落地，openMapApp 一直是已弃用的
+           androidamap://viewMap，新版高德打开可能只显示用户自己的定位不落车辆 pin。
+           修：主路 amapuri://route（导航）+ androidamap://route + viewMap 三级兜底，
+           百度换 direction 驾车规划。云服务器真值核实云端坐标没反(36.458,103.698=兰州)。
+           另修 stale：onlineStatus=-1 只是车休眠，gpsTimeStamp 是刚唤醒定位的实时值，
+           旧判定把实时位置标成「车离线时的旧位置」——stale 只认 fixAt 超 10 分钟。 */
+           /* ★ 3.26.185(1135)（QL-20261210-021 定位偏差严重·坐标系口径翻转）：云端=GCJ02。
+           用户坐车里实测（人车同位=真值）：云端原始直画正落珠江大道车上，wgs2gcj 后的点
+           落东南 286m 空地=高德红 pin。12-08「WGS84 定案」判错（小区大，286m 仍落楼群内
+           分辨率不足）。卫星瓦片复验：红点(原始)在路上、蓝点(转换)在楼群空地。
+           修：COORD_WGS=false（coordConv 直用/coordGeo 走 gcj2wgs）；openMapApp 高德
+           dev=0 直传原始（删 wgs2gcj 双重转换）；百度 gcj2bd09；Geocoder 原始直查
+           （空才回退 wgs2gcj）。184 的 route URI 与 stale 修复保留。 */
+           /* ★ 3.26.187(1137)（用户定案原话「把云端所有发送熄火的指令换成关空调的指令，
+              就这么简单的个事情」）：off 一律发 CLOSEAIR，任何分支不发 REMOTEPOWER。
+           181 版删掉空调判断与 REMOTEPOWER 兜底尾巴；186（蓝牙优先+force建连）整体回退。
+           复核链不变：_off_mode=closeair → CloudAckConfirm 只认 air_on，文案如实。 */
+           /* ★ 3.26.188(1138)（发布审计修正）：187 起账户域 off 已无条件只发 CLOSEAIR，
+              但 181 遗留的联动补发日志/台账文案仍写「空调关→REMOTEPOWER 真熄」——
+              与实际行为矛盾（诊断包会谎报发过的指令）。本版只改口径文案，无行为变化。 */
+        /* ★ 3.26.198(1148)（QL-20261211-001）：主长连接认证 isUserInfoAuthPass=41 与 40 同族进
+           uid 候选轮换（此前只有 40 轮换，41 只会 6 轮静默重试→断开→重连→再撞，候选 2 永远试不到，
+           界面永远「认证中」）；唯一候选时 41 弹「重新扫码授权」文案（对标认车握手线 3.16.13 口径）。 */
+        /* ★ 3.26.202(1152)（定位文字地址偏东北500米）：Geocoder 口径自适应 —— GMS 设备后端
+           =Google（WGS84），查地址前 gcj2wgs；无 GMS 维持 GCJ02 直查。查空换口径重查（旧回退
+           wgs2gcj 方向反，删）。口径判据+命中全进日志。 */
+        /* ★ 3.26.203(1153)：① 014 车内重连解锁——首帧确认窗加断联前基线闸（断链前 12s 最低点
+           都在解锁线上方=人未离开→重连不算走近，不开窗不解锁）；② 016 微动两步点亮——0x10 直发
+           被拒的车改「0x40 进入遥控通道+0x10」两步序列（3.26.31 现成实现回归），两级阶梯后才判死。 */
+        /* ★ 3.26.204(1154)（QL-20261211-018/019 唐 DM-p 座椅不执行）：单意图座椅命令照
+           DriveLink 实证包对齐 —— 无 chairType、非目标通道显式 3、remoteMode 开加热=1
+           其余=0；双意图维持秦L 实证双值包。SeatOptions/seatParams/BydLocal 补 remoteMode。
+           ★ 3.26.205(1155)（QL-20261211-003 老钥匙锁反馈 + 群友 0x32 实测文档移植）：
+           ①mapLock 0xFF 拦截挪到标定分支后 + 默认 0x10=已锁（老钥匙锁态不再是恒「未知」）
+           ②0x32 占位帧过滤 p1=0x3F/0x01（休眠/握手填充帧不作锁态）。
+           ★ 3.26.206(1156)（QL-20261212-002 上午11.36离开不锁车）：车内外「有效期」
+           改按**支撑帧**计时（cabinSupportAt）—— 0x23 还在流但内容不支持「车内」
+           （每帧 i6 都报未踩刹车）时，60 秒后结论作废、不再拦自动锁车；
+           诊断快照同步改打 cabinVerdictLive() + 过期原因。
+           ★ 3.26.207(1157)（群友审查报告 P1 一行改批）：静音渠道真静音(mute3+setSound(null))、
+           标定重连清 subChain、音效单线程池串行、reviseRecent 发通知、MotionGate.stop 清时刻、
+           Watchdog 注释对齐、lastEventAt 落盘(60s节流)、keyNo 重试先 detach、2902 未入队/误报
+           status 照常握手、长连接未就绪进链路判据、cloudJob 只清现任、DiagExport 全复制才报
+           Download、statusRunning 同拍置位、resetVehicleCache 清 emptyBackoff、confArchive 拖尾
+           补写、recordCabin23 门位占位帧过滤、chargeResumeAt 看进休眠原因、onScanFailed 翻转
+           假注册、lastJudgedAt 只认新帧、写帧互斥锁、断链清 writeCbPending。
+           ★ 3.26.208(1158)（群友审查报告第四批「需设计」9 条落地，逐条主线核实）：
+           3-1 锁后补判先发动作真放行才清证据（TEMP 挡下保留 1s 重试，窗口 30s 封顶）；
+           4-3 解锁失败回滚恢复锁车冷却（发 near 前快照 KEY_LAST_AUTO_LOCK_AT，
+           rollbackReportedState 原样写回，0=本来没冷却不凭空造）；
+           7-2 clear()/clearCabin() 补清跨车状态（lockMemo、cabinFlip*、prevBrakeDown、
+           lastBrakeReleaseLogAt）；9-4 挖号失败无车主号改 ✗（不再占 10 分钟节流）；
+           10-4 品牌号入会话（sessionJson p("brand") + persistPlateModel 纳入重挖条件）；
+           11-3 取消云端预约统一走 CloudRoute.command（账号失效回落扫码线）；
+           12-2 手动 start/off 蓝牙成功落台账后接 verifyManualPower 3 秒复核
+           （发帧前存 engineOff 快照，判据不另造）；
+           13-4 确认复用闸改看车机快照时刻 snapMsOf>fromTs（无时刻旧线路退拉取时刻弱复用）。
+           9-2 主线 brief() 无 single-flight 结构、不适用。 */
+        versionCode 1159
+        versionName "3.26.209"
         ndk { abiFilters "arm64-v8a", "armeabi-v7a" }
     }
     signingConfigs {

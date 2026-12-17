@@ -105,6 +105,34 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         private var live: WebBridge? = null
 
         /**
+         * ★★★ 3.26.202（工单「定位文字地址偏东北500米左右」）：系统 Geocoder 后端口径判据。
+         *
+         * 根因链：3.26.185 把「Geocoder=GCJ02 口径」写死 —— 只对**国产无 GMS ROM** 成立
+         * （逆地理后端是高德系）。带 Google GMS 的设备 Geocoder 后端=Google 服务，
+         * **WGS84 口径**：GCJ02 坐标直查 = 地址落在「真实位置+Δ」处（Δ 因地区 300~700m，
+         * 该用户地区 ≈ 东北 500m）。用户手机无 GMS 测不出，一上线工单就来了。
+         *
+         * 判法：PackageManager 查 com.google.android.gms（manifest <queries> 已声明）。
+         * 有 GMS ⇒ Geocoder 按 WGS84 口径（查地址前先 gcj2wgs）；无 GMS ⇒ GCJ02 直查。
+         * 进程级缓存一次（装没装 GMS 运行期不会变）。
+         */
+        @Volatile
+        private var gmsGeocoderCache: Boolean? = null
+
+        /** true = 设备带 Google GMS，Geocoder 后端按 WGS84 口径处理。 */
+        fun geocoderIsWgs84(act: Activity): Boolean {
+            gmsGeocoderCache?.let { return it }
+            val has = try {
+                act.packageManager.getPackageInfo("com.google.android.gms", 0) != null
+            } catch (_: Throwable) {
+                false
+            }
+            gmsGeocoderCache = has
+            AppLog.add("[定位] Geocoder 口径判据：GMS=${if (has) "有→按WGS84(查前gcj2wgs)" else "无→按GCJ02(直查)"}")
+            return has
+        }
+
+        /**
          * ★★★ 客户需求（2026-10-29）：把报警状态推给主界面。
          *
          * 主界面不在（锁屏卡 / 后台路径 / 进程刚起）时返回 false —— 这**不影响报警本身**，
@@ -123,9 +151,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
          * 3.24.22 只做了「扫码 ok 且 phone 为空」这一条触发 —— 实测永远弹不出来：
          * 授权账户扫码时云端给的是**它自己的**手机号（11 位、形态合法），车机不认而已。
          * 真正的判据是**车机明确拒号**（isUserInfoAuthPass=40），由 [BleDirectSession] 调到这里。
+         * ★ 3.26.198：code=41（凭据不被认可）也走本桥推送，但 msg 带「重新扫码」——
+         *   前端命中后自动弹扫码窗（3.16.13 同款），**不置** [CredentialManager.BLE_OWNER_PHONE_NEED]。
          *
          * 主界面不在（后台自动重连时最常见）也**不算丢**：同一时刻
-         * [CredentialManager.BLE_OWNER_PHONE_NEED] 已置 "1"，下次进 App 时前端
+         * [CredentialManager.BLE_OWNER_PHONE_NEED] 已置 "1"（仅 40），下次进 App 时前端
          * `ownerPhonePending()` 会把它补弹出来。
          */
         fun pushLegacyPhoneNeed(msg: String): Boolean {
@@ -1275,7 +1305,16 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             }
             // ★ 3.14.159：改过账号 / 密码 ⇒ 立刻解除登录熔断 —— 他很可能刚去官方 App 解锁或换了密码，
             //   应该马上给一次机会，不该让他再干等 30 分钟（见 noteLoginFailure 的说明）。
-            if (o.has("byd_user") || o.has("byd_pass")) clearLoginBlock()
+            // ★ 6-2（审查报告）：改「值真的变了」才触发 —— 原来 o.has() 只看键存在，
+            //   账户页重复保存（只改勾选 / 重输同值）也会解熔断 + 清会话，
+            //   3.14.159 防锁号闸被自家调用方绕开（下面的 clearSession 同口径，复用本标志）。
+            val credReallyChanged = run {
+                val su = if (o.has("byd_user")) o.optString("byd_user").trim() else ""
+                val sp = if (o.has("byd_pass")) o.optString("byd_pass").trim() else ""
+                (su.isNotEmpty() && su != CredentialManager.get(CredentialManager.BYD_USERNAME).trim()) ||
+                    (sp.isNotEmpty() && sp != CredentialManager.get(CredentialManager.BYD_PASSWORD).trim())
+            }
+            if (credReallyChanged) clearLoginBlock()
             // ★★★ 3.15.13（交接文档 §5「必须做的第一件事」）：**保存账号/密码后自动准备蓝牙直连**。
             //   为什么必须自动：不自动挖号 ⇒ **授权账户**的自动走近解锁照样 code=40
             //   （实机 19:38:37 那次就是；19:38:43 手动挖到 empowerMobile 后立刻 21E2 code=1）。
@@ -1380,8 +1419,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             // ★ 凭据改了 → 旧会话必须作废（否则会用改之前的令牌，界面显示"能用"其实是假象）
             // ★★★ 3.14.178：**只在比亚迪凭据真的变了时才清会话** —— 其它键（停扫名单等）
             //   与云会话无关，不该互相牵连，否则改一格设置就要重新登录一次。
-            val bydCredChanged = o.has("byd_user") || o.has("byd_pass") ||
-                o.has("byd_pin") || o.has("byd_vin")
+            // ★ 6-2（审查报告）：has() 只看键存在违背本注释原意 → 改值比较
+            //   （账号/密码见上面 credReallyChanged；PIN/VIN 此处同口径补齐）。
+            val bydCredChanged = credReallyChanged || run {
+                val sPin = if (o.has("byd_pin")) o.optString("byd_pin").trim() else ""
+                val sVin = if (o.has("byd_vin")) o.optString("byd_vin").trim() else ""
+                (sPin.isNotEmpty() && sPin != CredentialManager.get(CredentialManager.BYD_PIN).trim()) ||
+                    (sVin.isNotEmpty() && sVin != CredentialManager.get(CredentialManager.BYD_VIN).trim())
+            }
             if (bydCredChanged) { try { BydLocal.clearSession() } catch (swE: Throwable) { AppLog.swallow("web.bridge:1385", swE) } }
             val okJson = JSONObject().put("ok", true)
             // ★ 客户需求（2026-10-29）：留空的项明确回话，别让用户以为"清空=已删除"。
@@ -1623,8 +1668,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             return
         }
 
+        // ★ 审查报告6-1（3.26.207）：检查与置位必须同拍 —— 原来置位在协程体里，
+        //   主线程检查完到协程跑起来之间有调度空窗，连发两发都能过闸 → 双请求在飞。
+        statusRunning = true
         scope.launch {
-            statusRunning = true
             lastFetchAt = System.currentTimeMillis()   // ★ 3.14.63：真抓取配额，供最小间隔闸判定
             val out = JSONObject()
             // ★★★ 3.16.70：本轮界面已由**蓝牙车况**顶上 ⇒ 这一发云端结果**不许**再推出去
@@ -1809,15 +1856,21 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             if (bleAlreadyServed(blePushed, "已有云请求在飞")) return
             pushCached(false); return
         }
+        // ★ 审查报告6-1（3.26.207）：同上 —— 置位挪到 launch 外，与上面的检查同拍。
+        statusRunning = true
         scope.launch {
-            statusRunning = true
             lastFetchAt = System.currentTimeMillis()
             val out = JSONObject()
             // ★★★ 3.16.70：同上 —— 蓝牙车况已顶上时抑制这一发的推送
             var bleHandled = false
             try {
                 WatchCloud.attach(act.applicationContext)
-                val b = withContext(Dispatchers.IO) { WatchCloud.brief() }
+                /* ★ 3.26.172：车况一律走 CloudRoute（账户优先、扫码兜底）。
+                   原来这里写死扫码线 —— 账户登录用户（现在的主线）恒失败，
+                   界面刷新只能靠蓝牙帧，云端那条路白摆着。 */
+                val b = withContext(Dispatchers.IO) {
+                    com.qinl.car.pub.cloud.CloudRoute.brief()
+                }
                 val brief = JSONObject()
                 for ((k, v) in b) putAny(brief, k, v)
                 val shell = isEmptyShell(brief)
@@ -2536,6 +2589,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
         lastStatusError = ""
         statusBackoffMs = 0L
         statusBackoffUntil = 0L
+        // ★ 审查报告6-3（3.26.207）：换账号/换车只清了 224 熔断，漏了「拿不到数据」退避
+        //   —— 旧车压出的 emptyBackoffUntil（最长几分钟）会把**新账号/新车**的车况请求
+        //   一并挡住，界面干等没有报错。
+        emptyBackoffMs = 0L
+        emptyBackoffUntil = 0L
         try {
             briefPrefs().edit().remove("last_brief").remove("last_brief_at").apply()
         } catch (swE: Throwable) { AppLog.swallow("web.bridge:2541", swE) }
@@ -2660,6 +2718,18 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     fun gps() {
         scope.launch {
             val out = JSONObject()
+            /* ★★★ 3.26.200（用户 2026-12-11「扫码域不能获取定位，点获取位置就提醒登录账户」）：
+               定位接口 `/vehicleInfo/gps/locationRequestService` 是**账户域专属**（BydLocal.gps），
+               扫码（watch）域根本没有车辆定位接口 —— WatchCloud.CMDS 全表只有控车指令，
+               连 vehicleInfo 一族都没有。扫码用户点「获取位置」原先只会撞出
+               「还没填比亚迪账号 / 密码」，没头没脑。这里前置拦下，直接告知登录账户。 */
+            if (!com.qinl.car.pub.cloud.CloudRoute.hasAccount()) {
+                out.put("ok", false)
+                    .put("msg", "扫码授权通道没有车辆定位能力。请先登录比亚迪账户，再获取位置。")
+                AppLog.add("[定位] 扫码用户点获取位置 → 前置提示登录账户（watch 域无 GPS 接口，账户域专属 locationRequestService）")
+                push("onGps", out.toString())
+                return@launch
+            }
             try {
                 val m = withContext(Dispatchers.IO) { BydLocal.gps() }
                 // pybyd_china GpsInfo 同款语义：云端把字段嵌在 data 里，拍平给前端
@@ -2673,15 +2743,52 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     // 原始字段名进运行日志：键名若与预期不同，靠这一行核对
                     AppLog.add("[定位] 字段=" + flat.keys.sorted().joinToString(","))
                     out.put("ok", true).put("data", JSONObject(flat))
-                    /* ★ 3.26.165（参照 BYD·云钥 GpsRuntime）：顺路做一次**系统 Geocoder** 逆地理。
-                       零网络请求、零 key（国内 ROM 内置国内服务实现），比 OSM/BDC 网络竞速快且稳。
-                       坐标口径：云端 = WGS84（3.26.161 卫星瓦片实测定案），系统 Geocoder 本来就按
-                       WGS84 查询 —— 天然一致，直查不转（云钥认为云端是 GCJ02 所以先转一道，我们实测
-                       是 WGS84，不学它）。失败返回空，前端回退 OSM/BDC。 */
+                    /* ★★★ 3.26.185 口径翻转（QL-20261210-021「定位偏差严重」，2026-12-10 定案）：
+                       云端坐标 = **GCJ02**（12-08「WGS84 定案」判错——当时只看「转换点落在
+                       恒大御景天下楼群内」，小区极大偏 286m 依然落楼群内，分辨率不足；
+                       今天用户坐在车里实测：云端原始直画正落珠江大道车上（手机定位=真值），
+                       wgs2gcj 后的点落东南 286m 空地=高德红 pin=用户报的偏差）。
+                       系统 Geocoder 后端就是 GCJ-02 口径 ⇒ **原始坐标直接查**，不再任何转换；
+                       仅当结果为空时才回退 wgs2gcj 重查一次（防极少数 WGS 口径后端）。 */
+                    // ★ 3.26.194：定位时刻+云端地址进留痕 ——「地址文本 ≠ 地图落点」类工单靠这行定案：
+                    //   云端addr与坐标不同步=云端缓存旧地址（治根=弃云端addr走本地逆地理）；
+                    //   两者一致但地图偏=车端定位漂/旧。fixAt 新鲜度一眼判坐标新旧。
+                    val fixTs = flat["gpsTimeStamp"] ?: flat["gps_timestamp"]
+                    val fixAgeS = (fixTs as? Number)?.let {
+                        ((System.currentTimeMillis() - (if (it.toLong() < 1e12) it.toLong() * 1000 else it.toLong())) / 1000)
+                    }
+                    AppLog.add("[定位] 值 GCJ=${flat["latitude"]},${flat["longitude"]} fixAt=$fixTs" +
+                        (fixAgeS?.let { "（${if (it < 90) "刚刚" else "${it / 60}分钟前"}）" } ?: "") +
+                        " cloudAddr=" + (flat["address"] ?: flat["addr"] ?: flat["addrName"] ?: flat["positionName"] ?: "无"))
                     val gLat = flat["latitude"]?.let { (it as? Number)?.toDouble() ?: (it as? String)?.toDoubleOrNull() }
                     val gLng = flat["longitude"]?.let { (it as? Number)?.toDouble() ?: (it as? String)?.toDoubleOrNull() }
                     if (gLat != null && gLng != null && gLat != 0.0 && gLng != 0.0) {
-                        val addr = withContext(Dispatchers.IO) { geoResolve(gLat, gLng) }
+                        /* ★★★ 3.26.202 口径自适应（工单「定位文字地址偏东北500米左右」）：
+                           3.26.185 写死「Geocoder=GCJ02 直查」只对国产无 GMS ROM 成立；
+                           GMS 设备后端=Google（WGS84 口径），GCJ02 直查=地址偏 Δ（该用户≈东北500m）。
+                           ① 主口径按设备判（GMS→先 gcj2wgs 转 WGS84 再查；无 GMS→GCJ02 直查）；
+                           ② 主口径查空才换另一口径重查 —— 旧回退 wgs2gcj 方向写反（WGS84 口径
+                              需要的是 g−Δ，回退却给 g+Δ，偏 2Δ≈1km），删。
+                           ③ 口径判据 + 命中情况全进日志，诊断包可实锤（若仍有设备偏 500m，
+                              说明该机「有 GMS 但 Geocoder 走厂商高德后端」，判据翻车，日志两行定位）。 */
+                        val gms = geocoderIsWgs84(act)
+                        var addr = withContext(Dispatchers.IO) {
+                            if (gms) { val (wLat, wLng) = gcj2wgs(gLat, gLng); geoResolve(wLat, wLng) }
+                            else geoResolve(gLat, gLng)
+                        }
+                        if (addr.isEmpty()) {
+                            addr = withContext(Dispatchers.IO) {
+                                if (gms) geoResolve(gLat, gLng)
+                                else { val (wLat, wLng) = wgs2gcj(gLat, gLng); geoResolve(wLat, wLng) }
+                            }
+                            AppLog.add("[定位] 主口径${if (gms) "WGS84" else "GCJ02"}查空 → 换${if (gms) "GCJ02直查" else "wgs2gcj"}重查" +
+                                (if (addr.isNotEmpty()) " 命中" else " 仍空"))
+                        }
+                        AppLog.add(
+                            "[定位] 逆地理 口径=${if (gms) "WGS84(GMS→gcj2wgs)" else "GCJ02(直查)"} " +
+                                "原始=$gLat,$gLng → " +
+                                if (addr.isEmpty()) "空（前端显短坐标）" else addr
+                        )
                         if (addr.isNotEmpty()) out.put("geoAddr", addr)
                     }
                 }
@@ -2693,6 +2800,63 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             push("onGps", out.toString())
         }
     }
+
+    /** ★ 3.26.178：WGS84 → GCJ-02（eviltransform 正向，含椭球归一化；与 app.js 的 wgs2gcj 同式）。
+     *  境内才转，境外原样返回。★ 3.26.185 起云端已是 GCJ02，本函数只作 Geocoder 空结果的
+     *  WGS 口径后端回退，不再是主链路。 */
+    private fun wgs2gcj(lat: Double, lng: Double): Pair<Double, Double> {
+        if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) return lat to lng
+        fun tLat(x: Double, y: Double): Double {
+            var r = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x))
+            r += (20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0 / 3.0
+            r += (20.0 * Math.sin(x * Math.PI) + 40.0 * Math.sin(x / 3.0 * Math.PI)) * 2.0 / 3.0
+            r += (160.0 * Math.sin(x / 12.0 * Math.PI) + 320.0 * Math.sin(x * Math.PI / 30.0)) * 2.0 / 3.0
+            return r
+        }
+        fun tLng(x: Double, y: Double): Double {
+            var r = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x))
+            r += (20.0 * Math.sin(6.0 * x * Math.PI) + 20.0 * Math.sin(2.0 * x * Math.PI)) * 2.0 / 3.0
+            r += (20.0 * Math.sin(x * Math.PI) + 40.0 * Math.sin(x / 3.0 * Math.PI)) * 2.0 / 3.0
+            r += (150.0 * Math.sin(x / 12.0 * Math.PI) + 300.0 * Math.sin(x * Math.PI / 30.0)) * 2.0 / 3.0
+            return r
+        }
+        val a = 6378245.0
+        val ee = 0.00669342162296594323
+        val radLat = lat / 180.0 * Math.PI
+        val magic = 1 - ee * Math.sin(radLat) * Math.sin(radLat)
+        val sq = Math.sqrt(magic)
+        val dLat = tLat(lng - 105.0, lat - 35.0) * 180.0 / ((a * (1 - ee)) / (magic * sq) * Math.PI)
+        val dLng = tLng(lng - 105.0, lat - 35.0) * 180.0 / (a / sq * Math.cos(radLat) * Math.PI)
+        return (lat + dLat) to (lng + dLng)
+    }
+
+    /** ★ 3.26.202：GCJ-02 → WGS84 —— 对 [wgs2gcj] 做牛顿迭代反解（2 轮，残差 <0.1m）。
+     *  GMS 设备的 Geocoder 是 WGS84 口径，查地址前用本函数对齐口径。
+     *  不用「固定减 Δ」近似：Δ 随地点非线性变化，固定值误差可达上百米。 */
+    private fun gcj2wgs(lat: Double, lng: Double): Pair<Double, Double> {
+        if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) return lat to lng
+        var wLat = lat
+        var wLng = lng
+        repeat(2) {
+            val (cLat, cLng) = wgs2gcj(wLat, wLng)
+            wLat += lat - cLat
+            wLng += lng - cLng
+        }
+        return wLat to wLng
+    }
+
+    /** ★ 3.26.185：GCJ-02 → BD-09（百度在国测坐标上再叠一层偏移）。云端坐标已是 GCJ02，
+     *  本地转好 + 声明 bd09ll，不依赖百度各版本对 coord_type 的处理（实测版本差异可达 1.5km）。 */
+    private fun gcj2bd09(lat: Double, lng: Double): Pair<Double, Double> {
+        val x = lng
+        val y = lat
+        val z = Math.sqrt(x * x + y * y) + 0.00002 * Math.sin(y * Math.PI * 3000.0 / 180.0)
+        val t = Math.atan2(y, x) + 0.000003 * Math.cos(x * Math.PI * 3000.0 / 180.0)
+        return (z * Math.sin(t) + 0.006) to (z * Math.cos(t) + 0.0065)
+    }
+
+    /** 坐标拼进 URI 用：固定 6 位小数（避免 Double 默认长尾）。 */
+    private fun fmt6(v: Double): String = String.format(java.util.Locale.US, "%.6f", v)
 
     /** ★ 3.26.165：系统 Geocoder 逆地理。地址裁到「县/区/旗」起（对齐官方 App 显示口径）。 */
     private fun geoResolve(lat: Double, lng: Double): String = try {
@@ -2800,29 +2964,65 @@ class WebBridge(private val act: Activity, private val web: WebView) {
      * ★ 3.26.165（参照 BYD·云钥 GpsRuntime.openMap）：优先拉起**本机已装**的高德/百度地图 App
      * —— 导航/卫星/搜索全是真地图能力，不内嵌 SDK、不开网页。都没装返回 ok=false，
      * 前端回退 [openMap]（WebView 弹层高德官方页）。
-     * 坐标口径：云端 = WGS84（3.26.161 卫星瓦片实测定案）。
-     *  · 高德 `dev=0`：声明 WGS84，高德自行转 GCJ-02 显示；
-     *  · 百度 `coord_type=wgs84`：百度自行转 BD-09。
-     * （云钥认为云端是 GCJ02 却传 dev=0 自相矛盾；我们实测 WGS84 与 dev=0 语义正好吻合。）
+     * 坐标口径（★ 3.26.185 翻转）：云端 = **GCJ02**（用户坐车里实测 + 卫星瓦片复验定案），
+     * 转换全部收回本机，不把口径责任交给地图 App：
+     *  · 高德 `dev=0` 官方语义 = 坐标「已经国测加密（GCJ-02），不用再转」⇒ 与云端口径正好吻合，
+     *    **直传原始坐标**（3.26.178 的 wgs2gcj 前置是双重转换，偏 ~286m，已删）。
+     *  · 百度 `coord_type` 在部分版本被忽略或误判（实测偏 0.9~1.5km）⇒ 本地 gcj2bd09 + bd09ll 最稳。
      */
     @JavascriptInterface
     fun openMapApp(lat: Double, lng: Double, label: String?): String {
         val out = JSONObject()
         if (lat == 0.0 || lng == 0.0) return out.put("ok", false).put("error", "没有可用位置").toString()
         val title = android.net.Uri.encode((label ?: "").ifBlank { "车辆位置" })
-        val gaoUri =
-            android.net.Uri.parse("androidamap://viewMap?sourceApplication=qinlcar&poiname=$title&lat=$lat&lon=$lng&dev=0")
-        val baiUri =
-            android.net.Uri.parse("baidumap://map/marker?location=$lat,$lng&title=$title&content=$title&coord_type=wgs84&src=com.qinl.car.pub")
+        /* ★★★ 3.26.185 口径翻转：云端坐标 = **GCJ02**（用户坐车里实测 + 卫星瓦片复验，
+           详见 app.js COORD_WGS=false 注释）。12-08「WGS84 定案」判错——小区极大，
+           偏 286m 依然落楼群内，分辨率不足；今天人在车里，云端原始直画正落珠江大道车上，
+           wgs2gcj 后的点落东南 286m 空地 = 用户报的偏差。现在高德 dev=0 直传原始坐标。 */
+        val gaLat = lat
+        val gaLng = lng
+        /* ★★★ 3.26.184 根修（用户 2026-12-10「高德上显示的定位也不对，好像是反着来了」）：
+           **3.26.167 的 commit message 声称「viewMap→route」，实际 diff 只改了 WebView 外跳——
+           amapuri route 从未落地**（git show b064ac0 核实），openMapApp 一直是已弃用的
+           androidamap://viewMap。新版高德对 viewMap 的行为不可控：可能只打开地图主页
+           **显示用户自己的定位、不落车辆 pin** —— 用户看到「定位不对、反着来了」，
+           实际是看到的人的位置不是车的位置。云服务器真值（2026-12-10）核实云端坐标
+           没反（36.458,103.698 = 兰州）、wgs2gcj 公式正确（12-08 卫星瓦片定案），
+           病灶只在 URI。
+           现在：主路 amapuri://route（新版高德注册的 scheme，直接进导航路线规划，
+           起点=我的位置，终点=车辆，mode=car）；兜底 androidamap://route（老格式 route，
+           老版本高德）；再兜底 androidamap://viewMap（最老的查看 API）；全失败回退
+           前端 WebView 弹层。route 的坐标参数 dev=0（我们传的已是 GCJ02）。
+           ⚠ 经验教训：commit message 与实际 diff 必须核对（-S 搜索 + show diff），
+             「声称改了」不等于「改了」——这次就是被 message 骗了三天。 */
+        val gaoRoute = android.net.Uri.parse(
+            "amapuri://route?sourceApplication=qinlcar&dlat=${fmt6(gaLat)}&dlon=${fmt6(gaLng)}" +
+                "&dname=$title&dev=0&t=0"
+        )
+        val gaoRouteOld = android.net.Uri.parse(
+            "androidamap://route?sourceApplication=qinlcar&dlat=${fmt6(gaLat)}&dlon=${fmt6(gaLng)}" +
+                "&dname=$title&dev=0&t=0"
+        )
+        val gaoView = android.net.Uri.parse(
+            "androidamap://viewMap?sourceApplication=qinlcar&poiname=$title&lat=${fmt6(gaLat)}&lon=${fmt6(gaLng)}&dev=0"
+        )
+        val (bdLat, bdLng) = gcj2bd09(lat, lng)
+        val baiUri = android.net.Uri.parse(
+            "baidumap://map/direction?destination=${fmt6(bdLat)},${fmt6(bdLng)}" +
+                "&destination_name=$title&mode=driving&coord_type=bd09ll&src=com.qinl.car.pub"
+        )
         /* ★ 3.26.166：Android 11+ 包可见性（<queries> 已在 manifest 声明）。探测结果只当
            **优先级**不当硬门 —— 个别 ROM 的 queries 仍可能失效，而 startActivity 的 scheme
            解析由系统完成、不受可见性限制 ⇒ 探测不到的高德/百度也兜底各试一次。 */
         val seenG = pkgInstalled("com.autonavi.minimap")
         val seenB = pkgInstalled("com.baidu.BaiduMap")
+        /* 高德按「新版 route → 老版 route → viewMap」依次兜底（3.26.184，见上方注释）；
+           百度 direction 直接进驾车路线规划。探测结果只定先后，探测不到也全试一遍。 */
+        val gaoUris = listOf("gaode" to gaoRoute, "gaode" to gaoRouteOld, "gaode" to gaoView)
         val order = mutableListOf<Pair<String, android.net.Uri>>()
-        if (seenG) order.add("gaode" to gaoUri)
+        if (seenG) order.addAll(gaoUris)
         if (seenB) order.add("baidu" to baiUri)
-        if (!seenG) order.add("gaode" to gaoUri)
+        if (!seenG) order.addAll(gaoUris)
         if (!seenB) order.add("baidu" to baiUri)
         var lastErr = ""
         for ((app, uri) in order) {
@@ -3057,10 +3257,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
 
         /* ★ 3.26.77：首页「启动/上电」也是本 App 自己发的 —— 记下来，
-           CarStateGate 的「上电⇒车内」硬沿要排除它（人可能还在车外）。 */
-        if (action == "start") {
-            try { com.qinl.car.pub.CarActionRunner.noteSelfStart() } catch (swE: Throwable) { AppLog.swallow("web.bridge:3067", swE) }
-        }
+           CarStateGate 的「上电⇒车内」硬沿要排除它（人可能还在车外）。
+           ★ 15/18（审查报告）：入口打点已删 —— 被门控拦下的启动不该占 120s 排除窗，
+           打点挪到蓝牙/云端**真发出成功**的分支（见下方两处）。 */
 
         val tStart = System.currentTimeMillis()
         scope.launch {
@@ -3332,7 +3531,15 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                 //   只有一个指令字节、放不下温度 ⇒ 蓝牙开空调只能按车机上次设定，温度无效。
                 //   云端（扫码 WatchCloud / 账户 BydLocal）都能带 temp（OPENAIR airParams）⇒
                 //   ac_on 直接走云端让温度生效；ac_off（关空调）无参数诉求，保持蓝牙优先。
+                // ★★★ 3.26.183（用户定案「主页手动熄火也换成关空调」）：off **不走蓝牙优先**。
+                //   主页熄火以前在蓝牙 LIVE 时先发 0x09 真熄火码 —— 那是车机本地指令，
+                //   不经过 3.26.181 的「空调开着 REMOTEPOWER 被车端静默拒」修复；
+                //   而且蓝牙 0x09 与云端关空调两条链行为分裂（一条真下电、一条关空调自动下电）。
+                //   现在主页熄火**一律走云端**（CloudCmdQueue → CloudRoute → BydLocal）：
+                //   空调开 ⇒ 只发 CLOSEAIR 等车端自动下电；空调没开 ⇒ 照发 REMOTEPOWER
+                //   （怠速发电态判据盲兜底不变）。与其他熄火入口（卡片/联动补发）完全同路。
                 action != "ac_on" &&
+                action != "off" &&
                 !pwrUnsup &&
                 !pureCloudAll
             // ★★★ 3.15.3（2026-10-09，用户「Ab」）：**蓝牙失败的原因要带到云端兜底的文案里**。
@@ -3392,6 +3599,14 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                            按**认证状态**等：链路 LIVE 立刻发；认证判死（连续失败/车机拒绝）才放弃转云端。
                            不再是 6 秒一到就判"未发送"（亮屏/刚打开 App 时最容易撞上），也不是按秒数拍阶梯。
                            本方法在协程里跑，JS 侧是异步 onCmd 回推，不会卡界面。 */
+                        /* ★ 3.26.208（审查 12-2）：手动 start/off 发帧**前**存 engineOff 快照，
+                           成功落台账后接 [CarActionRunner.verifyManualPower] 的 3 秒复核
+                           （判据不另造，与 CarActionRunner 内部同一条）。
+                           原来这条手动路径没有任何复核 —— 车机没执行时台账一直停在「成功」，
+                           自学习也拿不到失败证据。 */
+                        val beforeOff = if (action == "start" || action == "off") {
+                            try { com.qinl.car.pub.CarStateGate.engineOffMemo() } catch (_: Throwable) { null }
+                        } else null
                         val ble = BydBleSignClient.getInstance(act).executeSignedCommand(mac, bleCode!!, awaitAuth = true)
                         val bleOk = ble.isSuccess && ble.getOrNull()?.isNotBlank() == true
                         val bleMsg0 = ble.getOrNull() ?: ble.exceptionOrNull()?.message ?: "未知"
@@ -3449,6 +3664,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         if (bleOk) {
                             // 3.20.32：启动/熄火蓝牙成功一次 ⇒ 清失败计数（并撤销「本车不支持」判定）
                             noteBlePowerLearn(action, true)
+                            // ★ 15/18（审查报告）：帧真发出才占「上电⇒车内」硬沿排除窗
+                            //   （原在 cmd 入口打点，被 gate 拦下的启动也占 120s 窗）。
+                            if (action == "start") {
+                                try { com.qinl.car.pub.CarActionRunner.noteSelfStart() } catch (swE: Throwable) { AppLog.swallow("web.bridge:3067", swE) }
+                            }
                             // ★ 2026-10-11：空调走蓝牙时如实注明参数限制（帧无参数位，温度/时长不入蓝牙）。
                             val okNote = if (action == "ac_on")
                                 "蓝牙直控完成（按车机上次设定开空调；温度/时长仅云端生效）"
@@ -3463,12 +3683,20 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                             // ★ 3.14.14（用户指令）：每次操作完都要通知 + 音效；
                             //   蓝牙成功就到此为止，绝不走云端（见 return@launch）。
                             ActionFeedback.report(act, action, true, "蓝牙直控", "")
+                            val okTs = System.currentTimeMillis()
                             CmdLogStore.add(act, CmdLogStore.Item(
-                                ts = System.currentTimeMillis(), action = action,
+                                ts = okTs, action = action,
                                 cn = ActionFeedback.cn(action), via = "蓝牙直控", ok = true,
                                 detail = ble.getOrNull() ?: "", costMs = System.currentTimeMillis() - tStart,
                                 trigger = "手动", rssi = logRssi(),
                                 phone = CmdLogStore.phoneState(act)))
+                            /* ★ 3.26.208（审查 12-2）：落台账后接 3 秒后台复核（仅 start/off）——
+                               车机没执行时改判「未生效」并喂自学习，判据在 CarActionRunner。 */
+                            if (action == "start" || action == "off") {
+                                try {
+                                    com.qinl.car.pub.CarActionRunner.verifyManualPower(act, action, okTs, beforeOff)
+                                } catch (swE: Throwable) { AppLog.swallow("web.bridge:3135", swE) }
+                            }
                             return@launch
                         }
                         // ★★★ 3.14.173（用户：把「未回执行结果」报红改成中性提示）：
@@ -3611,6 +3839,10 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     id: Int, ok: Boolean, note: String, detail: String, cancelled: Boolean, costMs: Long
                 ) {
                     val good = ok && !cancelled
+                    // ★ 15/18：云端真受理才占「上电⇒车内」硬沿排除窗
+                    if (good && action == "start") {
+                        try { com.qinl.car.pub.CarActionRunner.noteSelfStart() } catch (swE: Throwable) { AppLog.swallow("web.bridge:3067", swE) }
+                    }
                     // ★★★ 3.21.83（用户）：**空调开启成功后 30 分钟内不做媒体抑制**
                     //   （中途「解锁」或「车况车门开」提前取消，见 AcSuppressWindow / DoorStartWatcher 清点）。
                     if (good && action == "ac_on") {
@@ -4030,7 +4262,7 @@ class WebBridge(private val act: Activity, private val web: WebView) {
             //   · model = 车况 brief 缓存里的 model（= 车辆列表 modelName 的净化值，账户线）；
             //     brief 还没跑过就回落 CredentialManager("car_model")（扫码线落盘值）；再没有 → 空串。
             //   · year = 车型名里「XXXX款」提取的年份数字。云端**没有**独立年款字段（全库 grep 零命中），
-            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal.kt:673）；没有 → 空串。
+            //     这是唯一实证来源（实机样本「2023款秦PLUS DM-i」，BydLocal.kt）；没有 → 空串。
             //   ⚠ bleState 心跳每秒都推 —— model/year 按 lastBriefAt 缓存，别每秒重 parse 一遍 114 字段。
             put("brand", com.qinl.car.pub.byd.BrandOverride.brandCn(
                 com.qinl.car.pub.byd.BrandOverride.brandKey)
@@ -5151,7 +5383,9 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                     } catch (swE: Throwable) { AppLog.swallow("web.bridge:5156", swE) }
                 }
                 if (started) {
-                    try { Thread.sleep(holdMs) } catch (swE: Throwable) { AppLog.swallow("web.bridge:5159", swE) }
+                    /* ★ 3.26.189：sleep 到点后可能还在响（duration 估短），改等播完再 release。
+                       与自动控车两条路径共用 ActionFeedback.holdTillDone，口径不漂移。 */
+                    com.qinl.car.pub.ActionFeedback.holdTillDone(mp, holdMs)
                 }
                 com.qinl.car.pub.ActionFeedback.endCustomSound(mp)
                 try { mp?.release() } catch (swE: Throwable) { AppLog.swallow("web.bridge:5162", swE) }
@@ -5888,13 +6122,12 @@ class WebBridge(private val act: Activity, private val web: WebView) {
 
     /** 自动检查（启动后 / 回到前台）—— 内部 24 小时节流；不满足条件时**不会有任何回调** */
     fun autoCheckUpdate() {
-        // ★★★ 3.15.35（用户 2026-10-10）：没有云端凭据 → 不自动联网。自动更新检查 = 一次出网请求，跳过。
-        //   （设置页「检查更新」走 checkUpdateNow，是用户主动动作，不受此门控。）
-        // ★★★ 3.22.21：判据从 `BydLocal.isConfigured()`（账号专属）换成 `CloudRoute.ready()`。
-        //   旧写法的实际后果：扫码用户（当前唯一在用的通道）**永远收不到自动更新提示** ——
-        //   而更新检查打的是作者自己的 update.json，跟比亚迪账号一点关系都没有。
-        //   保留"有凭据才自动联网"的原意，只是把扫码会话也算作凭据。
-        if (!com.qinl.car.pub.cloud.CloudRoute.ready()) return
+        // ★★★ 3.15.35（用户 2026-10-10）：没有云端凭据 → 不自动联网 —— 该规则的真实边界是
+        //   **不联网拉比亚迪车况**（数据面，没凭据拉了也是空跑）。
+        // ★★★ 3.26.173（用户 2026-12-09 追问「和APP更新有什么关系」）：撤掉 CloudRoute.ready() 门控。
+        //   更新检查打的是作者自己的 update.json（一次小 JSON 请求，自带 24h 节流），
+        //   跟比亚迪账号零关系；3.22.21 只把"凭据"放宽到扫码会话是补丁不是修根 ——
+        //   会话过期用户照样永远收不到自动更新提示。数据面"没凭据不拉车况"由 CloudRoute 自身保证，与本处无关。
         com.qinl.car.pub.UpdateChecker.check(act, false) { res -> push("onUpdate", res.toString()) }
     }
 
@@ -6781,8 +7014,26 @@ class WebBridge(private val act: Activity, private val web: WebView) {
     private fun confArchive(force: Boolean = false) {
         val now = System.currentTimeMillis()
         val gap = now - localLastAt
-        if (!force && gap in 0 until LOCAL_MIN_GAP_MS) return
-        localLastAt = now
+        if (!force && gap in 0 until LOCAL_MIN_GAP_MS) {
+            // ★ 审查报告6-4（3.26.207）：10s 节流窗内被跳过时，原来的实现就把这次变更
+            //   静默丢了 —— 若之后再无调用，最后一次配置改动永远不落备份。
+            //   改成拖尾补写：把剩余窗口排一个延迟写，窗口到点补一份快照（幂等，写多份无害）。
+            val remain = LOCAL_MIN_GAP_MS - gap
+            try {
+                ui.postDelayed({
+                    try {
+                        confArchiveLocked()
+                    } catch (swE: Throwable) { AppLog.swallow("web.bridge:6801", swE) }
+                }, remain)
+            } catch (swE: Throwable) { AppLog.swallow("web.bridge:6802", swE) }
+            return
+        }
+        confArchiveLocked()
+    }
+
+    /** 真正落备份的部分（localLastAt 已过闸才进来；写入失败则把闸门回拨，下一发自动重试）。 */
+    private fun confArchiveLocked() {
+        localLastAt = System.currentTimeMillis()
         try {
             Thread({
                 try {
@@ -6790,7 +7041,11 @@ class WebBridge(private val act: Activity, private val web: WebView) {
                         act,
                         com.qinl.car.pub.cloud.ConfSnapshot.snapshotJson(act)
                     )
-                } catch (swE: Throwable) { AppLog.swallow("web.bridge:6798", swE) }
+                } catch (swE: Throwable) {
+                    AppLog.swallow("web.bridge:6798", swE)
+                    // 写挂了别把闸门占住：回拨 10s，让下一次 confArchive 能立刻进来重试
+                    localLastAt = System.currentTimeMillis() - LOCAL_MIN_GAP_MS
+                }
             }, "conf-file").start()
         } catch (swE: Throwable) { AppLog.swallow("web.bridge:6800", swE) }
     }

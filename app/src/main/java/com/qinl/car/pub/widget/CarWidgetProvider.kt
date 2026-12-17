@@ -1245,20 +1245,17 @@ open class CarWidgetProvider : AppWidgetProvider() {
             } catch (_: Throwable) {}
 
             /* ④.9 ★ 3.24.22 翼框水波水位（仅 8 键版有翼框，其他版式算出来也没人用）。
-               · 左翼 = 电量：**0% 也是合法值**（真跑空了），所以判据是 `in 0..100`，
-                 不能用 `> 0`（以前 dataCell 就是这么写的，0% 会显示 "--"，那是另一个 bug 的口径）；
-               · 右翼 = 车内温度：`-10℃ ~ 50℃` 映射 0~100%。车机的 `-999` 哨兵值必须挡掉，
-                 否则会画成"零下十度"，看着像真有数据。 */
-            val waveBatt = try {
-                val v = b?.optDouble("battery", -1.0) ?: -1.0
-                if (v >= 0.0 && v <= 100.0) v.toInt().coerceIn(0, 100) else -1
-            } catch (_: Throwable) { -1 }
-            val waveTemp = try {
-                val t = b?.optDouble("in_car_temp", -999.0) ?: -999.0
-                if (t > -50.0 && t < 80.0) {
-                    (((t + 10.0) / 60.0) * 100.0).toInt().coerceIn(0, 100)
-                } else -1
-            } catch (_: Throwable) { -1 }
+               ★★★ 3.26.177（用户 2026-12-10「油量数字4% 图形画一半——渲染不应该是真实的吗」）：
+                 旧版左翼**写死画电量**、右翼写死画车内温度 —— 用户把左翼格切成「油量」后
+                 （3.24.92 的自定义显示），数字显示油量 4%、水位还是电量的半箱，
+                 图形与数字脱节 = 编数据。
+                 修 = 水位跟随所在格配置的数据语义（格 0 = 左翼 / 格 3 = 右翼，见 [wavePctOf]）：
+                   · battery / fuel → 0~100 直用（0% 合法，真跑空了）；
+                   · in_car_temp → `-10~50℃` 映射 0~100%（-999 哨兵挡掉）；
+                   · 其余（续航/里程/能耗/冷却液…）→ **不画**：没有固定满刻度，
+                     硬画一个比例就是编数 —— 与「宁可看得出缺，也不编一个数」同一条纪律。 */
+            val waveL = wavePctOf(dataIds.getOrElse(0) { "" }, b)
+            val waveR = wavePctOf(dataIds.getOrElse(3) { "" }, b)
 
             return Snap(
                 title, timeTxt, timeColor, valColor, labelColor,
@@ -1270,8 +1267,8 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 tireSt, tireBad, tire4,
                 askArr,
                 labArr,
-                waveBatt,
-                waveTemp,
+                waveL,
+                waveR,
             )
         }
 
@@ -1351,6 +1348,35 @@ open class CarWidgetProvider : AppWidgetProvider() {
         } catch (_: Throwable) { false }
 
         /**
+         * ★★★ 3.26.177：翼框水波水位的数据源 —— **跟随所在格配置的数据 id**。
+         * 左翼 = 格 0、右翼 = 格 3（8key 布局翼框分别包着这两格）。
+         * 口径与 [dataCell] 同源同判（铁律：同一显示语义不许两把尺子）：
+         *   · battery / fuel：0~100 直用，0% 是合法值（真跑空了）；
+         *   · in_car_temp：`-10~50℃` 映射 0~100%，车机 -999 哨兵挡掉；
+         *   · 其余 id：返回 -1 不画 —— 续航/里程/能耗/冷却液都没有固定满刻度，
+         *     硬画一个比例就是编数。
+         */
+        private fun wavePctOf(id: String, b: JSONObject?): Int {
+            fun sane(k: String): Double = try {
+                if (b != null && b.has(k) && !b.isNull(k)) b.optDouble(k, Double.NaN)
+                else Double.NaN
+            } catch (_: Throwable) { Double.NaN }
+            return when (id) {
+                "battery", "fuel" -> {
+                    val v = sane(id)
+                    if (!v.isNaN() && v >= 0.0 && v <= 100.0) v.toInt().coerceIn(0, 100) else -1
+                }
+                "in_car_temp" -> {
+                    val t = sane("in_car_temp")
+                    if (!t.isNaN() && t > -50.0 && t < 80.0)
+                        (((t + 10.0) / 60.0) * 100.0).toInt().coerceIn(0, 100)
+                    else -1
+                }
+                else -> -1
+            }
+        }
+
+        /**
          * ★ 3.16.90：单个数据格取值（标签 to 数值字符串）。
          * 字段口径与 App 车辆页一致（last_brief）；无数据一律 "--"，不编数。
          */
@@ -1358,7 +1384,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
             fun num(k: String): Double = try { b?.optDouble(k, -1.0) ?: -1.0 } catch (_: Throwable) { -1.0 }
             return when (id) {
                 "battery" -> "电量" to
-                    (if (num("battery") > 0.0 && num("battery") <= 100.0) "${num("battery").toInt()}%" else "--")
+                    (if (num("battery") >= 0.0 && num("battery") <= 100.0) "${num("battery").toInt()}%" else "--")
                 "ev_range" -> "纯电续航" to (if (num("ev_range") > 0.0) "${num("ev_range").toInt()}" else "--")
                 "fuel_range" -> "燃油续航" to (if (num("fuel_range") > 0.0) "${num("fuel_range").toInt()}" else "--")
                 /* ★★★ 3.24.92：「桌面卡片自定义显示加入油量」。
@@ -2400,9 +2426,16 @@ open class CarWidgetProvider : AppWidgetProvider() {
          * slot < 0 = 升级前留下的旧 PendingIntent（没带槽位）⇒ 判不了"同一颗"，直接放行。
          */
         private fun handleCmdClick(ctx: Context, action: String, slot: Int) {
-            if (action.isEmpty()) return
+            if (action.isEmpty()) {
+                /* ★ 3.26.199（QL-20261211-009/010 核对）：卡片点击链路过去有 4 处静默丢弃
+                   （空 cmd / 白名单外 / 防误触首击 / 外层 catch）—— 用户「按了没反应」时
+                   诊断包里一条记录都没有，只能瞎猜断在哪。现在每个丢弃口都落一条日志。 */
+                try { com.qinl.car.pub.AppLog.add("[卡片] ⚠ 点击广播 cmd 为空（slot=$slot）→ 丢弃（旧版 PendingIntent 或 extras 丢失）") } catch (_: Throwable) {}
+                return
+            }
             val app = ctx.applicationContext ?: ctx
             val confirmOn = try { WidgetCfg.confirmCmd(app) } catch (_: Throwable) { false }
+            try { com.qinl.car.pub.AppLog.add("[卡片] 点击 action=$action slot=$slot 防误触=${if (confirmOn) "开" else "关"}") } catch (_: Throwable) {}
             if (confirmOn && slot >= 0) {
                 val hit = pendingSlotOf(action) == slot
                 clearPending()                    // 无论命中与否都先清：命中=执行，未命中=换颗重新等
@@ -2446,7 +2479,10 @@ open class CarWidgetProvider : AppWidgetProvider() {
                 }
                 return
             }
-            if (action !in CMD_WHITELIST) return
+            if (action !in CMD_WHITELIST) {
+                try { com.qinl.car.pub.AppLog.add("[卡片] ⚠ action=$action 不在卡片命令白名单 → 忽略") } catch (_: Throwable) {}
+                return
+            }
             val app = ctx.applicationContext
             busyCmd = action
             busyCmdAt = System.currentTimeMillis()
@@ -2672,8 +2708,13 @@ open class CarWidgetProvider : AppWidgetProvider() {
                         !p.getBoolean("widget_title_plate", false)).apply()
                     updateAll(context)
                 }
-                ACTION_CMD -> intent.getStringExtra(EXTRA_CMD)?.let {
-                    handleCmdClick(context, it, intent.getIntExtra(EXTRA_SLOT, -1))
+                ACTION_CMD -> {
+                    val cmd = intent.getStringExtra(EXTRA_CMD)
+                    if (cmd == null) {
+                        try { com.qinl.car.pub.AppLog.add("[卡片] ⚠ CMD 广播缺 cmd 参数 → 丢弃") } catch (_: Throwable) {}
+                    } else {
+                        handleCmdClick(context, cmd, intent.getIntExtra(EXTRA_SLOT, -1))
+                    }
                 }
                 /* ★★★ 3.24.35（用户「桌面卡片手机亮屏 5 秒一次刷新」）：系统亮/灭屏广播
                    （受保护广播，只有系统能发；exported=false 不受影响）。

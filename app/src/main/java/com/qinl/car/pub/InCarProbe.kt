@@ -1409,7 +1409,7 @@ object InCarProbe {
                    00:42:49 和 00:43:09 两次启动，仍然 **0 帧回调、0 条命中**。
                    ⇒ 问题不在过滤，在**扫描本身没被投递**。
                    同一个坑 [BleScanService] 在车钥匙广播上早就踩过并且解决了
-                   （见 `BleScanService.kt:3973` 那段注释）：BALANCED 占空比太低
+                   （见 `BleScanService.kt` 那段注释）：BALANCED 占空比太低
                    （扫 2 秒停 3 秒），小米 HyperOS 上再叠一层省电压制，
                    稀疏广播经常一个窗口都撞不上，表现就是"注册成功、零回调"。
                    车钥匙那边最后也是靠 LOW_LATENCY 解决的，信标参照同一结论。

@@ -148,7 +148,22 @@ object BydLocal {
         //   下一次刷新又要多撞一次 224 才能重新探明 —— 纯属自己给自己添堵。
         //   真正的「换账号」判定收窄到 WebBridge.saveConfig（用户名确实变了才清）。
         // ★ 2026-09-30：换账号/换车 → 车牌/车型缓存必须作废，否则会显示上一个账号的车牌。
-        vehPlate = ""; vehModel = ""; vehAt = 0L; vehOk = false
+        // ★ 3.26.191：能源类型锁定值同属车辆身份 —— 重新登录/换凭据即作废重取
+        //   （用户口径：第一次登录后默认不变，除非重新登录或扫码）。
+        vehPlate = ""; vehModel = ""; vehEnergyType = ""; vehAt = 0L; vehOk = false
+        try {
+            CredentialManager.remove("car_energy_type")
+            CredentialManager.remove("car_energy_vin")
+        } catch (swE: Throwable) { AppLog.swallow("cloud.local:clearSession", swE) }
+    }
+
+    /** 扫码换车时只作废能源类型锁定值（不清云会话——扫码不等于账户重登）。3.26.191 */
+    fun invalidateEnergyType() {
+        vehEnergyType = ""
+        try {
+            CredentialManager.remove("car_energy_type")
+            CredentialManager.remove("car_energy_vin")
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -474,16 +489,180 @@ object BydLocal {
      * @param powered   命中那一帧里的上电状态：true = 已上电（powerGear==3）/ false = 未上电 /
      *                  null = 没上报 —— 用于保住 3.20.22 的「已上电不补发 0x02」安全闸。
      * @param polls     实际读了几次报文（1..maxPolls），失败/未命中时也如实返回
+     * @param aborted   ★ 3.26.172：**通道失效导致提前中止**（不是"整窗读完没命中"）。
+     *                  扫码线 9002/9003、账户线取不到会话 / 端点不可用都归这里。
+     *                  调用方据此**不许把整条布防撤掉** —— 同一窗里还有蓝牙 0x23/0x3D 门沿在等。
+     *                  诊断 拉门-20261208-174835 的根因就是这个语义没区分开：
+     *                  17:44:22 布防 → 17:44:23 扫码会话 9003 → 判据 1 秒就"整窗结束"并撤防
+     *                  → 17:44:26 门真的开了，蓝牙门沿已经在 `armedAt == 0L` 上空转。
      */
-    data class DoorProbeResult(val open: Boolean, val powered: Boolean?, val polls: Int)
+    data class DoorProbeResult(
+        val open: Boolean,
+        val powered: Boolean?,
+        val polls: Int,
+        val aborted: Boolean = false,
+    )
 
-    /* ★ 用户 2026-10-26（诊断 diag-20261026-235333）：**这里的 `awaitDriverDoorOpen` 已整条删除**。
-       原因：它走的是账户域 `withSession`（要求填比亚迪账号 / 密码），而本 App 的产品前提就是
-       **不要账号、只有扫码会话**（3.16.32 定案）。现场六次全是
-       `云端判据异常：还没填比亚迪账号 / 密码`，同一分钟 `[WatchCloud] 车况 OK：106 字段` 却是通的。
-       云端判据已改到 `com.qinl.car.pub.cloud.WatchCloud.awaitDriverDoorOpen()`（watch 域 / 扫码线）。
-       ⚠ 不许再在账户线上加一条「拉门判据」——那是给一条永远走不通的路留入口。
-       `DoorProbeResult` 保留（扫码线共用同一个返回类型）。 */
+    /* ★ 用户 2026-10-26（诊断 diag-20261026-235333）：这里的 `awaitDriverDoorOpen` 曾在
+       3.20.26 整条删除 —— 当时的产品前提是「不要账号、只有扫码会话」（3.16.32 定案），
+       账户域恒报「还没填比亚迪账号 / 密码」。
+       ★★★ 3.26.172（用户 2026-12-08）：「云端优先走账户线路，登录账户了就用账户的云端，
+       不用手表端的；没登录账户再降级用扫码线」。账户登录自 3.26.131 起已是主线，
+       3.16.32 那条前提已翻转 ⇒ 账户线判据按下面的 [awaitDriverDoorOpenAccount] 重建，
+       通道由 `CloudRoute.awaitDriverDoorOpen()` 统一选（账户优先、扫码兜底）。 */
+
+    /** ★ 3.26.172：账户线拉门判据的新鲜度闸（秒）/ 首帧宽限轮数 —— 与扫码线同口径。 */
+    private const val ACCT_DOOR_STALE_SEC = 30L
+    private const val ACCT_DOOR_FIRST_GRACE_POLLS = 3
+
+    /**
+     * ★★★ 3.26.172：**账户线的「主驾驶门」探测**（登录账户后拉门上电的首选判据）。
+     *
+     * 与扫码线 [com.qinl.car.pub.cloud.WatchCloud.awaitDriverDoorOpen] 完全同语义，只是通道不同：
+     *   · 触发 `EP_REALTIME_REQUEST` 拿云端回的 `requestSerial`，再轮询 `EP_REALTIME_RESULT`；
+     *   · **每读到一份有效快照就换新串号重新触发**（同一串号永远是同一份快照，3.20.38 的老坑）；
+     *   · 只认「关(0) → 开(1)」的沿；本窗第一份就是 1 只在前 3 轮认（用户拉门比布防快）；
+     *   · `time` 换成数据龄，超过 30 秒的陈旧快照不采信。
+     *
+     * 走 [realtimeGate] 串行锁 —— 与 [brief] / [awaitState] 共用同一把，避免并发触发互相顶掉串号。
+     */
+    suspend fun awaitDriverDoorOpenAccount(
+        maxPolls: Int = 30,
+        intervalMs: Long = 1_000L,
+    ): DoorProbeResult = withSession { cfg, s ->
+        realtimeGate.withLock {
+            val v = vin()
+            if (v.isEmpty()) return@withLock DoorProbeResult(false, null, 0, aborted = true)
+
+            fun asMap(x: Any?): Map<String, Any?> =
+                if (x is Map<*, *>) x as Map<String, Any?> else emptyMap()
+
+            fun intOf(m: Map<String, Any?>, k: String): Int? {
+                val raw = m[k] ?: return null
+                return (raw as? Number)?.toInt() ?: raw.toString().trim().toIntOrNull()
+            }
+
+            var serial: String = BydCar.newSerial()
+            var needNewSerial = true
+            var poll = 0
+            var lastDoor: Int? = null
+            var stalePolls = 0
+            var freshPolls = 0
+            var reqOk = 0
+
+            while (poll < maxPolls) {
+                if (poll > 0) delay(intervalMs)
+                poll++
+
+                var frame: Map<String, Any?> = emptyMap()
+                if (needNewSerial) {
+                    val now0 = System.currentTimeMillis()
+                    frame = try {
+                        asMap(
+                            BydCloud.postTokenJson(
+                                http, cfg, s, BydCloud.EP_REALTIME_REQUEST,
+                                BydCar.buildRealtimeInner(cfg, v, serial, now0, BydCloud.randomHex()),
+                                now0, now0
+                            )
+                        )
+                    } catch (e: Throwable) {
+                        AppLog.add("[云·拉门] 第 $poll 次触发失败：${e.message?.take(70) ?: ""}")
+                        emptyMap<String, Any?>()
+                    }
+                    val back = frame["requestSerial"]?.toString()
+                    if (!back.isNullOrEmpty() && back != serial) serial = back
+                    needNewSerial = false
+                    if (frame.isNotEmpty()) reqOk++
+                }
+
+                // 触发响应本身可能就是一份真数据；不是就按同一个串号去查结果
+                var m = frame
+                if (m.isEmpty() || !BydCar.isReadyRaw(m)) {
+                    val t2 = System.currentTimeMillis()
+                    m = try {
+                        asMap(
+                            BydCloud.postTokenJson(
+                                http, cfg, s, BydCloud.EP_REALTIME_RESULT,
+                                BydCar.buildRealtimeInner(cfg, v, serial, t2, BydCloud.randomHex()),
+                                t2, t2
+                            )
+                        )
+                    } catch (e: Throwable) {
+                        AppLog.add("[云·拉门] 第 $poll 次取车况失败：${e.message?.take(70) ?: ""}")
+                        needNewSerial = true
+                        continue
+                    }
+                }
+                if (m.isEmpty() || !BydCar.isReadyRaw(m)) {
+                    // 云端已受理但车机还没推上来 —— 同一串号下一轮再看，不浪费触发
+                    continue
+                }
+
+                val t = (m["time"] as? Number)?.toLong()
+                    ?: m["time"]?.toString()?.trim()?.toLongOrNull() ?: 0L
+                if (t <= 0L) { needNewSerial = true; continue }
+                val ageSec = System.currentTimeMillis() / 1000 - t
+                val d = intOf(m, "leftFrontDoor")
+                val lk = intOf(m, "leftFrontDoorLock")
+                val pg = intOf(m, "powerGear")
+                val pw = pg?.let { it == 3 }
+                val otherOpen = listOf(
+                    intOf(m, "rightFrontDoor"),
+                    intOf(m, "leftRearDoor"),
+                    intOf(m, "rightRearDoor"),
+                ).count { it == 1 }
+
+                if (ageSec > ACCT_DOOR_STALE_SEC) {
+                    stalePolls++
+                    if (stalePolls == 1 || poll == maxPolls || poll % 10 == 0) {
+                        AppLog.add(
+                            "[云·拉门] 第 $poll/$maxPolls 次：读到 ${ageSec}s 前的陈旧快照" +
+                                "（门=$d 锁=$lk 上电=$pg）→ 不采信，重新触发"
+                        )
+                    }
+                    needNewSerial = true
+                    continue
+                }
+                freshPolls++
+
+                if (d == 1) {
+                    val isEdge = lastDoor == 0
+                    val firstGrace = lastDoor == null && poll <= ACCT_DOOR_FIRST_GRACE_POLLS
+                    if (isEdge || firstGrace) {
+                        AppLog.add(
+                            "[云·拉门] 第 $poll 次：leftFrontDoor 0→1（主驾驶门开）→ 命中" +
+                                (if (otherOpen > 0) "｜同帧另有 $otherOpen 扇门开着（多门齐开）" else "") +
+                                "｜上电=$pg 锁=$lk 数据龄=${ageSec}s 串号=${serial.take(8)}…"
+                        )
+                        return@withLock DoorProbeResult(true, pw, poll)
+                    }
+                    if (poll == 1 || poll % 10 == 0) {
+                        AppLog.add(
+                            "[云·拉门] 第 $poll 次：leftFrontDoor=1，但" +
+                                (if (lastDoor == null) "布防时门就已经开着" else "上一份是 $lastDoor，没有 0→1 的沿") +
+                                "→ 不认（只认本窗内「关→开」；上电=$pg 锁=$lk 其它门开=$otherOpen）"
+                        )
+                    }
+                    lastDoor = d
+                    needNewSerial = true
+                    continue
+                }
+                if (lastDoor != d && poll <= 5) {
+                    AppLog.add(
+                        "[云·拉门] 第 $poll 次：leftFrontDoor=$d 锁=$lk 上电=$pg 数据龄=${ageSec}s"
+                    )
+                }
+                lastDoor = d
+                needNewSerial = true   // 这份快照用过了，下一轮换新的
+            }
+
+            AppLog.add(
+                "[云·拉门] 整窗结束：$poll 次里采信 $freshPolls 次（陈旧 $stalePolls 次），" +
+                    "共触发 $reqOk 次串号"
+            )
+            DoorProbeResult(false, null, poll)
+        }
+    }
 
     /**
      * 目标状态是否已达成（字段 null = 未上报，不算达成）。
@@ -686,6 +865,9 @@ object BydLocal {
     //   → 车牌永远空。这里把它补回来，并带缓存（车牌不会变，别每次刷新都问一遍）。
     @Volatile private var vehPlate: String = ""
     @Volatile private var vehModel: String = ""
+    /** ★ 3.26.191：云端车辆列表自带能源类型 energyType（实测：秦L DM-i="2"），
+     *    0=纯电 / 1=燃油 / 2=混动。前端油量/油耗/布局全走这个字段，不再拿车型名猜。 */
+    @Volatile private var vehEnergyType: String = ""
     @Volatile private var vehAt: Long = 0L
     @Volatile private var vehOk: Boolean = false
     /** 上次「空调开/关」判定链，用于日志去重（3.20.87）。 */
@@ -694,6 +876,9 @@ object BydLocal {
     @Volatile private var hvacKeysLogged: Boolean = false
     /** ★ 3.26.144：能源字段留痕（QL-011 燃油车油量不显示）—— 只记相关键，值变了才打一条。 */
     @Volatile private var lastEnergyTag: String = ""
+    /** ★ 3.26.189：能源留痕的上次打印时刻 —— 加 10 分钟保底（与全量 dump 同款）：
+     *  PLATE_0046 12-11 诊断包证明「只变化才打」会在长日志窗里滚没，oilPercent 真值整包查不到。 */
+    @Volatile private var lastEnergyTagAt: Long = 0L
     /** ★ 3.22.11：座椅/方向盘原始值上一次的快照 —— 值变了才打日志，避免每轮刷屏。 */
     @Volatile private var lastSeatDump: String = ""
     private const val VEH_TTL_OK = 60 * 60_000L      // 成功：1 小时
@@ -777,9 +962,13 @@ object BydLocal {
             }
             return ""
         }
-        val pick = maps.firstOrNull { vinOf(it).equals(v, true) }
-            ?: maps.firstOrNull { vinOf(it).isNotEmpty() }
-            ?: return
+        // ★ 9-5（审查报告）：删「列表第一辆有 VIN 的车」兜底 —— 多车账号 VIN 匹配不上时，
+        //   原来会把第一辆车的车牌/车型/品牌/能源类型串到本机落盘（跨进程持久化）。
+        //   取不到就静默放弃（本函数契约本来就是「失败静默，不影响车况主链路」）。
+        val pick = maps.firstOrNull { vinOf(it).equals(v, true) } ?: run {
+            AppLog.add("[车辆信息] 车辆列表 ${maps.size} 条中无 VIN 匹配（本机 VIN 前6=${AppLog.maskId(v).take(6)}）→ 不落盘（防串车）")
+            return
+        }
         // 键名可能藏在这条记录的下一层（vehicleInfo 之类）—— 做一次有限深度的深搜
         fun deep(vararg keys: String): String {
             val stack = ArrayDeque<Any?>()
@@ -812,6 +1001,18 @@ object BydLocal {
         // ★ 3.14.171：云端对部分车会把生产型号代码塞进 modelName（`秦L (HA3HL HA3HK HA3HU)`），
         //   这里统一净化（见 cleanModelName），界面/日志/缓存一起干净。
         vehModel = cleanModelName(deep("modelName", "displayModelName", "vehicleName", "model", "model_name"))
+        // ★ 3.26.191（用户：「纯电混动燃油这三个车型拉云端肯定能拉到车型区分，你为什么要自己判断」）：
+        //   云端车辆记录自带 energyType —— 实测秦L DM-i（插混）= "2"（0=纯电/1=燃油/2=混动）。
+        //   前端油量/油耗/布局判定全部改走这个字段；这里取到就持久化 + 留痕。
+        vehEnergyType = deep("energyType", "energy_type", "powerType", "enPowerType").trim()
+        if (vehEnergyType.isNotEmpty()) try {
+            // ★ 3.26.191（用户定案）：第一次登录取到后就锁定为默认值，以后一直用它；
+            //   只有重新登录（clearSession）或扫码换车（saveKey 按 VIN 比对）才重取。
+            //   这里记录「锁定值属于哪台车」—— 扫码时据此判断是不是换车了。
+            CredentialManager.put("car_energy_type", vehEnergyType)
+            CredentialManager.put("car_energy_vin", deep("vin", "vehicleVin", "autoVin").trim())
+            AppLog.add("车辆能源类型=$vehEnergyType（0=纯电/1=燃油/2=混动）")
+        } catch (swE: Throwable) { AppLog.swallow("cloud.local:984", swE) }
         // ★ 3.15.41：品牌锚定到「当前车」——车辆记录自带品牌号 `vehicleBrand`
         //   （实机「唐 DM-i」该字段=1 佐证），用它校正 [BrandOverride]，
         //   修掉「多品牌账号仅凭 rel 表猜键 ⇒ 腾势车判成仰望」的误判。
@@ -1059,8 +1260,13 @@ object BydLocal {
                 "elecPercent", "evEndurance", "enduranceMileage",
                 "oilPercent", "oilEndurance", "hevMileage", "totalMileage"
             ).joinToString(" ") { k -> "$k=${r[k] ?: "缺失"}" }
-            if (tag != lastEnergyTag) {
+            /* ★ 3.26.189：变化才打 → 变化才打 + 10 分钟保底。
+               只变化才打时，轮次长期不变（比如油量恒 -1）⇒ 长日志窗里一行都看不到，
+               诊断包里「云端到底给没给油量」永远悬案（PLATE_0046 12-11 实证）。 */
+            if (tag != lastEnergyTag ||
+                System.currentTimeMillis() - lastEnergyTagAt >= FULL_DUMP_INTERVAL_MS) {
                 lastEnergyTag = tag
+                lastEnergyTagAt = System.currentTimeMillis()
                 AppLog.add("车况能源字段：$tag")
             }
         }
@@ -1199,7 +1405,11 @@ object BydLocal {
         out["charge_phase"] = chargePhase
         out["charge_gun"] = if (chargeStateRaw == null && rawInt("chargeGunConnectStatus") == null) null else gunConnected
         out["charge_state_raw"] = chargeStateRaw
-        val rateRaw = rawInt("rate")
+        // ★ 3.26.209（QL-20261212-007/008）：充电功率的真字段是 chargingPower（整数 kW，
+        //   云端实测 8 台车只有 0/1/2/3/17 —— 2.8 在云端就已经取整成 3，App 侧拿不到小数）。
+        //   旧读 rate：充电中恒为垃圾值（实测 -3/-999），通知要么不显示功率、要么显示错数。
+        //   chargingPower 缺字段的车回退 rate（充电中同样是垃圾值，被 >=0 闸挡住，行为同旧）。
+        val rateRaw = rawInt("chargingPower") ?: rawInt("rate")
         out["charge_rate"] = if (chargePhase == "charging" && rateRaw != null && rateRaw >= 0) rateRaw else null
         out["charge_tip"] = (r["smallUiSmartChargeTips"] as? String) ?: ""
         out["charge_left_min"] = leftMin
@@ -1431,6 +1641,8 @@ object BydLocal {
         //   取不到才退回本机手填值（老版本可能在设置页填过）。两者都没有就 null（界面显示"——"）。
         out["plate"] = vehPlate.ifBlank { CredentialManager.get("car_plate").trim() }.ifEmpty { null }
         out["model"] = cleanModelName(vehModel.ifBlank { CredentialManager.get("car_model").trim() }).ifEmpty { null }
+        // ★ 3.26.191：能源类型透传给前端（0=纯电/1=燃油/2=混动）—— 油量兜底/能耗视图/布局三链统一判据。
+        out["energyType"] = vehEnergyType.ifBlank { CredentialManager.get("car_energy_type").trim() }.ifEmpty { null }
         // ★ 本次取数时间（界面"刷新于 HH:MM:SS"靠它，每次刷新都不同）
         out["fetch_ts"] = System.currentTimeMillis()
         return out
@@ -1447,7 +1659,29 @@ object BydLocal {
      */
     suspend fun command(name: String, args: Map<String, String>): Map<String, Any?> =
         withSession { cfg, s ->
-            BydCar.sendCommand(
+            /* ★★★ 3.26.187（用户 2026-12-10 晚定案，一句原话：「把云端所有发送熄火的指令
+               换成关空调的指令，就这么简单的个事情」）：**off 一律发 CLOSEAIR（关空调），
+               任何分支都不再发 REMOTEPOWER**。
+               181 版还有个尾巴：空调判关 / 判不出时照发 REMOTEPOWER（兜底）——晚间 diag
+               证明这个兜底发出去车端也不执行（未锁+人在车内必拒），且用户根本不要兜底，
+               要的就是「熄火指令=关空调指令」一条道走到黑。
+               机制依据（3.15.112 扫码域同款定案）：比亚迪远程会话里关空调=结束会话=
+               车端自动下电。空调没开时发 CLOSEAIR 受理无害（幂等），车况复核会如实报。
+               返回 Map 带 `_off_mode = "closeair"`（CloudCmdQueue 透传给 CloudAckConfirm，
+               复核只认 air_on，不拿「发动机还开」误报熄火失败）。 */
+            if (name == "off") {
+                AppLog.add("控车 off → 发关空调（CLOSEAIR）；远程会话中关空调=车端自动下电，不再发下电指令")
+                val r = BydCar.sendCommand(
+                    http = http,
+                    config = cfg,
+                    session = s,
+                    vin = vin(),
+                    name = "ac_off",
+                    options = BydCar.CommandOptions(),
+                )
+                return@withSession LinkedHashMap(r).apply { put("_off_mode", "closeair") }
+            }
+            val r = BydCar.sendCommand(
                 http = http,
                 config = cfg,
                 session = s,
@@ -1482,10 +1716,13 @@ object BydLocal {
                                 rrHeat = a["rrHeat"]?.toIntOrNull(),
                                 rrVent = a["rrVent"]?.toIntOrNull(),
                                 swHeat = a["swHeat"]?.toIntOrNull(),
+                                /* ★ 3.26.204：remoteMode 按意图透传（开加热=1 / 其余=0，DriveLink 实证）。 */
+                                remoteMode = a["remoteMode"]?.toIntOrNull(),
                             )
                         },
                 ),
             )
+            return@withSession r
         }
 
     // ════════════════ ★★★ 3.24.36：智能充电 / 预约充电（账户域封装）══════════════════

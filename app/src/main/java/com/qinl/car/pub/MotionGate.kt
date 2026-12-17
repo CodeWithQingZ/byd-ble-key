@@ -105,6 +105,10 @@ object MotionGate {
         started = false
         stepOk = false
         triggerOk = false
+        // ★ 14-3（审查报告）：停表时把运动时刻一并清零 —— 否则重启后
+        //   stillForMs 读到停用期间的旧时刻，被误判「已静止 N 分钟」不建连。
+        //   0 = 「没收到过事件」⇒ lastMotionAgoMs()=-1 ⇒ 按注释口径退回正常行为。
+        lastMotionAt = 0L
         try { sm?.unregisterListener(stepListener) } catch (_: Throwable) {}
         try { sm?.cancelTriggerSensor(trigger, triggerSensor) } catch (_: Throwable) {}
         AppLog.add("[运动唤醒] ■ 已停止")

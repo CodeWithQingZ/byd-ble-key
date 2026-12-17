@@ -164,8 +164,8 @@ class BydBleSignClient private constructor(private val context: Context) {
         // ═══════════════════════════════════════════════════════════════
         // ★★★ 3.9.17 方向纠正 ★★★
         //   3.9.0 写的"上行 a5 5a / 下行 5a a5"是**完全反的**，这是几十版全部失败的根因。
-        //   由 btsnoop 的 ATT opcode 方向标志实证（btsnoop_hci_260918_213812 /
-        //   btsnoop_hci_260919_131348，零反例）：
+        //   由 链路日志 的 ATT opcode 方向标志实证（链路日志_hci_260918_213812 /
+        //   链路日志_hci_260919_131348，零反例）：
         //     手机→车机 (ATT Write,  handle 0x000d)：帧头 5a a5 或 5b b5
         //     车机→手机 (ATT Notify, handle 0x000f)：帧头 a5 5a
         //   so 各 createXxxFrame 的返回值就是「要整帧写出去的帧」，不需要任何重拼：
@@ -615,12 +615,27 @@ class BydBleSignClient private constructor(private val context: Context) {
                         } else {
                             desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                             writeDiag(">> 写 2902 描述符以使能 notify ...")
-                            gatt.writeDescriptor(desc)
+                            // ★ 审查报告8-2（3.26.207）：writeDescriptor=false = 没进协议栈队列，
+                            //   onDescriptorWrite **永远不会回** —— 原实现忽略返回值，握手要白等
+                            //   15s/45s 超时。入队失败就直接开握手（notify 没使能也能收认证应答帧的
+                            //   场景不存在，但白等 45s 更糟；真失败在握手超时处会如实报）。
+                            val queued = gatt.writeDescriptor(desc)
+                            if (!queued) {
+                                writeDiag("!! 2902 writeDescriptor 未入队（返回 false）—— 直接开始握手，不等回调")
+                                startAuth(gatt)
+                            }
                         }
                     }
 
                     override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                        writeDiag("<< 2902 描述符写入结果 status=$status —— 开始握手")
+                        // ★ 审查报告8-2（3.26.207）：status≠0 要**记真因**，但别 return ——
+                        //   部分 ROM 回 status≠0 而 notify 实际已生效（报告实测），硬失败=白等+文案甩锅。
+                        //   真没生效的情况由握手超时兜底报错。
+                        if (status != 0) {
+                            writeDiag("!! 2902 描述符写入 status=$status（部分 ROM 误报，notify 可能已生效）—— 照常开始握手")
+                        } else {
+                            writeDiag("<< 2902 描述符写入结果 status=0 —— 开始握手")
+                        }
                         startAuth(gatt)
                     }
 
@@ -994,12 +1009,22 @@ class BydBleSignClient private constructor(private val context: Context) {
                     } else {
                         desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                         writeDiag(">> 写 2902 描述符以使能 notify ...")
-                        g.writeDescriptor(desc)
+                        // ★ 审查报告8-2（3.26.207）：同上 —— 未入队(false)时回调永不回，直接握手不等
+                        val queued = g.writeDescriptor(desc)
+                        if (!queued) {
+                            writeDiag("   · 2902 writeDescriptor 未入队 —— 直接开始握手")
+                            startAuth(g)
+                        }
                     }
                 }
 
                 override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                    writeDiag("<< 2902 写入结果 status=$status —— 开始握手")
+                    // ★ 审查报告8-2（3.26.207）：同上 —— status≠0 记真因但照常握手（部分 ROM 误报）。
+                    if (status != 0) {
+                        writeDiag("   · 2902 写入 status=$status（部分 ROM 误报）—— 照常开始握手")
+                    } else {
+                        writeDiag("<< 2902 写入结果 status=0 —— 开始握手")
+                    }
                     startAuth(g)
                 }
 

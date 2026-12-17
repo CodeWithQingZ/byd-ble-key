@@ -143,7 +143,7 @@ object LegacyBleFrames {
      *
      *   背景（2026-10-07 真机复盘）：uid11 原先只认 [CredentialManager.BLE_WATCH_PHONE] 一个键，
      *   该键一旦为空（云端某次没给 `shared_bt_phone`、或换机/清数据后没再扫到），
-     *   就会**静默退化**成 superId 前 11 位 ⇒ 车机 code=40（离线解官方 golden 抓包实证）。
+     *   就会**静默退化**成 superId 前 11 位 ⇒ 车机 code=40（离线解官方 golden 采集实证）。
      *   而扫码时**正则抓到的号码候选**（[CredentialManager.BLE_WATCH_PHONE_CANDS]）里明明有正确号
      *   （实机：某用户手机号，:probe 命中过、主链路 code=1 过）。
      *   ⇒ 这里把「号码候选首选」接进主链路兜底，不让单键为空就废掉整条链路。
@@ -272,7 +272,7 @@ object LegacyBleFrames {
         //   扫码就把 identifier(superId) 落进 BLE_WATCH_USER_ID ⇒「只扫码、没手填账号」也能跑老钥匙，
         //   蓝牙解锁不再依赖登录账号（云端控车才需要登录，两条完全独立）。
         // ★★★ 2026-10-07：手机号来源优先级 = 扫码下发的 shared_bt_phone > 登录用户名。
-        //   本车离线实证（解官方 golden btsnoop + vc 闭环 + :probe checkIkeyValid 命中）：
+        //   本车离线实证（解官方 golden 链路日志 + vc 闭环 + :probe checkIkeyValid 命中）：
         //   车机认的 uid=某用户手机号，而 identifier(superId) 前 11 位 ≠ 该手机号
         //   ⇒ 认证 code=40。shared_bt_phone 才是官方 pickUid11 里那个「phone」。
         // ★ 3.14.162：改用 watchPhone() —— 手机号 → 号码候选 → 账号手机号，三级兜底。

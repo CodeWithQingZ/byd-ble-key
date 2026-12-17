@@ -54,8 +54,10 @@ object MainThreadWatchdog {
                        恢复后 posted 的任务当然"还没执行"，旧写法就记成
                        「主线程已连续阻塞 595000ms」，把一次系统冻结误报成 App 卡死。
                        判据：这一轮 sleep 实际睡了多久。睡超 3 个 tick 就说明**是整条线程被冻**，
-                       不是主线程卡 —— 这一轮直接跳过，不记日志也不刷新 lastOkAt
-                       （刷新了反而会把真实的下一轮卡顿算短）。 */
+                       不是主线程卡 —— 这一轮直接跳过、不记日志，并把 lastOkAt 推到 wokeAt：
+                       ★ 14-5（审查报告订正）：注释旧说「不刷新」是错的 —— 冻结期主线程一起冻，
+                       若不刷新，醒来 blockedMs 立即 ≥ LAG_MS，**必误报一次「主线程卡 N 分钟」**；
+                       刷新到 wokeAt 让 blockedMs 重新计，下一轮 answered 正常后照常走。 */
                     val wokeAt = SystemClock.elapsedRealtime()
                     val sleptMs = wokeAt - sentAt
                     if (sleptMs > TICK_MS * 3) {

@@ -221,16 +221,24 @@ object CabinCalib {
      * 其它值 = 未知，绝不猜。
      */
     fun mapLock(raw: Int): Boolean? {
-        if (raw < 0 || raw == 0xFF) return null
+        /* ★★★ 3.26.204（群友老钥匙车 0x32 实测文档 vc1186 移植）：0xFF 拦截从入口挪走。
+           旧版 `raw == 0xFF` 在最前面直接 return null ⇒ 标定向导把 unlocked 存成 0xFF
+           也永远认不出「已解锁」（假成功）。0xFF 必须先过标定分支 —— 标定值里认它；
+           没标定才落到默认 when 里当「不猜」。 */
+        if (raw < 0) return null
         if (lockReady()) {
             if (raw == lockLockedValue()) return true
             if (raw == lockUnlockedValue()) return false
             return null
         }
         return when (raw) {
+            /* ★ 群友老钥匙车实测：锁态=0x10 已锁 / 0xFF 已解锁（vc1186）。
+               旧默认只认 0x00/0x0F ⇒ 老钥匙车锁态永远「未知」——
+               这就是「老钥匙没有锁车蓝牙反馈」这个错误口径的根源。 */
+            0x10 -> true
             0x00 -> true
             0x0F -> false
-            else -> null
+            else -> null                     // 含 0xFF：未标定不猜（休眠占位/解锁都可能是它）
         }
     }
 

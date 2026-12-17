@@ -391,9 +391,39 @@ object ActionFeedback {
         }
     }
 
-    /** 自定义音播放池（daemon cached：并行播、线程复用；3.20.15 自查项，与 WebBridge.sndPlayExecutor 同策略）。 */
+    /**
+     * ★ 3.26.189（工单反馈「设定操作音效之后，经常还有半秒左右就停止播放」）：
+     *   以前三个播放点都是 `Thread.sleep(holdMs)` 到点无条件 release —— 而 holdMs 来自
+     *   [holdMsFor] 读的 `mp.duration`。**VBR / 无 Xing 头的 mp3 在 Android 上 duration
+     *   是按默认码率估的，普遍比真实播放短几百毫秒** ⇒ 到点 release 时声音还在播，
+     *   听感＝「还剩半秒左右被掐」，且每个动作都发生（用户原话「经常」）。
+     *   现在改成：先睡满 holdMs 下限（防 duration 读出 0 提前判完），到点后轮询
+     *   [MediaPlayer.isPlaying] —— 还在响就继续等，播完或到 [CUSTOM_SOUND_MAX_MS]
+     *   硬上限（10 秒截断口径不变）才回。
+     *   叠音掐断（[stopLive] 已 stop）isPlaying=false ⇒ 立即返回，不受影响；
+     *   release 后 isPlaying 抛 IllegalStateException，已 catch 当「播完」处理。
+     *   三个播放点（[playCustomForAction] / [playBuiltinRes] / WebBridge.playBtnSound）
+     *   共用本函数，口径不许漂移。
+     */
+    internal fun holdTillDone(mp: MediaPlayer?, holdMs: Long) {
+        if (mp == null) return
+        var waited = 0L
+        while (waited < CUSTOM_SOUND_MAX_MS) {
+            try { Thread.sleep(100L) } catch (_: Throwable) { return }
+            waited += 100L
+            if (waited >= holdMs) {
+                val playing = try { mp.isPlaying } catch (_: Throwable) { false }
+                if (!playing) return
+            }
+        }
+    }
+
+    /** 自定义音播放池（daemon 单线程：**串行**播；3.26.207 审查报告11-5 ——
+     *  cached 并发时「进场掐上一声」的槽位互掐非原子：两个任务同时 stopLive(旧槽) 再各自
+     *  MediaPlayer，前一声没被停到，铃声通道两声叠加/爆音。单线程池天然串行，槽位语义成立。
+     *  3.20.15 自查项，与 WebBridge.sndPlayExecutor 同 daemon 策略。） */
     private val customSndExecutor: java.util.concurrent.ExecutorService =
-        java.util.concurrent.Executors.newCachedThreadPool { r ->
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "auto-sound").apply { isDaemon = true }
         }
 
@@ -534,7 +564,8 @@ object ActionFeedback {
                 AppLog.add("[音效] $action 自定义音**播不出来**（${t.javaClass.simpleName}: ${t.message}）→ 回落官方音")
             }
             if (started) {
-                try { Thread.sleep(holdMs) } catch (_: Throwable) {}
+                /* ★ 3.26.189：sleep 到点后可能还在响（duration 估短），改等播完再 release。 */
+                holdTillDone(mp, holdMs)
             }
             if (liveCustom === mp) liveCustom = null
             try { mp?.release() } catch (_: Throwable) {}
@@ -604,7 +635,8 @@ object ActionFeedback {
                 AppLog.add("[音效] $action 内置音**播不出来**（$resName / ${t.javaClass.simpleName}: ${t.message}）")
             }
             if (started) {
-                try { Thread.sleep(holdMs) } catch (_: Throwable) {}
+                /* ★ 3.26.189：同 [holdTillDone]，内置音不再被估短的 duration 掐半截。 */
+                holdTillDone(mp, holdMs)
             }
             if (liveCustom === mp) liveCustom = null
             try { mp?.release() } catch (_: Throwable) {}

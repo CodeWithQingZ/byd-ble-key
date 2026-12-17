@@ -120,10 +120,21 @@ object CloudRoute {
         if (hasAccount() && !accountLost()) BydLocal.brief(force)
         else WatchCloud.brief(minTimeMs, pollMax)
 
-    /** 下发一条云端指令。两条线的 `command` 签名一致（name + args）。 */
-    suspend fun command(action: String, args: Map<String, String>): Map<String, Any?> =
-        if (hasAccount() && !accountLost()) BydLocal.command(action, args)
+    /**
+     * 下发一条云端指令。两条线的 `command` 签名一致（name + args）。
+     *
+     * ★★★ 3.26.175：返回值带 `_via`（实际走的通道 "account"/"watch"）。
+     *   `off` 两条线**能力不同**——账户域 REMOTEPOWER 是真下电，扫码域 CLOSEAIR 只关空调；
+     *   车况复核（CloudAckConfirm）必须按实际通道判语义，否则就会拿「空调关」
+     *   给「发动机还开着」的账户域熄火谎报成功（工单 QL-20261209 反馈实锤）。
+     *   仅 command 挂这个键；brief/awaitState 不需要（它们的语义两条线一致）。
+     */
+    suspend fun command(action: String, args: Map<String, String>): Map<String, Any?> {
+        val via = if (hasAccount() && !accountLost()) "account" else "watch"
+        val r = if (via == "account") BydLocal.command(action, args)
         else WatchCloud.command(action, args)
+        return LinkedHashMap(r).apply { put("_via", via) }
+    }
 
     /**
      * 等车况到达目标状态。
@@ -142,4 +153,33 @@ object CloudRoute {
     ): Boolean =
         if (hasAccount() && !accountLost()) BydLocal.awaitState(what, timeoutMs, intervalMs)
         else WatchCloud.awaitState(what, timeoutMs, intervalMs)
+
+    /**
+     * ★★★ 3.26.172（用户 2026-12-08）：**「拉门判据」（等主驾驶门开）也由本类选通道**。
+     *
+     * 定案原话：「云端优先走，账户线路呀。如果登录账户了，用账户的云端呀，不用手表端的。
+     *           如果说没有登录账户的话，那没办法降级用，手表端。」
+     *
+     * 改前：`DoorStartWatcher.armCloud` 硬绑 `WatchCloud.awaitDriverDoorOpen()`（扫码线）。
+     * 后果（诊断 拉门-20261208-174835 实锤）：账户线好端端的（界面「云端通道=可用（account）」），
+     * 扫码会话一过期就 `code=9003` ⇒ 拉门上电整条判据 1 秒自杀，而用户完全看不出哪里坏了。
+     *
+     * @param channel "account" / "watch" / "none"，只用于日志与"该不该布防"的判断
+     */
+    fun doorProbeChannel(): String = when {
+        hasAccount() && !accountLost() -> "account"
+        hasWatch() && !WatchCloud.isLoginLost() -> "watch"
+        else -> "none"
+    }
+
+    /** 等主驾驶门开。账户优先，没账户才降级扫码线（两条线返回同构结果）。 */
+    suspend fun awaitDriverDoorOpen(
+        maxPolls: Int = 30,
+        intervalMs: Long = 1_000L,
+    ): BydLocal.DoorProbeResult =
+        if (hasAccount() && !accountLost()) BydLocal.awaitDriverDoorOpenAccount(maxPolls, intervalMs)
+        else {
+            // 扫码线内部要 attach 过上下文才能读会话（幂等；账户线不需要）
+            WatchCloud.awaitDriverDoorOpen(maxPolls, intervalMs)
+        }
 }

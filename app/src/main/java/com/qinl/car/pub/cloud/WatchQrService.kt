@@ -552,6 +552,17 @@ object WatchQrService {
             dk, c.encryToken, c.signToken, keyNo,
             mac.ifEmpty { null }, vin.ifEmpty { null }, c.identifier, c.watchImei
         )
+        // ★ 3.26.191（用户口径：能源类型锁定值「除非重新登录或扫码」才重取）：
+        //   扫码确认的 VIN 与锁定值记录的 VIN 不一致 = 换车 → 作废旧锁定值，
+        //   下一次车辆列表刷新按新车重新锁定。同车重扫/首次扫码不动。
+        if (vin.isNotEmpty() && CredentialManager.get("car_energy_vin").trim().let { it.isNotEmpty() && it != vin }) {
+            try {
+                CredentialManager.remove("car_energy_type")
+                CredentialManager.remove("car_energy_vin")
+                com.qinl.car.pub.byd.BydLocal.invalidateEnergyType()
+                AppLog.add("[扫码] 检测到换车（扫码VIN=$vin ≠ 锁定VIN），能源类型锁定值已作废待重取")
+            } catch (swE: Throwable) { AppLog.swallow("watch.qr:saveKey", swE) }
+        }
         // ★★★ 3.26.134：学到车本身的钥匙类别（只升不降）——账户线/界面据此不再把 DK 车说成老钥匙。
         if (fam.isNotEmpty()) CredentialManager.learnCarFamily(fam)
         else if (dk.isNotEmpty()) CredentialManager.learnCarFamily("dk")
@@ -736,6 +747,10 @@ object WatchQrService {
         // ★ 3.15.113：车牌/车型（vehicleInfo 深挖，扫码线车况卡显示 + 日志目录键）
         p("plate", plateOf())
         p("model", modelOf())
+        // ★ 3.26.208（审查 10-4）：品牌号入会话 —— lastBasic 里 3.16.x 就带了 brand，
+        //   但这里一直没落盘 ⇒ 进程重启后 persistPlateModel 读 brand 恒空，
+        //   plate/model 都在又不触发重挖，BrandOverride 内存态就永远回不来。
+        p("brand", brandOf())
         try { o.put("time_base", c.timeBase) } catch (_: Throwable) {}
         return o.toString()
     }
@@ -752,6 +767,10 @@ object WatchQrService {
         .ifEmpty { sessionStr("plate") }
     private fun modelOf(): String = lastBasic.optString("model", "")
         .ifEmpty { sessionStr("model") }
+
+    /** ★ 3.26.208（审查 10-4）：品牌号取用（同三件套取用顺序，sessionJson 落盘用）。 */
+    private fun brandOf(): String = lastBasic.optString("brand", "")
+        .ifEmpty { sessionStr("brand") }
 
     /** OPENAIR 的 remoteMode 依据：vehicleBasic.airType（取不到返回空串 → 调用方按 0 处理）。 */
     private fun airTypeOf(): String {

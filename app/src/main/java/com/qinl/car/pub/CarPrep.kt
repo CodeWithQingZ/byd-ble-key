@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.qinl.car.pub.byd.BydLocal
+import com.qinl.car.pub.cloud.CloudRoute
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -466,7 +467,7 @@ object CarPrep {
            用户点了卡片，空调开了、座椅没开，界面上完全看不出来。现在失败必补一条台账+通知
            （同 id 覆盖上一条，不堆通知；失败音照 3.21.88 的口径该响就响）。 */
         /* ★★★ 3.24.54：同 [sendSeatAndWheel] —— 两条命令带同一份目标态。 */
-        val seatFail = sendSeatAndWheel(q, "备车：一键备车")
+        val seatFail = sendSeatAndWheel(ctx, q, "备车：一键备车", trigger = "手动·卡片")
         if (seatFail.isNotEmpty()) {
             notifyResult(ctx, "备车座椅未全部开启（手动·卡片）",
                 seatFail.joinToString(" · "), ok = false, trigger = "手动·卡片")
@@ -603,7 +604,9 @@ object CarPrep {
         val lateTxt = if (late > 5_000L) "（晚 ${late / 1000}s 补发）" else ""
         val what = "温度 ${q.temp.toInt()}℃ · ${if (q.cycle == 2) "内循环" else "外循环"} · ${q.minutes} 分钟"
 
-        markArmed(p.id, targetMs)
+        // ★ 11-1（审查报告）：markArmed 原来在**下发之前**登记 —— 下发失败后
+        //   doFire 的 1 分钟重试被 isArmed 挡掉，「补发」永不发生（QL-20261212-001
+        //   备车工单同源）。现在挪到 ac_on 下发成功后；失败留在台账外等重试。
 
         // ① 开空调 —— 与主界面「开空调」完全同一条链路
         /* ★★★ 3.21.96（用户 2026-11-10「手动一点问题都没有，但备车温度就是没有生效」）：
@@ -631,6 +634,7 @@ object CarPrep {
            ⇒ 预约到点开的空调从来没有起算过窗口，人上车时照样被「媒体抑制·解锁」拦住。
            这里补同一句，来源写「备车」便于对照日志。 */
         if (ok) {
+            markArmed(p.id, targetMs)
             /* ★ 3.26.70：同上，媒体抑制专用豁免窗已删。 */
         }
         notifyResult(
@@ -650,7 +654,7 @@ object CarPrep {
               现在拆成两条，各带自己的 chairType；**第二条要把主驾的档位原样带上**，
               否则默认值 3（关）会把刚开的主驾加热/通风又关掉。 */
         /* ★★★ 3.24.54：座椅 / 方向盘改成「同一份目标态、只换 chairType」，见 [sendSeatAndWheel]。 */
-        val seatFail = sendSeatAndWheel(q, "备车")
+        val seatFail = sendSeatAndWheel(ctx, q, "备车")
         if (seatFail.isNotEmpty()) {
             AppLog.add("备车：座椅/方向盘未全部下发 —— " + seatFail.joinToString(" · "))
         }
@@ -683,8 +687,26 @@ object CarPrep {
        现在先算出**唯一一份目标态** [base]，两条命令原样复用，只有 chairType 不同。
        谁先落地、谁后落地、云控重试几次，结果都收敛到同一处。
        ══════════════════════════════════════════════════════════════════════ */
-    private suspend fun sendSeatAndWheel(q: Params, tag: String): List<String> {
+    private suspend fun sendSeatAndWheel(
+        ctx: Context, q: Params, tag: String, trigger: String = "定时",
+    ): List<String> {
         val fail = mutableListOf<String>()
+        /* ★★★ 3.26.199（用户 2026-12-11「扫码授权用户点备车，你就直接给他提示」）：
+           扫码（watch）域**根本没有座椅/通风/方向盘加热这条指令** —— 手表 App dex 全量扫描
+           实锤 commandType 只有 7 个（LOCKDOOR/OPENDOOR/OPENAIR/CLOSEAIR/FINDCAR/
+           OPENTRUNK/CLOSETRUNK），VENTILATIONHEATING 不在其中；云端对未知指令照回
+           code=0，车端什么都不做 = 假成功（见 3.22.03 注释的反面教训）。
+           所以扫码用户只要带了座椅/方向盘意图（1..3，含「关」—— 发了也白发），
+           就**不下发**，直接弹提示指路账户登录。空调（OPENAIR）在扫码域是真的，照常发。 */
+        val wantsSeat = q.seatHeat in 1..3 || q.seatVent in 1..3 || q.swHeat in 1..3
+        if (wantsSeat && CloudRoute.label() == "watch") {
+            AppLog.add("$tag：扫码授权通道不支持座椅加热/座椅通风/方向盘加热" +
+                "（比亚迪 watch 域无此指令，发了也是假成功）→ 不下发，直接提示用户")
+            notifyResult(ctx, "座椅/方向盘未执行（扫码通道）",
+                "扫码授权不支持方向盘加热、座椅通风、座椅加热。如需使用，请在 App 内登录比亚迪账户。",
+                ok = false, trigger = trigger)
+            return fail   // 空列表：调用方不再重复报「未全部开启」，本条提示已足够明确
+        }
         /* ★ 3.26.147：直接透传命令尺 —— **0 不参与 / 3 才是关**。
            旧写法 `if (v == 1) 1 else 2` 把 3 折成 2（低），
            方向盘 `if (v > 0) "1"` 更是把「关」折成「开」。 */
@@ -699,17 +721,47 @@ object CarPrep {
             "copilotHeat" to "0", "copilotVent" to "0",
         )
 
-        /* ★ 3.26.147：`q.* > 0` 不能再用 —— 3（关）也 >0，必须发；0（不动）才不发。
-           三种意图分开：低/高=开、3=关、0=什么都不做。 */
+        /* ★★★ 3.26.204（QL-20261211-018/019 唐 DM-p 座椅不执行）：单意图命令照 DriveLink 实证包对齐。
+
+           背景：唐车主卡片备车「空调/座椅加热/方向盘三条全部已下发给云端」，019 视频=车端一个没动；
+           而同一信封（端点/PIN/asyncControl）上的 OPENAIR 空调在唐上真执行 —— 断点收窄到
+           VENTILATIONHEATING 的 controlParamsMap 本身。挖掘：官方 APK 静态路死（DEX 加密）、
+           pybyd 无此功能；DriveLink Pro（同一套云协议、实车在用）**全程零车型分支**，
+           座椅四动作 = VENTILATIONHEATING + 14 键整包，与我们三处差异：
+
+             ① **不带 chairType**（我们发 "1"/"5"；秦L=方向盘的 "5" 在 7 座唐上语义未知）
+             ② 非目标通道显式 **3=关**（我们发 0；协议口径 0=「该车无此功能」——
+                对通风/副驾加热全存在的唐，可能整包被判非法丢弃）
+             ③ remoteMode：**开加热=1，其余动作=0**（我们恒 1；B1/r.java 实证四动作映射）
+
+           所以单意图（只加热 或 只通风）走 DriveLink 实证包；双意图（加热+通风同时）
+           维持秦L 实证的双值包（heat/vent 同发 + chairType="1"）不动。 */
         if (q.seatHeat in 1..3 || q.seatVent in 1..3) {
             val lv = when (if (q.seatHeat in 1..3) q.seatHeat else q.seatVent) {
                 1 -> "高"; 2 -> "低"; 3 -> "关"; else -> "不动"
             }
             val nm = if (q.seatHeat in 1..3) "座椅加热" else "座椅通风"
-            val a = LinkedHashMap(base); a["chairType"] = "1"
+            /* 开加热=1，其余（关加热/开通风/关通风）=0 —— DriveLink B1/r.java 实证。 */
+            val rMode = if (q.seatHeat in 1..3 && q.seatHeat != 3) "1" else "0"
+            val a: LinkedHashMap<String, String> =
+                if (q.seatHeat in 1..3 && q.seatVent in 1..3) {
+                    /* 双意图：维持秦L 实证形状（remoteMode=1 + 双值 + chairType）。 */
+                    LinkedHashMap(base).apply { put("chairType", "1") }
+                } else {
+                    /* 单意图：DriveLink 实证包 —— 无 chairType、非目标通道显式 3、方向盘 0。 */
+                    linkedMapOf(
+                        "heat" to (if (q.seatHeat in 1..3) heat else "3"),
+                        "vent" to (if (q.seatVent in 1..3) vent else "3"),
+                        "copilotHeat" to "3", "copilotVent" to "3",
+                        "swHeat" to "0", "remoteMode" to rMode,
+                    )
+                }
             val r = viaQueue("seat_climate", a)
             if (!r.first) fail.add("$nm 失败（${r.second.ifBlank { "未知" }}）")
-            AppLog.add("$tag：$nm$lv 下发（heat=$heat vent=$vent）→ " +
+            AppLog.add("$tag：$nm$lv 下发（${
+                if (q.seatHeat in 1..3 && q.seatVent in 1..3) "双值包 heat=$heat vent=$vent"
+                else "DriveLink包 heat=${a["heat"]} vent=${a["vent"]} rMode=$rMode 无chairType"
+            }）→ " +
                 if (r.first) "成功（${r.second.ifBlank { "已下发" }}）"
                 else "失败：${r.second.ifBlank { "未知" }}")
         }
@@ -956,7 +1008,11 @@ object CarPrep {
                 }
             }
         } catch (_: Throwable) {}
-        if (cloud) keepCloud.add(planId) else keepCloud.remove(planId)
+        // ★ 条9（审查报告）：删掉 `else keepCloud.remove(planId)` —— 原来每次到点执行
+        //   （cloud=false）重写台账时，都会把历史「真下过云端单」的 c=1 洗掉，
+        //   之后删计划误判「没下过云端单」→ 不补发云端取消 → 车上旧预约仍在。
+        //   该集合只允许 cloud=true 追加；删除走 clearArmed 清表的自然路径。
+        if (cloud) keepCloud.add(planId)
 
         // 只留未来 2 天内的，别无限长（云端最长 24 小时，留 2 天足够覆盖时区误差）
         val cutoff = System.currentTimeMillis() / 1000 - 2 * 24 * 3600
@@ -1009,10 +1065,14 @@ object CarPrep {
                         "bookingMode" to "3",
                         "bookingTime" to t.toString(),
                     )
-                    val r = if (hasAccount) BydLocal.command("booking_air", args)
-                            else com.qinl.car.pub.cloud.WatchCloud.command("booking_air", args)
+                    /* ★ 3.26.208（审查 11-3）：取消统一走 [CloudRoute.command]，删掉自造选线。
+                       旧代码 `if (hasAccount) BydLocal else WatchCloud` 只看 isConfigured，
+                       不看账号失效判定 —— 账号线已被 markAccountLost 判死时仍硬走账户域，
+                       取消必失败且只写一行日志；全局路由的口径是
+                       「账户在且未判失效 → account，否则 watch」，错误分类/回落一并沿用。 */
+                    val r = com.qinl.car.pub.cloud.CloudRoute.command("booking_air", args)
                     val ok = r["ok"] == true
-                    AppLog.add("备车：已向云端发取消（预约 ${fmtMs(t * 1000)}）→ " +
+                    AppLog.add("备车：已向云端发取消（预约 ${fmtMs(t * 1000)}，via ${r["_via"]}）→ " +
                         if (ok) "云端已受理" else "云端返回：${r["detail"] ?: r}")
                 } catch (th: Throwable) {
                     AppLog.add("备车：云端取消未发出（${th.javaClass.simpleName}：${th.message ?: ""}）→ 仅记日志")

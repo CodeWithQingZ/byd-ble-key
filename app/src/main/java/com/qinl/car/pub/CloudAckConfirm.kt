@@ -93,7 +93,8 @@ object CloudAckConfirm {
      *   · `lock` / `unlock` → `locked`
      *   · `ac_on` / `ac_off` → `air_on`
      *   · `windows`（关窗） / `air_vent`（透气开窗） → `windows_open_n` + `windows_known`
-     *   · `off` → `engine_on` 或 `air_on`（两条线语义不同，见 [reached] 里说明）
+     *   · `off` → 按实际通道判（3.26.175 起）：account 只认 `engine_on`（真熄火）、
+     *     watch 只认 `air_on`（CLOSEAIR 只关空调），见 [reached] 里说明
      *
      * **故意不收**：`find` / `flash` / `trunk_open` / `trunk_close` / `start` / `booking_air`
      *   —— 车况里没有对应字段（闪灯鸣笛是一次性动作、后备箱在 brief 里口径未实证、
@@ -106,13 +107,22 @@ object CloudAckConfirm {
 
     fun supports(action: String): Boolean = wanted(action) != null
 
-    /** 期待里给用户看的说法（写进台账 detail）。 */
-    private fun wantText(action: String): String = when (action) {
+    /** 期待里给用户看的说法（写进台账 detail）。via = 实际走的通道（见 [CloudRoute.command] 的 `_via`）；
+     *  offMode = off 在账户域内的实际指令型（见 [schedule]）。 */
+    private fun wantText(action: String, via: String, offMode: String = ""): String = when (action) {
         "lock" -> "已锁车"
         "unlock" -> "已解锁"
         "ac_on" -> "空调已开"
         "ac_off" -> "空调已关"
-        "off" -> "已熄火/已关空调"
+        // ★★★ 3.26.175：off 两条线能力不同，说法必须跟实际通道走——
+        //   账户域 REMOTEPOWER = 真熄火；扫码域 CLOSEAIR 只关空调不动发动机，
+        //   以前统一写「已熄火/已关空调」，扫码域用户按「熄火」看到「已熄火」就是谎报。
+        // ★★★ 3.26.181：账户域空调开着时也只发 CLOSEAIR（车端自动下电），文案如实注明。
+        "off" -> when {
+            via == "watch" -> "已关空调（该通道不熄火）"
+            offMode == "closeair" -> "空调已关（车端将自动熄火）"
+            else -> "已熄火"
+        }
         "windows" -> "车窗已关"
         "air_vent" -> "车窗已开"
         else -> "已执行"
@@ -124,7 +134,7 @@ object CloudAckConfirm {
      * @return true = 达成；false = **有判据**且未达成；null = **没判据**（字段没上报 / 空壳），
      *         调用方遇到 null 必须**保留原结论**，不许当失败。
      */
-    private fun reached(action: String, b: Map<String, Any?>): Boolean? {
+    private fun reached(action: String, b: Map<String, Any?>, via: String, offMode: String = ""): Boolean? {
         // ★ 空壳车况（REQUEST 的占位报文：onlineStatus=-1 / 全零）一律不算判据。
         //   不挡住的话会把"还没上报"读成"没锁上"，直接误报一堆未确认。
         if (b["stale"] == true) return null
@@ -136,14 +146,32 @@ object CloudAckConfirm {
             "unlock" -> locked?.let { !it }
             "ac_on" -> airOn?.let { it }
             "ac_off" -> airOn?.let { !it }
-            // ★ `off` 两条线语义不同：账户域是**真熄火**（engine_on=false），
-            //   watch 域（3.15.114 起）映射到 CLOSEAIR，**只关空调不动发动机**。
-            //   所以任一满足即算达成 —— 宽判，宁可少报"未达成"，也不误报。
-            "off" -> when {
-                engineOn == false -> true
-                airOn == false -> true
-                engineOn != null || airOn != null -> false
-                else -> null
+            /* ★★★ 3.26.175（工单 QL-20261209 反馈实锤：车况核实「空调关、发动机开」
+               却判「已确认：已熄火/已关空调 成功」）：旧宽判「任一满足」是谎报根源——
+               账户域熄火（REMOTEPOWER 真下电）复核到「发动机开」时，只要空调恰好关着
+               就被 airOn==false 判成成功，用户第二天发现发动机还开着。
+               旧注释说「宁可少报未达成，也不误报」，方向对，但写反了：
+               airOn==false 恰恰**制造了**误报成功，而不是避免。
+               现在按实际通道（`_via`，见 [CloudRoute.command]）判：
+                 · account（真下电）：只认 engine_on。engine_on 缺失时空调关**不能**证明
+                   发动机停了（无法区分「本来就关」和「随下电关的」）→ 没判据，保留原结论。
+                 · watch（CLOSEAIR 只关空调）：只认 air_on——这条线的能力边界就是关空调，
+                   发动机开是预期行为，文案如实注明。
+               ★★★ 3.26.188：账户域 off **一律只发 CLOSEAIR**（车端自动下电，不发下电指令）
+               → 判据同 watch：只认 air_on。下电有几十秒延迟，
+               拿 engine_on 判必然误报「熄火未生效」骗用户重发。 */
+            "off" -> if (via == "watch" || offMode == "closeair") {
+                when {
+                    airOn == false -> true
+                    airOn == true -> false
+                    else -> null
+                }
+            } else {
+                when {
+                    engineOn == false -> true
+                    engineOn == true -> false
+                    else -> null
+                }
             }
             "windows", "air_vent" -> {
                 // ★ 必须"车机真上报过至少一扇窗"才算有判据（同 BydLocal.stateReached 的口径）：
@@ -188,15 +216,19 @@ object CloudAckConfirm {
      * @param fromTs  台账记录的时间戳下限 —— 传 CloudCmdQueue 里 **onDone 回调之前**那一瞬的
      *                `System.currentTimeMillis()`；台账是调用方在 onDone 里紧接着写的，
      *                所以 `[fromTs-50, fromTs+3000]` 一定罩得住那一条。
+     * @param offMode ★★★ 3.26.181：off 在账户域内部的实际指令型（"closeair"=只发了关空调 /
+     *                "poweroff"=发了 REMOTEPOWER 真下电，见 BydLocal.command 的 `_off_mode`）。
+     *                判据跟实际指令走：closeair 只认空调关（车端自动下电有延迟，拿发动机
+     *                判会误报未熄火）；poweroff 只认发动机。
      */
-    fun schedule(action: String, fromTs: Long) {
+    fun schedule(action: String, fromTs: Long, via: String = "", offMode: String = "") {
         val what = wanted(action) ?: return
         val ctx = appCtx ?: return
         scope.launch {
             delay(FIRST_DELAY_MS)
             gate.withLock {
                 try {
-                    confirm(action, what, ctx, fromTs)
+                    confirm(action, what, ctx, fromTs, via, offMode)
                 } catch (t: Throwable) {
                     AppLog.add("[$TAG] $action 确认异常：" + (t.message ?: t.javaClass.simpleName))
                 }
@@ -204,7 +236,7 @@ object CloudAckConfirm {
         }
     }
 
-    private suspend fun confirm(action: String, what: String, ctx: Context, fromTs: Long) {
+    private suspend fun confirm(action: String, what: String, ctx: Context, fromTs: Long, via: String, offMode: String) {
         val b = briefReusing(fromTs)
         if (b == null || b.isEmpty()) {
             AppLog.add("[$TAG] $action → 拉不到车况，台账保留原结论（不猜）")
@@ -214,26 +246,36 @@ object CloudAckConfirm {
         //   既然为了确认已经把车况拉上来了，就**顺手把界面/门控/锁屏卡一起刷掉** ——
         //   否则同一次操作里，台账说"已确认"，主界面上那颗按钮还停在旧状态。
         applyBriefEverywhere(b)
-        val ok = reached(what, b)
+        val ok = reached(what, b, via, offMode)
         if (ok == null) {
-            AppLog.add("[$TAG] $action → 车况没带判定字段（$what），保留原结论：" + actualText(b))
+            AppLog.add("[$TAG] $action → 车况没带判定字段（$what/$via），保留原结论：" + actualText(b))
             return
         }
         val act = actualText(b)
         val hit = if (ok) {
             CmdLogStore.reviseRecent(
                 ctx, action, fromTs - 50, fromTs + 3_000,
-                true, viaConfirmed(action),
-                "已确认：${wantText(action)}（车况核实：$act）",
+                true, viaConfirmed(action, via, offMode),
+                "已确认：${wantText(action, via, offMode)}（车况核实：$act）",
                 uncertain = false,
             )
         } else {
             // ★ 有判据但没达成：如实记「未确认」（黄色），**不写失败** ——
             //   云端确实受理了，只是车况还没变（可能车端延迟 / 指令被车机拒了）。
+            //   ★★★ 3.26.175：账户域熄火复核到「发动机开」必须一句话说破——
+            //     这是用户实测踩过的谎报现场（车况「发动机开」却标成功），
+            //     不能套泛泛的「车况未见变化」让用户自己对照括号里的字。
+            //   ★ 3.26.181：closeair 型不发下电指令（等车端自动熄），发动机开是预期，
+            //     不套「熄火未生效」的话术，只报空调没关。
+            val unmetText = if (action == "off" && via != "watch" && offMode != "closeair" && b["engine_on"] == true) {
+                "发动机仍在运行（实测：$act）—— 熄火未生效，可重发熄火，或到车边用蓝牙/钥匙关"
+            } else {
+                "车况未见变化（实测：$act）—— 指令已下发，可稍后看车辆状态再决定是否重发"
+            }
             CmdLogStore.reviseRecent(
                 ctx, action, fromTs - 50, fromTs + 3_000,
-                false, viaUnmet(action),
-                "车况未见变化（实测：$act）—— 指令已下发，可稍后看车辆状态再决定是否重发",
+                false, viaUnmet(action, via, offMode),
+                unmetText,
                 uncertain = true,
             )
         }
@@ -244,16 +286,20 @@ object CloudAckConfirm {
         )
     }
 
-    private fun viaConfirmed(action: String): String = when (action) {
+    private fun viaConfirmed(action: String, via: String, offMode: String = ""): String = when (action) {
         "lock" -> "云端·已确认锁车"
         "unlock" -> "云端·已确认解锁"
         "windows" -> "云端·已确认关窗"
         "air_vent" -> "云端·已确认开窗"
-        "ac_on", "ac_off", "off" -> "云端·已确认空调"
+        // ★ 3.26.175：off 按通道拆名——「熄火」和「关空调」是两件事，不许再共用一个标签
+        // ★ 3.26.181：账户域 closeair 型同拆（实际只发了关空调）
+        "off" -> if (via == "watch" || offMode == "closeair") "云端·已确认关空调" else "云端·已确认熄火"
+        "ac_on", "ac_off" -> "云端·已确认空调"
         else -> "云端·已确认"
     }
 
-    private fun viaUnmet(action: String): String = viaConfirmed(action).replace("已确认", "未达成")
+    private fun viaUnmet(action: String, via: String, offMode: String = ""): String =
+        viaConfirmed(action, via, offMode).replace("已确认", "未达成")
 
     /**
      * ★★★ 3.20.12：把这份车况**用到所有会显示它的地方**。
@@ -312,16 +358,25 @@ object CloudAckConfirm {
     /**
      * 拿一份车况：能复用就复用，不能就现拉。
      *
-     * 复用条件 = **那份车况是本次指令之后才拉到的**（`lastBriefAt > fromTs`）。
-     * 这一条同时解决了两个问题：
-     *   · 连发多条指令时不必每条都拉一次（防 limit / code=2）；
-     *   · 绝不会拿"指令发出前"的旧读数来判"没执行"。
+     * ★ 3.26.208（审查 13-4）：复用条件改为「**车机快照时刻**晚于本次指令」（`snapMsOf > fromTs`）。
+     *   原来只看拉取时刻 `lastBriefAt > fromTs` —— 拉取晚于指令 ≠ 读数晚于指令：
+     *   车把数据推上云要 3~6 秒，快照里的状态可能仍是**动作前**的。
+     *   现场：连发两条指令，第二条的确认会复用第一条拉的那份动作前快照，
+     *   把「已达成」判成「未达成」（或反向误判）。
+     *   没带 ts/time 的老线路拿不到快照时刻，退回拉取时刻弱复用（口径同旧版，不比旧版更严）。
      */
     private suspend fun briefReusing(fromTs: Long): Map<String, Any?>? {
         val cached = lastBrief
-        if (cached != null && lastBriefAt > fromTs) {
-            AppLog.add("[$TAG] 复用 ${(System.currentTimeMillis() - lastBriefAt) / 1000}s 前的车况（本次指令之后拉的）")
-            return cached
+        if (cached != null) {
+            val snapMs = snapMsOf(cached)
+            val reusable = if (snapMs > 0L) snapMs > fromTs else lastBriefAt > fromTs
+            if (reusable) {
+                AppLog.add("[$TAG] 复用 ${(System.currentTimeMillis() - lastBriefAt) / 1000}s 前的车况（快照时刻晚于本次指令）")
+                return cached
+            }
+            AppLog.add("[$TAG] 缓存车况快照早于本次指令（快照 ${
+                if (snapMs > 0L) "${(System.currentTimeMillis() - snapMs) / 1000}s 前" else "无时刻·拉取偏旧"
+            }）→ 现拉新读数")
         }
         val fresh = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
             try {
@@ -349,19 +404,29 @@ object CloudAckConfirm {
     }
 
     /**
+     * 车况快照里的**车机上报时刻**（毫秒）。没带 ts/time 的老线路返回 0。
+     * ★ 3.26.208（审查 13-4）：从 [staleIfLagging] 提出来共用 —— 复用闸也要看它，
+     *   单位自动识别秒/毫秒，口径与 [com.qinl.car.pub.CarStateGate.record] 一致。
+     */
+    private fun snapMsOf(b: Map<String, Any?>): Long {
+        val raw = when {
+            b["ts"] is Number -> (b["ts"] as Number).toLong()
+            b["time"] is Number -> (b["time"] as Number).toLong()
+            else -> 0L
+        }
+        if (raw <= 0L) return 0L
+        return if (raw < 100_000_000_000L) raw * 1000L else raw
+    }
+
+    /**
      * 车况快照里的车机时间比现在早太多 ⇒ 这是缓存，不能做判据。
      * 条件与 [com.qinl.car.pub.CarStateGate.record] 一致：读 `ts` / `time`，单位自动识别秒/毫秒。
      * 没带时间戳的老线路保持原样（不标）。
      */
     private fun staleIfLagging(b: Map<String, Any?>): Map<String, Any?> {
         if (b["stale"] == true) return b
-        val raw = when {
-            b["ts"] is Number -> (b["ts"] as Number).toLong()
-            b["time"] is Number -> (b["time"] as Number).toLong()
-            else -> 0L
-        }
-        if (raw <= 0L) return b
-        val snapMs = if (raw < 100_000_000_000L) raw * 1000L else raw
+        val snapMs = snapMsOf(b)
+        if (snapMs <= 0L) return b
         val lag = System.currentTimeMillis() - snapMs
         val maxLag = try {
             AdvancedConfig.long("carstate.cloudStaleMs")

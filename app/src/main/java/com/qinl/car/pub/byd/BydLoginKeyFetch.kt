@@ -677,8 +677,13 @@ internal object BydLoginKeyFetch {
         }
 
         val masked = maskPhone(CredentialManager.get(CredentialManager.BYD_USERNAME).trim())
+        /* ★ 3.26.208（审查 9-4）：只有「真拿到 / 沿用车主号」才配 ✓。
+           原来无条件 "✓ 蓝牙直连已就绪"，挖号失败且本机无车主号时只在中间夹一句
+           「钥匙暂不就绪」—— autoPrepareThrottled 见 ✓ 就占 10 分钟节流，
+           钥匙没就绪却停止重试，网络恢复也不动（与 3.15.45「成功才占节流」相反）。 */
+        val keyReady = carOwnerPhone.isNotEmpty()
         val t = buildString {
-            append("✓ 蓝牙直连已就绪（本机凭据 · 未扫码）\n")
+            append((if (keyReady) "✓ 蓝牙直连已就绪" else "✗ 蓝牙直连未就绪") + "（本机凭据 · 未扫码）\n")
             append("  uid11 来源：")
             when (probe) {
                 is OwnerPhoneProbe.Got -> {
@@ -690,7 +695,7 @@ internal object BydLoginKeyFetch {
                 is OwnerPhoneProbe.Primary -> append("主账户 → 账户手机号即车主号 $masked")
                 is OwnerPhoneProbe.Failed -> append("挖号失败 → " +
                     (if (carOwnerPhone.isNotEmpty()) "沿用已存车主号 ${maskPhone(carOwnerPhone)}（未重新挖取）"
-                     else "本机无车主号，钥匙暂不就绪，请检查网络后重试"))
+                     else "本机无车主号，钥匙暂不就绪，请检查网络后重试（本次不占重试节流）"))
             }
             append("\n  pwd14 = " +
                 (if (pwd.isNotEmpty()) "云端 blueToothPassword" else "本机已存（云端本次未回）") +
@@ -812,9 +817,9 @@ internal object BydLoginKeyFetch {
             }
             return ""
         }
+        // ★ 9-5（审查报告）：删「第一辆有 VIN 的车」兜底 —— 多车账号会拿别人的车主号。
         val pick = maps.firstOrNull { vinOf(it).equals(vin, true) }
-            ?: maps.firstOrNull { vinOf(it).isNotEmpty() }
-            ?: return OwnerPhoneProbe.Primary("(车辆列表里没找到含 VIN 的记录)")
+            ?: return OwnerPhoneProbe.Primary("(车辆列表里没有本车 VIN 的记录)")
 
         // 收集「含 phone/mobile/tel 的键 → 值」（对 pick 做有限深度深搜）
         val hits = LinkedHashMap<String, String>()

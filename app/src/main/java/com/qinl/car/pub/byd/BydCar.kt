@@ -29,7 +29,7 @@ internal object BydCar {
         "find" to ("FINDCAR" to "1007"),
         "windows" to ("CLOSEWINDOW" to "1026"),
         // ★★★ 3.16.30 修复：车窗透气（DOWNWINDOW）。
-        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt:61），
+        //   3.15.114 只给 **watch/扫码通道** 补了这一项（WatchCloud.kt），
         //   账户直连的 BydCar.CMDS 一直漏收 ⇒ 账号模式点「车窗透气」必抛
         //   `unknown_cmd 未知指令：air_vent`（3.16.29 全量日志里 100% 复现，非偶发）。
         //   动作名与 watch 域一致，云端不带 functionNo。
@@ -311,12 +311,12 @@ internal object BydCar {
     }
 
     /**
-     * ★★★ 3.14.184：PIN **形态**诊断（**绝不含明文**，md5 不可逆，仅用于与官方抓包对拍）。
+     * ★★★ 3.14.184：PIN **形态**诊断（**绝不含明文**，md5 不可逆，仅用于与官方采集对拍）。
      *
      * 背景：2026-10-08 排查「官方同 PIN 能过、我们 code=16」时发现，
      * 日志里**看不到我们送验的 commandPwd 到底是什么** —— 于是只能猜"是协议错还是输入错"。
      * 补上这一行，下次出问题一眼就能判定：
-     *   · `md5前8` 与官方抓包一致 ⇒ 我们发得没错，问题在别处（配额/账号）；
+     *   · `md5前8` 与官方采集一致 ⇒ 我们发得没错，问题在别处（配额/账号）；
      *   · 不一致 ⇒ 用户输入的字面量与我们理解的不同（全角 / 多余字符 / 长度不对）。
      */
     private fun pinDiag(pin: String?): String {
@@ -365,7 +365,7 @@ internal object BydCar {
      *        （`ac_final.py`）补了这三个，实证不但没解决循环，还让整包更容易被拒。
      *     ③ **温度 scale = ℃ - 16**（这个原本就对）。合法区间 **17–33℃** ——
      *        3.21.93 曾按旧注释改成 16–30，与协议常量
-     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt:80）冲突，
+     *        `AirCloudRepository.AIR_TEMP_MIN/MAX = 17/33`（见 WatchCloud.kt）冲突，
      *        且用户 3.21.87 明确要求过 17–33。3.21.96 统一回 17–33，
      *        三个地方（前端滑条 / Params.from / 这里）不再各说各话。
      */
@@ -480,7 +480,9 @@ internal object BydCar {
                3 是"去把它关掉"：任何只指定主驾座椅的调用方（SeatOptions.swHeat 留空）
                都会顺手把方向盘加热关掉 —— 3.24.54 在备车链路里绕过了，但通用入口没绕。 */
             "steeringWheelHeatState" to (o.swHeat ?: 0).coerceIn(0, 3),
-            "remoteMode" to 1,
+            /* ★★★ 3.26.204：remoteMode 按调用方意图（DriveLink 实证：开加热=1，其余=0）。
+               默认仍 1 —— 兼容没传 remoteMode 的旧调用点（WebBridge 座椅面板等）。 */
+            "remoteMode" to (o.remoteMode ?: 1),
         )
         val ct = o.chairType?.trim()
         if (!ct.isNullOrEmpty()) p["chairType"] = ct
@@ -714,11 +716,11 @@ internal object BydCar {
     //   海外域同源协议（实车验证），逐字段标定：
     //     · saveOrUpdate：startChargeTime / endChargeTime（"HH:MM" 或哨兵 "full"=充到满）
     //       + chargeWay（"s" 单次 / "e" 每天 / "0,1,2,…" 周索引 0=周一）+ status（"1" 启用）
-    //       + timeZone（空串，官方抓包原样）；
+    //       + timeZone（空串，官方采集原样）；
     //     · 受理 → changeResult 轮询（res: 1=进行中 2=成功终态 其它=失败终态）；
     //     · homePage：读当前预约（smartChargeDto）。
     //   ⚠ 与 remoteControl 不同：smartCharge 不带 commandPwd / commandType / functionNo
-    //    （抓包原样 —— 不走控制链，无需 PIN）。
+    //    （采集原样 —— 不走控制链，无需 PIN）。
     //   ⚠ 仅账户域可用（需账号密码）；扫码会话域无此端点 —— 前端须如实提示。
 
     /** 预约充电的三代接口，按顺序试：v3（用户模拟器实测的现行写接口）→ v1（3.24.36 起一直能用的）。 */
@@ -742,17 +744,26 @@ internal object BydCar {
         nowMs: Long = System.currentTimeMillis(), randomHex: String = BydCloud.randomHex(),
     ): Map<String, Any?> {
         var first: BydException? = null
+        var last: BydException? = null
+        val tried = StringBuilder()
         for ((tag, saveEp, resEp) in CHARGE_API_FAMILIES) {
             try {
                 return saveChargingScheduleOn(http, config, session, vin, startHm, endHm, chargeWay,
                     enabled, saveEp, resEp, tag, nowMs, randomHex)
             } catch (e: BydException) {
                 if (first == null) first = e
+                last = e
+                tried.append(tag).append(" ")
                 if (e.code !in RETRYABLE_CODES) throw e
                 com.qinl.car.pub.AppLog.add("[预约充电] $tag 被拒（code=${e.code}）→ 换下一套接口重试")
             }
         }
-        throw first ?: BydException("charge_schedule", "", "预约充电保存失败")
+        /* ★ 3.26.199（QL-20261211-007 实锤）：报错抛「最后一族」的错误并注明已试过哪些 ——
+           v3 端点在当前云端已下线（pybyd 官方同款构造对任意账号恒回 code=2「网络繁忙」，
+           v1 同时刻 code=0 正常），first 恒是 v3 的错 —— 原来抛 first，用户看到的报错
+           是「saveOrUpdate3 失败」，与「保存没成功」的真实原因（最后一族 v1 的结果）对不上。 */
+        throw (last ?: first ?: BydException("charge_schedule", "",
+            "预约充电保存失败（已试 ${tried.toString().trim()} 接口）"))
     }
 
     private suspend fun saveChargingScheduleOn(
@@ -898,8 +909,16 @@ internal object BydCar {
                     controlPath = true,   // ★ 3.14.185 控车链路：按官方口径（与验 PIN/下发同一身份）
                 ) as? Map<String, Any?>) ?: emptyMap()
             } catch (e: BydException) {
-                // 224（笼统业务码）/ 2（云端繁忙）继续轮没有意义 → 立刻上抛，让上层如实报错。
-                if (e.code == "224" || e.code == "2") throw e
+                // ★★★ 3.26.194(1144)：对齐官方 poll 语义 —— 查询失败一律继续轮，不再上抛。
+                //   旧逻辑「224/2 立刻上抛」是在死路径端点（404 解出空壳）语境下定的；
+                //   换真端点后假 serial 实测稳定回 code=2（查询类「暂无结果/查无记录」），
+                //   若照旧上抛会把「车端执行中」谎报成失败，比 unconfirmed 更糟。
+                //   官方 pybyd `_api/control.py` 轮询对 BydApiError 就是 debug 日志后继续轮
+                //   （只 BydSessionExpiredError 例外），轮完如实 unconfirmed → 上层走车况复核兜底。
+                BydCloud.tr("控车·确认第 ${round + 1}/$pollTimes 轮：查询被拒 code=${e.code} → 继续轮")
+                if (round == 0) com.qinl.car.pub.AppLog.add(
+                    "[云] 控车·确认 rc端点 code=${e.code}（暂无结果，继续轮）"
+                )
                 emptyMap()
             }
             if (d.isEmpty()) {
@@ -928,7 +947,8 @@ internal object BydCar {
                     )
                 }
             } else if (res != null) {
-                if (res >= 2.0) return "success"
+                // 成功终态只有 res==2；res>=3 也是终态但是失败（9-3：原 >= 2.0 把失败终态 3 判成成功）
+                if (res == 2.0) return "success"
                 // res == 1 进行中继续轮；其它值在官方口径里是失败终态
                 if (res != 1.0) throw BydException(
                     "ctrl_failed", BydCloud.EP_REMOTE_RESULT, "车端执行失败：${why ?: "res=$res"}"
@@ -995,6 +1015,12 @@ internal object BydCar {
         val rrHeat: Int? = null,
         val rrVent: Int? = null,
         val swHeat: Int? = null,
+        /* ★★★ 3.26.204（唐DM-p 座椅不执行）：remoteMode 不再恒 1。
+           DriveLink 实证四动作映射：OPENSEATHEAT=(1,3,1) 用 1，其余三个动作全用 0
+           （B1/r.java case 3 → MainActivity.B(1,3,1)/B(0,3,3)/B(0,1,3)/B(0,3,3)）。
+           旧口径「pybyd 注释恒 1」当时无失败证据所以没动；现在唐车上
+           remoteMode=1+0 通道的包车端不执行，断点在参数包本身 —— 按 DriveLink 实证值走。 */
+        val remoteMode: Int? = null,
     )
 
     /**

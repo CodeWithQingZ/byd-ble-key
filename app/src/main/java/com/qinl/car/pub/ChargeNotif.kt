@@ -186,7 +186,12 @@ object ChargeNotif {
                 val h = leftMin / 60; val m = leftMin % 60
                 parts.add(if (h > 0) "预计 ${h}小时${if (m > 0) "${m}分钟" else ""}后充满" else "预计 ${m}分钟后充满")
             }
-            if (rate >= 0) parts.add(String.format("%.1f kW", rate))
+            // ★ 3.26.209（QL-20261212-007/008）：云端功率是整数 kW（chargingPower）——
+            //   整数不带假小数位（显示 "3 kW" 而非 "3.0 kW"），真出现小数才显示一位。
+            if (rate >= 0) parts.add(
+                if (rate == Math.floor(rate)) String.format("%.0f kW", rate)
+                else String.format("%.1f kW", rate)
+            )
             val text = if (parts.isEmpty()) "车辆正在充电$batTxt" else parts.joinToString(" · ") + batTxt
 
             val tap = Intent(ctx, com.qinl.car.pub.MainActivity::class.java).apply {

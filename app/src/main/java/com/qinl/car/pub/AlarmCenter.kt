@@ -57,10 +57,12 @@ object AlarmCenter {
      * 所以"跟着全局静音开关走"只能双渠道切换：
      * 音效总开关开 → 原渠道（响）；关 → 这个静音渠道（同样 HIGH 弹横幅+振动，只是不响）。
      */
-    const val CHANNEL_MUTE_ID = "qinl_alarm_mute2"
+    // ★ 审查报告13-1（3.26.207）：mute2 建渠道时漏 setSound(null,null) → 默认吃系统通知音，
+    //   「静音」照样响。声音是渠道 immutable 属性，只能升 id 重建（mute3）。
+    const val CHANNEL_MUTE_ID = "qinl_alarm_mute3"
 
-    /** 旧报警渠道（v1/v2 + 旧静音 mute1）—— 建新渠道时一并清掉。 */
-    private val CHANNEL_ID_OLD = arrayOf("qinl_alarm_v1", "qinl_alarm_v2", "qinl_alarm_mute1")
+    /** 旧报警渠道（v1/v2 + 旧静音 mute1/mute2）—— 建新渠道时一并清掉。 */
+    private val CHANNEL_ID_OLD = arrayOf("qinl_alarm_v1", "qinl_alarm_v2", "qinl_alarm_mute1", "qinl_alarm_mute2")
 
     /** 固定 id：报警永远只有一条通知（新的覆盖旧的），不在通知栏堆一串历史。 */
     private const val NOTIFY_ID = 3201
@@ -486,6 +488,8 @@ object AlarmCenter {
             setShowBadge(true)
             // ★ 3.20.83：报警通知声音走「铃声」通道（TYPE_RINGTONE + USAGE_NOTIFICATION_RINGTONE），
             //   与控车动作反馈统一走铃声；静音渠道（3.20.51）不给声音 —— 它存在的意义就是不响。
+            //   ★ 审查报告13-1（3.26.207）：不 setSound(null,null) 时渠道默认吃**系统默认通知音**，
+            //   「静音」渠道照样响 —— 必须显式置空。
             if (chId != CHANNEL_MUTE_ID) {
                 val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 if (uri != null) {
@@ -497,6 +501,8 @@ object AlarmCenter {
                             .build()
                     )
                 }
+            } else {
+                setSound(null, null)
             }
         }
         try {

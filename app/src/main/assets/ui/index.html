@@ -455,11 +455,11 @@
 
         </button>
 
-<!-- ★ 3.15.114：熄火指令统一为关空调（用户拍板）—— watch 云端 VPDREMOTEPOWER
+        <!-- ★ 3.26.176：title 按现行行为改写（3.15.114 的旧口径已分叉）——
+             手动熄火：老钥匙(keyFamily=legacy)直接走云端 REMOTEPOWER 真下电（3.24.34）；
+             DK 车先蓝牙 0x09，失败自动转云端。扫码域 off=CLOSEAIR 只关空调（能力边界）。 -->
 
-             实测不可靠（code=2 繁忙 / 车况不满足），CLOSEAIR 云端认、车真执行。 -->
-
-        <button class="ctl" data-act="off" title="熄火指令已统一为关空调（云端实测最可靠）">
+        <button class="ctl" data-act="off" title="熄火：自动选最可靠通道（老钥匙走云端真熄火）">
 
           <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8v7.4"/><path d="M8.4 5.9a6 6 0 1 0 7.2 0"/></svg>
 

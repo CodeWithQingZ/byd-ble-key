@@ -356,6 +356,9 @@ object CmdLogStore {
                 }
                 AppLog.add("[控制·复核] ${old.cn}｜$via｜$resTxt｜${detail.take(100)}")
             } catch (_: Throwable) {}
+            // ★ 14-1（审查报告）：改判也推前端 —— 原来只有 add/clear 会 fireChange，
+            //   复核改判（成功↔失败↔未确认）后界面与卡片停在旧结论。
+            fireChange()
             true
         } catch (_: Throwable) { false }
     }

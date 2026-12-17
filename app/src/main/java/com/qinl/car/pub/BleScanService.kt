@@ -1168,6 +1168,25 @@ class BleScanService : Service() {
         @Volatile private var nearLineAt: Long = 0L
 
         /**
+         * ★★★ 3.26.174（工单 QL-20261209-008「远离无法锁车」）：**恢复后远侧连续帧计数**。
+         *
+         * 背景：3.24.39 的位置前提 [nearLineAt] 是「15 分钟内确认过在锁车线上方」。
+         * 手机被 Doze 冻结 20+ 分钟后恢复，人在车边 → 走远的**过渡全程发生在冻结期**，
+         * 恢复后第一帧就已经在线下方（-87 → -90 → -95，30s 一帧持续渐弱）——
+         * [nearLineAt] 停在冻结前（> 15 分钟），前提过期 ⇒ 远离确认窗永远建不起来
+         * ⇒ 自动锁车永不触发（diag-20261209-184027：18:28:53/18:29:23/18:29:53 三连拦）。
+         *
+         * 重建判据：本计数 ≥ [POST_GAP_FAR_STREAK_NEED]（连续两帧净化值都在锁车线下方）
+         * ⇒ 用**新鲜证据**替代过期的「靠近时间戳」。安全锚保留 [nearLineAt] > 0：
+         * 本次会话从没确认过靠近的（App 刚启动人就在远处 / 首帧就是弱值）照样被 3.24.39 挡住。
+         *
+         * 维护点：每帧判定后——净化值回到锁车线上方（> 离开阈值）⇒ 归零（人回来了）；
+         * 在线下方（≤ 离开阈值）⇒ +1；judged == null（无新帧）⇒ 不动（冻结/失联期间保持）。
+         * 只喂锁车方向的前提重建，解锁路径一个字不沾。
+         */
+        @Volatile private var postGapFarStreak: Int = 0
+
+        /**
          * ★★★ 3.26.93（工单 QL-20261127-007）：**微动按压把 FAR 归位成 NEAR 的时刻**（0 = 无）。
          *
          * 只服务于「解锁后 8 秒内不判锁车」这一道网（[lockSuppressedAfterUnlock]）。
@@ -1564,6 +1583,15 @@ class BleScanService : Service() {
         const val RELOC_CLIMB_DB: Int = 6
         const val RELOC_CLIMB_TOL: Int = 3
 
+        /* ★★★ 3.26.197 首帧持续确认窗（见 [holdFixAt] 注释）。
+           WIN = 窗总寿命（要盖过空窗恢复观察期 GAP_RECOVER_MS=3s）；MIN = 最短持续时长；
+           N = 最少帧数；TOL = 容差（窗内跌到 解锁线-TOL 以下即作废）。
+           时序类旋钮不给界面，写死。 */
+        const val HOLD_CONFIRM_WIN_MS: Long = 15_000L
+        const val HOLD_CONFIRM_MIN_MS: Long = 2_000L
+        const val HOLD_CONFIRM_MIN_N: Int = 3
+        const val HOLD_CONFIRM_TOL_DB: Int = 3
+
         /**
          * ★★★ 3.24.49（用户 2026-11-19「连续解锁 3 次」diag-20261119-214055）：
          * **「重新武装」的最小滞回宽度（dB）。** —— 见 [nearRearmed]。
@@ -1654,6 +1682,16 @@ class BleScanService : Service() {
          * 早上第一次走到车前（上次在车里是几小时前）则**不建窗**（正确，本函数要挡的就是它）。
          */
         const val LOCK_NEAR_PREREQ_MS: Long = 15 * 60_000L
+
+        /**
+         * ★★★ 3.26.174（工单 QL-20261209-008）：位置前提「恢复重建」所需的**远侧连续帧数**。
+         *
+         * 取 2 不取 1：恢复后第一帧可能恰好是弱值野帧（芯片缓存 / 遮挡瞬断），
+         * 两帧连续在锁车线下方（30s 广播节拍下 = 持续 ≥30s）才承认「人确实在远侧」。
+         * 与 3.24.74 方向闸（dy ≤ 0 不升）、5 秒持续确认窗、回升作废叠加生效，
+         * 不新增任何 UI 旋钮。
+         */
+        const val POST_GAP_FAR_STREAK_NEED: Int = 2
 
         /**
          * ★ 3.24.41：直连链路刚建立后的**读数沉淀期** —— 这段时间内不新建远离确认窗。
@@ -2180,6 +2218,65 @@ class BleScanService : Service() {
 
         @Volatile
         var relocFixUsed: Boolean = false
+
+        /**
+         * ★★★ 3.26.197（用户 2026-12-11「把信号出现在解锁键上方这个问题搞定」）：
+         *   **首帧持续确认窗** —— 3.24.99 剔除四条「凭空补判」后留下的死角的窄通路。
+         *
+         *   死角：断帧超限（长时间空窗）恢复的**首帧**直接站在解锁线上方 ⇒
+         *   [crossedNear] 永远成立不了（v1 不存在 / 空窗门整段拦），[RELOC_CLIMB_DB] 爬升补判
+         *   又要求「起点在下方 + 净升 6dB」——人**站定在车边**时两条都凑不齐，只能罚站
+         *   （3.16.41 现场：316s 空窗恢复，-84→-80→-76 一次不解，此后永远武装不上；
+         *   QL-20261211-002 同族）。
+         *
+         *   与被剔除四条的本质区别：它们「某一帧在上方就开」（单帧凭空 = 用户要禁的）；
+         *   本条要求**过程持续** —— 恢复后连续多帧、持续 ≥ [HOLD_CONFIRM_MIN_MS] 全程压在
+         *   解锁线上方，任何一帧跌出「解锁线-[HOLD_CONFIRM_TOL_DB]」立即作废。
+         *   单帧毛刺 / 下行途中 / 走远衰减都凑不齐 —— 是「位置 + 时间」双证据，不是凭空一帧。
+         *
+         *   只开在 [frameAfterGap]（断帧超限恢复首帧）：**冷启动首帧不进** ——
+         *   3.24.64（红绿灯车内解锁）那一案的全部上下文都是冷的，不碰；
+         *   充电停采恢复 / 媒体断开（熄火下车）恢复不进（既有闸口径原样遵守）；
+         *   「已锁 + 未熄火（人在车里）」明确反证照 relocClimbHit 口径拦；
+         *   空窗恢复观察期（GAP_RECOVER_MS）内只攒证据不发动作，观察期过了才放行。
+         *   参数写死不给界面（时序类旋钮不给界面）。
+         */
+        @Volatile
+        var holdFixAt: Long = 0L
+
+        @Volatile
+        var holdFixRssi: Int = 0
+
+        @Volatile
+        var holdN: Int = 0
+
+        @Volatile
+        var holdLow: Int = 0
+
+        /**
+         * ★★★ 3.26.203（QL-20261211-014「坐在车里，自动解锁了车辆」）：**断联前基线窗**。
+         *
+         * 机理（014 诊断包实锤）：人坐在车里，RSSI 一直 -51~-56（20:07~20:08 连续记录，
+         * 全在解锁线 -70 上方）→ 链路抖断 3 分钟 → 恢复首帧 -67 在线上 → 3.26.197
+         * 首帧确认窗 6s 补判解锁。人根本没走远，「重连」被当成了「走近」。
+         *
+         * 判据（用户定案）：**断联前最近一段的净化值最低点都压在解锁线上方 = 人从未离开
+         * → 这次恢复只是链路恢复，不算走近 → 不开首帧确认窗**。
+         *
+         * 窗口在链路活着时滚动（近 [PRE_GAP_WIN_MS]，只留时刻/值），空窗期冻结不裁剪；
+         * 恢复首帧判定完基线即清空重建（一次空窗一次证据）。门槛：
+         *   · 帧数 ≥ [PRE_GAP_MIN_N] 且 窗口尾距断链时刻 ≤ [PRE_GAP_TAIL_MAX_MS]
+         *     （断链前采样一直活着，基线才可信）；
+         *   · 最低点 ≥ 解锁线（整段都在上方）；
+         *   · 空窗 ≤ [PRE_GAP_MAX_GAP_MS]（太久人可能走了又回来，基线不作数）。
+         */
+        private const val PRE_GAP_WIN_MS = 12_000L
+        private const val PRE_GAP_MIN_N = 8
+        private const val PRE_GAP_TAIL_MAX_MS = 3_000L
+        private const val PRE_GAP_MAX_GAP_MS = 180_000L
+
+        private val preGapTimes = ArrayDeque<Long>()
+        private val preGapVals = ArrayDeque<Int>()
 
         /**
          * ★★★ 3.23.2（用户 2026-11-13 diag-20261113-114526「早上罚站」）：
@@ -3844,7 +3941,12 @@ class BleScanService : Service() {
            记下时刻 ⇒ 紧接着出现的空窗不按「非计划长空窗」处理，归位直通照旧可用。 */
         resumedFromIdleAt = System.currentTimeMillis()
         // ★ 3.23.6：充电停采的恢复单独标记 —— 它不享受"归位直通解锁"
-        if (why.contains("充")) {
+        // ★ 审查报告2-1（3.26.207）：只看**解除**why 会漏 —— 拔线广播被 ROM 吞掉后，
+        //   实际解除走的是「电池广播复核 / 休眠期轮询 / 周期自检 / 亮屏 / 复核解除…」
+        //   这些不含"充"字的路径 → chargeResumeAt 不打 → 恢复首帧被当「走近」误解锁。
+        //   进休眠原因 svcIdleReason（enterIdleMode 存的「手机正在充电」等）此刻还没清，
+        //   两个来源任一命中都按充电恢复处理。
+        if (why.contains("充") || svcIdleReason.contains("充")) {
             chargeResumeAt = System.currentTimeMillis()
             log("🔌 充电停采恢复 → 本次首帧只做状态归位，不按「走近」解锁（人本来就在车边）")
         }
@@ -5837,6 +5939,16 @@ class BleScanService : Service() {
     @Volatile private var lastResumeHitAt: Long = 0L
 
     /**
+     * ★★★ 3.26.192：判定否决日志的限频状态（QL-20261210-005 建议）。
+     *
+     * 数值上穿成立但被 crossedNear 的门拦掉时打一条否决日志；
+     * 贴线抖动可能连续多帧同因 ⇒ 同原因 10s 一条，原因切换立即打。
+     * 纯核对：只打日志，不参与任何判定。
+     */
+    @Volatile private var lastVetoSig: String = ""
+    @Volatile private var lastVetoAt: Long = 0L
+
+    /**
      * ★★★ 3.24.46（用户 2026-11-19「我不是说过媒体采集后出现的信号在解锁线上方不动作吗？
      *   为什么还能发生？」）：**「这次采集恢复是不是媒体蓝牙断开拉起的」**。
      *
@@ -5992,6 +6104,12 @@ class BleScanService : Service() {
             lastScanFailCode = errorCode
             lastScanFailAt = nowFail
             lastAnyCbAt = 0L
+            /* ★ 审查报告2-2（3.26.207）：startScan 入队时乐观置了 scanRegistered=true（5149），
+               系统异步回 onScanFailed 时必须翻回来 —— 否则所有"扫描活着吗"的判据全被
+               这个假注册骗住：走近解锁依赖广播判定，扫描其实没注册上，失效要拖满整个
+               冷却窗（分钟级）才被自愈兜住。冷却闸（下面那行）已经挡住了重试风暴，
+               这里翻转是安全的。 */
+            scanRegistered = false
             // ★★★ 3.14.183：**进入冷却** —— 冷却期内 [ensureContinuousScan] /
             //   [lowPowerWindowScan] 都不再调 startScan。系统已经明确拒绝，
             //   逐个撞墙只会 2 条/秒地刷日志、把日志窗口和 relay 一起打爆
@@ -6968,7 +7086,7 @@ class BleScanService : Service() {
             resumeFromMediaLost = false
             log("▶ 采集恢复登记（间隔 ${frameGapMs / 1000}s，" +
                 (if (chargeJustResumed) "充电停采" else if (plannedResume) "计划内停采" else "非计划空窗") +
-                "）→ ${RESUME_UNLOCK_WIN_MS / 1000}s 内若已在解锁线上方则直通解锁")
+                "）→ 仅登记恢复事件（★3.24.99 起「恢复直通」已从解锁判定剔除，此行不再承诺直通解锁）")
             /* ★★★ 3.22.07（用户 2026-11-10 diag-190434：「中间为什么信号断了？差不多 30 秒」）：
                实测 19:03:06→19:03:32 进程被冻结 26 秒，恢复首帧 -58，而日志报「净化=-77」——
                原因是 EMA 从一个 26 秒前的旧值（-82）一步爬过来（alpha 0.2 ⇒ -82*0.8-58*0.2=-77.2），
@@ -7039,6 +7157,13 @@ class BleScanService : Service() {
            · 直连活着（probeFresh = 3 秒内有 RSSI 回调）⇒ 连得上就说明车在射频范围内。
            两个来源都只写时间戳，不做任何动作 —— 判定动作仍在 farEnter / 断联分支里。 */
         if (judged != null && judged > exitThreshold) nearLineAt = now
+        /* ★★★ 3.26.174（工单 QL-20261209-008）：维护「恢复后远侧连续帧」计数（见 [postGapFarStreak]）。
+           位置前提的重建证据——冻结空窗后人在远侧、净化值持续在线下方，靠这里的连续帧数承认。
+           只数**新帧**（newFrame）：两次广播之间旧帧沿用 judged，按秒轮询不许重复累计。 */
+        if (newFrame && judged != null) {
+            if (judged > exitThreshold) postGapFarStreak = 0
+            else postGapFarStreak += 1
+        }
         /* ★★★ 3.24.74（用户 2026-11-21「靠近都会发一次上锁」）：
            **原来这里还有一句 `else if (probeFresh) nearLineAt = now`，已删除。**
 
@@ -7130,7 +7255,10 @@ class BleScanService : Service() {
         // ★ 3.15.104：判定值对外（界面「判定曲线」与「信号」格都读它，与判定同源）
         lastJudged = if (sampleValid && judged != null) judged else Int.MIN_VALUE
         // ★ 3.21.18：顺手记「最后一次有效判定信号」的时刻，供锁车门验证窗判「信号是否丢了 2 秒」。
-        if (sampleValid && judged != null) lastJudgedAt = now
+        // ★ 审查报告3-2（3.26.207）：只认**真收到新帧**的时刻 —— 原来新鲜期内沿用旧 EMA
+        //   的每个判定拍也刷新它，断帧 10~44s 内旧值被三个消费点（息屏持锁/断联静默/
+        //   离开布防复核）当「刚刚确认」：锁该断不断、该停采不停、布防复核误判「人还在」。
+        if (newFrame && judged != null) lastJudgedAt = now
         lastFound = bleValid
         handshakeVerified = bleValid
 
@@ -7216,7 +7344,16 @@ class BleScanService : Service() {
                 val h = advFrameTimes.peek() ?: break
                 if (now - h > 5000L) advFrameTimes.poll() else break
             }
-            val frameRateTxt = "%.1fHz(近5s %d帧)".format(advFrameTimes.size / 5.0, advFrameTimes.size)
+            val frameRateTxt = if (alwaysMode) {
+                // ★ 3.26.192：直连 LIVE 时扫描是停的，advFrameTimes 恒 0 —— 纯直连态显示
+                //   直连读数频率才有意义（QL-20261210-005：原来恒 0.0Hz，
+                //   判断不了连接读数有没有进来/进滤器）。广播口径原样保留，两者不混算。
+                val connN = try { BleDirectSession.recentConnRssiCount() } catch (_: Throwable) { 0 }
+                "直连%.1fHz(近5s %d读)｜广播%.1fHz(近5s %d帧)".format(
+                    connN / 5.0, connN, advFrameTimes.size / 5.0, advFrameTimes.size)
+            } else {
+                "%.1fHz(近5s %d帧)".format(advFrameTimes.size / 5.0, advFrameTimes.size)
+            }
             /* ★ 3.16.40：方案字段**原先写死「纯广播」** —— 常连模式下日志照样写"纯广播"，
                排查时被彻底带偏：现场就出现过「用户开着常连，日志写着纯广播 + 源=无」，
                被误判成"模式没开"。现在按实际 alwaysMode 如实写，并带上探针活性，
@@ -7288,7 +7425,7 @@ class BleScanService : Service() {
 
         // ══════════════════════════════════════════════════════════════════
         //  ★★★ 3.15.21（#231）：**阈值方案**（用户「把原来的阈值方案还原」）
-        //   代码还原自 3.15.6 / `_bak_3157_qinl-car-pub/BleScanService.kt:1965-2042`，
+        //   代码还原自 3.15.6 / `_bak_3157_qinl-car-pub/BleScanService.kt`，
         //   逐字搬回，只把「读参数」提到函数开头（与趋势参数并列）。
         // ══════════════════════════════════════════════════════════════════
 
@@ -7455,8 +7592,13 @@ class BleScanService : Service() {
             val crossedFarLine = lastPurified != null && lastPurified <= exitThreshold
             /* ★★★ 3.24.39：60 秒兜底同样要过「近侧前提」（见 [nearLineAt]）。
                否则「第一次走到车前、信号本来就压在锁车线下、走两步信号断了」会被兜底锁车 ——
-               与 farEnter 那条是同一个根因，两处必须同改。 */
-            val nearPreOkLost = nearLineAt > 0L && now - nearLineAt <= LOCK_NEAR_PREREQ_MS
+               与 farEnter 那条是同一个根因，两处必须同改。
+               ★ 3.26.174（工单 QL-20261209-008）：同 farEnter 一道，允许「恢复后的持续远侧
+               证据」重建前提（[postGapFarStreak] ≥ [POST_GAP_FAR_STREAK_NEED]）——
+               冻结空窗后走远、末净化停在线下方且随后彻底没帧的场景，只有这条兜底能锁；
+               [nearLineAt] > 0 锚不变，从未确认过靠近的照样不锁。 */
+            val nearPreOkLost = (nearLineAt > 0L && now - nearLineAt <= LOCK_NEAR_PREREQ_MS) ||
+                (nearLineAt > 0L && postGapFarStreak >= POST_GAP_FAR_STREAK_NEED)
             /* ★★★ 3.21.60（diag-210123 实锤）：`currentState != State.FAR` 必须保留。
                3.21.59 曾为修「FAR 卡死不锁」把它放宽成 `|| crossedFarLine`，结果 21:00:37
                在已经锁过 2 次之后又走了一次 60s 兜底（用户"锁了五六次"的最后一发）。
@@ -7517,6 +7659,7 @@ class BleScanService : Service() {
                     log("失联 ${aliveMs / 1000}s ≥ ${lostLimit / 1000}s 且末净化 ${lastPurified}dBm ≤ 远离线，" +
                         "但 " + (if (nearLineAt <= 0L) "本次会话从未确认过在锁车线上方"
                                  else "${(now - nearLineAt) / 1000}s 前才有") +
+                        "（恢复后远侧连续 ${postGapFarStreak} 帧 < ${POST_GAP_FAR_STREAK_NEED}）" +
                         " → 不兜底锁车（3.24.39：人还没到过车边，不算离开）")
                 } else if (!crossedFarLine && now - lostBlockLogAt >= 30000L) {
                     lostBlockLogAt = now
@@ -7643,6 +7786,28 @@ class BleScanService : Service() {
         val crossedNear = newFrame && !frameAfterGap && !inGapRecovery && !pocketGuard &&
             v1 != null && v1 < enterThreshold && judged >= enterThreshold &&
             nearCrossSlopeOk
+        /* ★★★ 3.26.192：判定否决核对（QL-20261210-005/012 两单的翻车帧都是
+           「数值上穿成立但被门拦掉」，而 crossedNear=false 时代码一条日志都不打，
+           「这一帧为什么没解锁」在包里查不到，只能靠重放反推）。
+           条件 = 本帧数值上确实从下方跨到上方（v1 < 进阈值 ≤ judged），但 crossedNear=false
+           —— 被哪道门拦下如实写。限频：同原因 10s 一条（贴线抖动会连续多帧同因），
+           原因切换立即打。纯核对：不参与任何判定。 */
+        if (newFrame && v1 != null && v1 < enterThreshold && judged >= enterThreshold && !crossedNear) {
+            val vetoReason = when {
+                pocketGuard -> "口袋遮挡静默期"
+                inGapRecovery -> "空窗恢复期（GAP_RECOVER_MS 内整段不判）"
+                frameAfterGap -> "空窗后首帧（断帧超限不判穿越）"
+                !nearCrossSlopeOk -> "窗斜率深负（下行途中毛刺）"
+                else -> "未知门（出现即异常，请回报）"
+            }
+            val vetoNow = System.currentTimeMillis()
+            if (vetoReason != lastVetoSig || vetoNow - lastVetoAt >= 10_000L) {
+                lastVetoSig = vetoReason
+                lastVetoAt = vetoNow
+                log("判定否决：数值上穿 $v1 → $judged 已跨 $enterThreshold，" +
+                    "被「$vetoReason」拦下（crossedNear=false；3.24.99 后无凭空补判）")
+            }
+        }
         val crossedFar = newFrame && !pocketGuard &&
             v1 != null && v1 > exitThreshold && judged <= exitThreshold
 
@@ -7844,7 +8009,77 @@ class BleScanService : Service() {
 
            ⚠ 代价：手机冷启动 / 长时间空窗恢复后，第一次走近可能要等信号
              真的从下方走上来才解锁（不再"开机就在车边直接开"）。这是用户要的方向。 */
-        val nearHit = nearHitAbs || relocClimbHit
+
+        /* ★★★ 3.26.203：断联前基线窗维护 —— 链路活着时滚动（窗口裁剪），恢复首帧判定完清空。
+           恢复首帧那一拍：窗口内容还是断链前的记录（空窗期冻结不裁剪）——
+           ★ 3.26.203a 修正：先取基线快照**再**清空（原实现先 clear 后读=闸读空表恒不触发）。 */
+        var preGapN = 0
+        var preGapLow: Int? = null
+        var preGapTail = Long.MAX_VALUE
+        if (newFrame && judged != null) {
+            if (frameAfterGap) {
+                preGapN = preGapVals.size
+                preGapLow = if (preGapN >= PRE_GAP_MIN_N) preGapVals.min() else null
+                preGapTail = preGapTimes.lastOrNull()?.let { now - it } ?: Long.MAX_VALUE
+                preGapTimes.clear(); preGapVals.clear()
+            } else {
+                preGapTimes.addLast(now); preGapVals.addLast(judged)
+                while (preGapTimes.isNotEmpty() && now - preGapTimes.first() > PRE_GAP_WIN_MS) {
+                    preGapTimes.removeFirst(); preGapVals.removeFirst()
+                }
+            }
+        }
+
+        /* ★★★ 3.26.197：首帧持续确认窗状态机（证据攒取 / 作废，见 [holdFixAt] 注释）。
+           开窗只在恢复首帧；窗内每拍复评：跌落 / 口袋 / 超时作废，新帧在线上则计数。 */
+        if (newFrame && holdFixAt == 0L && judged != null && judged >= enterThreshold &&
+            frameAfterGap && !pocketGuard && !resumeFromMediaLost && !chargeResumeGuard
+        ) {
+            /* ★★★ 3.26.203（QL-20261211-014）：断联前基线闸 ——
+               断链前近 12s 最低点都在解锁线上方 = 人从未走远（坐车内/站车边），
+               重连只是链路恢复不是走近 → 不开确认窗、不补判解锁。 */
+            if (preGapLow != null && preGapLow >= enterThreshold &&
+                preGapTail <= frameGapMs + PRE_GAP_TAIL_MAX_MS && frameGapMs <= PRE_GAP_MAX_GAP_MS
+            ) {
+                log("首帧确认窗不开：断联前 $preGapN 帧最低 ${preGapLow}dBm 仍压在解锁线 " +
+                    "$enterThreshold 上方（人未离开）→ 重连只恢复链路，不算走近（空窗 ${frameGapMs / 1000}s）")
+            } else {
+            holdFixAt = now
+            holdFixRssi = judged
+            holdN = 1
+            holdLow = judged
+            log("首帧确认窗开：恢复首帧 $judged 已在解锁线 $enterThreshold 上方 → 需持续 " +
+                "${HOLD_CONFIRM_MIN_MS / 1000}s（≥${HOLD_CONFIRM_MIN_N} 帧在线上）才补判解锁，" +
+                "跌出 $enterThreshold - ${HOLD_CONFIRM_TOL_DB}dB 即作废")
+            }
+        } else if (holdFixAt > 0L) {
+            when {
+                judged != null && judged < enterThreshold - HOLD_CONFIRM_TOL_DB -> {
+                    log("首帧确认窗作废：信号 $holdLow → $judged 跌出解锁线容差（人不在车边 / 走远中）")
+                    holdFixAt = 0L; holdN = 0
+                }
+                pocketGuard -> {
+                    log("首帧确认窗作废：口袋遮挡静默期")
+                    holdFixAt = 0L; holdN = 0
+                }
+                now - holdFixAt > HOLD_CONFIRM_WIN_MS -> {
+                    log("首帧确认窗超时作废（${HOLD_CONFIRM_WIN_MS / 1000}s 内未凑齐持续证据）")
+                    holdFixAt = 0L; holdN = 0
+                }
+                newFrame && judged != null && judged >= enterThreshold -> {
+                    holdN++
+                    if (judged < holdLow) holdLow = judged
+                }
+            }
+        }
+        /* 放行门：持续证据（N 帧 + 时长）齐了、当前仍在线上、观察期已过、无口袋、
+           无「人在车里」明确反证（锁态+熄火读得到才拦，null 放行 —— 3.24.75 口径）。 */
+        val firstHoldHit = holdFixAt > 0L &&
+            holdN >= HOLD_CONFIRM_MIN_N && now - holdFixAt >= HOLD_CONFIRM_MIN_MS &&
+            judged != null && judged >= enterThreshold &&
+            !inGapRecovery && !pocketGuard && !cabinLockedEngineOn
+
+        val nearHit = nearHitAbs || relocClimbHit || firstHoldHit
 
         // ── 解锁：平滑上穿进入阈值（+ 两档归位补判）──
         /* ★★★ 3.24.73（用户 2026-11-21「从远距离靠近任何一个方向都能够解锁」）：
@@ -7918,9 +8153,13 @@ class BleScanService : Service() {
              · 真走远(-87)又走回来(-73)：跌破 -88 ⇒ 武装 ⇒ 上穿 ⇒ 正常解锁。
            见 [nearRearmed]。 */
         val nearHitTrust = nearHitAbs && nearRearmed
+        /* ★ 3.26.197：firstHoldHit 并入 unlockFresh —— 空窗恢复时落盘状态若已是 NEAR
+           （人一直在车边，只是断链），firstHoldHit 必须能武装这一轮；它是一次性窗口
+           （发出即清），不会造成重复解锁。 */
         val unlockFresh = currentState != State.NEAR || nearHitTrust ||
             (nearJustRelocated && resumeFirstHit) ||      // ★ 3.24.49：归位抢跑后仍允许恢复直通收尾
-            (relocatedNearAt > 0L && now - relocatedNearAt < 120_000L)
+            (relocatedNearAt > 0L && now - relocatedNearAt < 120_000L) ||
+            firstHoldHit
         if (!unlockFresh && nearHit) {
             log("解锁被拦：判定已成立但状态已是 NEAR，且本轮还没跌到离开阈值以下（未重新武装）→ 不重复解锁")
         }
@@ -7939,16 +8178,23 @@ class BleScanService : Service() {
                 unlockBlockReason = ""
                 log("锁后冷静期补判超时（${UNLOCK_RETRY_WIN_MS / 1000}s 内没等到可用读数）")
             } else if (judged != null && smoothNear && newFrame) {
-                unlockRetryAt = 0L
-                currentState = State.NEAR
-                proximityState = "靠近"
-                nearRearmed = false
-                log(">>> 靠近（锁后冷静期已过，人还在 $judged ≥ $enterThreshold，本帧平滑）→ " +
-                    (if (AUTO_UNLOCK_NEAR_ENABLED) "补发蓝牙解锁" else "走近解锁已停用，只更新状态") + " <<<")
-                refreshNotification(force = true)
-                pushState()
+                /* ★★★ 3.26.208（审查 3-1）：**先发动作，真发起才消费证据。**
+                   原来 unlockRetryAt / nearRearmed 在 autoAction 之前就清掉，动作链被 TEMP 闸
+                   （重建静默 / 硬限流 / 忙）挡下后补判意图直接丢 —— 真走近再也不解锁，只能手动拉门。
+                   与 3.24.39「先发动作真放行才清证据」同一哲学，3.24.78 当时漏了这一处。
+                   TEMP 挡下：保留补判证据 1s 后重试（窗口仍由 retryBase+WIN 封顶，不无限循环）；
+                   「人已离开 / 超时没读数」两个作废分支在上方，口径不变。 */
+                val retryBase = unlockRetryAt
                 val ok = if (AUTO_UNLOCK_NEAR_ENABLED) autoAction("unlock") else true
                 if (ok) {
+                    unlockRetryAt = 0L
+                    currentState = State.NEAR
+                    proximityState = "靠近"
+                    nearRearmed = false
+                    log(">>> 靠近（锁后冷静期已过，人还在 $judged ≥ $enterThreshold，本帧平滑）→ " +
+                        (if (AUTO_UNLOCK_NEAR_ENABLED) "补发蓝牙解锁" else "走近解锁已停用，只更新状态") + " <<<")
+                    refreshNotification(force = true)
+                    pushState()
                     if (AUTO_UNLOCK_NEAR_ENABLED) scopeAddTriggerIfEnabled(now, "unlock")
                     relocatedNearAt = 0L
                     stateFixNearAt = 0L
@@ -7957,10 +8203,18 @@ class BleScanService : Service() {
                     relocatedColdStrong = false
                     relocFixUsed = true
                     relocFixAt = 0L
+                    holdFixAt = 0L; holdN = 0        // ★ 3.26.197：动作已补发，首帧窗一并清
                 } else {
                     unlockBlockAt = 0L
                     unlockBlockReason = ""
-                    log("锁后冷静期补判：动作链仍被挡下（见上一条），不再重试")
+                    if (now - retryBase <= UNLOCK_RETRY_WIN_MS) {
+                        unlockRetryAt = maxOf(unlockRetryAt, now + 1_000L)
+                        log("锁后冷静期补判：动作链被 TEMP 闸挡下 → 保留补判证据，1s 后重试" +
+                            "（窗口剩 ${(UNLOCK_RETRY_WIN_MS - (now - retryBase)) / 1000}s）")
+                    } else {
+                        unlockRetryAt = 0L
+                        log("锁后冷静期补判：动作链持续被挡下超过 ${UNLOCK_RETRY_WIN_MS / 1000}s 窗口，作废")
+                    }
                 }
                 return
             }
@@ -7970,7 +8224,6 @@ class BleScanService : Service() {
             //   再在日志里写 `(now - relocatedNearAt)/1000`，打出来是 17 亿秒这种鬼数字
             //   （等于把纪元秒当成了"多少秒前"）。日志要能用来复盘，这种值一眼就把人带偏。
             val relocAt = relocatedNearAt
-            val seenLowAt = seenBelowEnterAt
             currentState = State.NEAR
             proximityState = "靠近"
             nearRearmed = false                 // ★ 3.24.28：这次「走近」已被采纳，等下次跌破离开阈值再武装
@@ -7983,18 +8236,17 @@ class BleScanService : Service() {
                ⇒ [autoAction] 改成返回「有没有真的往下走」：被闸挡下就**保留证据**，
                  下一帧（静默期最多还剩几秒）闸一开，同一条通路立刻补发。
                  证据本身有窗口（归位 10s / 冷启动 60s），不会无限重试。 */
-            // ★ 3.24.05：趋势分支已删 —— 解锁来源只有「上穿」与两档归位补判，逐条写清。
+            // ★ 3.26.192：nearHit = nearHitAbs || relocClimbHit（3.24.99 / 3.26.151），进了这个
+            //   unlockFresh && nearHit 分支就只有这两条可达 —— 原 viaText 里
+            //   resumeFirstHit / coldRelocatedHit / else「上穿被空窗吞掉」三个分支**不可达**
+            //   （QL-20261210-012 审计：外层已 nearHit 门控），删除防误导。
+            //   ★ 3.26.197：nearHit 加了第三条 firstHoldHit（首帧持续确认），viaText 补齐。
             val viaText = if (nearHitAbs) "平滑上穿 $enterThreshold"
-                else if (resumeFirstHit) "★3.24.16 采集恢复直通（恢复 ${(now - collectResumeAt) / 1000}s，" +
-                    "连续 $resumeHitStreak 帧 ≥ $enterThreshold（本帧 $judged）；指令排队等认证完成后写帧）"
-                else if (coldRelocatedHit) "★3.23.2 冷启动归位补判（服务重启后第 " +
-                    "${advFrameCount} 帧即在车边，归位 ${(now - relocAt) / 1000}s 前，" +
-                    "持续 ≥ ${enterThreshold + COLD_RELOCATE_HOLD_DB}）"
                 else if (relocClimbHit) "★3.26.151 归位后持续爬升（归位 ${(now - relocAt) / 1000}s 前，" +
                     "起点 $relocFixRssi → 本帧 $judged，$relocClimbN 帧平滑上行，" +
                     "净升 ${judged - relocFixRssi}dB / 要求 ${RELOC_CLIMB_DB}dB）"
-                else "★归位补判（上穿被空窗吞掉：归位 ${(now - relocAt) / 1000}s 前，" +
-                    "低于阈值 ${(now - seenLowAt) / 1000}s 前）"
+                else "★3.26.197 首帧持续确认（恢复首帧 $holdFixRssi → 本帧 $judged，" +
+                    "$holdN 帧持续 ${(now - holdFixAt) / 1000}s 压在 $enterThreshold 上方）"
             log(">>> 靠近（源=$srcTag 净化 $v1 → $judged $viaText，跨步=${dy}dB）→ " +
                 (if (AUTO_UNLOCK_NEAR_ENABLED) "蓝牙解锁" else "走近解锁已停用，只更新状态") + " <<<")
             refreshNotification(force = true)
@@ -8012,6 +8264,7 @@ class BleScanService : Service() {
                 relocatedColdStrong = false         // ★ 3.23.2：冷启动证据同样只用一次
                 relocFixUsed = true                 // ★ 3.26.151：爬升补判只给一次，动作发出后作废
                 relocFixAt = 0L
+                holdFixAt = 0L; holdN = 0           // ★ 3.26.197：首帧确认窗一次性，发出即清
             } else {
                 /* ★★★ 3.24.43（用户 2026-11-19 diag-20261119-173500）：
                    **被「媒体蓝牙刚断开」挡下 ≠ 被临时闸挡下。**
@@ -8037,6 +8290,7 @@ class BleScanService : Service() {
                     relocatedColdStrong = false
                     relocFixUsed = true
                     relocFixAt = 0L
+                    holdFixAt = 0L; holdN = 0        // ★ 3.26.197：车本就解锁 ⇒ 首帧窗一并作废
                     log("解锁证据作废：车本来就是解锁状态（不是走近，是多余动作）→ 不再补判")
                 } else {
                     log("解锁已判定但动作链被闸挡下 → 归位证据保留（3.24.39），闸放开后自动再判")
@@ -8112,8 +8366,16 @@ class BleScanService : Service() {
            挡住的两类现场（都是把人**走近**误判成**走远**）：
              · PLATE_0001 07:21: 人从远处走来，净化 -90→-85 全程在锁车线 -80 下方 ⇒ 旧版在谷底锁车；
              · vivo 887 40:57: 3 小时零采样后第一帧 -91 ⇒ 旧版立刻建远离确认窗。
-           真下车走远不受影响：人刚从车里出来，那一刻净化值远在线上方，证据是新鲜的。 */
-        val nearPrereqOk = nearLineAt > 0L && now - nearLineAt <= LOCK_NEAR_PREREQ_MS
+           真下车走远不受影响：人刚从车里出来，那一刻净化值远在线上方，证据是新鲜的。
+           ★★★ 3.26.174（工单 QL-20261209-008「远离无法锁车」）：**前提可由恢复后的持续远侧证据重建。**
+           现场（diag-20261209-184027）：Doze 冻结 22 分钟（18:05→18:27），走远过渡全程发生在冻结期，
+           恢复后首帧 -87 已在线下、随后 -90/-95 持续渐弱 —— [nearLineAt] 停在冻结前，
+           15 分钟窗口过期 ⇒ 3.24.39 三连拦 ⇒ 确认窗永远建不起来 ⇒ 自动锁车永不触发。
+           重建判据 = [postGapFarStreak] ≥ [POST_GAP_FAR_STREAK_NEED]（连续两帧在锁车线下方），
+           安全锚保留 [nearLineAt] > 0：本次会话从未确认过靠近的照样被挡（上面两类现场不变）。 */
+        val nearPreOkFresh = nearLineAt > 0L && now - nearLineAt <= LOCK_NEAR_PREREQ_MS
+        val nearPreOkRebuilt = nearLineAt > 0L && postGapFarStreak >= POST_GAP_FAR_STREAK_NEED
+        val nearPrereqOk = nearPreOkFresh || nearPreOkRebuilt
         /* ★★★ 3.24.41（用户 2026-11-19「信号刚连上，为什么要锁车？」diag-1119-161529）：
            **链路刚建立的那几秒，连接读数不代表距离。**
 
@@ -8192,6 +8454,7 @@ class BleScanService : Service() {
                 (if (nearLineAt <= 0L) "本次会话从未确认过在锁车线上方"
                  else "${(now - nearLineAt) / 1000}s 前才有" +
                      "（> ${LOCK_NEAR_PREREQ_MS / 60_000} 分钟）") +
+                "（恢复后远侧连续 ${postGapFarStreak} 帧 < ${POST_GAP_FAR_STREAK_NEED}）" +
                 " → 视为「人在远处/刚出现」，不建远离确认窗（3.24.39）")
         }
         /* ★★★ 3.18.1：确认期内「人掉头往回走」的两条作废判据（都换成**锁车侧**的量）：
@@ -8401,7 +8664,7 @@ class BleScanService : Service() {
                     "$judged ≥ ${enterThreshold + COLD_RELOCATE_STRONG_DB}）→ 3 秒持续后补判解锁")
             }
             log("状态归位：连续两帧 ≥ $enterThreshold（$v1/$judged）但原状态=$was，仅归位、不动作" +
-                "（★3.16.55 归位后 2 分钟内趋势形状合格将补判解锁）")
+                "（解锁只认平滑上穿 / 归位后持续爬升补判；★3.24.99 起无归位直通）")
         } else if (currentState == State.UNKNOWN && v1 != null &&
             v1 <= exitThreshold && judged <= exitThreshold && farSinceAt <= 0L) {
             /* ★★★ 3.26.60（工单 QL-20261125-001）：**远离确认窗正在建的时候，别把状态抢跑成 FAR。**
@@ -8741,6 +9004,9 @@ class BleScanService : Service() {
         /* ★ 服务重建时先把上一轮的「通道已点亮」清掉 —— 那个状态是绑在**上一条连接**上的，
            进程被杀没走 onDestroy 时会残留成 true ⇒ 新连接永远不重发 0x10，微动静默失效。 */
         try { com.qinl.car.pub.MicroRemoteGate.reset() } catch (swE: Throwable) { AppLog.swallow("ble.scan:8743", swE) }
+        /* ★ 3.26.203：旧标记迁移 —— ≤3.26.202 把「=1 且方案切到 0x28」的车升级后
+           自动回 0x10 方案，让两步点亮（0x40+0x10）真正跑起来。幂等，服务每次启动跑一次。 */
+        try { com.qinl.car.pub.MicroRemoteGate.migrateTurnUnsupported() } catch (swE: Throwable) { AppLog.swallow("ble.scan:migrate", swE) }
         microRemoteLoopOn = true
         handler.postDelayed(microRemoteTicker, MICRO_REMOTE_TICK_MS)
         log("微动·遥控通道：状态机已启动（${MICRO_REMOTE_TICK_MS}ms 一拍）")
@@ -8776,6 +9042,19 @@ class BleScanService : Service() {
             MIC_LIGHT_CODE_DEF -> so         // 正常
             else -> 0                        // 不是左转 ⇒ 不发
         }
+    }
+
+    /**
+     * ★★★ 3.26.203（QL-20261211-016 微动开关无效，用户「先发一次进入遥控通道，
+     *   然后再发送 0x10，有可能能行」）：**0x40 进入遥控通道**（getCtrlCodeStartTcpEnter，
+     *   拉起 RPA TCP / 车况回传通道）。so 出码，取不到返回 0（跳过前置帧，不阻断整条链）。
+     *   只在「0x10 直发被拒」的车上作前置帧用（turnUnsupported()==1），秦L 正常车不发
+     *   （3.26.32 定案：0x40 对秦L 是多余帧）。
+     */
+    private fun microEnterCode(): Int = try {
+        com.byd.aeri.projectCore.bluetooth.btkey.codec.BtJniUtils.getCtrlCodeStartTcpEnter()
+    } catch (_: Throwable) {
+        0
     }
 
     /** 方向码的人话名（日志用）。只会出现 0x10。 */
@@ -8834,6 +9113,33 @@ class BleScanService : Service() {
                 }
             }
             /* ★ 3.26.56：点亮帧恢复密封 0x10（so 出码）；自造明文帧实测车机静默丢弃，作废。 */
+            /* ★★★ 3.26.203（QL-20261211-016）：0x10 直发被拒过的车（turnUnsupported()==1）
+               改**两步点亮**：先 0x40 进入遥控通道（拉起 RPA TCP），180ms 后再发 0x10
+               —— 3.26.31 的现成序列（两帧间 180ms 是写回调要回来的硬间隔，3.23.93 教训）。
+               0x40 拿不到码或写失败都退回只发 0x10，不阻断。秦L 正常车（=0）维持只发 0x10。 */
+            val twoStep = try {
+                com.qinl.car.pub.MicroRemoteGate.turnUnsupported() == 1
+            } catch (_: Throwable) {
+                false
+            }
+            var enter = 0
+            var enterOk = false
+            if (twoStep) {
+                enter = microEnterCode()
+                if (enter > 0) {
+                    enterOk = try {
+                        com.qinl.car.pub.bluetooth.BleDirectSession
+                            .sendCommandNoWait(enter, 160L, confirm = false).isSuccess
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (enterOk) {
+                        /* ★ 3.26.203：0x40 真写出去 → 记入拒绝窗参照（0x40 后被掐要能进阶梯）。 */
+                        com.qinl.car.pub.MicroRemoteGate.markEnterWritten()
+                        delay(180L)
+                    }
+                }
+            }
             val code = microLightCode()
             var ok = false
             if (code > 0) {
@@ -8848,14 +9154,31 @@ class BleScanService : Service() {
             handler.post {
                 com.qinl.car.pub.MicroRemoteGate.markLightResult(ok)
                 val tag = if (force) "车外锁车" else "点亮"
-                log(
-                    "[微动·遥控] %s：%s %s（共 %dms）".format(
-                        tag,
-                        if (code <= 0) "✗ 方向码=0（so 没给）" else microLightName(code),
-                        if (ok) "已写入" else "写失败",
-                        cost
+                if (twoStep) {
+                    log(
+                        "[微动·遥控] %s：两步｜通道 0x%02X %s → %s %s（共 %dms）".format(
+                            tag,
+                            if (enter > 0) enter else 0,
+                            when {
+                                enter <= 0 -> "无码·跳过"
+                                enterOk -> "已写入"
+                                else -> "写失败"
+                            },
+                            microLightName(code),
+                            if (ok) "已写入" else "写失败",
+                            cost
+                        )
                     )
-                )
+                } else {
+                    log(
+                        "[微动·遥控] %s：%s %s（共 %dms）".format(
+                            tag,
+                            if (code <= 0) "✗ 方向码=0（so 没给）" else microLightName(code),
+                            if (ok) "已写入" else "写失败",
+                            cost
+                        )
+                    )
+                }
                 if (ok) microRemoteAskCondition()
             }
         }
@@ -9986,6 +10309,10 @@ class BleScanService : Service() {
             //   作用域必须盖到下面的 reportGate，所以在 if 之外声明。
             var bleFailWhy = ""
             // ★ 3.16.37：本次失败台账的时间戳（0 = 蓝牙那段没跑，没有台账可改判）
+            // ★ 4-1（审查报告）：原实现 bleLogTs 声明后从未赋值恒 0 ⇒ 复核链全废：
+            //   unlockAfterLock>logTs 护栏恒跳过（手动解锁后仍补发锁车）、minTime=0 吃旧快照、
+            //   蓝牙证据查询恒 null。修 = 云端兜底入口时刻即复核基准（蓝牙没写成，
+            //   「锁车帧时刻」不存在，兜底下发时刻就是这轮裁决的基准）。
             var bleLogTs = 0L
             // ── ★★★ 3.20.18（用户 2026-10-25 定案）自动控车链路重构：**蓝牙发出即成功** ──
             //   规则（逐条照做）：
@@ -10023,6 +10350,14 @@ class BleScanService : Service() {
                 // ★★★ 3.24.34：联动链「整链 0 回执 = 链路半死」标记（协程写、复核协程 join 后读）。
                 //   false ⇒ 复核走快速通道：3s 首采未确认 → 立即云端补发，不等 21s 全程退避。
                 val chainAckRef = java.util.concurrent.atomic.AtomicReference<Boolean>(true)
+                // ★ 3.26.208（审查 4-3）：解锁尝试前的**锁车冷却快照**。主链下面的
+                //   setLastReportedState("near") 会无条件 clearAutoLockCooldown（3.16.54），
+                //   而帧没写出走回滚时必须把这份冷却**原样写回** —— 否则一次失败的解锁
+                //   就把防重复锁车闸抹掉，人再走远立刻又跑一遍锁车链（熄火/关窗连发）。
+                //   0 = 本来就没冷却，回滚时不凭空造。
+                val autoLockAtBeforeUnlock = try {
+                    statePrefs.getLong(KEY_LAST_AUTO_LOCK_AT, 0L)
+                } catch (_: Throwable) { 0L }
                 // ★★★ 3.20.45（用户 2026-10-28）：把这个 Job 交给下面的复核协程 ——
                 //   复核必须**等整条联动链跑完**再开始（原来并行跑，读到的是半成品状态）。
                 val bleJob = CoroutineScope(Dispatchers.IO).launch {
@@ -10115,10 +10450,12 @@ class BleScanService : Service() {
                                     //   ① `lastUnlockOkAt` 已被 `ActionFeedback.report(ok=true)` 记成"刚刚"，
                                     //      ⇒ 紧接着 8 秒的锁车抑制窗白开（车本来就锁着，人再走远也不判锁）；
                                     //   ② `lastReportedState` 已被写成 "near" ⇒ 下次走近被「状态未变」挡下，
-                                    //      等于这次失败还要拖死下一次（`BleScanService.kt:5014`）。
-                                    //   只退这两项：锁车冷却属于另一条链的状态，不碰。
+                                    //      等于这次失败还要拖死下一次（`BleScanService.kt`）。
+                                    //   只退这两项 + 4-3：锁车冷却本来「不碰」，但
+                                    //   setLastReportedState("near") 已经把它无条件清掉了 ——
+                                    //   回滚要把快照原样写回，才是真正的「不碰」。
                                     ActionFeedback.clearLastUnlockOk()
-                                    rollbackReportedState()
+                                    rollbackReportedState(autoLockAtBeforeUnlock)
                                     // ★★★ 3.20.85（⑤ 自动解锁补云端兜底）：
                                     //   走到这里 = 车机**一个字节都没收到**（未 LIVE 等 6s 超时 / 写帧被拒 /
                                     //   重连补发也没成）。旧行为到「改判失败」就停 —— 对用户而言等价于
@@ -10276,6 +10613,7 @@ class BleScanService : Service() {
             // 时间冷却只在这一段生效（蓝牙是实时判定 + 状态门控，不需要冷却）。
             val key = if (isUnlock) "near" else "far"
             val nowMs = System.currentTimeMillis()
+            bleLogTs = nowMs
             if (nowMs - lastCloudActionAt < AUTO_ACTION_COOLDOWN_MS) {
                 log("云端动作冷却中（${(nowMs - lastCloudActionAt) / 1000}s/${AUTO_ACTION_COOLDOWN_MS / 1000}s），本次不下发")
                 // ★ 3.16.14：被挡也要进控车台账
@@ -10916,6 +11254,38 @@ class BleScanService : Service() {
                 // ★ 判"全部达成"的门槛从 `unmet.isEmpty() && judged` 收紧成 `locked == true`：
                 //   门锁没取到（locked=null）时**不许**顺势报成功 —— 那正是 3.20.24 误报的老路。
                 if (unmet.isEmpty() && locked == true) {
+                    /* ★★★ 3.26.176（工单 QL-20261209-010 实锤）：怠速发电态判定盲区兜底。
+                       背景：老钥匙联动「熄火」步蓝牙发的是 0x08 关空调（3.24.34：legacy 车机
+                       不认 0x09，发必然无回执），真熄火设计上靠「复核判未达成 → 云端兜底整链」。
+                       但复核判据是 engine_on（powerGear 推出）—— DM-i 混动**怠速发电态**
+                       powerGear 恒 OFF 但发动机在转（diag-20261209-191039 全程实锤）：
+                       复核判「已熄火达成」→ 云端兜底永远不触发 → 发动机一直转，
+                       台账还报「已熄火 成功」= 谎报。
+                       已全量验证（本地 348 文件 + 服务器 2.6 万日志）：powerGear=1/
+                       engineStatus=0/vehicleState=0/1/2/speed=0 在怠速发电与正常停放
+                       **完全一致** —— 云端车况没有任何字段能识别这个态，判据路线判死。
+                       修法（不依赖判据）：老钥匙 + 勾了「熄火」（off，不是 ac_off）的联动，
+                       复核判成功后**无条件补发一次云端熄火**。3.26.188 定案（用户两次拍板）：
+                       账户域 off 一律只发关空调（CLOSEAIR），车端自动下电；不发下电指令。 */
+                    if (wantOffStep == "off" &&
+                        (try { com.qinl.car.pub.CredentialManager.keyFamily() } catch (_: Throwable) { "unknown" }) == "legacy" &&
+                        (try { com.qinl.car.pub.cloud.CloudRoute.ready() } catch (_: Throwable) { false })
+                    ) {
+                        log("自动复核（锁车）：老钥匙联动勾了熄火 → 补发云端熄火=只发关空调（CLOSEAIR），车端自动下电")
+                        try {
+                            val t0 = System.currentTimeMillis()
+                            com.qinl.car.pub.cloud.CloudRoute.command("off", emptyMap())
+                            CmdLogStore.add(this@BleScanService, CmdLogStore.Item(
+                                ts = System.currentTimeMillis(), action = "off", cn = "熄火",
+                                via = "云端·联动补发", ok = true,
+                                detail = "联动熄火步补发云端熄火（只发关空调 CLOSEAIR，车端将自动下电；不下发熄火指令）",
+                                costMs = System.currentTimeMillis() - t0,
+                                trigger = "自动", rssi = rssiForLog(),
+                                phone = CmdLogStore.phoneState(this@BleScanService)))
+                        } catch (e: Throwable) {
+                            log("自动复核（锁车）：云端熄火补发失败：" + (e.message ?: e.javaClass.simpleName) + "（锁车已成功，不影响本次结果）")
+                        }
+                    }
                     log("自动复核（锁车）：三项全部达成（门锁=$lockStateTxt 熄火=$offStateTxt 车窗=$winStateTxt）" +
                         "→ 成功，不再发送")
                     // ★ 3.20.20 场景1/4/5：一句话结论。勾了联动步骤才带括号，括号按勾选项动态拼。
@@ -11299,17 +11669,28 @@ class BleScanService : Service() {
     }
 
     /**
-     * ★★★ 3.20.58：把「上次已上报状态」退回**未上报** —— **只清这一项**。
+     * ★★★ 3.20.58：把「上次已上报状态」退回**未上报**。
      *
      * 与 [lastReportedStateClear] 的分工：那个是「动作链转向」（人真的换了方向），会连带清掉
-     * 自动锁车冷却；这里是「本次动作根本没发出」（帧没写出去），只该退掉它冒充的那个状态，
-     * **不许动锁车冷却** —— 那属于另一条链的记录，退多了会让走远时白锁一次。
+     * 自动锁车冷却；这里是「本次动作根本没发出」（帧没写出去），只该退掉它冒充的那个状态。
      *
      * 为什么必须退：`setLastReportedState("near")` 是主链在帧写出**之前**就写下的（主链不能等，
      * 一等就违背「立即反馈」）；帧没写出去时它就变成假状态，会把**下一次**走近判成「状态未变」跳过。
+     *
+     * ★ 3.26.208（审查 4-3）：`setLastReportedState("near")` 还会无条件 [clearAutoLockCooldown]
+     *   （3.16.54 口径「上报 near ⇒ 上次锁车冷却作废」）—— 帧没写出去时这个「作废」就是纯误伤：
+     *   冷却没了，人随即走远，防重复锁车闸不再生效，立刻再跑一遍锁车链。
+     *   所以回滚要把调用方传入的快照 [autoLockAtBefore] **原样写回**：
+     *   写回旧时刻 = 冷却窗口原封不动继续走完，才是注释承诺的「不碰」。
+     *   0 表示本来就没冷却，**不凭空造**（不能写成 now，否则白造一个 60s 闸）。
      */
-    private fun rollbackReportedState() {
+    private fun rollbackReportedState(autoLockAtBefore: Long = 0L) {
         try { statePrefs.edit().remove(KEY_LAST_REPORTED_STATE).commit() } catch (swE: Throwable) { AppLog.swallow("ble.scan:11312", swE) }
+        if (autoLockAtBefore > 0L) {
+            try { statePrefs.edit().putLong(KEY_LAST_AUTO_LOCK_AT, autoLockAtBefore).commit() } catch (swE: Throwable) { AppLog.swallow("ble.scan:11313", swE) }
+            log("自动解锁失败回滚：恢复上次自动锁车冷却（原时刻 " +
+                java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(autoLockAtBefore)) + "）")
+        }
     }
 
     /**

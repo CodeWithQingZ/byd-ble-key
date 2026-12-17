@@ -154,7 +154,9 @@ object CredentialManager {
        `"1"` = **车机已经明确拒绝过当前手机号**（isUserInfoAuthPass=40），需要用户手填车主号。
        只靠「扫码 ok 且 phone 为空」那一条永远弹不出来 —— 授权账户扫码拿到的是它自己的号，
        11 位、看着合法、车机就是不认。所以真正的触发点是**车机拒号**，不是"没号"。
-       置位：BleDirectSession code=40 且候选只剩一个；清除：手填保存成功 / 认证通过。 */
+       置位：BleDirectSession code=40 且候选只剩一个；清除：手填保存成功 / 认证通过。
+       ★ 3.26.198：code=41（凭据不被认可）**不置此标记** —— 41 的出路是重新扫码授权
+       （对标认车线 3.16.13），手填号换不出来，补弹手填表单对它不对路。 */
     const val BLE_OWNER_PHONE_NEED = "ble_owner_phone_need"
     // ★★★ 3.14.0：扫码授权后用**真实 dk** 组装的 spVehiclieBtDKs
     //   = ct.b({"btDKeyInfoList":[{"dk","keyNumber","vin"}],"userId":...})  ← 按协议报文格式组装
@@ -780,7 +782,17 @@ object CredentialManager {
         put(BLE_KEY_NO, keyNoEff.toString())
         if (!dk.isNullOrBlank()) put(BLE_KEY_NO_FP, dk.trim().take(8).uppercase())
         mac?.let { put(BLE_WATCH_MAC, it.trim()) }
-        vin?.let { put(BLE_WATCH_VIN, it.trim()) }
+        // ★ 12-3（审查报告）：dk 指纹变化 = 真换钥匙（大概率换车），此时云端没给 VIN
+        //   绝不能沿用旧 VIN —— 新钥匙配旧车 VIN，认证/车况/远控全串到旧车。
+        //   同指纹重扫（同钥匙补扫）响应缺 vin 时沿用旧值，行为不变。
+        val newFp = dk?.trim()?.take(8)?.uppercase()
+        val oldFp = get(BLE_KEY_NO_FP, "").trim()
+        val dkChanged = !newFp.isNullOrEmpty() && oldFp.isNotEmpty() && newFp != oldFp
+        if (dkChanged && vin.isNullOrBlank()) {
+            remove(BLE_WATCH_VIN)
+        } else {
+            vin?.let { put(BLE_WATCH_VIN, it.trim()) }
+        }
         userId?.let { put(BLE_WATCH_USER_ID, it.trim()) }
         put(BLE_WATCH_IMEI, watchImei.trim())
     }

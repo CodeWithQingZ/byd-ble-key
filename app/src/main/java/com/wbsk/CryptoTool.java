@@ -5,7 +5,7 @@ package com.wbsk;
  *
  * 对应的原生库 libwbsk_crypto_tool.so（已随 APK 打包，**只依赖 libc/libdl/liblog**），
  * 导出符号：Java_com_wbsk_CryptoTool_aesEncryptByteArr / aesDecryptByteArr
- * 调用约定（服务器 Unicorn 实测）：x0=JNIEnv, x1=jclass, x2=byte[] data, x3=String key, x4=byte[] iv
+ * 调用约定（服务器 原生库实测）：x0=JNIEnv, x1=jclass, x2=byte[] data, x3=String key, x4=byte[] iv
  *
  * ⚠ 必须用 **static** 方法（x1 传 jclass）。这也是原厂的声明方式。
  * ⚠ 原库在加密前会**自动填充**到 16 字节整数倍（且填充字节是白盒域内的值），

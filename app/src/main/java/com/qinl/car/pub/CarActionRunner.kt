@@ -194,8 +194,10 @@ object CarActionRunner {
             AppLog.add("$trigger：动作 id 为空，已忽略，不发任何指令")
             return
         }
-        /* ★ 3.26.77：记下「这次上电是自己发的」—— CarStateGate 的「上电⇒车内」要排除。 */
-        if (action == "start") noteSelfStart()
+        /* ★ 3.26.77：记下「这次上电是自己发的」—— CarStateGate 的「上电⇒车内」要排除。
+           ★ 15/18（审查报告）：原在这里（门控之前）打点 —— 被忙闸/静默期/pwrUnsup 等
+           拦下的启动也占了 120s 硬沿排除窗，真实电源沿被判成「App 自己发的」，
+           用户踩刹车也不上电。现挪到**真正发出**之后（蓝牙 ok 分支 / 云端 onDone ok）。 */
         /* ★★★ 3.26.152：**App 发起的解锁都要建立「拉门上电」窗。**
            以前只有 WebBridge（App 界面手动解锁）和 BleScanService（走近自动解锁）两处 arm；
            桌面小部件 / 锁屏卡 / 通知走的是本执行器，从不布防 —— 12-02 工单
@@ -319,6 +321,18 @@ object CarActionRunner {
             return
         }
         scope.launch { execute(app, action, trigger, bleOnly, forceCloud, noCloudFallback) }
+    }
+
+    /**
+     * ★ 3.26.208（审查 12-2）：手动启停的后台复核入口（WebBridge 手动路径发帧成功后调用）。
+     *
+     * 原来 [scheduleVerify] 只在 run() 的 `trigger == "手动"` 分支可达，而全仓没有任何
+     * 调用方传「手动」—— 主界面手动 start/off 走 WebBridge 自有发送链，
+     * 车机没执行时台账永远停在「成功」，0x02/0x09 的「本车不支持」自学习也学不到失败。
+     * 判据/改判/一条台账不新增等口径全部沿用 [scheduleVerify]，不另造一套。
+     */
+    fun verifyManualPower(app: Context, action: String, logTs: Long, beforeOff: Boolean?) {
+        scheduleVerify(app, action, cn(action), logTs, beforeOff)
     }
 
     /**
@@ -572,6 +586,12 @@ object CarActionRunner {
         } else if (bleCode == null) {
             AppLog.add("$trigger$name → 无蓝牙指令码（so 未就绪）→ " +
                 (if (noCloudFallback) "只走蓝牙模式下无法发送，如实记失败" else "直接走云端"))
+        } else if (action == "off") {
+            /* ★★★ 3.26.183/188（用户定案「熄火一律换关空调」）：卡片/锁屏熄火**不走蓝牙 0x09**。
+               与主页 WebBridge.cmd 同口径：熄火一律走云端（CloudRoute → BydLocal），
+               云端只会发关空调（CLOSEAIR）等车端自动下电，不下发熄火指令。
+               蓝牙 0x09 是车机本地真熄火码，绕开关空调口径，两条链行为分裂。 */
+            AppLog.add("$trigger$name → 熄火=关空调（云端）→ 跳过蓝牙直发")
         } else if (mac.isNotEmpty() && keyOk && bleLive) {
             val code = bleCode
             /* ★ 3.22.01：**动作前**车况快照 —— 后台复核要用它和动作后对比。
@@ -610,6 +630,7 @@ object CarActionRunner {
             val d = r.getOrNull() ?: FriendlyError.fromException(r.exceptionOrNull())
             if (ok) {
                 AppLog.add("$trigger$name → $via 成功")
+                if (action == "start") noteSelfStart()   // 15/18：帧真发出才占硬沿排除窗
                 noteBlePower(app, action, true)   // 3.20.32：成功一次 ⇒ 清失败计数（并撤销不支持判定）
                 val logTs = System.currentTimeMillis()
                 CmdLogStore.add(app, CmdLogStore.Item(
@@ -726,7 +747,10 @@ object CarActionRunner {
                     costMs = if (costMs > 0) costMs else System.currentTimeMillis() - t0,
                     trigger = trigger, rssi = 0, phone = phoneSt))
                 ActionFeedback.report(app, action, ok && !cancelled, "云端", d)
-                if (ok && !cancelled) refreshStateAfterAction(action, app)
+                if (ok && !cancelled) {
+                    if (action == "start") noteSelfStart()   // 15/18：云端真受理才占硬沿排除窗
+                    refreshStateAfterAction(action, app)
+                }
             }
         }, guarded = false)   // 锁屏 = 用户主动点击 ⇒ 不受「靠近自动」那套风控保护
     }

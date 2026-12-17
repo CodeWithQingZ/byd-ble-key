@@ -181,6 +181,12 @@ object CloudCmdQueue {
                     //   见 [CloudAckConfirm] 头注释：比亚迪的 remoteControlResult 不下发终态，
                     //   所以回执这条路已经放弃，改成下发后看车况。
                     var confirmAction: String? = null
+                    // ★★★ 3.26.175：复核要按**实际通道**判语义（off 两条线能力不同），
+                    //   从 command 返回的 `_via` 取（见 [CloudRoute.command]）。
+                    var confirmVia = ""
+                    // ★★★ 3.26.188：账户域 off 一律只发关空调（CLOSEAIR），返回恒带
+                    //   `_off_mode=closeair`；复核判据跟着实际指令走（只认空调关）。
+                    var confirmOffMode = ""
                     // ★ 2026-09-29：直连比亚迪云（PIN 校验 → 唤醒 → 下发，全在本机完成）
                     //   ★ 3.15.111：账户登录态走 BydLocal；否则（扫码会话）走 watch 域云控。
                     val res: Result<Map<String, Any?>>? = try {
@@ -220,8 +226,12 @@ object CloudCmdQueue {
                         }
                         if (ack == "unconfirmed" && CloudAckConfirm.supports(action)) {
                             confirmAction = action
+                            confirmVia = res.getOrNull()?.get("_via")?.toString().orEmpty()
+                            confirmOffMode = res.getOrNull()?.get("_off_mode")?.toString().orEmpty()
                         }
-                        if (cost >= TIMEOUT_MS - 50) cancelled = true
+                        // ★ 13-2（审查报告）：删「cost >= TIMEOUT_MS-50 → cancelled=true」——
+                        //   这是**成功分支**，云端已回话再把成功改判「超时取消」纯属自伤
+                        //   （最后 50ms 到手的成功也被枪毙）。超时语义只该作用于没等到结果的路径。
                     } else {
                         val ex = res.exceptionOrNull()
                         rawEx = ex
@@ -289,7 +299,7 @@ object CloudCmdQueue {
                     //   ⚠ 只对「云端受理了但没回执」的动作挂；拿不到车端确认又不挂的话，
                     //     台账就永远停在"已下发"，用户看不出到底成没成。
                     confirmAction?.let { a ->
-                        CloudAckConfirm.schedule(a, System.currentTimeMillis())
+                        CloudAckConfirm.schedule(a, System.currentTimeMillis(), confirmVia, confirmOffMode)
                     }
                 }
             } catch (t: Throwable) {

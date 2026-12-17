@@ -100,6 +100,7 @@ object CabinPresence {
     @Volatile private var readySinceAt = 0L
     /** 最后一次收到任何 0x3D 的时刻（锚点 B 用）。 */
     @Volatile private var lastEventAt = 0L
+    @Volatile private var lastPersistedEventAt = 0L
     /** 主驾门当前是否处于"开过、还没关上"的状态（翻转的边沿记忆）。 */
     @Volatile private var sawOpen = false
 
@@ -126,6 +127,7 @@ object CabinPresence {
         prefs = p
         interceptOn = p.getBoolean(K_INTERCEPT_ON, true)
         lastEventAt = p.getLong(K_LAST_EVENT, 0L)
+        lastPersistedEventAt = lastEventAt
         sawOpen = false
 
         /* ★★★ 3.23.91（用户 2026-11-16「**新老钥匙的车内外全部取消判定  只用信标做车内外的判定**」）：
@@ -158,6 +160,13 @@ object CabinPresence {
      */
     fun onCarCondition(st: CarConditionStatus) {
         lastEventAt = System.currentTimeMillis()
+        // ★ 审查报告13-5（3.26.207）：lastEventAt 只在 setInside 时随 save() 落盘，
+        //   进程被杀后重载的是旧值 → 重启后「距上次 0x3D」虚高、hasTelemetry() 误判无遥测。
+        //   车况帧频率不低，加 60 秒节流：够用（秒级精度），又不至于每帧写盘。
+        if (lastEventAt - lastPersistedEventAt >= 60_000L) {
+            lastPersistedEventAt = lastEventAt
+            save()
+        }
     }
 
 

@@ -127,6 +127,10 @@
     <queries>
         <package android:name="com.autonavi.minimap" />
         <package android:name="com.baidu.BaiduMap" />
+        <!-- ★★★ 3.26.202（定位文字地址偏东北500米）：getPackageInfo("com.google.android.gms")
+             判 Geocoder 后端口径（GMS=Google 服务 WGS84 口径；国产无 GMS=高德系 GCJ02 口径）。
+             不声明则 Android 11+ 同样 NameNotFoundException，GMS 设备会被误判成无 GMS。 -->
+        <package android:name="com.google.android.gms" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="androidamap" />
