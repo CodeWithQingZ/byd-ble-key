@@ -125,7 +125,10 @@ object DiagExport {
             order.add(txtFile)
             if (zipFile.exists()) order.add(zipFile)
             val pubUris = publishToDownload(ctx, order)          // 文件名 → content:// Uri
-            val publicOk = pubUris.isNotEmpty()
+            /* ★ 审查报告11-6（3.26.207）：publicOk 从「复制成功一个就算」改成**全部复制成功才算**
+               —— 只成 1 个时原来照样报 Download 路径，用户去文件管理器找不到 zip/png。
+               部分失败时 dir 仍报沙箱目录（那里文件齐全），published 数照实说。 */
+            val publicOk = order.isNotEmpty() && order.all { pubUris.containsKey(it.name) }
 
             // ⑤ 弹选择框让用户选发哪个（车机上文件管理器难用，直接分享最省事）
             val shareable = ArrayList<ShareItem>()
@@ -355,11 +358,17 @@ object DiagExport {
             item("App 车内外判定（信标+0x23 合并）", "$curTxt ｜ 信标源=$bTxt")
         }
         runCatching {
-            val c23 = CarStateGate.cabinVerdict()
+            /* ★ 3.26.206（QL-20261212-002）：这里原来打 `cabinVerdict()`（裸锁存）——
+               结论早已过期、闸门实际放行，快照却仍写「车内（刹车踩下 i6=0xF7）」，
+               连续几单（QL-20261130-006 / QL-20261201-007 / 本单）都被这一行带偏。
+               改打**闸门真正用的** live 结论，过期时把原因写在同一行。 */
+            val c23 = CarStateGate.cabinVerdictLive()
             val why = CarStateGate.cabinWhy
-            val cTxt = when (c23) { 1 -> "车内"; 2 -> "车外"; else -> "未知" }
+            val note = CarStateGate.cabinStaleNote()
+            val cTxt = when (c23) { 1 -> "车内"; 2 -> "车外"; else -> "判不出" }
             item("0x23 车况帧判定（刹车 / 主驾门刚关就上电=车内；P/N+主驾门开=车外；已锁+熄火+门全关=车外清场）",
-                "$cTxt" + (if (why.isNotBlank()) "（$why）" else ""))
+                "$cTxt" + (if (why.isNotBlank()) "（$why）" else "") +
+                    (if (note.isNotBlank()) " ｜ $note" else ""))
         }
         runCatching {
             val ls = InCarProbe.beaconEvidenceLines()

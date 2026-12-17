@@ -3,6 +3,9 @@
 > 本文件回答三个问题：**我们做了哪些加强**、**升级后怎么逐项核对**、**哪些点最容易在整包替换时丢**。
 > 背景：本项目基于第三方快照重建，上游每次升级都是**整包替换**（141、170 都曾整包冲掉定制层）。这份清单的目的就是让升级后"照着 grep 一遍"即可确认无遗漏，不靠记忆。
 > 配合 README 的《代码组织约定》一起看：新增功能优先独立文件；不得已在既有文件插入时，用小改动 + `★` 注释标注。
+>
+> **当前基线：官方 3.26.209 / versionCode 1159**（2026-12-17 由 3.26.170 三方合并升级）。
+> ⚠ **升级方法已改进：从"整包替换再逐条补回"改为"三方合并"**（见第五节第 0 步）。170 那次整包替换丢了围栏UI/复制token/围栏距离/车型图/首屏秒显等一大堆（靠 8 个 fix 提交才补回）；209 用 `git merge main`（base=170、ours=release、theirs=main）只产生 4 个冲突、0 内容丢漏，ui-check + 38 项特征串 + 全量编译三重验证全绿。**以后升级一律走三方合并，不要整包替换。**
 
 ---
 
@@ -147,6 +150,20 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 | **app.js 行尾** | 误报大段 diff | 与 styles.css 相反，`app.js`/`index.html` 是 **LF** | 编辑前用 `python3 -c` 确认行尾，别想当然 |
 | **微动解锁 byFinger 注释误导** | 看注释以为 byFinger 被 170 关了，想去"恢复"反而搞乱 | `BleDirectSession.kt` 文件头注释还写"byFinger 已置 false"（描述官方 3.26.130 原始状态），但 2026-12-06 已按用户要求恢复：`MicroRemoteGate.kt` 的 `val byFinger` 是**活的**、参与 `byFinger \|\| byDrop` 判定 | 以 `MicroRemoteGate.kt:894` 代码为准，别信 `BleDirectSession` 的过时注释；170 基线本就带 `MicroRemoteGate`，微动从未丢 |
 | **首屏不用缓存、拉取后才显示**（2026-12-12 诊断包暴露） | 打开 App 第一屏一片空白，先显示全 0（电量/里程 0），3 秒后云端才出真数据；桌面卡片却有数 | 12-06 的冷启动秒显判据只看 `coldCache=lastBriefJson.isBlank()`，只覆盖"进程被杀"；进程活着（实测 11h46m）但 WebView 重建（回前台/切账号）时内存有值 → `coldCache=false` → 不推缓存 → 新前端空白干等云端往返 | 判据改成 `(coldCache \|\| firstScreen)`，新增 `statusFirst()` JSI（前端 boot 首屏调），复用 `pushCached(true)` 秒显、不另造函数、不碰节流/空壳/蓝牙优先。按 ⑦ grep 四项 + ui-check 静态检查两项都为 True。**别重新实现一套缓存推送，也别把判据退回只看 coldCache** |
+| **三方合并解冲突漏了方法闭合 `}`**（2026-12-17 升级 209 踩到） | 全量编译报 `CarActionRunner.kt Missing '}'` 并级联一串 Unresolved reference | 解 CarActionRunner 冲突时，HEAD 侧 `runLockChainManual` 的 `scope.launch{}` 闭合在，但**方法体本身的 `}` 被 git 归到了冲突另一侧**，取 HEAD 时漏掉。特征串核对/ui-check 全绿都测不出——只有编译能发现 | 解完 Kotlin 冲突后数大括号配平；**必须强制全量编译** `:app:compileReleaseKotlin --rerun-tasks`（不是 assemble 缓存）。补回方法闭合 `}` 后编译 SUCCESSFUL |
+| **整文件级冲突别贸然取官方版**（2026-12-17 CarWidgetProvider） | 取官方版会丢 brief.model 车名同源/autoAlias/smart_far_lock 智能锁车 | CarWidgetProvider 冲突标记横跨整个文件（几百行），官方 209 版没有我们的增强 | **优先整文件取 release 版保增强**，把官方新增（209 的 `door_open_n` 车门数 / `wavePctOf` 水位跟随格配置）登记为"本次未吸收"已知差异；拿不准不移植，避免冒险。已在本节末"官方新增未吸收清单"登记 |
+
+### 官方新特性吸收/未吸收清单（2026-12-17 升级 209）
+
+**已吸收**（三方合并自动带入，验证在）：
+- 3.26.175 `command()` 返回 `_via`（熄火复核按实际通道判语义）—— CloudRoute.kt
+- 3.26.191 `energyType` 能源类型（纯电/混动/燃油读云端字段，不再猜车名）—— BydLocal.kt + app.js
+- 3.26.197 滚动中推迟全量重绘（修车辆页显示抖动）—— app.js `renderStatusWhenIdle`
+- 3.26.208 `verifyManualPower` 手动启停后台复核入口 —— CarActionRunner.kt + WebBridge.kt
+- 授权过期重拉、蓝牙卡死自恢复、熄火 3min 冷却等（官方迭代）
+
+**未吸收**（登记备查，需要时再移植）：
+- `CarWidgetProvider.kt` 官方 209 的 `door_open_known`/`door_open_n`（widget 显示 N 门未关）与 `wavePctOf`（油表水位跟随所在格配置）—— 本次整文件取 release 版，widget 既有「门未关」State 与水位逻辑，未冒险合并这两处
 
 ---
 
@@ -170,7 +187,31 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 
 ## 五、升级标准流程（照做一遍，不用重新补）
 
-1. 切到 `main`，拉最新上游源码；基于它建 `release` 工作分支。
+### ★ 第 0 步：三方合并（2026-12-17 起替代整包替换，最重要）
+
+上游发布新源码快照后，**先导入 `main`，再用三方合并进 `release`**，不要整包覆盖 release 的 app/：
+
+```bash
+# ① main 导入新官方包（整体覆盖 app/，保留 README/.gitignore），提交 push
+# ② release 上三方合并：base 自动取 merge-base(=上次官方基线)，ours=release 增强，theirs=main 新官方
+cd byd-ble-key
+git tag backup/release-before-<版本> release        # 打备份
+git checkout release
+git merge --no-commit --no-ff main                   # 三方合并，一般会出少量冲突
+# 逐项解决冲突，铁律：ours(release)侧的自有增强与 theirs(官方)侧的新特性【都要保留】，
+#   不是二选一！同一个位置两个方法就写两个方法，并列字段就都声明。
+# ⚠ 整文件级冲突(如 CarWidgetProvider)：优先取 release 版保增强，再评估官方新特性是否值得移植；
+#   拿不准就取 release 版，在文档登记"官方新增未吸收"，别冒险移植。
+# ⚠ 解决 Kotlin 冲突后务必数大括号闭合——曾因少一个 } 导致全量编译失败(见第三节易错点)。
+git add <冲突文件>
+python3.11 /workspace/wb-skills/skills/ui-check/ui_check.py --repo .   # 必须全绿
+# 再做第二节 38 项特征串核对(见 verify 脚本) + 全量编译，全过才 commit
+git commit; git push origin release
+```
+
+**为什么改方法**：170 用整包替换 + 前端取官方重写版，`app.js/index.html` 定制层全丢，发了 8 个 fix 才补齐；209 用三方合并，git 自动合成保留增强 + 吸收官方新特性（滚动重绘/energyType/手动复核等），只 4 个冲突，一次到位。**三方合并不会"整包冲掉"，但仍要用 ui-check + 特征串验证——git 也可能"干净地"用官方版覆盖你没注意的定制点。**
+
+1. 切到 `main`，拉最新上游源码；基于它建 `release` 工作分支。（若走第 0 步三方合并，此步已包含）
 2. 按 **第二节** 六类逐段 grep（复制命令块直接跑），缺哪条补哪条——优先从 `release` 旧提交整文件拷回独立文件。
 3. `git diff` 复查既有大文件里的 `★` 注释改动是否还在（用 `git log -S"<特征串>"` 定位引入提交）。
 4. 跑 **自动核对**（ui-check + 强制全量编译）。

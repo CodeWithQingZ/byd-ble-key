@@ -337,7 +337,11 @@ object CarStateGate {
         // ★ 3.15.50 / 3.16.8：顺带更新**独立记忆** —— 只在车况**真带了这个字段**时更新（不编）。
         try {
             val o = JSONObject(json)
-            if (!o.isNull("trunk_open")) {
+            // ★ 条7（审查报告，护栏提前）：车机离线判定提到最前 —— 离线快照是冻结值，
+            //   门位（下方 3.26.95）之外，后备箱/熄火两条长记忆同口径不采信，
+            //   否则「后备箱开着/仍熄火」的冻结值写回会拦住锁车（群友实测）。
+            val carOffline = !o.isNull("connect_state") && o.optInt("connect_state", 0) == -1
+            if (!o.isNull("trunk_open") && !carOffline) {
                 trunkOpen = o.optBoolean("trunk_open")
                 trunkAt = atMs
             }
@@ -356,7 +360,6 @@ object CarStateGate {
                判据只认**明确 -1**：字段缺失（老车型/老 brief）一律当"不报"，行为与以前完全一致。
                清空后 [doorOpenFreshN] 返回 null ⇒ 门控判「不知道」⇒ 按既定原则放行，
                由车机自己决定收不收 —— 门真开着时车机会拒并回执，用户至少能看到失败原因。 */
-            val carOffline = !o.isNull("connect_state") && o.optInt("connect_state", 0) == -1
             val openKnown = if (o.isNull("door_open_known")) -1 else o.optInt("door_open_known", -1)
             if (carOffline) {
                 val was = doorOpenN
@@ -373,7 +376,8 @@ object CarStateGate {
             }
             // ★ 3.16.8：`engine_on == false` ⇔ 已熄火 / 下电（口径同 BydLocal 里 `off` 指令的前置判定）。
             // ★ 3.23.9：同时写「云端来源」那一份，供「0x3D 优先」的熄火判据分级使用。
-            if (!o.isNull("engine_on")) {
+            // ★ 条7：离线冻结快照同口径不采信。
+            if (!o.isNull("engine_on") && !carOffline) {
                 val offNow = !o.optBoolean("engine_on")
                 // ★ 3.26.163：熄火沿（上一读未熄火 → 本读熄火）—— 下车冷却期的时钟起点
                 if (offNow && engineOff == false) engineOffSince = atMs
@@ -508,6 +512,10 @@ object CarStateGate {
         asLockState = -1
         asLockAt = 0L
         asLockCount = 0
+        /* ★ 3.26.208（审查 7-2）：锁位长记忆也是「这一辆车」的 —— 换车/换账号不清，
+           新车首帧前 30 分钟窗里会拿上一辆车的锁位当真值（跨车状态污染）。 */
+        lockMemo = null
+        lockMemoAt = 0L
         clearCabin()
     }
 
@@ -713,6 +721,29 @@ object CarStateGate {
     @Volatile
     private var cabinAt: Long = 0L
 
+    /* ★★★ 3.26.206（工单 QL-20261212-002「上午11.36离开不锁车」）：**支撑当前结论的那一帧**。
+
+       现场（用户包 3.26.205，12-12 11:36:16）：
+         · 11:36:16 判出走远（净化 -89，持续 3s），日志已打「>>> 远离 … → 蓝牙锁车」；
+         · 最后一刻被 suppressLockNow() 掐掉：「车况帧判在车内（刹车踩下（i6=0xF7 命中标定 mask=0x08））」；
+         · 而窗口内（11:31:13–11:36:01）**10 条 0x23 帧全部 i6=0xEB/E9/FB/FF（bit3=1 未踩）**，
+           0xF7 一帧都不在 —— 支撑「车内」的那一帧在窗口之前，抑制时年龄 ≥303 秒；
+         · 最后一帧却是 11:36:01（15 秒前）⇒ `cabinAt` 是新鲜的 ⇒ 3.26.114 的 60 秒有效期**没生效**。
+
+       根因：3.26.114 的 CABIN_EVIDENCE_MS 拿 `cabinAt`（**任意一帧**到达时刻）计时。
+       只要 0x23 还在流，哪怕内容早已不支持这个结论（每帧都在说「没踩刹车」），
+       计时就被不断刷新，一条几十分钟前的「车内」永远算新鲜 ⇒ 永远拦锁车。
+       QL-20261201-007 的回执里已经把这条列为遗留风险，本单就是它的现场。
+
+       ⇒ 「车内」方向改按**支撑帧**计时：刹车踩下 / 上电硬沿成立的帧、
+         或把结论锁定为车外的清场帧，才刷新 `cabinSupportAt`；
+         帧在流但不支持结论 ⇒ 60 秒后结论作废（`cabinVerdict` 本身仍是锁存，不动）。
+       ⚠ 只改「车内」方向：车外结论不拦任何动作，没必要跟着严格化（保持 3.26.114 口径）。
+       ⚠ 车外 → 车内 的翻转本来就靠刹车/上电硬沿，所以 `cabinSupportAt` 在翻转那一刻
+         一定等于翻转帧时刻，不会出现「新结论却没有支撑时刻」。 */
+    @Volatile
+    private var cabinSupportAt: Long = 0L
+
     /* ★★★ 3.26.32（用户「车况内转外 且车辆熄火 发一次0x10 这个是锁车用的」）：
        每次结论翻转打一个序号 —— 微动链按序号判断「有没有发生一次 车内→车外」，
        比每拍轮询结论可靠：两拍之间翻两次也不会漏。 */
@@ -755,25 +786,38 @@ object CarStateGate {
     /**
      * 车内外结论（**带证据有效期**）。
      *
-     * 与 [cabinVerdict] 的唯一差别：最后一帧 0x23 距今超过 [CABIN_EVIDENCE_MS] ⇒ 返回 0（判不出）。
+     * 「车内」：按**支撑帧**（[cabinSupportAt]，3.26.206）计时 —— 0x23 在流、但内容不支持
+     *          这个结论时，60 秒后作废。这正是 QL-20261212-002 的现场。
+     * 「车外」：按**最后一帧**（[cabinAt]）计时 —— 与 3.26.114 相同；车外不拦任何动作。
+     *
      * 所有拿结论去**拦动作**的地方都必须用这个，不要用 [cabinVerdict]。
      */
     fun cabinVerdictLive(): Int {
         val v = cabinVerdict
         if (v == 0) return 0
-        val at = cabinAt
+        val at = if (v == 1) cabinSupportAt else cabinAt
         if (at <= 0L) return 0
         if (System.currentTimeMillis() - at > CABIN_EVIDENCE_MS) return 0
         return v
     }
 
-    /** 结论因为帧过期被判「不作数」时，给日志一句人话（否则现场只看到「没拦」很懵）。 */
+    /** 结论因为证据过期被判「不作数」时，给日志一句人话（否则现场只看到「没拦」很懵）。 */
     fun cabinStaleNote(): String {
-        val at = cabinAt
+        val v = cabinVerdict
+        if (v == 0) return ""
+        val at = if (v == 1) cabinSupportAt else cabinAt
         if (at <= 0L) return ""
-        val age = (System.currentTimeMillis() - at) / 1000L
+        val now = System.currentTimeMillis()
+        val age = (now - at) / 1000L
         if (age <= CABIN_EVIDENCE_MS / 1000L) return ""
-        val what = if (cabinVerdict == 1) "车内" else if (cabinVerdict == 2) "车外" else "未知"
+        /* ★ 3.26.206：车内方向说清楚「帧还在来、只是不支持这个结论」——
+           否则很容易被看成 3.26.114「0x23 断流」那一种。 */
+        if (v == 1) {
+            val frameAge = if (cabinAt > 0L) (now - cabinAt) / 1000L else 0L
+            return "车况帧已 %d 秒没有支持「车内」的证据（最后一帧 0x23 在 %d 秒前，内容不支持该结论）→ 结论作废、不参与拦截"
+                .format(age, frameAge)
+        }
+        val what = if (v == 2) "车外" else "未知"
         return "车况帧已 %d 秒没更新（最后一次判「%s」）→ 结论作废、不参与拦截".format(age, what)
     }
 
@@ -848,11 +892,16 @@ object CarStateGate {
             val calBrakeDown = try { CabinCalib.brakeDownValue() } catch (_: Throwable) { 0 }
             val doorMask = if (calDoorMask != 0) calDoorMask else 0x01
             cabinAt = atMs
-            /* ★ 3.26.51：主驾门位给「拉门上电」布防当基线（0x3D 死后 arm() 校准就靠它）。 */
-            driverDoor23 = if ((doorByte and doorMask) != 0) 2 else 1
-            driverDoor23At = atMs
-            /* ★ 3.26.77：记住「最后一次看到主驾门开」的时刻 —— 上电硬沿要用。 */
-            if (driverDoor23 == 2) lastDriverDoorOpenAt = atMs
+            /* ★ 审查报告7-4（3.26.207）：门位占位字节（0x3F 刚醒全 1 / 0xFF 没上报 / 0x7F）
+               绝不能当「主驾门开」—— noteDoorsBle 同款过滤早就有，这里漏了。
+               占位帧门位按「维持上一拍」处理，不推进状态机。 */
+            val doorUnready = when (doorByte and 0xFF) { 0x7F, 0x3F, 0xFF -> true; else -> false }
+            if (!doorUnready) {
+                driverDoor23 = if ((doorByte and doorMask) != 0) 2 else 1
+                driverDoor23At = atMs
+                /* ★ 3.26.77：记住「最后一次看到主驾门开」的时刻 —— 上电硬沿要用。 */
+                if (driverDoor23 == 2) lastDriverDoorOpenAt = atMs
+            }
             /* ★★★ 3.26.33（用户 2026-11-24「刚连接上显示车内」`_101912`）：
                **i6 = 0x00 是「刚醒来无数据」，不是刹车踩下。**
                现场：车在无信号处放了半小时，靠近重连，车机刚醒的前 159 条 0x23 全是
@@ -994,6 +1043,7 @@ object CarStateGate {
                 cabinVerdict = 2
                 cabinWhy = "已锁车 + 已熄火（i1=%d）+ 车门全关".format(gear)
                 cabinAt = atMs
+                cabinSupportAt = atMs
                 AppLog.add("[车内外] 车外 ← 已锁车 + 已熄火 → 清掉上次留下的「车内」（不发 0x10）")
                 return
             }
@@ -1028,6 +1078,10 @@ object CarStateGate {
             } else {
                 return
             }
+            /* ★ 3.26.206：这一帧就是**支撑结论的证据**（刹车踩下 / 上电硬沿 / 驻车开门 /
+               关门窗口 / 清场）。同一结论被新帧再次确认时也刷新 —— 例如一直踩着刹车、
+               主驾门一直开着，不能让「支撑帧」停在第一帧上。 */
+            cabinSupportAt = atMs
             if (next == cabinVerdict) return
             cabinFlipFrom = cabinVerdict
             cabinVerdict = next
@@ -1054,6 +1108,7 @@ object CarStateGate {
         cabinVerdict = 0
         cabinWhy = ""
         cabinAt = 0L
+        cabinSupportAt = 0L
         lastDriverDoorOpenAt = 0L
         prevI1 = -1
         prevDriverDoorOpen = false
@@ -1079,6 +1134,15 @@ object CarStateGate {
         powSrc32 = -1
         powSrc32At = 0L
         powerWhy = ""
+        /* ★ 3.26.208（审查 7-2）：车内外翻转序号与刹车按下沿同为「这一辆车/这一条链」的
+           运行态 —— 换车不清：① 新车首次翻转会被当成「车内→车外」给微动链发信号；
+           ② 新车首次刹车采样被旧沿吞掉（prevBrakeDown 残留 true），上电沿漏判。 */
+        cabinFlipSeq = 0L
+        cabinFlipFrom = 0
+        cabinFlipTo = 0
+        cabinFlipAt = 0L
+        prevBrakeDown = false
+        lastBrakeReleaseLogAt = 0L
     }
 
     /* ══════════════════════════════════════════════════════════════════════

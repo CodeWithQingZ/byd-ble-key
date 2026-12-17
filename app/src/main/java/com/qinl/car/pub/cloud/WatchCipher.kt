@@ -8,7 +8,7 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * 手表云端协议的原生加解密原语 —— 逐字移植自服务器 watch_crypto.py
- * （该文件本身是与 libwatch_crypto.so 的 Unicorn 实测对拍产物）。
+ * （该文件本身是与 libwatch_crypto.so 的 原生库实测对拍产物）。
  *
  * 已实测固定向量（见 [selftest]）：
  *   obfMd5("abc")                                    = 28e17f723cd24fb0d6963f7d90015098

@@ -295,7 +295,11 @@ object ConfFile {
         // 先找已有的同名条目：找到就**就地覆盖**（openOutputStream "wt" 会截断）
         findUri(ctx)?.let { uri ->
             val ok = try {
-                resolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
+                // ★ 条10（审查报告）：openOutputStream 返回 null 时原来无异常 → ok=true
+                //   → 备份没写却报成功、还跳过「删掉重建」分支。null 也算失败，走重建。
+                val os = resolver.openOutputStream(uri, "wt")
+                    ?: throw java.io.IOException("openOutputStream=null")
+                os.use { it.write(bytes) }
                 true
             } catch (_: Throwable) {
                 false

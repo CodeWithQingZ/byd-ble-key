@@ -828,7 +828,7 @@ object WatchCloud {
                             "[$TAG] 拉门判据：扫码会话已失效（${msgOf(e)}）→ 立即中止本轮" +
                                 "（第 $poll 次；不再逐秒重试）"
                         )
-                        return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, null, poll)
+                        return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, null, poll, aborted = true)
                     }
                     AppLog.add("[$TAG] 拉门判据·第 $poll 次触发失败：${msgOf(e)}")
                     ""
@@ -856,7 +856,7 @@ object WatchCloud {
                         "[$TAG] 拉门判据：扫码会话已失效（${msgOf(e)}）→ 立即中止本轮" +
                             "（第 $poll 次；不再逐秒重试）"
                     )
-                    return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, null, poll)
+                    return@withContext com.qinl.car.pub.byd.BydLocal.DoorProbeResult(false, null, poll, aborted = true)
                 }
                 // 单次失败不打断整条判据：还有下一次机会（最常见是息屏瞬间的 DNS/超时）
                 AppLog.add("[$TAG] 拉门判据·第 $poll 次取车况失败：${msgOf(e)}")
@@ -982,8 +982,12 @@ object WatchCloud {
             val o = JSONObject(CredentialManager.get(WatchQrService.SESSION_KEY, "{}"))
             var plate = o.optString("plate", "").trim()
             var model = o.optString("model", "").trim()
+            var brand = o.optString("brand", "").trim()
             var dirty = false
-            if (plate.isEmpty() || model.isEmpty()) {
+            /* ★ 3.26.208（审查 10-4）：brand 纳入重挖条件 —— 旧会话（3.26.208 前落的盘）
+               没有 brand 键，plate/model 都在就不进这个分支，品牌覆盖重启即丢。
+               补上一次后 session 里有了，后续重启不再触发重挖。 */
+            if (plate.isEmpty() || model.isEmpty() || brand.isEmpty()) {
                 val dug = digPlateModel()
                 if (dug != null) {
                     if (plate.isEmpty() && dug.first.isNotEmpty()) {
@@ -992,8 +996,8 @@ object WatchCloud {
                     if (model.isEmpty() && dug.second.isNotEmpty()) {
                         model = dug.second; o.put("model", model); dirty = true
                     }
-                    if (dug.third.isNotEmpty()) {
-                        o.put("brand", dug.third); dirty = true
+                    if (brand.isEmpty() && dug.third.isNotEmpty()) {
+                        brand = dug.third; o.put("brand", brand); dirty = true
                     }
                 }
             }

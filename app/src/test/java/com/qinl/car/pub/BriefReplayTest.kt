@@ -179,7 +179,7 @@ class BriefReplayTest {
      * 同一份"车机没上报"的报文，两套判据结论相反 ——
      *   · `BydLocal.toAppBrief` 的 `stale`：onlineStatus == -1 就算脏；
      *   · [BriefJudge.isEmptyShell]：还要 里程<=0 **且** 电量<=0 才算空壳。
-     * 车机离线时云端常把最后一次上报的字段原样回吐（`BydLocal.kt:1246` 的 3.26.95 记录：
+     * 车机离线时云端常把最后一次上报的字段原样回吐（`BydLocal.kt` 的 3.26.95 记录：
      * connectState=-1 的报文里门锁/车窗仍是旧值），于是 mileage / battery 都是正的 ⇒
      * 空壳判定放过它，界面照刷。`stale` 这一路是对的，但 `isEmptyShell` 在
      * WebBridge 里是"要不要刷界面 / 要不要退避"的闸门，两者不一致就意味着
@@ -307,7 +307,7 @@ class BriefReplayTest {
 
     /**
      * 遗留路径行为钉桩（**不是认可它**）：[BydCar.brief] 目前没有调用方
-     * （`BydLocal.kt:877` 写明"为什么不用 BydCar.brief"），它照 8787 服务端抄的
+     * （`BydLocal.kt` 写明"为什么不用 BydCar.brief"），它照 8787 服务端抄的
      * `locked` 兜底是 `all(空)==true` ⇒ 门字段缺失时会谎报"已锁车"，而 [BydLocal.toAppBrief]
      * 已经把这一条改成 null（1081 行注释）。谁要是把这条路径接回界面，这个测试会先红。
      */

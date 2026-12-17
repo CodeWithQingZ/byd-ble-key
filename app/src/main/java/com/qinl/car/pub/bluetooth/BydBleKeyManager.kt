@@ -158,6 +158,11 @@ class BydBleKeyManager private constructor(private val context: Context) {
                         }
                     } catch (_: Throwable) {
                     }
+                } else {
+                    // ★ 条4（审查报告）：旧 spDks 解密失败 → 原来静默按空表重建，只写当前 VIN
+                    //   ⇒ 其它 VIN 的 dk 永久丢失且不可自愈。现在不覆盖原串，原样返回，只记日志。
+                    Log.w(TAG, "rebuildSpVehicleBtDks：旧串（${src.length}字符）解密失败 → 不覆盖，保留原件")
+                    return src
                 }
             }
             var hit = false
@@ -209,7 +214,10 @@ class BydBleKeyManager private constructor(private val context: Context) {
         fun isSpDksWellFormed(v: String): Boolean {
             val s = v.trim()
             if (s.isEmpty()) return false
-            if (s.startsWith("F") || s.startsWith("S")) return false   // 档位前缀 = 坏件
+            // ★ 8-4（审查报告）：删掉 startsWith("F"/"S") 判据 —— base64 字母表本身就含
+            //   F/S，合法件首字符恰为 F/S 的概率 2/64≈3%，原来每轮认证都会误判坏件
+            //   → 触发重建。档位前缀坏件靠长度判据已完全覆盖：前缀加 1 字符，
+            //   原 base64 长度 %4==0 ⇒ 加前缀后必为 %4==1，不可能漏。
             return s.length % 4 == 0
         }
 

@@ -88,7 +88,12 @@ internal object BydCloud {
     const val EP_LOGIN = "/app/auth/login"
     const val EP_VERIFY_PIN = "/vehicle/vehicleswitch/verifyControlPassword"
     const val EP_REMOTE_CONTROL = "/control/rc/remoteControl"
-    const val EP_REMOTE_RESULT = "/control/remoteControlResult"
+    // ★★★ 3.26.194(1144)：补 `rc` 段 —— 与 EP_REMOTE_CONTROL 同族对称。
+    //   真值实证（2026-12-11 服务器 pybyd 探针 v9）：不带 rc 的 `/control/remoteControlResult`
+    //   是**死路径**（HTTP 404），带 rc 的才是真端点（假 serial 稳定回 code=2 查询类响应）。
+    //   历史包袱：BYD 网关对 404 路径也回加密响应体，App 解出来 code=0 空壳，163 次轮询
+    //   全把它当「云端受理暂无结果」——这就是「终态永远拿不到」的根因。
+    const val EP_REMOTE_RESULT = "/control/rc/remoteControlResult"
     const val EP_AWAKE = "/control/rc/remoteAwakeRequest"
     const val EP_POWER_OFF = "/control/vehicleCommon/remotePowerOff"
     const val EP_REALTIME_REQUEST = "/vehicleInfo/vehicle/vehicleRealTimeRequest"
@@ -722,11 +727,34 @@ internal object BydCloud {
                 response = retryResponse
                 code = retryCode
             } else if (from240) {
-                AppLog.add(
-                    "[云] ↻ idt=2 也被拒（code=$retryCode）→ **保留原 240**：" +
-                        "控车链路按「该端点要求车主认证」继续下发，PIN 真假由 remoteControl 判定" +
-                        "（不再把 240 误报成「控制密码不正确」）"
-                )
+                /* ★★★ 3.26.193（工单 12-11 PLATE_0001「开窗透气报错有问题」实证）：
+                   3.26.142 的「重发失败一律保留原 240」治的是
+                   「240 → idt=2 → code=3/16 密码错把原 240 顶掉 → UI 误报密码不对」那一型；
+                   但它把另一型也一刀切了：**240 只是端点认证层的前置拒绝，idt=2 重发
+                   已经穿过认证层、被业务层明确拒绝** —— 本案：240 → idt=2 →
+                   code=283「车窗透气失败，请在车辆熄火状态下使用远程开启功能」。
+                   保留 240 的后果 = UI 弹「该功能需要车主认证」，用户理解成「要登录主账号」，
+                   而真正的解法只是把车熄火（用户熄火后重试 07:01:04 直接成功）。
+                   现在分开两类：
+                     · 重发回认证/权限族 {3,16,247,224,240} → 维持保留 240（3.26.142 口径不变）；
+                     · 重发回 **283**（业务前置拒绝，BydCar:1219 有现成「请先熄火」翻译，
+                       只是从未生效过——因为 283 从没被向上抛过）→ 采纳重发结果。
+                   附带收益：云端已明确说「请熄火」，不再对注定被拒的请求白下发（省当日配额）。 */
+                if (retryCode == "283") {
+                    AppLog.add(
+                        "[云] ↻ idt=2 被拒（code=283）→ 这是业务前置拒绝（原 240 只是端点认证前置），" +
+                            "采纳重发结果向上抛：msg=${BydJson.str(retryResponse, "message")}"
+                    )
+                    pair = retryPair
+                    response = retryResponse
+                    code = retryCode
+                } else {
+                    AppLog.add(
+                        "[云] ↻ idt=2 也被拒（code=$retryCode）→ **保留原 240**：" +
+                            "控车链路按「该端点要求车主认证」继续下发，PIN 真假由 remoteControl 判定" +
+                            "（不再把 240 误报成「控制密码不正确」）"
+                    )
+                }
             }
 
             // ★★★ 3.26.134（用户 2026-12-06 diag-20261206-121405 定案）：

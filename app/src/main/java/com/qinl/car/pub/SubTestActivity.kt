@@ -221,6 +221,9 @@ class SubTestActivity : Activity() {
         val retry = bigButton("重新连接", "#1565C0", 64)
         retry.setOnClickListener {
             subTries = 0
+            // ★ 审查报告11-4（3.26.207）：重试链跑满 12 拍死掉后，subChain 仍为 true，
+            //   这里不清掉的话 requestSubscriptions 只发一轮、不排 4s 重试链 —— 手动重连只有一发机会。
+            subChain = false
             connectMsg.text = "正在重新连接…"
             requestSubscriptions()
         }

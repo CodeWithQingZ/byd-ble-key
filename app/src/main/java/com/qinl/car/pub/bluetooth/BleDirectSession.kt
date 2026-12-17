@@ -1041,6 +1041,21 @@ object BleDirectSession {
 
     // ★ 3.20.16 纯核对：RSSI 读成功/失败计数（只打日志，不改任何行为）
     private val rssiHist = LinkedHashMap<String, Int>()
+
+    // ★ 3.26.192：近 5s 直连读数时刻队列（onReadRemoteRssi 成功且非垃圾读数才计）——
+    //   诊断行原来只统计广播帧 advFrameTimes，纯直连态恒 0.0Hz
+    //   （QL-20261210-005：分不清「连接读数没进滤器」还是「根本没读数」）。纯核对，零行为变更。
+    private val connRssiTimes = java.util.concurrent.ConcurrentLinkedQueue<Long>()
+
+    /** 近 5s 直连读数次数（诊断行显示用；顺带清掉 >5s 的旧条目）。 */
+    fun recentConnRssiCount(): Int {
+        val now = System.currentTimeMillis()
+        while (true) {
+            val h = connRssiTimes.peek() ?: break
+            if (now - h > 5_000L) connRssiTimes.poll() else break
+        }
+        return connRssiTimes.size
+    }
     private var rssiHistOk = 0
     private var rssiHistFail = 0
     private var rssiHistAt = 0L
@@ -1262,7 +1277,8 @@ object BleDirectSession {
      *
      * 判据只认 [BleAuthSession] 里实际会产出的 detail 文案（不猜、不兜底成"硬"）：
      *   · `全部被车机拒签` / `钥匙未激活` / `缺 phone/pwd` / 造帧失败 —— 凭据或本机环境问题；
-     *   · `isUserInfoAuthPass=40` **且只有唯一 uid 候选** —— 凭据里压根没有车主号，换号也换不出来；
+     *   · `isUserInfoAuthPass=40/41` **且只有唯一 uid 候选** —— 凭据里压根没有车主号（40）或
+     *     凭据不被认可（41，常见授权账号），换号也换不出来；
      *     还有别的候选时算软失败（本类会自动换下一个号再试）。
      * 其余（`超时…无车机应答`、`随机数交换失败`、`KA 应答解析失败`、`版本号 ver=`）
      * 一律算软失败 —— 这些现场都是丢帧，同连接重跑就能救回来。
@@ -1459,6 +1475,11 @@ object BleDirectSession {
     /** 本机是否压根不回 `onCharacteristicWrite`（连续两次等满超时后置 true）。 */
     @Volatile private var writeCbDead = false
     private var writeCbTimeouts = 0
+    /** ★ 审查报告5-6（3.26.207）：`sc.value = …` 与 `writeCharacteristic` 之间的夹缝
+     *  必须独占 —— 认证帧 pump（蓝牙线程）与控车帧写（会话线程）共用同一个
+     *  BluetoothGattCharacteristic 对象，无锁时另一线程可在这条缝里换掉 value，
+     *  写出去的就是别人的帧（订阅帧/控车帧串道）。 */
+    private val writeFrameLock = Object()
 
     /**
      * 等"上一笔写真正离开栈队列"。
@@ -2857,7 +2878,12 @@ object BleDirectSession {
             //   锁位吻合预期（cmd=0x07 要已锁 / 0x05 要未锁）⇒ 立刻判执行成功。
             //   since 用 [confirmAt]（布防时刻）—— 锁位帧必须晚于发帧，防旧帧冒充。
             //   0x3D 佐证（onCarCondition 内 complete deferred）保留，与轮询并行竞争。
-            if (r == null && confirmDeferred === d) {
+            if (r == null && confirmDeferred === d &&
+                ((confirmCmd and 0xFF) == 0x07 || (confirmCmd and 0xFF) == 0x05)) {
+                // ★ 5-1（审查报告）：二级「实时锁位」只对锁车/解锁有意义 ——
+                //   原来 wantLocked = confirmCmd==0x07，其它 cmd（熄火/关窗/启动）一律
+                //   wantLocked=false ⇒ 车本来就未锁时 lk==wantLocked 恒命中，
+                //   真丢帧被误判「已受理」，自学习与补发全被跳过。
                 val wantLocked = (confirmCmd == 0x07)
                 val t2 = System.currentTimeMillis()
                 while (System.currentTimeMillis() - t2 < CONFIRM_3D_EXTRA_MS) {
@@ -3667,6 +3693,14 @@ object BleDirectSession {
         authSameLinkStreak = 0
         authHoldRounds = 0   // ★ 3.22.12：静默保持轮数同属"这条连接"，换客户端重新计
         legacyVerTimeoutStreak = 0   // ★ 3.23.6：换客户端 = 车机重走唤醒，版本帧计数重新计
+        /* ★ 审查报告5-3（3.26.207）：在飞写笔数同属"这条连接" —— 断链后 onCharacteristicWrite
+           永远不会来，不清零的话下一连 waitWriteCbIdle 连续超时 → writeCbTimeouts 攒满 2 次
+           被误判成「本机不回调」→ writeCbDead 永久降级，写串行化保护整段失效。 */
+        synchronized(writeCbLock) {
+            writeCbPending = 0
+            writeCbTimeouts = 0
+            writeCbLock.notifyAll()
+        }
     }
 
     /**
@@ -4293,6 +4327,14 @@ object BleDirectSession {
                     if (rssi != INVALID_RSSI) lastRssiBeforeDrop = rssi
                     rssi = INVALID_RSSI
                     val wasLive = phase == Phase.LIVE
+                    // ★ 3.26.192：断开前的阶段快照（下一行 setPhase(WAIT_RETRY) 会覆盖 phase）。
+                    //   治根核对：status=147「未认证掉线」三天多包高频出现（012 包 38 次 / 010 包 19 次 / 006 包 33 次），
+                    //   现有日志只有「保持 Xs｜未认证掉线」，分不清两种病：
+                    //     断在 CONNECTING/WAIT_RETRY ⇒ 连都没连上（射频/GATT 层被拒）；
+                    //     断在 DISCOVERING/AUTHING ⇒ 连上了但卡在发现/认证（车机应答问题）。
+                    //   下一份包拿这条就能直接分叉定位。纯日志，零行为变更。
+                    val phaseBeforeDrop = phase
+                    val phaseHeldMs = (now0 - phaseSinceAt).coerceAtLeast(0L)
                     authOkInConn = false
                     setPhase(Phase.WAIT_RETRY)
                     /* ★★★ 3.24.90：把这次断开交给微动/遥控通道判定。
@@ -4378,7 +4420,8 @@ object BleDirectSession {
                         )
                     } else {
                         AppLog.add("[直连] ✗ 断开（status=$status｜保持 $heldTxt｜断开前RSSI=$dropRssiTxt｜" +
-                            "${if (wasLive) "已认证掉线 → 重连后需重新认证" else "未认证掉线"}）")
+                            "${if (wasLive) "已认证掉线 → 重连后需重新认证" else "未认证掉线"}｜" +
+                            "断在阶段=${phaseBeforeDrop.name}（已持续 ${phaseHeldMs / 1000}s））")
                     }
                     // 在途控车立刻失败，别让调用方干等超时
                     cmdDeferred?.let { d ->
@@ -4611,6 +4654,7 @@ object BleDirectSession {
                 if (!junk) {
                     rssi = r
                     lastAliveAt = System.currentTimeMillis()
+                    connRssiTimes.add(nowResp)   // ★ 3.26.192：诊断行直连读数频率计数（纯核对）
                 }
                 // ★ 3.20.16 纯核对（零行为改动）：成功计数，10 秒汇总一行
                 synchronized(rssiHist) { rssiHistOk++ }
@@ -4744,7 +4788,7 @@ object BleDirectSession {
 
            现场（蓝牙认证失败-20261121-085048，PLATE_0011）：
              08:46:06 / 12 / 18 / 24 / 30 / 35 连续 6 次「版本帧应答 超时 1600ms 无车机应答」，
-             这 6 次**一条 `[抓包] ← RAW` 都没有** —— 车机一个字节都没回，不是"回慢了"，
+             这 6 次**一条 `[采集] ← RAW` 都没有** —— 车机一个字节都没回，不是"回慢了"，
              是它压根没被叫醒。08:46:39 人走到 -62dBm 后第一次就连上了
              （贴近后连接事件变密，被丢掉的那一帧才有机会"蒙对"）。
 
@@ -4763,9 +4807,11 @@ object BleDirectSession {
             }
             val f = authWriteQ.peekFirst() ?: run { authWriteBusy = false; return }
             val ok = try {
-                sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                sc.value = f
-                g.writeCharacteristic(sc)
+                synchronized(writeFrameLock) {
+                    sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    sc.value = f
+                    g.writeCharacteristic(sc)
+                }
             } catch (t: Throwable) {
                 AppLog.add("[直连] ⚠ 认证帧写入异常：${t.message}")
                 false
@@ -4897,11 +4943,20 @@ object BleDirectSession {
                     // ★★★ 3.20.88：code=40 = 车机不认这个 uid11（车主号不对），换个候选再试。
                     //   只在还有别的候选时才轮换；换到最后一个仍 40，说明凭据里压根没有车主号，
                     //   那是「扫码授权拿到的号不对」，得重新扫码，不是靠重连能好的。
-                    if (detail.contains("isUserInfoAuthPass=40")) {
+                    // ★★★ 3.26.198（QL-20261211-001，jxjooi 3.26.188 诊断包）：**41 同族进轮换**。
+                    //   现场：候选 1/2（…6890）恒定、isUserInfoAuthPass=41 连撞 300+ 次（08:35~09:14），
+                    //   候选 2 一次都没试到 —— 因为只有 40 分支接了轮换，41 只会走 6 轮静默重试→断开→
+                    //   重连→再撞，界面永远「认证中」。41 与 40 同为车机**明确拒绝凭据**（0x21E2 应答
+                    //   结果码 0x28/0x29），认车握手线（BydBleSignClient 3.16.13）早已把 code=4[01]
+                    //   同族处理并给「重新扫码」出路，主长连接这条漏了。41 语义 = uid/密码不被认可
+                    //   （常见授权账号），轮换候选与提示的解法与 40 一致。
+                    val authRejected = detail.contains("isUserInfoAuthPass=40") ||
+                        detail.contains("isUserInfoAuthPass=41")
+                    if (authRejected) {
                         val n = runCatching { LegacyBleFrames.uidCandidates().size }.getOrDefault(1)
                         if (n > 1) {
                             legacyUidIdx = (legacyUidIdx + 1) % n
-                            AppLog.add("[直连] ↻ 车机 code=40（不认这个 uid11）→ 换第 ${legacyUidIdx + 1}/$n 个候选重试")
+                            AppLog.add("[直连] ↻ 车机 code=40/41（拒绝这把钥匙的凭据）→ 换第 ${legacyUidIdx + 1}/$n 个候选重试")
                         } else {
                             /* ★ 3.24.75：把「为什么 40」写准。
                                PLATE_0042（授权账号，nubia NX741J，12:27:30~12:29:46）：
@@ -4912,8 +4967,9 @@ object BleDirectSession {
                                ⇒ 这时再喊「重新扫码」是错的：扫码还是同一个号。 */
                             val hasAcct = CredentialManager.get(CredentialManager.BYD_USERNAME).trim().isNotEmpty() &&
                                 CredentialManager.get(CredentialManager.BYD_PASSWORD).trim().isNotEmpty()
+                            val is41 = detail.contains("isUserInfoAuthPass=41")
                             AppLog.add(
-                                "[直连] ⚠ 车机 code=40 且只有 1 个 uid 候选 —— 车机不认这把钥匙的号。" +
+                                "[直连] ⚠ 车机 code=${if (is41) "41" else "40"} 且只有 1 个 uid 候选 —— 车机不认这把钥匙的凭据。" +
                                     if (hasAcct) {
                                         "本机有账号密码 → 可走「账号线」重挖车主号后再试（授权账号挖 empowerMobile）"
                                     } else {
@@ -4926,21 +4982,32 @@ object BleDirectSession {
                                **这才是补填弹层该出手的时刻。**
                                3.24.22 只在「扫码 ok 且 phone 为空」时弹 —— 实测永远不成立：
                                授权账户扫码拿到的是它**自己的** 11 位号，形态合法、车机不认。
-                               现在以「车机明确拒号（40）+ 候选只剩一个」为判据：
-                                 · 置持久标记 → 后台没弹成，下次进 App 也补弹（ownerPhonePending）；
+                               现在以「车机明确拒号（40/41）+ 候选只剩一个」为判据：
                                  · 主界面活着 → 立刻弹（pushLegacyPhoneNeed）；
-                                 · 10 分钟节流 —— 重连循环会反复撞同一个 40。 */
+                                 · 10 分钟节流 —— 重连循环会反复撞同一个 40。
+                               ★ 3.26.198 补完：**41 不置 BLE_OWNER_PHONE_NEED、不进补弹** ——
+                                 那个标记语义 =「下次进 App 补弹手填车主号表单」，而 41（凭据不被
+                                 认可）的出路是**重新扫码授权**（对标认车线 3.16.13），填号换不出来；
+                                 前端见 msg 带「重新扫码」自动弹扫码窗（与 onBle 3.16.13 同款机制）。
+                                 40 仍置标记补弹手填表单（3.24.75 口径不变）。 */
                             val nowNp = System.currentTimeMillis()
                             if (nowNp - lastOwnerPhonePromptAt > 10 * 60_000L) {
                                 lastOwnerPhonePromptAt = nowNp
-                                try { CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "1") } catch (swE: Throwable) { AppLog.swallow("ble.sess:4928", swE) }
-                                val msg = "车机拒绝了当前手机号（code=40）：这个账号多半是**授权账号**，" +
-                                    "车机只认车主本人的手机号。请填一次车主（主账户）手机号。"
+                                if (!is41) {
+                                    try { CredentialManager.put(CredentialManager.BLE_OWNER_PHONE_NEED, "1") } catch (swE: Throwable) { AppLog.swallow("ble.sess:4928", swE) }
+                                }
+                                val msg = if (is41)
+                                    "车机拒绝了本机钥匙凭据（code=41，uid/密码不被认可，常见于「授权账号」或凭据过期）：" +
+                                        "请点「扫码授权钥匙」重新扫码授权（授权账号请让**车主本人**用他的比亚迪账号扫）。"
+                                else
+                                    "车机拒绝了当前手机号（code=40）：这个账号多半是**授权账号**，" +
+                                        "车机只认车主本人的手机号。请填一次车主（主账户）手机号。"
                                 val shown = try {
                                     com.qinl.car.pub.wui.WebBridge.pushLegacyPhoneNeed(msg)
                                 } catch (_: Throwable) { false }
                                 AppLog.add(
-                                    "[直连] → 已请求界面弹出「补填车主手机号」窗口" +
+                                    if (is41) "[直连] → 已请求界面弹出「重新扫码授权」窗（code=41 出路=扫码，对标认车线 3.16.13）"
+                                    else "[直连] → 已请求界面弹出「补填车主手机号」窗口" +
                                         if (shown) "（主界面在线，立即弹出）"
                                         else "（主界面不在，已记在本机：下次打开 App 自动弹出）"
                                 )
@@ -5075,6 +5142,132 @@ object BleDirectSession {
     // 收帧分发
     // ══════════════════════════════════════════════════════════════════════
 
+    // ★★★ 3.26.192：高频帧日志「同内容合并」——治 2000 行环形缓冲被逐帧日志挤满
+    //   （QL-20261209-006 实测：连接期 [采集]+[状态订阅] ≈10.5 行/秒，2000 行只够装末尾
+    //   65 分钟，用户报障时刻被整段挤掉、全窗 0 条 [控制] 可查）。
+    //   车况不变时 0x23/0x28 各 5Hz 内容全同 ⇒ 只打首条并计数，超窗或内容变化时
+    //   补「已连续 N 条」——保变化、并不变：首条原文 + 计数都在，证据不丢；
+    //   行数从 ~10/s 降到 ~0.5/s，同窗可回溯时长 ×20。只改打印频率，不碰解析/判定/存储。
+    private const val FRAME_LOG_DUP_MS = 2_000L
+    /* ★ 3.26.197：RAW 采集行按「帧型」分槽合并，窗口放宽到 10s（语义变化由 0x23/0x32 的
+       解析文本行负责，RAW 只是 hex 回声）。 */
+    private const val RAW_LOG_DUP_MS = 10_000L
+    private class RawDupRun { var at = 0L; var last = 0L; var count = 0 }
+    private val rawDupRuns = LinkedHashMap<String, RawDupRun>()
+    private var st23DupText: String? = null
+    private var st23DupAt = 0L
+    private var st23DupCount = 0
+    private var st32DupText: String? = null
+    private var st32DupAt = 0L
+    private var st32DupCount = 0
+    private var st28DupText: String? = null
+    private var st28DupAt = 0L
+    private var st28DupCount = 0
+
+    /** [采集] ← RAW 的同型合并打印（3.26.197：单槽位 → 按帧型分槽，见 [RAW_LOG_DUP_MS] 注释）。 */
+    private fun logRawDump(data: ByteArray) {
+        val now = System.currentTimeMillis()
+        /* ★ 3.26.197：旧实现只留一个「上一条」槽且要求整帧字节相等 —— 两处都失效：
+           ① 0x23/0x32 各 1~2.5Hz **交替**到达，相邻两帧永远不同，单槽计数每帧被打穿；
+           ② 车机帧尾带逐帧变化的计数/校验字节（QL-20261211-004 实锤：`23 00…00 CF 95 5B 22`
+              尾 7 字节帧帧不同）⇒ contentEquals 永不成立。
+           合起来 = 合并形同虚设，连接期仍 ~10 行/s。现在键 = 长度 + 前 4 字节
+           （A5 5A + 帧型 + 首字节），同型归一槽；锁值等语义变化时 0x32 的解析行会另行打印。 */
+        val head = if (data.size >= 4) hex(data.copyOfRange(0, 4)) else hex(data)
+        val key = data.size.toString() + ":" + head
+        val run = rawDupRuns[key]
+        if (run != null) {
+            val fresh = now - run.last <= RAW_LOG_DUP_MS
+            if (fresh && now - run.at > RAW_LOG_DUP_MS) {
+                // 同一股流里超窗：把累计并入这一条，作为新首条续窗（同型流 ≈ 0.1 行/s）
+                AppLog.add("[采集] ← RAW ${data.size}B " + hex(data) +
+                    "（同型已连续 ${run.count + 1} 条，${RAW_LOG_DUP_MS / 1000}s 内合并计数）")
+                run.at = now; run.count = 0; run.last = now
+                return
+            }
+            if (fresh) { run.count++; run.last = now; return }
+            // 停流太久：旧计数作废，当作新一段开始
+            run.at = now; run.last = now; run.count = 0
+            AppLog.add("[采集] ← RAW ${data.size}B " + hex(data))
+            return
+        }
+        val nr = RawDupRun().also { it.at = now; it.last = now; it.count = 0 }
+        rawDupRuns[key] = nr
+        AppLog.add("[采集] ← RAW ${data.size}B " + hex(data))
+    }
+
+    /** [状态订阅] ← 0x23 主状态的同内容合并打印（3.26.197：改按解析文本合并，原因见函数内注释）。 */
+    private fun logState23(pl: ByteArray, text: String) {
+        val now = System.currentTimeMillis()
+        /* ★ 3.26.197：旧实现要求 `prevData.contentEquals(pl)` —— 整帧字节相等，而车机帧尾
+           每帧都带变化的计数/校验字节（QL-20261211-004 实锤：`23 00 00…00` 数据 8 字节全 0
+           但尾 7 字节帧帧不同）⇒ 相等永不成立，合并形同虚设，连接期仍逐帧 5 行/s。
+           解析文本覆盖全部语义字段（电源/启动/档位/钥匙位/门/微动…）；未知字节只是计数噪音，
+           首条原文与周期合并行都带完整 hex，证据不丢。 */
+        if (st23DupText == text) {
+            if (now - st23DupAt <= FRAME_LOG_DUP_MS) {
+                st23DupCount++
+                return
+            }
+            AppLog.add("[状态订阅] ← 0x23 主状态：$text｜${hex(pl)}（同内容已连续 ${st23DupCount + 1} 帧，${FRAME_LOG_DUP_MS / 1000}s 内合并计数）")
+            st23DupAt = now
+            st23DupCount = 0
+            return
+        }
+        if (st23DupText != null && st23DupCount > 0) {
+            AppLog.add("[状态订阅] ⋯上一段同内容 0x23 共 ${st23DupCount + 1} 帧，已合并")
+        }
+        st23DupText = text
+        st23DupAt = now
+        st23DupCount = 0
+        AppLog.add("[状态订阅] ← 0x23 主状态：$text｜${hex(pl)}")
+    }
+
+    /** [状态订阅] ← 0x32 车况帧B 的同值合并打印（3.26.197：与 logState23 同理，帧尾计数字节令
+       逐帧 hex 对比永不相同 ⇒ 旧「变化」行每帧都打。现在按锁态/车窗的解析值合并）。 */
+    private fun logState32(text: String, pl: ByteArray) {
+        val now = System.currentTimeMillis()
+        if (st32DupText == text) {
+            if (now - st32DupAt <= FRAME_LOG_DUP_MS) {
+                st32DupCount++
+                return
+            }
+            AppLog.add("[状态订阅] ← 0x32 车况帧B：$text（同值已连续 ${st32DupCount + 1} 帧，${FRAME_LOG_DUP_MS / 1000}s 内合并计数）")
+            st32DupAt = now
+            st32DupCount = 0
+            return
+        }
+        if (st32DupText != null && st32DupCount > 0) {
+            AppLog.add("[状态订阅] ⋯上一段同值 0x32 共 ${st32DupCount + 1} 帧，已合并")
+        }
+        st32DupText = text
+        st32DupAt = now
+        st32DupCount = 0
+        AppLog.add("[状态订阅] ← 0x32 变化：$text｜${hex(pl)}")
+    }
+
+    /** [状态订阅] ← 0x28 辅助状态的同内容合并打印（见 [FRAME_LOG_DUP_MS] 注释）。 */
+    private fun logState28(text: String) {
+        val now = System.currentTimeMillis()
+        if (st28DupText == text) {
+            if (now - st28DupAt <= FRAME_LOG_DUP_MS) {
+                st28DupCount++
+                return
+            }
+            AppLog.add("[状态订阅] ← 0x28 辅助状态A：$text（同内容已连续 ${st28DupCount + 1} 帧，${FRAME_LOG_DUP_MS / 1000}s 内合并计数）")
+            st28DupAt = now
+            st28DupCount = 0
+            return
+        }
+        if (st28DupText != null && st28DupCount > 0) {
+            AppLog.add("[状态订阅] ⋯上一段同内容 0x28 共 ${st28DupCount + 1} 帧，已合并")
+        }
+        st28DupText = text
+        st28DupAt = now
+        st28DupCount = 0
+        AppLog.add("[状态订阅] ← 0x28 辅助状态A：$text")
+    }
+
     private fun onNotify(data: ByteArray) {
         // ★ 3.20.13（2026-10-25 微动开关排查）：**原始字节全量打出来**。
         //   目的：验证「人按门把手微动开关」时车机在 BLE 上到底有没有动作。
@@ -5082,7 +5275,7 @@ object BleDirectSession {
         //   不符合的帧会被**静默丢弃**，连 `else ->` 那行都到不了。
         //   开这个开关只多几行日志，不改任何行为；排查完可以关掉（见 RAW_DUMP）。
         if (RAW_DUMP) {
-            AppLog.add("[抓包] ← RAW ${data.size}B " + hex(data))
+            logRawDump(data)
         }
         val payloads = try {
             frameAssembler.feed(data)
@@ -5090,7 +5283,7 @@ object BleDirectSession {
             return
         }
         if (payloads.isEmpty()) {
-            if (RAW_DUMP) AppLog.add("[抓包] ⚠ 上面这包没通过拆包校验（头/尾/crc 不符），已丢弃")
+            if (RAW_DUMP) AppLog.add("[采集] ⚠ 上面这包没通过拆包校验（头/尾/crc 不符），已丢弃")
             return
         }
 
@@ -5182,14 +5375,14 @@ object BleDirectSession {
                    先验证「到底有没有帧、值长什么样」，下一版再谈判据。 */
                 if (rawType == 0x28 && pl.size > 14) {
                     AppLog.add(
-                        "[抓包] ★★ 0x28 p[14]=%d(smallSwitch) 整帧=%s"
+                        "[采集] ★★ 0x28 p[14]=%d(smallSwitch) 整帧=%s"
                             .format(pl[14].toInt() and 0xFF, hex(pl))
                     )
                 } else if (rawType == 0x37) {
                     /* ★ 3.26.20：0x36 / 0x27 的逐帧细节改由 onAutoStateFrame「变化才打」，
                        否则三条帧各 2Hz，日志会被刷掉关键行。 */
                     AppLog.add(
-                        "[抓包] ★★ RPA TCP 状态帧 type=0x%02X (%dB) %s".format(rawType, pl.size, hex(pl))
+                        "[采集] ★★ RPA TCP 状态帧 type=0x%02X (%dB) %s".format(rawType, pl.size, hex(pl))
                     )
                 }
                 try {
@@ -5207,7 +5400,7 @@ object BleDirectSession {
                 CODE_CAR_CONDITION -> onCarCondition(pl, fromNotify = true)
                 // ★ 3.20.13 微动开关排查：只观测、不动作。看到了就是"车机会上报"，再谈怎么用。
                 CODE_MICRO_SWITCH -> {
-                    AppLog.add("[抓包] ★★ 微动开关帧 type=0x25 (${pl.size}B) ${hex(pl)}")
+                    AppLog.add("[采集] ★★ 微动开关帧 type=0x25 (${pl.size}B) ${hex(pl)}")
                 }
                 // ★★★ 3.20.33：这两个以前落进 `else -> 忽略`，正是"解锁发了车没开"的病根。
                 CODE_CAR_RANDOM -> onCarRandomChallenge(pl)
@@ -6032,9 +6225,11 @@ object BleDirectSession {
                失败（栈直接拒收）不会有回调，下面自己撤回。 */
             synchronized(writeCbLock) { writeCbPending += 1 }
             try {
-                sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                sc.value = fr
-                ok = g.writeCharacteristic(sc)
+                synchronized(writeFrameLock) {
+                    sc.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    sc.value = fr
+                    ok = g.writeCharacteristic(sc)
+                }
             } catch (t: Throwable) {
                 AppLog.add("[直连] ⚠ $what 写入异常：${t.message}")
                 ok = false
@@ -6421,10 +6616,9 @@ object BleDirectSession {
     /** 0x36 上一帧的十六进制（变化才打日志）与 0x27 上一帧原始字节。 */
     @Volatile private var last36Hex: String = ""
     @Volatile private var last27Frame: ByteArray? = null
-    /** 0x36 最近一帧的位域解码文本 / 0x32 上一帧 hex（变化才打日志）。 */
+    /** 0x36 最近一帧的位域解码文本。 */
     @Volatile var last36Text: String = ""
         private set
-    @Volatile private var last32Hex: String = ""
 
     /** ★ 3.26.51：上次推给卡片的锁位（只推「翻转」，1~2Hz 同值不重复推）。 */
     @Volatile private var last32LockPushed: Boolean? = null
@@ -6501,7 +6695,8 @@ object BleDirectSession {
         last36Hex = ""
         last27Frame = null
         last36Text = ""
-        last32Hex = ""
+        st32DupText = null
+        st32DupCount = 0
         last32Text = ""
         last23StartNe = -1
         last23StartOil = -1
@@ -6630,7 +6825,7 @@ object BleDirectSession {
              （3.26.64，只为门位图）。0x36 仍是 tcp 状态的权威源，0x28 的值只用于
              它独有的字段，两者不互相覆盖。
            · 0x27 车身状态 —— 3.26.20 补订过，真车 0 帧、车机 0x60 拒绝 0 次，
-             三次抓包一次没出现 ⇒ 固件不支持这条，继续退订。 */
+             三次采集一次没出现 ⇒ 固件不支持这条，继续退订。 */
         var sent = 0
         var lastErr = ""
 
@@ -6957,7 +7152,7 @@ object BleDirectSession {
                 if (stateRx23 == 1) {
                     AppLog.add("[状态订阅] ✓✓ 订阅生效：车机开始推 0x23 主状态帧（第 1 条）→ 车况实时源已通")
                 }
-                AppLog.add("[状态订阅] ← 0x23 主状态：$last23Text｜${hex(pl)}")
+                logState23(pl, last23Text)
                 try { CarStateGate.recordAutoStates(type, st, null, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:6953", swE) }
                 try { maybeMicroResponse(type, st.mSmallSwitchState.toInt() and 0xFF) } catch (swE: Throwable) { AppLog.swallow("ble.sess:6954", swE) }
                 /* ★★★ 3.26.23（用户 2026-11-24「熄火状态打开主驾驶车门，没有判车外」）：
@@ -7065,7 +7260,7 @@ object BleDirectSession {
                 if (stateRx28 == 1) {
                     AppLog.add("[状态订阅] ✓✓ 订阅生效：车机开始推 0x28 辅助状态A（第 1 条）→ 车况实时源已通")
                 }
-                AppLog.add("[状态订阅] ← 0x28 辅助状态A：$last28Text")
+                logState28(last28Text)
                 try { CarStateGate.recordAutoStates(type, null, st, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7061", swE) }
                 /* ★ 3.26.64：0x28 的 mCarDoorState 就是车门位图（历史包 门=00 全关 /
                    门=01 主驾开 / 门=3F 未就绪）—— 以前只打日志，没进车况。 */
@@ -7144,14 +7339,21 @@ object BleDirectSession {
                    其余字节语义未知（`00 0F 0E 0B 02 40 00 00 F0 01 00 | C6 8C 53 A2`），
                    绝不给它们编名字。 */
                 stateRx32++
-                val lock = if (pl.size > 2) pl[2].toInt() and 0xFF else -1
+                /* ★★★ 3.26.204（群友老钥匙车 0x32 实测文档 vc1187 移植）：占位帧过滤。
+                   p1=0x3F（休眠/刚醒）、p1=0x01（握手过渡）的帧整帧都是填充值：
+                   p2 的 0xFF 是填充不是解锁，0x10 也曾在占位帧里出现过（单帧不能判锁）。
+                   占位帧锁态按未就绪（-1）处理，车窗/电源/档位原值照记。 */
+                val p1 = if (pl.size > 1) pl[1].toInt() and 0xFF else 0
+                val lockPlaceholder = (p1 == 0x3F || p1 == 0x01)
+                val lock = if (pl.size > 2 && !lockPlaceholder) pl[2].toInt() and 0xFF else -1
                 val win = if (pl.size > 3) pl[3].toInt() and 0xFF else -1
                 /* ★ 3.26.71：映射先问标定 —— 用户量过就按本车的「锁/解」值走。 */
                 val lockedNow = try { CabinCalib.mapLock(lock) } catch (_: Throwable) { null }
-                val lockName = when (lockedNow) {
-                    true -> "已上锁"
-                    false -> "已解锁"
-                    null -> "未知(0x%02X)".format(lock)
+                val lockName = when {
+                    lockedNow == true -> "已上锁"
+                    lockedNow == false -> "已解锁"
+                    lockPlaceholder -> "占位帧(p1=0x%02X)".format(p1)
+                    else -> "未知(0x%02X)".format(lock)
                 }
                 val winTxt = "0x%02X".format(win)
                 last32Text = "锁态=$lockName 车窗=$winTxt"
@@ -7168,21 +7370,19 @@ object BleDirectSession {
                 if (stateRx32 == 1) {
                     AppLog.add("[状态订阅] ✓✓ 车机开始推 0x32 车况帧B（第 1 条）len=${pl.size} ${hex(pl)}")
                 }
-                val key32 = hex(pl)
-                if (key32 != last32Hex) {
-                    last32Hex = key32
-                    AppLog.add("[状态订阅] ← 0x32 变化：$last32Text｜$key32")
-                }
+                /* ★ 3.26.197：改 logState32（按锁态/车窗解析值合并）。旧 key32 逐帧 hex 对比
+                   被帧尾计数字节击穿，"变化"行每帧都打（解析与下游判定不动）。 */
+                logState32(last32Text, pl)
                 try { CarStateGate.recordLock(lock, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7168", swE) }
                 /* ★ 3.26.73：后备箱位（标定页量出来的帧/字节/位）。 */
                 try { CarStateGate.noteTrunkBle(0x32, pl, now) } catch (swE: Throwable) { AppLog.swallow("ble.sess:7170", swE) }
                 /* ★ 3.26.29：锁态直接进车况记忆（0x32 是 1~2Hz 实时帧，比 0x3D/云端快）。 */
                 if (lockedNow != null) {
-                    /* ★ 3.26.152：锁态跳变「已上锁 → 已解锁」= 车刚被解开。
-                       App 自己发的解锁会先 arm（[com.qinl.car.pub.CarActionRunner] 与
-                       WebBridge / 自动解锁三处），由 [DoorStartWatcher.onExternalUnlock]
-                       里的 5 秒自解锁时间戳排除重复；剩下的就是 NFC 卡 / 实体钥匙 ——
-                       这正是 12-02 工单里「NFC 解锁后拉门不动作」缺的那条入口。 */
+                    /* ★ 3.26.182：锁态跳变「已上锁 → 已解锁」= 车刚被解开。3.26.152~181 这条
+                       会走 DoorStartWatcher.onExternalUnlock 布防拉门上电（NFC 解锁拉门上电），
+                       但它同时是「人在车内熄火后按解锁/开门解联 → 布防 → 门已开 → 上电」
+                       的误上电链。用户定案：外部解锁一律不布防 —— onExternalUnlock 现在
+                       只留日志，布防只认 App 自己发出的解锁（手动/走近自动/云端）。 */
                     val justUnlocked = try { CarStateGate.onLockFrame(lockedNow, now) } catch (_: Throwable) { false }
                     if (justUnlocked) {
                         appCtx?.let { c ->

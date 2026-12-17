@@ -40,6 +40,38 @@
     apply();
   })();
 
+  /* ─────────── 滚动中推迟全量重绘（3.26.197） ───────────
+     ★★★ QL-20261211-004/005（宋MAX DM-i 群友「车辆页显示抖动」+ 录屏）：
+     车况一到（静默轮询每秒都在喂）签名一变就整页 renderStatus（几百次 DOM 写入），
+     这一炮落在滑动中间 = 肉眼可见的整页一顿 —— 录屏帧差峰值与车况到达时刻多次对齐
+     （09:31 / 09:46 两拍正落在滑动中）。重绘本身没错，错的是时机。
+     现在：滚动中只攒最新一份，停滚 250ms 后补绘；连续滚动最多等 2s 强制补一次，
+     数据不会一直压着。顶栏时分秒（setPlateTexts）照旧每秒走，不受影响。 */
+  var _rsLastScroll = 0, _rsWaited = 0, _rsPending = null, _rsTimer = 0;
+  (function bindContentScrollMark() {
+    var c = $('content');
+    if (!c) return;
+    c.addEventListener('scroll', function () {
+      _rsLastScroll = (window.performance && performance.now) ? performance.now() : 0;
+    }, { passive: true });
+  })();
+  function renderStatusWhenIdle(b) {
+    _rsPending = b;
+    if (_rsTimer) { clearTimeout(_rsTimer); _rsTimer = 0; }
+    var idleMs = ((window.performance && performance.now) ? performance.now() : 0) - _rsLastScroll;
+    if (idleMs >= 250 || _rsWaited >= 2000 || _rsLastScroll === 0) {
+      var draw = _rsPending; _rsPending = null; _rsWaited = 0; _rsTimer = 0;
+      if (draw) renderStatus(draw);
+      return;
+    }
+    _rsWaited += 250;
+    _rsTimer = setTimeout(function () {
+      _rsTimer = 0;
+      var b2 = _rsPending; _rsPending = null;
+      if (b2) renderStatusWhenIdle(b2);
+    }, 250);
+  }
+
   /* ─────────── 一键复制（3.20.68） ───────────
      ★★★ 用户 2026-10-30：「好多人反馈说你添加那个抖音ID他找不到。点击一下复制」
      任何带 `data-copy="要复制的文本"` 的元素，点一下就把文本抄进剪贴板。
@@ -903,26 +935,33 @@
 
   /* ═══════════ 车况 ═══════════ */
   var lastBrief = null;
+  /* ★ 3.26.189：油量判定留痕的节流状态（见 renderStatus 里的 [油量] 日志）。 */
+  var _fuelLogSig = '', _fuelLogAt = 0;
 
-  /* ★★★ 3.26.144（QL-20261206-011 宋Pro 燃油「油量，电量，续航等信息不显示」）：
-     旧口径「油量/燃油续航/HEV 里程 都没有 >0 ⇒ 纯电」在燃油车上会翻车 ——
-     燃油车云端回的是 `elecPercent=0 / enduranceMileage=0`，只要油量这一轮没带上来，
-     就被判成纯电 ⇒ **油量 / 燃油续航两格被隐藏**，只剩「电量 0% · 纯电续航 0km」。
-
-     现在两路证据任一成立就不是纯电：
-       ① 云端报文里真的出现过 oilPercent / oilEndurance（原生 brief 的 oil_known，
-          纯电车这两键根本不存在；-1 哨兵已在原生归一成 null）；
-       ② 车型名里写明「燃油」（宋Pro 燃油 / 唐 燃油 …），这类车根本没有电池数据。
-     ⚠ 全 null 时仍按纯电处理（首屏空白期不摆假 "--"）——oil_known=false 且车型无「燃油」
-       的沉默状态与旧行为一致。 */
-  function isFuelCar(b) {
+  /* ★★★ 3.26.191（用户定案：「纯电/混动/燃油云端肯定能拉到车型区分，你为什么要自己判断」）：
+     云端车辆列表自带 energyType（0=纯电 / 1=燃油 / 2=混动，实测秦L DM-i="2"），
+     原生 brief 已透传为 b.energyType。三个判定函数全部改读字段，车名正则彻底删除。
+     字段缺失（老缓存/首次未刷新）时才回退 oil_known 数据判据，不再猜车名。 */
+  function energyTypeOf(b) {
     b = b || lastBrief || {};
-    var m = String((b.model || (lastBrief && lastBrief.model) || ''));
-    return /燃油|汽油/.test(m);
+    var t = String(b.energyType || (lastBrief && lastBrief.energyType) || '');
+    return (t === '0' || t === '1' || t === '2') ? t : '';
+  }
+  function isFuelCar(b) {
+    return energyTypeOf(b) === '1';
+  }
+  function hasFuelData(b) {
+    var t = energyTypeOf(b);
+    if (t === '1' || t === '2') return true;
+    if (t === '0') return false;
+    b = b || lastBrief || {};
+    return b.oil_known === true;
   }
   function isPureEv(b) {
+    var t = energyTypeOf(b);
+    if (t === '0') return true;
+    if (t === '1' || t === '2') return false;
     b = b || lastBrief || {};
-    if (isFuelCar(b)) return false;
     if (b.oil_known === true) return false;
     var fuel = enNum(b, 'fuel', 'fuel');
     var fr = enNum(b, 'fuel_range', 'fuel_range');
@@ -1031,10 +1070,50 @@
     /* ★★★ 3.23.86：hero 四格钳位 —— 模拟器实测 ev_range=99999999 会把 hero-metric
        挤出 14px（366>352）。电量/油量是百分比（0~100），续航是 km（>99999 视为脏数据，
        真车撑死两位数千）。超界一律显示 --。 */
+    /* ★★★ 3.26.179（QL-20261210-012 宋Pro 燃油「不识别油量油耗」续报）：
+       车机没实时上报油量的轮次，云端 vehicleRealTime 回 oilPercent=-1/-2 哨兵
+       ⇒ fuel=null ⇒ 油量/燃油续航两格闪成 "--"，上一次的真值被冲掉
+       （用户 12-10 复报「还是不识别」；11-01 实测同一辆车云端给过
+       oilPercent=94 / oilEndurance=681 —— 数据存在，只是不是每轮都给）。
+       现在：fuel 有值就写进按车牌的缓存；fuel 空窗且是燃油车 ⇒ 显示缓存里的
+       上次云端真值，不再闪 "--"（纯电车没有缓存可回，行为不变）。 */
+    var _plateKey = (b && b.plate) ? String(b.plate) : (knownPlate || '');
+    var fuelShown = (b.fuel != null && b.fuel >= 0 && b.fuel <= 100) ? b.fuel : null;
+    var fuelRangeShown = (b.fuel_range != null && b.fuel_range >= 0 && b.fuel_range <= 999999) ? b.fuel_range : null;
+    if (fuelShown != null) { try { localStorage.setItem('q_fuel_' + _plateKey, String(fuelShown)); } catch (_eFs) {} }
+    if (fuelRangeShown != null) { try { localStorage.setItem('q_fuelr_' + _plateKey, String(fuelRangeShown)); } catch (_eFsr) {} }
+    if ((fuelShown == null || fuelRangeShown == null) && hasFuelData(b) && _plateKey) {
+      try {
+        if (fuelShown == null) {
+          var _fc = Number(localStorage.getItem('q_fuel_' + _plateKey));
+          if (isFinite(_fc) && _fc >= 0 && _fc <= 100) fuelShown = _fc;
+        }
+        if (fuelRangeShown == null) {
+          var _fr = Number(localStorage.getItem('q_fuelr_' + _plateKey));
+          if (isFinite(_fr) && _fr >= 0 && _fr <= 999999) fuelRangeShown = _fr;
+        }
+      } catch (_eFc) {}
+    }
     $('hmBattery').textContent = (b.battery != null && b.battery >= 0 && b.battery <= 100) ? fmtNum(b.battery) : '--';
     $('hmEvRange').textContent = fmtKm(b.ev_range);
-    $('hmFuel').textContent = (b.fuel != null && b.fuel >= 0 && b.fuel <= 100) ? fmtNum(b.fuel) : '--';
-    $('hmFuelRange').textContent = fmtKm(b.fuel_range);
+    $('hmFuel').textContent = (fuelShown != null) ? fmtNum(fuelShown) : '--';
+    $('hmFuelRange').textContent = fmtKm(fuelRangeShown);
+    /* ★ 3.26.189：油量判定留痕 —— 「油量油耗无法获取」的判定过程必须能在诊断包里一眼看清：
+       车型名 / oil_known / 云端这轮给没给 fuel / 最终显示值 / 缓存兜底可不可用。
+       节流：签名变化即打，同一条 10 分钟内不重复。 */
+    var _fuelSig = _plateKey + '|' + (b.energyType || '') + '|ok=' + (b.oil_known === true) +
+      '|cloud=' + (b.fuel != null ? b.fuel : 'null') +
+      '|shown=' + (fuelShown != null ? Math.round(fuelShown) : 'null') +
+      '|rng=' + (fuelRangeShown != null ? Math.round(fuelRangeShown) : 'null');
+    if (_fuelSig !== _fuelLogSig || Date.now() - _fuelLogAt > 10 * 60 * 1000) {
+      _fuelLogSig = _fuelSig; _fuelLogAt = Date.now();
+      try { AppLog.add('[油量] 车型=' + (b.model || '?') + ' 能源类型=' + (b.energyType || '缺失') +
+        ' oil_known=' + (b.oil_known === true) +
+        ' 云端fuel=' + (b.fuel != null ? b.fuel : 'null') +
+        ' 显示=' + ((fuelShown != null) ? Math.round(fuelShown) : '--') +
+        ' 续航=' + ((fuelRangeShown != null) ? Math.round(fuelRangeShown) : '--') +
+        ' 缓存兜底=' + (hasFuelData(b) ? '可用' : '不可用')); } catch (_eFl) {}
+    }
 
     /* ★★★ 3.15.40（用户 2026-10-10）：「纯电车没有燃油之类的数据 ⇒ 是纯电就把相关的全部隐藏，
        且隐藏后要保持布局对齐（不能干巴巴地留空）。」
@@ -4636,13 +4715,19 @@
     sh.hidden = false;
     try { if (inp) inp.focus(); } catch (e) {}
   }
-  /* ★ 3.24.75：原生在「车机 code=40 且没有别的号可换」时推这里 —— 主界面在线就立刻弹。 */
+  /* ★ 3.24.75：原生在「车机 code=40 且没有别的号可换」时推这里 —— 主界面在线就立刻弹。
+     ★ 3.26.198：code=41（凭据不被认可）的 msg 带「重新扫码授权」—— 出路是扫码不是填号，
+       与认车线 3.16.13 同款：自动弹扫码窗，不出手填表单（填号换不出来）。 */
   var _lpShownFromNeed = false;
   function showLegacyPhoneNeed(s) {
     if (_lpShownFromNeed) return;
     var m = '';
     try { m = (JSON.parse(s) || {}).msg || ''; } catch (e) {}
     _lpShownFromNeed = true;
+    if (m.indexOf('重新扫码') >= 0) {
+      setTimeout(function () { try { openWatchQr(); } catch (e) {} }, 900);
+      return;
+    }
     openLegacyPhoneSheet(m);
   }
   if ($('btnLpCancel')) $('btnLpCancel').addEventListener('click', function () {
@@ -4785,16 +4870,26 @@
      · ★坐标系定案（卫星瓦片实测）：比亚迪云端 GPS 是 **WGS84 原始坐标**。
        旧版当 GCJ02 直画 → 地图落点系统性偏 ~300m（落到马路空地）；
        旧 gcj2wgs 公式残缺（缺椭球归一化，偏 ~150km）→ 逆地理查询点跑到邻省 = 「解析严重错误」真因。
-       现在：瓦片绘制用 wgs2gcj 正确转换；逆地理直接用原始 WGS84 查询（Nominatim/BDC 都是 WGS84 服务）。
+       现在：瓦片绘制用 wgs2gcj 正确转换；OSM/BDC 是 WGS84 数据面，用原始 WGS84 查询。
+       ★ 3.26.178：系统 Geocoder 是 GCJ-02 口径，已在原生侧先 wgs2gcj（见 WebBridge）；
+         此处 coordGeo 只服务 OSM/BDC，保持 WGS84，勿再转。
        若实车再验出偏差，把 COORD_WGS 改 false 走旧口径一行切换。
+       （以上为 3.26.161 历史口径；★ 3.26.185 翻转 COORD_WGS=false，见下；）
      · 逆地理：Nominatim 与 BigDataCloud **并发竞速**（谁先回用谁，5s 超时），不再串行等慢源；
+       （★ 3.26.194：OSM/BDC 整条删，学官方「一条链」——见 onGps 尾注）
      · 地图：默认**卫星混合层**（真实影像+路名注记），可一键切标准矢量层（wprd 新版渲染）；
      · 统一状态 gpsState：首页行卡 + 账户页卡 + 地图弹层三方共用；
        拖动只改视口中心 MAP.vc，车辆坐标 gpsState 只认云端回执（拖图不改定位）。 */
   var gpsState = { lat: null, lng: null, ts: null, spd: null, dir: null, addr: '', addrBusy: false, busy: false, at: 0, ever: false,
-    fixAt: null, online: null, stale: false };
-  var COORD_WGS = true;   /* 云端坐标 = WGS84（2026-12-08 卫星瓦片实测定案：恒大御景天下小区楼群命中） */
-  var gpsAddrCache = {};
+    fixAt: null, online: null, stale: false, addrSrc: '' };
+  /* ★★★ 3.26.185 口径翻转（2026-12-10 用户坐车里实测 + 卫星瓦片复验）：云端坐标 = **GCJ02**。
+     12-08 的「WGS84 定案」判错了——当时只看「wgs2gcj 修正点落在恒大御景天下楼群内」，
+     但小区极大，偏 286m 依然落楼群内，分辨率不足。今天人在车里：云端原始坐标直画
+     正落在珠江大道车上（用户手机定位=真值），wgs2gcj 后的点落在东南 286m 的
+     第五初级中学/万科城空地 = 高德红 pin 位置 = 用户报的偏差。双重转换实锤。
+     现在 COORD_WGS=false：coordConv 直用原始坐标（高德瓦片/高德App 都是 GCJ02）；
+     （coordGeo/gcj2wgs 已随 3.26.194 地址链收敛删除）。 */
+  var COORD_WGS = false;
 
   /* 正确版 GCJ02↔WGS84（eviltransform 标准公式，含椭球归一化）。
      旧版 *0.006 近似公式数学残缺，偏移能到 1~2 度（150km+），已废弃。 */
@@ -4822,11 +4917,8 @@
     return { dLat: dLat, dLng: dLng };
   }
   function wgs2gcj(lat, lng) { var d = wgsDelta(lat, lng); return { lat: lat + d.dLat, lng: lng + d.dLng }; }
-  function gcj2wgs(lat, lng) { var d = wgsDelta(lat, lng); return { lat: lat - d.dLat, lng: lng - d.dLng }; }
   /* 云端坐标 → 高德瓦片坐标（GCJ02 网格）。COORD_WGS=false 时视为已是 GCJ02 直用。 */
   function coordConv(lat, lng) { return COORD_WGS ? wgs2gcj(lat, lng) : { lat: lat, lng: lng }; }
-  /* 云端坐标 → 逆地理查询坐标（Nominatim/BDC 均为 WGS84 服务）。 */
-  function coordGeo(lat, lng) { return COORD_WGS ? { lat: lat, lng: lng } : gcj2wgs(lat, lng); }
 
   function gpsQuery(force) {
     if (gpsState.busy) return;
@@ -4840,12 +4932,20 @@
     var el = $('gpsHomeAddr'); if (!el) return;
     if (gpsState.lat == null) { el.textContent = gpsState.busy ? '查询中…' : '点击查询'; return; }
     if (gpsState.addr) {
-      el.textContent = gpsState.addr;
+      /* ★ 3.26.194：正文带定位时刻——「地址和地图落点不一样」多数是旧定位（车休眠 last fix），
+         时刻可见后用户一眼自证，不再当成「地址错了」。>1 分钟才显示，刚定位不加。 */
+      var txt = gpsState.addr;
+      if (gpsState.fixAt) {
+        var age0 = Date.now() - gpsState.fixAt;
+        if (age0 > 60000) txt += '（定位' + gpsRelAge(age0) + '）';
+      }
+      el.textContent = txt;
       /* ★ 3.26.165：新鲜度——onlineStatus<0 或 GPS 定位时刻超 10 分钟 = 车离线时的旧位置，
          不是刚定位（参照 BYD·云钥 stale 语义）。行卡文字不动，title 里说明。 */
       var card = $('gpsHomeCard');
       if (card) {
         var bits = [];
+        if (gpsState.addrSrc) bits.push('地址来源:' + gpsState.addrSrc);
         if (gpsState.stale) bits.push('车离线时的旧位置');
         if (gpsState.fixAt) {
           var age = Date.now() - gpsState.fixAt;
@@ -4867,95 +4967,15 @@
     if (ms < 60000) return '刚刚';
     var m = Math.floor(ms / 60000);
     if (m < 60) return m + '分钟前';
-    var h = Math.floor(m / 3600000);
+    var h = Math.floor(m / 60);
     if (h < 24) return h + '小时前';
     return '较旧';
   }
 
-  /* ★ 3.26.162：繁→简。逆地理源（OSM/BDC）的中文语料多为港台，回的地名常带繁体；
-     地址文本有限，内置常用字映射表在出口统一转换（简体字不在表中，原样通过，幂等）。 */
-  var T2S_MAP = {
-    '蘭':'兰','慶':'庆','陽':'阳','陰':'阴','溝':'沟','灣':'湾','嶺':'岭','東':'东','貝':'贝','營':'营',
-    '農':'农','場':'场','廠':'厂','園':'园','區':'区','縣':'县','鎮':'镇','鄉':'乡','莊':'庄','灘':'滩',
-    '壩':'坝','窪':'洼','臺':'台','門':'门','關':'关','閣':'阁','樓':'楼','廟':'庙','牆':'墙','邊':'边',
-    '內':'内','裏':'里','舊':'旧','長':'长','銀':'银','銅':'铜','鐵':'铁','鋼':'钢','樹':'树','楊':'杨',
-    '棗':'枣','龍':'龙','鳳':'凤','馬':'马','雞':'鸡','鶴':'鹤','鷹':'鹰','鷗':'鸥','鵬':'鹏','獅':'狮',
-    '駱':'骆','駝':'驼','驛':'驿','興':'兴','達':'达','豐':'丰','華':'华','寧':'宁','順':'顺','祿':'禄',
-    '壽':'寿','財':'财','貴':'贵','榮':'荣','賢':'贤','輝':'辉','雲':'云','風':'风','電':'电','億':'亿',
-    '萬':'万','號':'号','頭':'头','隊':'队','連':'连','礦':'矿','開':'开','務':'务','員':'员','會':'会',
-    '辦':'办','處':'处','車':'车','業':'业','醫':'医','學':'学','範':'范','賓':'宾','館':'馆','鋪':'铺',
-    '產':'产','網':'网','訊':'讯','紅':'红','綠':'绿','黃':'黄','藍':'蓝','潤':'润','漢':'汉','漣':'涟',
-    '濱':'滨','峽':'峡','徑':'径','圍':'围','廈':'厦','軒':'轩','觀':'观','齊':'齐','魯':'鲁','晉':'晋',
-    '陝':'陕','閩':'闽','粵':'粤','瓊':'琼','隴':'陇','遼':'辽','贛':'赣','蘇':'苏','嶽':'岳','崗':'岗',
-    '嶼':'屿','島':'岛','橋':'桥','澗':'涧','窯':'窑','濤':'涛','聖':'圣','檢':'检','據':'据','噸':'吨',
-    '畝':'亩','麼':'么','雙':'双','對':'对','們':'们','來':'来','時':'时','間':'间','問':'问','點':'点',
-    '線':'线','體':'体','動':'动','話':'话','語':'语','讀':'读','寫':'写','譯':'译','賣':'卖','飛':'飞',
-    '樂':'乐','雜':'杂','難':'难','養':'养','畫':'画','圖':'图','環':'环','歷':'历','鐘':'钟','權':'权',
-    '靈':'灵','煙':'烟','鎖':'锁','鑰':'钥','碼':'码','頻':'频','計':'计','劃':'划','劇':'剧','廳':'厅',
-    '涇':'泾','灃':'沣','滻':'浐','匯':'汇','堖':'垴'
-  };
-  function t2s(s) {
-    if (!s) return s;
-    var out = '';
-    for (var i = 0; i < s.length; i++) {
-      var c = s.charAt(i);
-      out += T2S_MAP[c] || c;
-    }
-    return out;
-  }
-
   function gpsAddrDone(addr) {
-    gpsState.addr = t2s(addr || ''); gpsState.addrBusy = false;
+    /* ★ 3.26.194：t2s 随 OSM/BDC 删（国内 ROM 系统 Geocoder 出简体，无需繁转简）。 */
+    gpsState.addr = addr || ''; gpsState.addrBusy = false;
     paintHomeGps();
-  }
-
-  function fetchAddr() {
-    if (gpsState.lat == null || gpsState.addrBusy) return;
-    var pt = coordGeo(gpsState.lat, gpsState.lng);
-    var key = pt.lat.toFixed(3) + ',' + pt.lng.toFixed(3);
-    if (gpsAddrCache[key] != null) { gpsAddrDone(gpsAddrCache[key]); return; }
-    gpsState.addrBusy = true; paintHomeGps();
-    /* ★ 3.26.161：Nominatim 与 BigDataCloud 并发竞速（谁先回用谁，5s 超时），
-       不再串行等慢源——国内访问 Nominatim 动辄 5~10 秒是「解析慢」主因。
-       两路都回空才放弃（显示坐标兜底）。 */
-    var doneF = false, gotN = 0;
-    function finish(addr) {
-      gotN++;
-      if (doneF) return;
-      if (addr) { doneF = true; gpsAddrCache[key] = addr; gpsAddrDone(addr); return; }
-      if (gotN >= 2) { doneF = true; gpsAddrCache[key] = ''; gpsAddrDone(''); }
-    }
-    function getJson(url, ms, cb) {
-      var ok = false;
-      var t = setTimeout(function () { if (!ok) { ok = true; cb(null); } }, ms);
-      fetch(url).then(function (r) { return r.json(); })
-        .then(function (j) { if (!ok) { ok = true; clearTimeout(t); cb(j); } })
-        .catch(function () { if (!ok) { ok = true; clearTimeout(t); cb(null); } });
-    }
-    function clip(s) { if (s && s.length > 36) return s.slice(0, 36) + '…'; return s || ''; }
-    getJson('https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=' + pt.lat + '&lon=' + pt.lng + '&zoom=18&accept-language=zh-CN', 5000, function (j) {
-      if (j && (j.display_name || j.name)) {
-        var ad = j.address || {};
-        var s2 = [ad.road, ad.neighbourhood || ad.suburb, ad.city || ad.town || ad.county, ad.state]
-          .filter(function (x) { return x; }).join('');
-        var a = j.name || '';
-        if (a && s2 && s2.indexOf(a) >= 0) a = '';
-        finish(clip((a ? a + '·' : '') + s2 || j.display_name || ''));
-        return;
-      }
-      finish('');
-    });
-    getJson('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + pt.lat + '&longitude=' + pt.lng + '&localityLanguage=zh', 5000, function (j2) {
-      if (j2) {
-        var u = [], seen = {};
-        [j2.principalSubdivision, j2.city, j2.locality].forEach(function (p) {
-          p = String(p || '').trim(); if (p && !seen[p]) { seen[p] = 1; u.push(p); }
-        });
-        finish(clip(u.join('·')));
-        return;
-      }
-      finish('');
-    });
   }
 
   /* ── 地图（现成的）──────────────────────────────
@@ -4966,7 +4986,8 @@
   function mapOpen() {
     if (gpsState.lat == null) { gpsQuery(true); return; }
     /* ★ 3.26.165（参照 BYD·云钥）：优先拉起本机已装的高德/百度地图 App——
-       导航/卫星/搜索全是真地图能力。坐标 WGS84：高德 dev=0 / 百度 coord_type=wgs84。
+       导航/卫星/搜索全是真地图能力。★ 3.26.178：传入仍是云端 WGS84，**由原生 openMapApp
+       统一转好**（高德 wgs2gcj+dev=0 / 百度 wgs2bd09+bd09ll），前端不再各自拼坐标系。
        没装或拉起失败再回退 App 内 WebView 弹层（高德官方 regeo 页，3.26.162 方案保留）。 */
     try {
       var ra = json(call('openMapApp', gpsState.lat, gpsState.lng, '车辆位置'), null);
@@ -5366,10 +5387,19 @@
     return isFinite(n) ? n : null;
   }
   function enSub(d, camel, snake) { return (d && (d[camel] || d[snake])) || {}; }
-  /* 有油量/油续航 ⇒ 按混动合并视图拉；否则纯电视图（两种视图返回的"腿"不同） */
+  /* 有油量/油续航 ⇒ 按混动合并视图拉；否则纯电视图（两种视图返回的"腿"不同）
+     ★ 3.26.179（QL-20261210-012 宋Pro 燃油「不识别油耗」）：车型名写明燃油/汽油的车
+       一律走 '2' 混动合并视图 —— 旧逻辑只看 fuel/fuel_range >0，车机没实时上报油量的
+       轮次（云端 -1 哨兵）被当成纯电视图，能耗接口只回电耗腿 ⇒ 油耗恒空。
+       同车 11-01 实证：fuel=94 时走 '2'，totalConsumption=7.5升/百公里 正常返回。 */
   function enPowerType() {
-    var b = lastBrief || {};
-    return (enNum(b, 'fuel', 'fuel') > 0 || enNum(b, 'fuel_range', 'fuel_range') > 0) ? '2' : '0';
+    /* ★ 3.26.191：能耗接口视图直接映射云端 energyType（0=纯电/1=燃油/2=混动）。
+       字段缺失才回退 oil_known。不再猜车名。 */
+    var t = energyTypeOf(lastBrief);
+    if (t === '0') return '0';
+    if (t === '1' || t === '2') return '2';
+    if (hasFuelData(lastBrief)) return '2';
+    return '0';
   }
   function maybeLoadEnergy(force) {
     /* ★★★ 3.15.19（#226）：端点已确认不存在 ⇒ **连桥都不调**（原生侧也早就停了，这里是省一次 IPC）。 */
@@ -7601,7 +7631,8 @@
           lastBriefSig = sig;
           var _t0 = 0;
           try { _t0 = (window.performance && performance.now) ? performance.now() : 0; } catch (_e2) { _t0 = 0; }
-          renderStatus(r.brief);
+          /* ★ 3.26.197：滚动中推迟到停滚再画（见文件头 renderStatusWhenIdle 注释）。 */
+          renderStatusWhenIdle(r.brief);
           try {
             var _cost = _t0 ? Math.round(performance.now() - _t0) : 0;
             // 只在明显卡顿时留一条（诊断包里能看到，不刷屏）
@@ -7841,7 +7872,7 @@
       gpsState.busy = false;
       if (!r.ok) {
         gpsState.lat = null; gpsState.lng = null; gpsState.addr = ''; gpsState.addrBusy = false;
-        gpsState.fixAt = null; gpsState.online = null; gpsState.stale = false;
+        gpsState.fixAt = null; gpsState.online = null; gpsState.stale = false; gpsState.addrSrc = '';
         paintHomeGps();
         return;
       }
@@ -7861,17 +7892,23 @@
       var on = Number(d.onlineStatus != null ? d.onlineStatus
         : (d.onlineState != null ? d.onlineState : (d.online_state != null ? d.online_state : NaN)));
       gpsState.online = isFinite(on) ? on : null;
-      gpsState.stale = (gpsState.online != null && gpsState.online < 0)
-        || (gpsState.fixAt != null && Date.now() - gpsState.fixAt > 10 * 60 * 1000);
+      /* ★ 3.26.184：online<0 不再单独判 stale —— locationRequestService 会唤醒 TBOX
+         实时定位，车下电休眠时 onlineStatus=-1 但 gpsTimeStamp 是刚刚的实时位置
+         （云服务器真值 2026-12-10：onlineStatus=-1 + gpsTimeStamp=当前时刻）。
+         旧判定把实时定位标成「车离线时的旧位置」误导用户。stale 只认位置新鲜度：
+         fixAt 超 10 分钟。 */
+      gpsState.stale = gpsState.fixAt != null && Date.now() - gpsState.fixAt > 10 * 60 * 1000;
       gpsState.ever = true;
       paintHomeGps();
-      /* 官方现成地址优先：locationRequestService 的 data 里若带 address/addr/addrName
-         直接用（不依赖第三方逆地理）；透传全字段（fetchGps 不过滤），真车日志可证。 */
-      var cloudAddr = d.address || d.addr || d.addrName || d.positionName || '';
-      if (cloudAddr) { gpsAddrDone(t2s(String(cloudAddr))); return; }
-      /* ★ 3.26.165：原生系统 Geocoder 顺路反查的结果（零网络零 key，国内 ROM 快且稳） */
-      if (r.geoAddr) { gpsAddrDone(t2s(String(r.geoAddr))); return; }
-      fetchAddr();
+      /* ★ 3.26.194 地址链收敛成一条（学官方「同源同口径」）：云端 GPS 接口实测只回
+         4 字段（latitude/longitude/gpsTimeStamp/onlineStatus，pybyd 12-11 真值）——
+         旧链①「云端自带 address」是永远命不中的死代码；旧链③ OSM/BDC（WGS84 社区数据面）
+         与高德落点不同源，是「地址文本≠地图落点」的另一来源。都删。
+         只留系统 Geocoder（GCJ02 口径 = 与高德落点同源）：有地址显地址，没有显短坐标
+         （官方行为 = 无地址不硬凑）。错位空间归零。 */
+      if (r.geoAddr) { gpsState.addrSrc = '系统逆地理'; gpsAddrDone(String(r.geoAddr)); return; }
+      gpsState.addrSrc = '坐标兜底';
+      paintHomeGps();
     },
     // ★ 3.12.7：保存配置后的真实结果（上传 + 登录比亚迪自检）
     onSync: function (s) {
@@ -7923,7 +7960,7 @@
     /* ★★★ 3.14.177（用户：「诊断这个按钮取消，相关代码已删除」）：
        原 onDiag 回调（把诊断结果写进设置页日志框 #logBox、复位 #btnDiag）整段删除 ——
        两个元素都已从 HTML 移除，留着会在原生推送时抛 TypeError。
-       原生的 `push()` 带 `window.Q.onDiag &&` 守卫（WebBridge.kt:94），
+       原生的 `push()` 带 `window.Q.onDiag &&` 守卫（WebBridge.kt），
        所以前端不再定义 onDiag 也完全安全。 */
     onBle: function (s) {
       var r = json(s, {}) || {};
@@ -10386,7 +10423,7 @@
 
        根因（已核实，非操作问题）：
          · 面板的「夏/冬」只存在 localStorage（SEASON_KEY），是纯 UI 记忆；
-         · 执行时读的是**计划自己的 `season` 字段**（CarPrep.kt:407 `p.isSummer()`）；
+         · 执行时读的是**计划自己的 `season` 字段**（CarPrep.kt `p.isSummer()`）；
          · 两者从来没有同步 —— 用户点「夏」看到通风行、选好档位，
            已保存的那条计划 `season` 仍是 `winter`，到点就发座椅加热。
        现场：diag-20261111-194400 —— 面板夏（temp 24 是 summer 的值），

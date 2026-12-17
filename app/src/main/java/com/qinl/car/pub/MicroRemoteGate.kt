@@ -256,6 +256,24 @@ object MicroRemoteGate {
     }
 
     /**
+     * ★★★ 3.26.203：旧标记迁移。
+     *
+     * 旧版（≤3.26.202）语义是「=1 即判死」且把方案强行切到 0x28；新版语义 =1 只是
+     * 「0x10 直发被拒，改两步点亮」。所以升级后第一次进通道时，凡标记 =1 但方案还卡在
+     * 0x28 的车，自动把方案切回 0x10，让两步流程真正跑起来（QL-20261211-016 那台车）。
+     * 两步再被拒 ⇒ markTurnUnsupported 走第二级写 2 判死。
+     */
+    fun migrateTurnUnsupported() {
+        if (turnUnsupported() == 1 && microMode() == MODE_SUB_WAKE) {
+            try { AdvancedConfig.set("micro.mode", MODE_SUB_TURN.toString()) } catch (_: Throwable) {}
+            AppLog.add(
+                "[微动·遥控] ↺ 旧标记「0x10直发被拒」→ 方案已从 0x28 切回 0x10，" +
+                    "本轮起走两步点亮（先 0x40 进入遥控通道，再 0x10）"
+            )
+        }
+    }
+
+    /**
      * ★★★ 3.26.63（用户 2026-11-25「微动功能再做个两个单选框 云端发送 蓝牙发送
      *   默认蓝牙 选哪个就直接用哪个」）：**解锁指令的发送通道二选一。**
      *
@@ -286,25 +304,43 @@ object MicroRemoteGate {
      * ★★★ 3.26.32（用户「车机拒绝退避这个 **连续两次** 直接在微动下面红字标注
      *   **用 0x28 方案 不支持 0x10 不允许这种车用 0x10**」）
      *
-     * 连续两次「点亮后 45 秒内被车机掐链」⇒ 这台车不接受 0x10。标记落盘，之后
-     * **一颗 0x10 都不再发**，并把方案自动切到 1（0x28 被动那条）。
+     * 连续两次「点亮后 45 秒内被车机掐链」⇒ 这台车不接受 0x10 直发。
+     *
+     * ★★★ 3.26.203（QL-20261211-016 微动开关无效，用户「先发一次进入遥控通道，
+     *   然后再发送 0x10，有可能能行」）：改成**两级阶梯**，不再一步判死：
+     *   · 0 = 正常（只发 0x10，秦L 口径，3.26.32 定案不变）；
+     *   · 1 = 0x10 直发被拒（连续两次掐链）→ **不判死**，点亮改两步：
+     *     先发 0x40（getCtrlCodeStartTcpEnter 进入遥控通道 / 拉起 RPA TCP），
+     *     180ms 后再发 0x10（两步序列 = 3.26.31 被删的现成实现，真车验证过）；
+     *   · 2 = 两步点亮仍连续两次被掐 → 判死，切 0x28 方案、一颗方向码都不发。
      */
-    fun turnUnsupported(): Boolean = try {
-        AdvancedConfig.int("micro.turnUnsupported") == 1
+    fun turnUnsupported(): Int = try {
+        AdvancedConfig.int("micro.turnUnsupported")
     } catch (_: Throwable) {
-        false
+        0
     }
 
     private var rejectStreak = 0
 
     private fun markTurnUnsupported(now: Long) {
         rejectStreak = 0
-        try { AdvancedConfig.set("micro.turnUnsupported", "1") } catch (_: Throwable) {}
-        try { AdvancedConfig.set("micro.mode", MODE_SUB_WAKE.toString()) } catch (_: Throwable) {}
-        AppLog.add(
-            "[微动·遥控] ⛔ 连续两次点亮即被车机掐链 → 判定这台车不支持 0x10，" +
-                "已自动切到 0x28 方案（之后不再发任何方向码）"
-        )
+        val cur = try { AdvancedConfig.int("micro.turnUnsupported") } catch (_: Throwable) { 0 }
+        if (cur < 1) {
+            /* 第一级：直发被拒 → 下轮起两步点亮，方案留在 0x10。 */
+            try { AdvancedConfig.set("micro.turnUnsupported", "1") } catch (_: Throwable) {}
+            AppLog.add(
+                "[微动·遥控] ⛔ 连续两次 0x10 直发即被车机掐链 → 这台车改用两步点亮：" +
+                    "先发 0x40 进入遥控通道，再发 0x10（下轮靠近生效）"
+            )
+        } else {
+            /* 第二级：两步仍被拒 → 判死切 0x28（3.26.32 原判死口径）。 */
+            try { AdvancedConfig.set("micro.turnUnsupported", "2") } catch (_: Throwable) {}
+            try { AdvancedConfig.set("micro.mode", MODE_SUB_WAKE.toString()) } catch (_: Throwable) {}
+            AppLog.add(
+                "[微动·遥控] ⛔ 两步点亮（0x40 进入遥控通道 + 0x10）仍连续两次被掐 → " +
+                    "判定这台车不支持 0x10，已自动切到 0x28 方案（之后不再发任何方向码）"
+            )
+        }
     }
 
     /**
@@ -635,7 +671,9 @@ object MicroRemoteGate {
         sb.append(if (armed) "｜通道已点亮" else "｜通道未点亮")
         if (outLockPendingAt > 0L) sb.append("｜车外待发0x10（等信号）")
         if (dirBlockedNow()) sb.append("｜15s闸剩").append((dirBlockLeftMs() + 999) / 1000).append("s")
-        if (turnUnsupported()) sb.append("｜本车不支持0x10")
+        /* ★ 3.26.203：1=0x10 直发被拒（改两步点亮，不是死）；2=两步也拒（判死）。 */
+        if (turnUnsupported() >= 2) sb.append("｜本车不支持0x10")
+        else if (turnUnsupported() == 1) sb.append("｜0x10直发被拒→两步点亮")
         if (!enabled()) sb.append("｜开关关")
         return sb.toString()
     }
@@ -682,6 +720,15 @@ object MicroRemoteGate {
 
     /** ★ 3.25.04：本次成功点亮遥控通道的时刻（判「点亮完就被掐」用）。 */
     @Volatile private var lastLightAt = 0L
+
+    /** ★ 3.26.203：0x40 进入遥控通道帧**真写出去**的时刻。两步点亮的车在 0x40 就被掐时，
+     *  [lastLightAt] 不会置位（它只在 0x10 写成功才写）——拒绝计数会漏掉这一型，
+     *  且 tick 的「活过被掐窗口」清零闸每拍把 streak 清零 → 第二级判死永远到不了。
+     *  与 [lastLightAt] 同口径参与 45s 拒绝窗（见 onDrop / tick 两处 maxOf）。 */
+    @Volatile private var lastEnterAt = 0L
+
+    /** ★ 3.26.203：0x40 真写出去时由 BleScanService 回调（两步点亮路径）。 */
+    fun markEnterWritten() { lastEnterAt = System.currentTimeMillis() }
 
     /** ★ 3.25.04：车机拒绝过 → 这个时刻之前不再点亮（任何路径都不许绕）。 */
     @Volatile private var forbidLightUntil = 0L
@@ -1044,8 +1091,11 @@ object MicroRemoteGate {
                为什么不能只是「补点亮」：车况判据在「车机不推 0x3D + 云端没刷新」时判不出熄火，
                按设计放行；放行就继续发方向码。车况靠不住的时候，只能拿**车机自己的反应**当判据。
                正常微动不会走到这里 —— 微动在 [onDrop] 前半段就 return 了。 */
-            if (lastLightAt > 0L && now - lastLightAt <= LIGHT_REJECT_WINDOW_MS) {
-                val sec = (now - lastLightAt) / 1000
+            /* ★ 3.26.203：两步点亮的车 0x40 后被掐也算「点亮即被掐」（lastLightAt 只在
+               0x10 写成功才置位，罩不住 0x40 就被拒的车）。 */
+            val rejRef = maxOf(lastLightAt, lastEnterAt)
+            if (rejRef > 0L && now - rejRef <= LIGHT_REJECT_WINDOW_MS) {
+                val sec = (now - rejRef) / 1000
                 forbidLightUntil = now + LIGHT_REJECT_BAN_MS
                 needRelight = false
                 /* ★★★ 3.26.32（用户「**车机拒绝退避这个 连续两次** 直接在微动下面红字标注」）：
@@ -1117,9 +1167,14 @@ object MicroRemoteGate {
             }
         }
 
-        /* ★ 3.26.32：点亮后活过「被掐窗口」就说明车机接受了 → 连续拒绝计数清零。 */
-        if (lastLightAt > 0L && now - lastLightAt > LIGHT_REJECT_WINDOW_MS) {
-            if (rejectStreak != 0) rejectStreak = 0
+        /* ★ 3.26.32：点亮后活过「被掐窗口」就说明车机接受了 → 连续拒绝计数清零。
+           ★ 3.26.203：两步点亮以 maxOf(lastLightAt, lastEnterAt) 为参照 ——
+           0x40 后被掐的车 lastLightAt 恒过期，只看它会把 streak 每拍清零、阶梯永不收敛。 */
+        run {
+            val rejRef = maxOf(lastLightAt, lastEnterAt)
+            if (rejRef > 0L && now - rejRef > LIGHT_REJECT_WINDOW_MS) {
+                if (rejectStreak != 0) rejectStreak = 0
+            }
         }
 
         /* ★★★ 3.26.32：**车内外「车内 → 车外」翻转检测**（每拍看一次序号，不轮询结论）。 */
@@ -1335,7 +1390,7 @@ object MicroRemoteGate {
             if (!enabled()) {
                 outLockPendingAt = 0L
                 AppLog.add("[微动·遥控] ⏸ 微动解锁开关关着 → 车外那一帧不发")
-            } else if (microMode() != MODE_SUB_TURN || turnUnsupported()) {
+            } else if (microMode() != MODE_SUB_TURN || turnUnsupported() >= 2) {
                 outLockPendingAt = 0L
                 AppLog.add("[微动·遥控] ⏸ 不是 0x10 方案（或这台车不支持 0x10）→ 车外那一帧不发")
             } else if (now - outLockPendingAt > 120_000L) {
@@ -1517,8 +1572,10 @@ object MicroRemoteGate {
         /* ★ 3.26.14：一次连接只点一次 —— 断开重连才算新的一次。 */
         if (litThisLink) return Act.NONE
         if (now < lightRetryAt) return Act.NONE
-        /* ★★★ 3.26.32：这台车已被判定「不支持 0x10」（连续两次点亮即被掐）⇒ 一颗都不发。 */
-        if (turnUnsupported()) {
+        /* ★★★ 3.26.32：这台车已被判定「不支持 0x10」⇒ 一颗都不发。
+           ★ 3.26.203：只有**两步点亮也连续两次被掐**（=2）才判死；=1 时放行，
+             点亮流程改两步（0x40 进入遥控通道 + 0x10，见 BleScanService.microRemoteLight）。 */
+        if (turnUnsupported() >= 2) {
             if (lastNote != "这台车不支持 0x10（已切 0x28 方案）→ 不发方向码") {
                 lastNote = "这台车不支持 0x10（已切 0x28 方案）→ 不发方向码"
                 AppLog.add("[微动·遥控] ⏸ $lastNote")

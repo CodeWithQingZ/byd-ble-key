@@ -370,6 +370,10 @@ class BleAuthSession(
                 }
                 val next = cands[idx + 1]
                 log("⚠ keyState=0x${ks.toString(16)}：keyNo=$bad 车机不认 → 换 keyNo=$next 重发 AppRnd（同连接）")
+                // ★ 审查报告8-1（3.26.207）：重试前先 detach —— attach 着的回调还活着时，
+                //   车机再来一份重复通知会再排一个 200ms 重试 → 同一连接并行两轮握手。
+                //   成功路径（下面 ks==1）本来就有同款 detach；重发前没有任何在途帧，detach 是安全的。
+                detach()
                 handler.postDelayed({
                     if (!alive(sid)) return@postDelayed
                     startDkHandshake(sid, dk, cands, idx + 1)
