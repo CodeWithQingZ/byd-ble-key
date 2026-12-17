@@ -972,20 +972,11 @@ object WidgetCfg {
             if (busy) R.drawable.widget_cls_btn_busy_bg else R.drawable.widget_cls_btn_bg
         }
 
-    /** 底部按钮在「贴外框底行」里的位置，决定确认态底用哪档圆角 */
-    enum class BtnEdge { LEFT, MIDDLE, RIGHT, PLAIN }
-
     /** 控车按钮底（待确认 / 防误触第二下）。
-     *  ★★★ 3.26.209+（方案A）：去掉独立描边，避免贴外框底角戳出卡片圆角。
-     *  - LEFT/RIGHT：neon 详情/宽屏/单行版底部行两角，下角跟随外框 26dp；
-     *  - MIDDLE：同一底部行的中间按钮，上 12dp / 下直角；
-     *  - PLAIN：不贴外框的版式（简约/8键/1×1/cls），退回中间档圆角即可。
+     *  ★★★ 3.26.209+（修正方案）：淡绿底不再铺满贴边按钮（会在卡片外框弧线溢出"绿月牙"），
+     *  改为 widget_btn_confirm_bg 内缩 1.5dp 的小胶囊 —— 四边留缝，任何裁剪半径都不溢出。
      *  颜色两套风格共用（values/values-night 的 w_btn_confirm_bg）。 */
-    fun btnConfirmBgRes(ctx: Context, edge: BtnEdge = BtnEdge.PLAIN): Int = when (edge) {
-        BtnEdge.LEFT -> R.drawable.widget_btn_confirm_bl
-        BtnEdge.RIGHT -> R.drawable.widget_btn_confirm_br
-        else -> R.drawable.widget_btn_confirm_bg
-    }
+    fun btnConfirmBgRes(ctx: Context): Int = R.drawable.widget_btn_confirm_bg
 
     // ── 不透明度 → 背景档 ───────────────────────────────────────────────
 

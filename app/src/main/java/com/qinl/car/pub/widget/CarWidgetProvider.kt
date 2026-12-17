@@ -1970,12 +1970,6 @@ open class CarWidgetProvider : AppWidgetProvider() {
             val slotLabIds = btnLabIds(is8)
             val slotIdsNow = try { WidgetCfg.slotIds(ctx) } catch (_: Throwable) { emptyList() }
             val neonSkin = try { WidgetCfg.isNeon(ctx) } catch (_: Throwable) { true }
-            /* ★★★ 3.26.209+（方案A）：仅 neon 详情/宽屏/单行版（w_card 左右下 padding=0、
-               按钮行贴外框底边）需要把底部两角按钮的确认态圆角跟随外框 26dp。
-               用当前实际 layout 判定，避免另起一套与 layoutOf 漂移的条件。 */
-            val bottomEdgeLayout = layoutOf(ctx, kind, size.first).let {
-                it == R.layout.car_widget || it == R.layout.car_widget_wide || it == R.layout.car_widget_1row
-            }
             for (i in 0 until s.ico.size) {
                 if (i >= slotViewIds.size || i >= slotIcoIds.size) break
                 val ask = s.ask.getOrElse(i) { false }
@@ -2015,14 +2009,7 @@ open class CarWidgetProvider : AppWidgetProvider() {
                     } catch (_: Throwable) {}
                 }
                 if (s.ico[i] == 0) continue
-                val edge = if (bottomEdgeLayout && s.ico.size > 1) {
-                    when (i) {
-                        0 -> WidgetCfg.BtnEdge.LEFT
-                        s.ico.size - 1 -> WidgetCfg.BtnEdge.RIGHT
-                        else -> WidgetCfg.BtnEdge.MIDDLE
-                    }
-                } else WidgetCfg.BtnEdge.PLAIN
-                renderBtnIco(ctx, v, slotViewIds[i], slotIcoIds[i], s.ico[i], s.busy[i], ask, edge)
+                renderBtnIco(ctx, v, slotViewIds[i], slotIcoIds[i], s.ico[i], s.busy[i], ask)
                 // ★ 3.23.74：开关的「开/关」不再靠 alpha 区分（3.20.31~3.23.73 是压到 105，
                 //   远看一团灰），改成**两张不同的图**：按钮画"点了会变成什么"，
                 //   见 snap() ④ 段。这里不再叠透明度，免得把灰斜杠图压糊。
@@ -2332,14 +2319,13 @@ open class CarWidgetProvider : AppWidgetProvider() {
         private fun renderBtnIco(
             ctx: Context,
             v: RemoteViews, btnId: Int, icoId: Int, icoRes: Int, busy: Boolean, ask: Boolean = false,
-            edge: WidgetCfg.BtnEdge = WidgetCfg.BtnEdge.PLAIN,
         ) {
             v.setImageViewResource(icoId, icoRes)
             v.setInt(btnId, "setBackgroundResource",
                 when {
                     // 控车中优先：真在跑的时候绝不能看起来像"还在等你点第二下"
                     busy -> WidgetCfg.btnBgRes(ctx, true)
-                    ask -> WidgetCfg.btnConfirmBgRes(ctx, edge)
+                    ask -> WidgetCfg.btnConfirmBgRes(ctx)
                     else -> WidgetCfg.btnBgRes(ctx, false)
                 })
             // 图标透明度：常态 255 / 控车中 90（≈35%）；setImageAlpha 在 RemoteViews 允许列表内

@@ -1,16 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- ★ 3.21.45 小组件控车按钮底（待确认，中间/通用档）。
+<!-- ★ 3.21.45 小组件控车按钮底（待确认 / 防误触第二下）。
      用户开「防误触」后，卡片上点第一下就换成这个底，同时露出「再点一次」小字；
      3 秒内再点同一颗才真执行，超时自动退回 widget_btn_bg。
-     ★★★ 3.26.209+（方案A）：去掉独立描边 —— 底部按钮行贴着卡片外框，独立描边会在
-     左下/右下角戳出外框圆角。中间档改成上 12dp / 下 0；贴外框的两角另用
-     widget_btn_confirm_bl / _br（下角跟随外框 26dp）。颜色仍走 values/values-night
-     的 w_btn_confirm_bg（不认卡片主题伪造的 uiMode）。 -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="@color/w_btn_confirm_bg" />
-    <corners
-        android:topLeftRadius="12dp"
-        android:topRightRadius="12dp"
-        android:bottomLeftRadius="0dp"
-        android:bottomRightRadius="0dp" />
-</shape>
+     ★★★ 3.26.209+（修正方案）：neon 详情/宽屏/单行版 w_card 左右下 padding=0、
+     按钮行贴卡片外框底边，且 launcher 会对 widget 二次裁剪圆角（system_app_widget_background_radius
+     比 26dp 小）。曾试过把贴边按钮下角设 26dp 去"贴合外框"，结果淡绿底反而沿外框弧线溢出，
+     在左下/右下露出一小条绿月牙（用户反馈"小绿角、问题更多了"）。
+     根治：整块淡绿底用 inset 内缩（左右1.5dp/上1dp/下1.5dp），四周留一丝缝，不碰外框弧线；
+     圆角统一 12dp、无描边。这样仍是整颗高亮，但任何裁剪半径下都不会溢出绿角。
+     颜色走 values/values-night 的 w_btn_confirm_bg。 -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="1.5dp"
+    android:insetRight="1.5dp"
+    android:insetTop="1dp"
+    android:insetBottom="1.5dp">
+    <shape android:shape="rectangle">
+        <solid android:color="@color/w_btn_confirm_bg" />
+        <corners android:radius="12dp" />
+    </shape>
+</inset>
