@@ -963,11 +963,14 @@ object WidgetCfg {
     /** 控车按钮底（busy = 控车中）
      *  ★★★ 117 对齐（2026-12-06）：117 目标图按钮是**透明底 + 无边框**（白卡片底透出来，
      *  字用 @color/w_val 深蓝黑、图标彩色）。之前霓虹常态用 widget_btn_bg 九宫图是
-     *  灰底青边（与 117 目标图不符），现改为透明无边框的 widget_cls_btn_bg（#14ffffff 白 8%、
-     *  16dp 圆角、无描边）。busy 态保留九宫图做控车中的视觉反馈，不影响功能。 */
+     *  灰底青边（与 117 目标图不符），改为透明无边框的白 8%、无描边。
+     *  ★★★ 3.26.209+（2026-12-18 方案B）：neon 常态从 widget_cls_btn_bg（白8%铺满）改为
+     *  widget_btn_normal_bg（白8%内缩胶囊 inset10/6/10+圆角9）—— 铺满的角会戳进 w_card
+     *  26dp 圆角透明区，在壁纸衬托下露出淡青月牙（常态就有，与点中无关）。内缩后不碰圆角。
+     *  busy 态九宫图、经典版分支一律不动；widget_cls_btn_bg 保留给经典版常态用。 */
     fun btnBgRes(ctx: Context, busy: Boolean): Int =
         if (isNeon(ctx)) {
-            if (busy) R.drawable.widget_btn_busy_bg else R.drawable.widget_cls_btn_bg
+            if (busy) R.drawable.widget_btn_busy_bg else R.drawable.widget_btn_normal_bg
         } else {
             if (busy) R.drawable.widget_cls_btn_busy_bg else R.drawable.widget_cls_btn_bg
         }

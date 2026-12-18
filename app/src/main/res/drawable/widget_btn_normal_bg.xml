@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ★ neon 风格 控车按钮底（常态）—— 内缩胶囊版。
+     ★★★ 3.26.209+（2026-12-18 用户方案B「常态底也内缩胶囊」）：
+     真因——原 neon 常态用 widget_cls_btn_bg（#14FFFFFF 白8%、铺满、16dp 圆角），
+     按钮行贴卡片外框底边，白8%铺满的角戳进 w_card 的 26dp 圆角透明区，
+     在深色壁纸衬托下沿左下/右下弧线露出一条淡青月牙（常态就有，与点中无关）。
+     取色实证：壁纸(10,34,36) 上那道弧(28,52,54) ≈ 白8%叠加值(29,52,54)。
+     根治：常态底同样内缩成胶囊（inset 左右10/上6/下10 + 圆角9dp），
+     几何与 widget_btn_confirm_bg 完全一致，四边留缝不碰卡片圆角，任何裁剪半径都不溢出。
+     颜色仍用白8% #14FFFFFF（与旧常态观感一致，只是不再铺满）；
+     ★ widget_cls_btn_bg 保留给经典版常态用，勿删勿改。 -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="10dp"
+    android:insetRight="10dp"
+    android:insetTop="6dp"
+    android:insetBottom="10dp">
+    <shape android:shape="rectangle">
+        <solid android:color="#14FFFFFF" />
+        <corners android:radius="9dp" />
+    </shape>
+</inset>

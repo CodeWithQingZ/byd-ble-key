@@ -87,16 +87,22 @@ grep -n "brief.model\|autoAlias" app/src/main/java/com/qinl/car/pub/widget/CarWi
 grep -n "smart_far_lock\|ACTION_LOCK_CHAIN" app/src/main/java/com/qinl/car/pub/widget/WidgetCfg.kt \
    app/src/main/java/com/qinl/car/pub/CarActionRunner.kt
 ls app/src/main/res/drawable/ic_w_smart_far_lock.xml
-# ★ 3.26.209+ 几何根治方案：确认态底大幅内缩成胶囊、无描边、无按位置分档（根治淡绿"小月牙"）
+# ★ 3.26.209+ 几何根治方案：确认态底 + 常态底都内缩成胶囊（根治淡青"小月牙"）
 grep -n "<inset\|insetLeft=\"10dp\"\|insetBottom=\"10dp\"\|android:radius=\"9dp\"" \
-   app/src/main/res/drawable/widget_btn_confirm_bg.xml
-ls app/src/main/res/drawable/widget_btn_confirm_bg.xml   # 只有这一个，_bl/_br 已删
+   app/src/main/res/drawable/widget_btn_confirm_bg.xml \
+   app/src/main/res/drawable/widget_btn_normal_bg.xml
+ls app/src/main/res/drawable/widget_btn_confirm_bg.xml   # 确认态，只有这一个，_bl/_br 已删
+ls app/src/main/res/drawable/widget_btn_normal_bg.xml    # 常态（方案B新增）
 grep -n "fun btnConfirmBgRes(ctx: Context): Int" app/src/main/java/com/qinl/car/pub/widget/WidgetCfg.kt
 grep -n "btnConfirmBgRes(ctx)" app/src/main/java/com/qinl/car/pub/widget/CarWidgetProvider.kt   # 无 edge 参数
+grep -n "widget_btn_busy_bg else R.drawable.widget_btn_normal_bg" app/src/main/java/com/qinl/car/pub/widget/WidgetCfg.kt
 ```
 - [ ] 智能一键锁车：按钮 `smart_far_lock` + 动作 `ACTION_LOCK_CHAIN` + 专属图标在
 - [ ] 确认态底：`widget_btn_confirm_bg.xml` 用 `<inset>` 左右10dp/上6dp/下10dp + 圆角9dp + **无 stroke**（居中胶囊）；Kotlin `btnConfirmBgRes(ctx)` 单档无参数
-- [ ] ⚠ 真因是 w_card 圆角背景只画在 26dp 弧内、圆角外矩形区透明，而 LinearLayout 不裁剪子 View，按钮背景角伸进透明区成绿月牙。**内缩量必须够大**：淡绿底左下角顶点 (10,10) 满足 16²+16²=512 < 26² 才稳在白色区内。1.5dp 内缩/12dp 圆角都不够（角仍落弧线切除区），实测"还是有"。别按位置设大圆角贴合外框（BtnEdge/_bl/_br 已回退删除），也别只微调圆角数值
+- [ ] 常态底（方案B）：`widget_btn_normal_bg.xml` 同样 `<inset>` 左右10dp/上6dp/下10dp + 圆角9dp + 白8% `#14FFFFFF` + 无 stroke；`WidgetCfg.btnBgRes()` neon 常态分支返回它，**经典版分支与 busy 九宫图分支不动**（`widget_cls_btn_bg` 保留给经典版）
+- [ ] ⚠ 月牙真因有两处坑，都要内缩才根治：
+  - ①确认态淡绿底：w_card 圆角外矩形区透明、LinearLayout 不裁子 View，按钮背景角伸进透明区成绿月牙；内缩顶点 (10,10) 满足 16²+16²=512 < 26²。1.5dp/12dp 不够、按位置设大圆角(BtnEdge/_bl/_br 已删)也不够
+  - ②**常态白8%底（2026-12-18 才定位）**：`widget_cls_btn_bg` 白8%铺满按钮，角戳进同样的 26dp 圆角透明区，叠壁纸成**淡青月牙，常态就有、与点中无关**。取色实证：壁纸(10,34,36) 上弧带(28,52,54) ≈ 白8%叠加值(29,52,54)。前四次只改确认底都没碰到它。neon 常态改内缩胶囊后消失。别再让贴边按钮用铺满的白底
 
 ### ⑥ 双击钥匙类型复制 token（极易丢，真机错过三次）
 ```bash
@@ -161,6 +167,7 @@ export JAVA_HOME=/root/.sdkman/candidates/java/current
 | **三方合并解冲突漏了方法闭合 `}`**（2026-12-17 升级 209 踩到） | 全量编译报 `CarActionRunner.kt Missing '}'` 并级联一串 Unresolved reference | 解 CarActionRunner 冲突时，HEAD 侧 `runLockChainManual` 的 `scope.launch{}` 闭合在，但**方法体本身的 `}` 被 git 归到了冲突另一侧**，取 HEAD 时漏掉。特征串核对/ui-check 全绿都测不出——只有编译能发现 | 解完 Kotlin 冲突后数大括号配平；**必须强制全量编译** `:app:compileReleaseKotlin --rerun-tasks`（不是 assemble 缓存）。补回方法闭合 `}` 后编译 SUCCESSFUL |
 | **整文件级冲突别贸然取官方版**（2026-12-17 CarWidgetProvider） | 取官方版会丢 brief.model 车名同源/autoAlias/smart_far_lock 智能锁车 | CarWidgetProvider 冲突标记横跨整个文件（几百行），官方 209 版没有我们的增强 | **优先整文件取 release 版保增强**，把官方新增（209 的 `door_open_n` 车门数 / `wavePctOf` 水位跟随格配置）登记为"本次未吸收"已知差异；拿不准不移植，避免冒险。已在本节末"官方新增未吸收清单"登记 |
 | **桌面组件确认态"小绿角/小月牙"（2026-12-17，方案A+1.5dp内缩均翻车后几何根治）** | 点底部按钮后，淡绿确认底沿卡片左下/右下外框弧线溢出一小条绿月牙；比原来 16dp 独立描边更难看，两次修正用户仍反馈"还是有" | **真因**：w_card 圆角背景只画在 26dp 圆角内，圆角外的矩形区是透明的，而 LinearLayout 不把子 View 裁剪到圆角 —— 按钮背景的角伸进透明区，在深色壁纸衬托下就是淡绿月牙。方案A"下角设26dp贴合外框"被 launcher 二次裁剪切出月牙；第2次 inset1.5dp/圆角12dp 那个角仍落在弧线切除区，都挡不住。**根子：内缩量不够，角还压在弧线上，调圆角数值治标不治本** | 几何根治：淡绿底用 `<inset>` 左右10dp/上6dp/下10dp + 圆角9dp + 无描边（居中胶囊），左下角顶点 (10,10) 满足 16²+16²=512 < 26²，稳在卡片白色区内，任何裁剪半径都不溢出；`BtnEdge`/`_bl`/`_br` 三档全回退删除，`btnConfirmBgRes(ctx)` 单档。⚠ 别再试"按位置设大圆角贴合外框"，也别把内缩量缩太小；RemoteViews 不能用 HTML，只能 `res/drawable` inset+shape。已加进 ui-check 静态检查 `widget_confirm_static`（查 inset胶囊/无描边9dp/无分档/无残留） |
+| **桌面组件"小月牙"真凶其实是常态底（2026-12-18 定位，改确认底四次都没用）** | 卡片左下/右下角常态就有一条淡青月牙，**不点按钮也在**；连改四次确认态淡绿底都"还是有" | 真凶是 **neon 常态底 `widget_cls_btn_bg`（#14FFFFFF 白8%铺满按钮）**：按钮行贴卡片外框底边，白8%铺满的角戳进 w_card 26dp 圆角透明区，叠在深绿壁纸上成淡青月牙。取色实证：壁纸(10,34,36) 上弧带(28,52,54) ≈ 白8%叠加(29,52,54)。**它跟点中的淡绿底是两套 drawable，改 `btnConfirmBgRes` 永远碰不到它** | 方案B：neon 常态底改 `widget_btn_normal_bg`（inset 左右10/上6/下10 + 圆角9dp 白8%），与确认胶囊同几何、不碰圆角；`WidgetCfg.btnBgRes()` neon 常态分支返回它，busy 九宫图与经典版分支不动（`widget_cls_btn_bg` 保留给经典版）。⚠ 排查"贴边按钮漏色"要看**所有**铺到按钮上的 drawable：常态底/忙碌底/确认底三套，别只盯着确认底。ui-check 加 `widget_normal_static`（常态内缩胶囊/neon 用 normal/经典版未动） |
 
 ### 官方新特性吸收/未吸收清单（2026-12-17 升级 209）
 
